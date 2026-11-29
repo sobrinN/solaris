@@ -18,7 +18,7 @@ use uuid::Uuid;
 use solaris_core_ir::{
     BrandPlaybook, BrandReferenceKind, BrandTokens, ClipKind, EngineEvent, EngineEventEnvelope,
     ExportJobStatus, LogEntry, LogLevel, Project, ProjectEngine, SavedCodeAsset, SwarmRunStatus,
-    TimelineCommand, load_project, save_project_atomic,
+    TimelineCommand, load_project, save_project_atomic, starter_code_assets,
 };
 use solaris_media_engine::{
     AssetStorage, BrandFontData, LocalFsStorage, MediaError, MediaToolchain, S3Storage,
@@ -1381,112 +1381,6 @@ pub async fn save_json_atomic_async<T: serde::Serialize + Send + 'static>(
     tokio::task::spawn_blocking(move || save_json_atomic(&value, &path))
         .await
         .map_err(|e| format!("disk write task error: {e}"))?
-}
-
-fn starter_code_assets() -> Vec<SavedCodeAsset> {
-    let now = Utc::now();
-    vec![
-        SavedCodeAsset {
-            id: "chapter-title-solar".to_string(),
-            name: "Chapter Title".to_string(),
-            category: "titles".to_string(),
-            tags: vec!["title".to_string(), "hook".to_string(), "chapter".to_string()],
-            props_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "eyebrow": { "type": "string" },
-                    "headline": { "type": "string" }
-                }
-            }),
-            default_props: serde_json::json!({
-                "eyebrow": "THE LIST",
-                "headline": "3 AI TOOLS"
-            }),
-            html_source: r#"<div class="clip" data-start="0" data-duration="2.5" style="display:grid;place-items:center;font-family:var(--brand-font-display,Sora);color:var(--brand-ink,#F7F5EF);"><div class="solar-card" style="padding:18px 28px;border-radius:20px;background:rgba(16,9,9,0.88);border:1px solid rgba(240,90,0,0.55);box-shadow:0 18px 44px rgba(0,0,0,0.55),0 0 28px rgba(240,90,0,0.18);text-align:center;max-width:440px;"><div style="font-size:12px;font-weight:600;letter-spacing:0.22em;color:var(--brand-accent-secondary,#F7B733);">{{eyebrow}}</div><div style="font-size:34px;font-weight:700;line-height:1.1;letter-spacing:-0.02em;margin-top:6px;">{{headline}}</div></div></div><script>(function(){if(!window.gsap)return;var el=document.querySelector('.solar-card');var tl=gsap.timeline({paused:true});tl.fromTo(el,{opacity:0,y:22,scale:0.94},{opacity:1,y:0,scale:1,duration:0.42,ease:'power3.out'}).to(el,{opacity:1,duration:1.7}).to(el,{opacity:0,y:-14,duration:0.35,ease:'power2.in'});window.__timelines=window.__timelines||{};window.__timelines.main=tl;})();</script>"#.to_string(),
-            default_duration_sec: 2.5,
-            created_at: now,
-        },
-        SavedCodeAsset {
-            id: "stat-card-solar".to_string(),
-            name: "Stat Card".to_string(),
-            category: "cards".to_string(),
-            tags: vec!["stat".to_string(), "metric".to_string(), "callout".to_string()],
-            props_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "value": { "type": "string" },
-                    "label": { "type": "string" }
-                }
-            }),
-            default_props: serde_json::json!({
-                "value": "10 HRS",
-                "label": "SAVED EVERY WEEK"
-            }),
-            html_source: r#"<div class="clip" data-start="0" data-duration="3.0" style="display:flex;align-items:center;justify-content:center;font-family:var(--brand-font-display,Sora);"><div class="solar-stat" style="display:flex;align-items:center;gap:14px;padding:16px 24px;border-radius:18px;background:rgba(12,6,6,0.90);border:1px solid rgba(247,245,239,0.18);box-shadow:0 18px 40px rgba(0,0,0,0.52);color:#F7F5EF;max-width:440px;"><span style="font-size:32px;font-weight:700;letter-spacing:-0.02em;white-space:nowrap;color:var(--brand-accent,#F05A00);">{{value}}</span><span style="font-size:12px;font-weight:600;letter-spacing:0.12em;line-height:1.3;opacity:0.88;">{{label}}</span></div></div><script>(function(){if(!window.gsap)return;var el=document.querySelector('.solar-stat');var tl=gsap.timeline({paused:true});tl.fromTo(el,{opacity:0,y:18,scale:0.92},{opacity:1,y:0,scale:1,duration:0.4,ease:'back.out(1.4)'}).to(el,{opacity:1,duration:2.25}).to(el,{opacity:0,y:-12,duration:0.35,ease:'power2.in'});window.__timelines=window.__timelines||{};window.__timelines.main=tl;})();</script>"#.to_string(),
-            default_duration_sec: 3.0,
-            created_at: now,
-        },
-        SavedCodeAsset {
-            id: "comment-bubble-solar".to_string(),
-            name: "Comment Bubble".to_string(),
-            category: "social".to_string(),
-            tags: vec!["social".to_string(), "comment".to_string(), "cta".to_string()],
-            props_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "author": { "type": "string" },
-                    "comment": { "type": "string" }
-                }
-            }),
-            default_props: serde_json::json!({
-                "author": "@creator",
-                "comment": "the voice clone one is insane"
-            }),
-            html_source: r#"<div class="clip" data-start="0" data-duration="2.8" style="display:grid;place-items:center;font-family:var(--brand-font-body,Sora);"><div class="solar-bubble" style="padding:14px 20px;border-radius:20px;background:rgba(20,11,11,0.92);border:1px solid rgba(247,183,51,0.42);box-shadow:0 16px 38px rgba(0,0,0,0.52);color:#F7F5EF;max-width:420px;"><div style="font-size:12px;color:#F7B733;font-weight:600;letter-spacing:0.04em;">{{author}}</div><div style="font-size:16px;line-height:1.35;margin-top:4px;">{{comment}}</div></div></div><script>(function(){if(!window.gsap)return;var el=document.querySelector('.solar-bubble');var tl=gsap.timeline({paused:true});tl.fromTo(el,{opacity:0,y:16,scale:0.94},{opacity:1,y:0,scale:1,duration:0.38,ease:'back.out(1.3)'}).to(el,{opacity:1,duration:2.1}).to(el,{opacity:0,y:-10,duration:0.32,ease:'power2.in'});window.__timelines=window.__timelines||{};window.__timelines.main=tl;})();</script>"#.to_string(),
-            default_duration_sec: 2.8,
-            created_at: now,
-        },
-        SavedCodeAsset {
-            id: "lower-third-solar".to_string(),
-            name: "Lower Third".to_string(),
-            category: "titles".to_string(),
-            tags: vec!["lower-third".to_string(), "speaker".to_string(), "explainer".to_string()],
-            props_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string" },
-                    "subtitle": { "type": "string" }
-                }
-            }),
-            default_props: serde_json::json!({
-                "title": "Speaker Name",
-                "subtitle": "Founder & Host"
-            }),
-            html_source: r#"<div class="clip" data-start="0" data-duration="3.2" style="display:grid;place-items:center;font-family:var(--brand-font-display,Sora);"><div class="solar-lt" style="display:flex;align-items:center;gap:12px;padding:12px 20px;border-radius:16px;background:rgba(12,6,6,0.90);border:1px solid rgba(247,245,239,0.14);border-left:4px solid var(--brand-accent,#F05A00);box-shadow:0 16px 36px rgba(0,0,0,0.5);color:var(--brand-ink,#F7F5EF);max-width:420px;"><div><div style="font-size:18px;font-weight:600;">{{title}}</div><div style="font-size:12px;color:var(--brand-accent-secondary,#F7B733);margin-top:2px;">{{subtitle}}</div></div></div></div><script>(function(){if(!window.gsap)return;var el=document.querySelector('.solar-lt');var tl=gsap.timeline({paused:true});tl.fromTo(el,{opacity:0,x:-24},{opacity:1,x:0,duration:0.42,ease:'power3.out'}).to(el,{opacity:1,duration:2.4}).to(el,{opacity:0,x:-14,duration:0.35,ease:'power2.in'});window.__timelines=window.__timelines||{};window.__timelines.main=tl;})();</script>"#.to_string(),
-            default_duration_sec: 3.2,
-            created_at: now,
-        },
-        SavedCodeAsset {
-            id: "progress-bar-solar".to_string(),
-            name: "Progress Pill".to_string(),
-            category: "overlays".to_string(),
-            tags: vec!["progress".to_string(), "retention".to_string(), "bar".to_string()],
-            props_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "label": { "type": "string" },
-                    "percent": { "type": "number" }
-                }
-            }),
-            default_props: serde_json::json!({
-                "label": "STEP 01 / 03",
-                "percent": 65
-            }),
-            html_source: r#"<div class="clip" data-start="0" data-duration="3.0" style="display:grid;place-items:center;font-family:var(--brand-font-body,Sora);"><div class="solar-prog" style="padding:12px 20px;border-radius:999px;background:rgba(16,9,9,0.90);border:1px solid rgba(247,245,239,0.18);box-shadow:0 16px 36px rgba(0,0,0,0.48);color:var(--brand-ink,#F7F5EF);"><div style="display:flex;align-items:center;justify-content:space-between;gap:16px;font-size:11px;font-weight:600;letter-spacing:0.14em;color:var(--brand-accent-secondary,#F7B733);"><span>{{label}}</span><span>{{percent}}%</span></div><div style="margin-top:6px;height:6px;width:220px;border-radius:999px;background:rgba(247,245,239,0.14);overflow:hidden;"><div class="solar-prog-bar" style="height:100%;width:{{percent}}%;border-radius:999px;background:linear-gradient(90deg,var(--brand-accent,#F05A00),var(--brand-accent-secondary,#F7B733));transform-origin:left center;"></div></div></div></div><script>(function(){if(!window.gsap)return;var card=document.querySelector('.solar-prog');var bar=document.querySelector('.solar-prog-bar');var tl=gsap.timeline({paused:true});tl.fromTo(card,{opacity:0,y:14},{opacity:1,y:0,duration:0.35,ease:'power3.out'}).fromTo(bar,{scaleX:0.08},{scaleX:1,duration:1.1,ease:'power2.out'},0.15).to(card,{opacity:1,duration:1.3}).to(card,{opacity:0,y:-10,duration:0.3,ease:'power2.in'});window.__timelines=window.__timelines||{};window.__timelines.main=tl;})();</script>"#.to_string(),
-            default_duration_sec: 3.0,
-            created_at: now,
-        },
-    ]
 }
 
 fn load_persisted_credentials(workspace_dir: &Path) -> PersistedAgentCredentials {

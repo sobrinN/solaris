@@ -9,11 +9,11 @@ Solaris renders `G1` (GFX) under `T1` (Captions) in both the Studio sandboxed if
 
 ## Deep References (Read Before Custom Authoring)
 
-- **Motion Physics & Kinetic Choreography** (role-based eases, 12 kinetic type entrances, 3D camera/DOF/SVG primitives): [references/motion-craft.md](references/motion-craft.md)
+- **Motion Physics & Kinetic Choreography** (role-based eases, 15 kinetic type entrances + 8 exits, 14 choreography primitives, 3D camera/DOF/SVG): [references/motion-craft.md](references/motion-craft.md)
 - **9 Visual Worlds & Surface Recipes** (glass, studio, monochrome, retro-print, editorial, terminal, blueprint, brutalist, chroma-key): [references/visual-worlds.md](references/visual-worlds.md)
 - **10-Category Move Playbook & Blueprints** (curated 10-category spoken-cue → visual-move taxonomy + 8 lint-clean Solaris HTML/CSS/GSAP blueprints): [references/move-playbook.md](references/move-playbook.md)
 - **Seekable HTML/CSS/GSAP Sandbox Contract** (4 seek hooks, bundled Sora/GSAP, `{{prop}}` escaping, hard lint rules & seek gotchas): [references/gfx-contract.md](references/gfx-contract.md)
-- **Built-In Starter GFX Catalog** (exact `props_schema` of all 5 built-in assets): [references/starter-assets.md](references/starter-assets.md)
+- **Built-In Starter GFX Catalog** (exact `props_schema` of all 26 built-in assets): [references/starter-assets.md](references/starter-assets.md)
 
 ## 1. Word-Synced Captions (`T1`)
 
@@ -34,7 +34,7 @@ Enforced automatically by `project.run_qa`:
 
 ## 3. Search Library First, Author Studio-Grade Second
 
-1. **Always call `assets.search` first**. Solaris ships 5 ready-made, brand-tokenized assets (`chapter-title-solar`, `stat-card-solar`, `comment-bubble-solar`, `lower-third-solar`, `progress-bar-solar`—see [references/starter-assets.md](references/starter-assets.md)).
+1. **Always call `assets.search` first**. Solaris ships 26 ready-made, brand-tokenized assets across 8 categories (`titles`, `cards`, `charts`, `code`, `social`, `callouts`, `overlays`, `textures`—see [references/starter-assets.md](references/starter-assets.md)).
 2. **When authoring custom `inline_html`** (or in zero-asset programmatic mode):
    - Pick **one Visual World** (`references/motion-craft.md`) for the entire video and **one specific Move Archetype** per beat (`references/move-playbook.md` — an instrument, not a sentence).
    - Call **`gfx.place`** directly (1–2 scenes per turn to avoid output truncation; `gfx.place` and `assets.save` enforce `lint_gfx_html` server-side automatically—call `gfx.lint_html` only to pre-verify or debug a rejected snippet).

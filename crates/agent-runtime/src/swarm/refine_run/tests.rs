@@ -30,6 +30,9 @@ fn cut_project() -> Project {
             media_id: "m1".to_string(),
             ken_burns: false,
         },
+        transition_in: None,
+        playback_rate: None,
+        speed_ramp: None,
     });
     project
 }

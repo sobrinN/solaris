@@ -2,6 +2,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use solaris_core_ir::model::AudioEnergySection;
 use solaris_core_ir::{MediaIntelligenceManifest, MediaKind, SmartReframeBox, TimeSpan};
 
 use crate::error::MediaError;
@@ -38,9 +39,15 @@ pub fn probe_and_analyze_fast(
     manifest.default_reframe = estimate_default_reframe(probe.width, probe.height);
 
     if probe.has_audio || kind == MediaKind::Audio {
-        if let Ok((peaks, beats)) = extract_waveform_and_beats(toolchain, path, 96) {
-            manifest.waveform_peaks = peaks;
-            manifest.beats = beats;
+        if let Ok(audio_intel) = extract_audio_intelligence(toolchain, path, 96) {
+            manifest.waveform_peaks = audio_intel.waveform_peaks;
+            manifest.beats = audio_intel.beats;
+            manifest.bpm = audio_intel.bpm;
+            manifest.bpm_confidence = audio_intel.bpm_confidence;
+            manifest.downbeats_sec = audio_intel.downbeats_sec;
+            manifest.energy_sections = audio_intel.energy_sections;
+            manifest.sfx_peak_onset_sec = audio_intel.sfx_peak_onset_sec;
+            manifest.sfx_tail_decay_sec = audio_intel.sfx_tail_decay_sec;
         }
         let dur_opt = (probe.duration_sec > 0.0).then_some(probe.duration_sec);
         if let Ok((silences, lufs)) =
@@ -314,11 +321,32 @@ pub fn extract_waveform_peaks(
     Ok(peaks)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AudioAnalysisResult {
+    pub waveform_peaks: Vec<f32>,
+    pub beats: Vec<f64>,
+    pub bpm: Option<f64>,
+    pub bpm_confidence: Option<f64>,
+    pub downbeats_sec: Vec<f64>,
+    pub energy_sections: Vec<AudioEnergySection>,
+    pub sfx_peak_onset_sec: Option<f64>,
+    pub sfx_tail_decay_sec: Option<f64>,
+}
+
 pub fn extract_waveform_and_beats(
     toolchain: &MediaToolchain,
     path: &Path,
     bucket_count: usize,
 ) -> Result<(Vec<f32>, Vec<f64>), MediaError> {
+    let intel = extract_audio_intelligence(toolchain, path, bucket_count)?;
+    Ok((intel.waveform_peaks, intel.beats))
+}
+
+pub fn extract_audio_intelligence(
+    toolchain: &MediaToolchain,
+    path: &Path,
+    bucket_count: usize,
+) -> Result<AudioAnalysisResult, MediaError> {
     let ffmpeg = toolchain
         .ffmpeg_path
         .as_ref()
@@ -392,9 +420,11 @@ pub fn extract_waveform_and_beats(
         return Err(MediaError::ProcessFailed(stderr_text));
     }
 
-    let peaks = compute_peaks_from_f32_samples(&samples, bucket_count);
-    let beats = detect_beats_from_f32_samples(&samples, WAVEFORM_SAMPLE_RATE);
-    Ok((peaks, beats))
+    Ok(analyze_audio_samples(
+        &samples,
+        WAVEFORM_SAMPLE_RATE,
+        bucket_count,
+    ))
 }
 
 pub fn compute_peaks_from_f32_samples(samples: &[f32], bucket_count: usize) -> Vec<f32> {
@@ -417,63 +447,546 @@ pub fn compute_peaks_from_f32_samples(samples: &[f32], bucket_count: usize) -> V
     peaks
 }
 
-/// Lightweight onset/energy peak beat detector running directly on decoded mono PCM samples.
-pub fn detect_beats_from_f32_samples(samples: &[f32], sample_rate: f64) -> Vec<f64> {
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// In-place radix-2 Cooley-Tukey FFT. `real.len()` must be a power of two.
+fn fft_radix2(real: &mut [f64], imag: &mut [f64]) {
+    let n = real.len();
+    debug_assert!(n.is_power_of_two() && imag.len() == n);
+
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            real.swap(i, j);
+            imag.swap(i, j);
+        }
+    }
+
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let angle_step = -2.0 * std::f64::consts::PI / len as f64;
+        let (w_sin, w_cos) = angle_step.sin_cos();
+        for start in (0..n).step_by(len) {
+            let mut wr = 1.0_f64;
+            let mut wi = 0.0_f64;
+            for k in 0..half {
+                let u_idx = start + k;
+                let v_idx = u_idx + half;
+                let tr = wr * real[v_idx] - wi * imag[v_idx];
+                let ti = wr * imag[v_idx] + wi * real[v_idx];
+                real[v_idx] = real[u_idx] - tr;
+                imag[v_idx] = imag[u_idx] - ti;
+                real[u_idx] += tr;
+                imag[u_idx] += ti;
+                let next_wr = wr * w_cos - wi * w_sin;
+                wi = wr * w_sin + wi * w_cos;
+                wr = next_wr;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+struct SpectralOnsetCurve {
+    flux: Vec<f64>,
+    bass: Vec<f64>,
+    hop: usize,
+}
+
+/// Computes a 4-band log-magnitude spectral-flux onset envelope and bass energy curve.
+fn compute_spectral_flux(samples: &[f32], sample_rate: f64) -> Option<SpectralOnsetCurve> {
+    if samples.is_empty() || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return None;
+    }
+    let win = ((sample_rate * 0.064).round() as usize)
+        .next_power_of_two()
+        .clamp(64, 2048);
+    let hop = (win / 4).max(16);
+    if samples.len() < win {
+        return None;
+    }
+
+    let hann: Vec<f64> = (0..win)
+        .map(|i| {
+            let phase = 2.0 * std::f64::consts::PI * i as f64 / (win - 1).max(1) as f64;
+            0.5 * (1.0 - phase.cos())
+        })
+        .collect();
+
+    let num_frames = (samples.len() - win) / hop + 1;
+    let half_bins = win / 2;
+    let bin_hz = sample_rate / win as f64;
+    let band_weights = [1.2_f64, 1.0, 1.0, 1.1];
+
+    let mut re = vec![0.0_f64; win];
+    let mut im = vec![0.0_f64; win];
+    let mut prev_log = [0.0_f64; 4];
+    let mut raw_flux = Vec::with_capacity(num_frames);
+    let mut bass = Vec::with_capacity(num_frames);
+
+    for frame_idx in 0..num_frames {
+        let start = frame_idx * hop;
+        for i in 0..win {
+            let s = samples[start + i];
+            let clean = if s.is_finite() { f64::from(s) } else { 0.0 };
+            re[i] = clean * hann[i];
+            im[i] = 0.0;
+        }
+        fft_radix2(&mut re, &mut im);
+
+        let mut bands = [0.0_f64; 4];
+        for k in 1..=half_bins {
+            let mag = re[k].hypot(im[k]);
+            let freq = k as f64 * bin_hz;
+            let b = if freq < 150.0 {
+                0
+            } else if freq < 500.0 {
+                1
+            } else if freq < 1200.0 {
+                2
+            } else {
+                3
+            };
+            bands[b] += mag;
+        }
+
+        let mut log_bands = [0.0_f64; 4];
+        let mut frame_flux = 0.0_f64;
+        for b in 0..4 {
+            log_bands[b] = (1.0 + 10.0 * (bands[b] / win as f64)).ln();
+            if frame_idx > 0 {
+                frame_flux += band_weights[b] * (log_bands[b] - prev_log[b]).max(0.0);
+            } else {
+                frame_flux += band_weights[b] * log_bands[b];
+            }
+        }
+        prev_log = log_bands;
+        raw_flux.push(frame_flux);
+        bass.push(log_bands[0]);
+    }
+
+    // Local moving-mean subtraction to suppress steady-state background energy
+    let radius = 10usize;
+    let mut flux = vec![0.0_f64; raw_flux.len()];
+    for i in 0..raw_flux.len() {
+        let lo = i.saturating_sub(radius);
+        let hi = (i + radius + 1).min(raw_flux.len());
+        let mean = raw_flux[lo..hi].iter().sum::<f64>() / (hi - lo).max(1) as f64;
+        flux[i] = (raw_flux[i] - 0.85 * mean).max(0.0);
+    }
+
+    Some(SpectralOnsetCurve { flux, bass, hop })
+}
+
+/// Estimates tempo (BPM) and confidence in `[0.0, 1.0]` via normalized autocorrelation.
+fn estimate_bpm_autocorrelation(
+    flux: &[f64],
+    sample_rate: f64,
+    hop: usize,
+) -> (Option<f64>, Option<f64>) {
+    let fps = sample_rate / hop as f64;
+    let duration_sec = (flux.len() * hop) as f64 / sample_rate;
+    if duration_sec < 1.5 || flux.len() < 16 {
+        return (None, None);
+    }
+
+    let max_flux = flux.iter().copied().fold(0.0_f64, f64::max);
+    if max_flux < 1e-4 {
+        return (None, None);
+    }
+
+    let min_lag = ((60.0 * fps / 185.0).floor() as usize).max(2);
+    let max_lag = ((60.0 * fps / 55.0).ceil() as usize).min(flux.len() / 2);
+    if min_lag >= max_lag {
+        return (None, None);
+    }
+
+    let mean = flux.iter().sum::<f64>() / flux.len() as f64;
+    let zm: Vec<f64> = flux.iter().map(|&v| v - mean).collect();
+
+    let mut acf = vec![0.0_f64; max_lag + 1];
+    for lag in min_lag..=max_lag {
+        let n = zm.len() - lag;
+        let mut num = 0.0_f64;
+        let mut den_a = 0.0_f64;
+        let mut den_b = 0.0_f64;
+        for i in 0..n {
+            let a = zm[i];
+            let b = zm[i + lag];
+            num += a * b;
+            den_a += a * a;
+            den_b += b * b;
+        }
+        let denom = (den_a * den_b).sqrt();
+        acf[lag] = if denom > 1e-12 {
+            (num / denom).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    let mut best_lag = min_lag;
+    let mut best_score = f64::NEG_INFINITY;
+    for lag in min_lag..=max_lag {
+        let bpm = 60.0 * fps / lag as f64;
+        let prior = (-0.5 * ((bpm.log2() - 120.0_f64.log2()) / 0.75).powi(2)).exp();
+        let double_lag = if lag * 2 <= max_lag {
+            acf[lag * 2].max(0.0)
+        } else {
+            0.0
+        };
+        let half_lag = if lag / 2 >= min_lag {
+            acf[lag / 2].max(0.0)
+        } else {
+            0.0
+        };
+        let harmonic = 0.70 * acf[lag] + 0.20 * double_lag + 0.10 * half_lag;
+        let score = harmonic * (0.85 + 0.15 * prior);
+        if score > best_score {
+            best_score = score;
+            best_lag = lag;
+        }
+    }
+
+    let raw_conf = acf[best_lag].clamp(0.0, 1.0);
+    if raw_conf < 0.12 {
+        return (None, None);
+    }
+
+    // Parabolic interpolation around best_lag for sub-frame precision
+    let refined_lag = if best_lag > min_lag && best_lag < max_lag {
+        let y0 = acf[best_lag - 1];
+        let y1 = acf[best_lag];
+        let y2 = acf[best_lag + 1];
+        let denom = y0 - 2.0 * y1 + y2;
+        if denom.abs() > 1e-9 {
+            let delta = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
+            best_lag as f64 + delta
+        } else {
+            best_lag as f64
+        }
+    } else {
+        best_lag as f64
+    };
+
+    let bpm = ((60.0 * fps / refined_lag) * 10.0).round() / 10.0;
+    (Some(bpm), Some(round3(raw_conf)))
+}
+
+/// DP beat tracking + 4/4 downbeat phase selection.
+fn track_beats_and_downbeats_dp(
+    flux: &[f64],
+    bass: &[f64],
+    sample_rate: f64,
+    hop: usize,
+    bpm: Option<f64>,
+) -> (Vec<f64>, Vec<f64>) {
+    let max_flux = flux.iter().copied().fold(0.0_f64, f64::max);
+    if max_flux < 1e-4 || flux.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let norm_flux: Vec<f64> = flux.iter().map(|&v| v / max_flux).collect();
+
+    let beat_frames: Vec<usize> = if let Some(bpm_val) = bpm {
+        let fps = sample_rate / hop as f64;
+        let period = (60.0 * fps / bpm_val).max(2.0);
+        let tau_min = (0.5 * period).round().max(1.0) as usize;
+        let tau_max = (1.5 * period).round().max(tau_min as f64 + 1.0) as usize;
+        let alpha = 2.0_f64;
+
+        let mut dp = vec![0.0_f64; norm_flux.len()];
+        let mut backptr = vec![None::<usize>; norm_flux.len()];
+
+        for t in 0..norm_flux.len() {
+            let mut best_prev_score = 0.0_f64;
+            let mut best_prev = None;
+            if t >= tau_min {
+                let max_tau = tau_max.min(t);
+                for tau in tau_min..=max_tau {
+                    let prev_t = t - tau;
+                    let penalty = alpha * (tau as f64 / period).ln().powi(2);
+                    let cand = dp[prev_t] - penalty;
+                    if cand > best_prev_score {
+                        best_prev_score = cand;
+                        best_prev = Some(prev_t);
+                    }
+                }
+            }
+            dp[t] = norm_flux[t] + best_prev_score;
+            backptr[t] = best_prev;
+        }
+
+        let tail_len = (period.ceil() as usize).min(dp.len()).max(1);
+        let tail_start = dp.len() - tail_len;
+        let mut cur = (tail_start..dp.len())
+            .max_by(|&a, &b| dp[a].total_cmp(&dp[b]))
+            .unwrap_or(dp.len() - 1);
+
+        let mut frames = Vec::new();
+        loop {
+            if norm_flux[cur] > 0.05 || frames.is_empty() {
+                frames.push(cur);
+            }
+            match backptr[cur] {
+                Some(prev) => cur = prev,
+                None => break,
+            }
+        }
+        frames.reverse();
+        frames
+    } else {
+        // Fallback adaptive peak-picking for short or non-periodic clips
+        let local_radius = ((sample_rate / hop as f64) * 0.3).round().max(3.0) as usize;
+        let min_gap_frames = ((sample_rate / hop as f64) * 0.22).round().max(1.0) as usize;
+        let mut frames = Vec::new();
+        let mut last_f: Option<usize> = None;
+        for i in 0..norm_flux.len() {
+            let lo = i.saturating_sub(local_radius);
+            let hi = (i + local_radius + 1).min(norm_flux.len());
+            let local_mean = norm_flux[lo..hi].iter().sum::<f64>() / (hi - lo).max(1) as f64;
+            let is_local_max = (i == 0 || norm_flux[i] >= norm_flux[i - 1])
+                && (i + 1 == norm_flux.len() || norm_flux[i] > norm_flux[i + 1]);
+            if is_local_max
+                && norm_flux[i] > 0.15
+                && norm_flux[i] > local_mean * 1.6
+                && last_f.is_none_or(|prev| i - prev >= min_gap_frames)
+            {
+                frames.push(i);
+                last_f = Some(i);
+            }
+        }
+        frames
+    };
+
+    let beats: Vec<f64> = beat_frames
+        .iter()
+        .map(|&f| round3((f * hop) as f64 / sample_rate))
+        .collect();
+
+    let downbeats = if beat_frames.len() >= 4 {
+        let max_bass = bass.iter().copied().fold(1e-6_f64, f64::max);
+        let best_phase = (0..4)
+            .max_by(|&pa, &pb| {
+                let score_phase = |phase: usize| -> f64 {
+                    beat_frames
+                        .iter()
+                        .skip(phase)
+                        .step_by(4)
+                        .map(|&f| norm_flux[f] + 0.5 * (bass[f] / max_bass))
+                        .sum()
+                };
+                score_phase(pa).total_cmp(&score_phase(pb))
+            })
+            .unwrap_or(0);
+        beats.iter().skip(best_phase).step_by(4).copied().collect()
+    } else if let Some(&first) = beats.first() {
+        vec![first]
+    } else {
+        Vec::new()
+    };
+
+    (beats, downbeats)
+}
+
+/// Segments audio into coarse energy sections (`"low"`, `"medium"`, `"high"`).
+pub fn detect_energy_sections(samples: &[f32], sample_rate: f64) -> Vec<AudioEnergySection> {
     if samples.is_empty() || !sample_rate.is_finite() || sample_rate <= 0.0 {
         return Vec::new();
     }
-    let hop = ((sample_rate * 0.025).round() as usize).max(1); // 25ms hop
-    let win = ((sample_rate * 0.050).round() as usize).max(hop); // 50ms window
-    if samples.len() < win {
+    let duration_sec = samples.len() as f64 / sample_rate;
+    if duration_sec < 0.2 {
         return Vec::new();
     }
 
+    let win = ((sample_rate * 0.5).round() as usize).max(1);
+    let mut windows: Vec<(f64, f64, f64)> = Vec::new();
+    let mut start = 0usize;
+    while start < samples.len() {
+        let end = (start + win).min(samples.len());
+        if end - start < win / 3 && !windows.is_empty() {
+            // Fold short trailing tail into previous window end
+            if let Some(last) = windows.last_mut() {
+                last.1 = end as f64 / sample_rate;
+            }
+            break;
+        }
+        let sum_sq: f64 = samples[start..end]
+            .iter()
+            .filter(|s| s.is_finite())
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum();
+        let rms = (sum_sq / (end - start).max(1) as f64).sqrt();
+        windows.push((start as f64 / sample_rate, end as f64 / sample_rate, rms));
+        start = end;
+    }
+
+    if windows.is_empty() {
+        return Vec::new();
+    }
+
+    let mut sorted_rms: Vec<f64> = windows.iter().map(|w| w.2).collect();
+    sorted_rms.sort_by(f64::total_cmp);
+    let p95_idx = ((sorted_rms.len() as f64 * 0.95).floor() as usize).min(sorted_rms.len() - 1);
+    let ref_rms = sorted_rms[p95_idx].max(1e-6);
+
+    let classify = |e: f64| -> &'static str {
+        if e < 0.28 {
+            "low"
+        } else if e < 0.62 {
+            "medium"
+        } else {
+            "high"
+        }
+    };
+
+    let mut labeled: Vec<(f64, f64, f64, &'static str)> = windows
+        .into_iter()
+        .map(|(s, e, rms)| {
+            let norm = (rms / ref_rms).clamp(0.0, 1.0);
+            (s, e, norm, classify(norm))
+        })
+        .collect();
+
+    // Smooth single-window blips when there are at least 4 windows
+    if labeled.len() >= 4 {
+        for i in 1..(labeled.len() - 1) {
+            if labeled[i - 1].3 == labeled[i + 1].3 && labeled[i].3 != labeled[i - 1].3 {
+                labeled[i].3 = labeled[i - 1].3;
+            }
+        }
+    }
+
+    let mut sections: Vec<AudioEnergySection> = Vec::new();
+    for (s, e, energy, label) in labeled {
+        if let Some(last) = sections.last_mut()
+            && last.label == label
+        {
+            let prev_dur = last.end_sec - last.start_sec;
+            let cur_dur = e - s;
+            let total_dur = (prev_dur + cur_dur).max(1e-6);
+            last.energy_level =
+                round3((last.energy_level * prev_dur + energy * cur_dur) / total_dur);
+            last.end_sec = round3(e);
+        } else {
+            sections.push(AudioEnergySection {
+                start_sec: round3(s),
+                end_sec: round3(e),
+                energy_level: round3(energy),
+                label: label.to_string(),
+            });
+        }
+    }
+
+    sections
+}
+
+/// Detects transient SFX peak onset and tail decay duration in seconds.
+pub fn detect_sfx_anchors(samples: &[f32], sample_rate: f64) -> (Option<f64>, Option<f64>) {
+    if samples.is_empty() || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return (None, None);
+    }
+    let win = ((sample_rate * 0.010).round() as usize).max(4);
+    let hop = (win / 2).max(2);
+    if samples.len() < win {
+        return (None, None);
+    }
+
     let num_frames = (samples.len() - win) / hop + 1;
-    let mut energies = Vec::with_capacity(num_frames);
+    let mut env = Vec::with_capacity(num_frames);
     for idx in 0..num_frames {
         let start = idx * hop;
         let end = (start + win).min(samples.len());
         let sum_sq: f64 = samples[start..end]
             .iter()
             .filter(|s| s.is_finite())
-            .map(|&s| {
-                let v = f64::from(s);
-                v * v
-            })
+            .map(|&s| f64::from(s) * f64::from(s))
             .sum();
-        energies.push((sum_sq / (end - start).max(1) as f64).sqrt());
+        env.push((sum_sq / (end - start).max(1) as f64).sqrt());
     }
 
-    // Half-wave rectified energy flux
-    let mut flux = vec![0.0_f64; energies.len()];
-    for i in 1..energies.len() {
-        flux[i] = (energies[i] - energies[i - 1]).max(0.0);
-    }
-    if !energies.is_empty() {
-        flux[0] = energies[0];
+    let (peak_idx, &peak_val) = env
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap_or((0, &0.0));
+    if peak_val < 1e-4 {
+        return (None, None);
     }
 
-    let mut beats = Vec::new();
-    let local_radius = 12usize; // ~300ms each side
-    let min_gap_sec = 0.22; // up to ~272 BPM
-    let mut last_beat = -min_gap_sec;
+    let onset_thresh = peak_val * 0.15;
+    let mut onset_idx = peak_idx;
+    while onset_idx > 0 && env[onset_idx - 1] >= onset_thresh {
+        onset_idx -= 1;
+    }
 
-    for i in 0..flux.len() {
-        let lo = i.saturating_sub(local_radius);
-        let hi = (i + local_radius + 1).min(flux.len());
-        let local_mean = flux[lo..hi].iter().sum::<f64>() / (hi - lo).max(1) as f64;
-        let is_local_max =
-            (i == 0 || flux[i] >= flux[i - 1]) && (i + 1 == flux.len() || flux[i] > flux[i + 1]);
-        if is_local_max && flux[i] > 0.035 && flux[i] > local_mean * 1.65 {
-            let t = (i * hop) as f64 / sample_rate;
-            if t - last_beat >= min_gap_sec {
-                beats.push((t * 1000.0).round() / 1000.0);
-                last_beat = t;
+    let decay_thresh = peak_val * 0.10;
+    let quiet_run_needed = 10usize; // ~50ms below -20 dB of peak
+    let mut quiet_run = 0usize;
+    let mut decay_idx = env.len() - 1;
+    for (idx, &val) in env.iter().enumerate().skip(peak_idx + 1) {
+        if val < decay_thresh {
+            quiet_run += 1;
+            if quiet_run >= quiet_run_needed {
+                decay_idx = idx + 1 - quiet_run_needed;
+                break;
             }
+        } else {
+            quiet_run = 0;
         }
     }
 
-    beats
+    let onset_sec = round3((onset_idx * hop) as f64 / sample_rate);
+    let peak_sec = (peak_idx * hop) as f64 / sample_rate;
+    let decay_end_sec = (decay_idx * hop) as f64 / sample_rate;
+    let tail_decay_sec = round3((decay_end_sec - peak_sec).max(0.0));
+
+    (Some(onset_sec), Some(tail_decay_sec))
+}
+
+/// Runs full pure-Rust audio intelligence (waveform, spectral-flux beats, BPM, downbeats, sections, SFX).
+pub fn analyze_audio_samples(
+    samples: &[f32],
+    sample_rate: f64,
+    bucket_count: usize,
+) -> AudioAnalysisResult {
+    let waveform_peaks = compute_peaks_from_f32_samples(samples, bucket_count);
+    let Some(curve) = compute_spectral_flux(samples, sample_rate) else {
+        return AudioAnalysisResult {
+            waveform_peaks,
+            ..Default::default()
+        };
+    };
+
+    let (bpm, bpm_confidence) = estimate_bpm_autocorrelation(&curve.flux, sample_rate, curve.hop);
+    let (beats, downbeats_sec) =
+        track_beats_and_downbeats_dp(&curve.flux, &curve.bass, sample_rate, curve.hop, bpm);
+    let energy_sections = detect_energy_sections(samples, sample_rate);
+    let (sfx_peak_onset_sec, sfx_tail_decay_sec) = detect_sfx_anchors(samples, sample_rate);
+
+    AudioAnalysisResult {
+        waveform_peaks,
+        beats,
+        bpm,
+        bpm_confidence,
+        downbeats_sec,
+        energy_sections,
+        sfx_peak_onset_sec,
+        sfx_tail_decay_sec,
+    }
+}
+
+/// Spectral-flux + DP beat detector running directly on decoded mono PCM samples.
+pub fn detect_beats_from_f32_samples(samples: &[f32], sample_rate: f64) -> Vec<f64> {
+    analyze_audio_samples(samples, sample_rate, 0).beats
 }
 
 pub fn generate_proxy(
@@ -718,5 +1231,98 @@ mod tests {
         let long_peaks = compute_peaks_from_f32_samples(&long_samples, 96);
         assert_eq!(long_peaks.len(), 96);
         assert!((long_peaks[95] - 0.99).abs() < 1e-6);
+    }
+
+    #[test]
+    fn analyzes_periodic_bpm_confidence_and_downbeats() {
+        // 8 seconds at 4 kHz with 120 BPM impulses (every 0.5s) and accented downbeats every 2.0s
+        let sr = 4000usize;
+        let mut pcm = vec![0.0_f32; sr * 8];
+        for beat_idx in 0..16 {
+            let start = beat_idx * (sr / 2) + 200;
+            let amp = if beat_idx % 4 == 0 {
+                0.95_f32
+            } else {
+                0.55_f32
+            };
+            for offset in 0..120 {
+                if start + offset < pcm.len() {
+                    let t = offset as f32 / sr as f32;
+                    let tone = (2.0 * std::f32::consts::PI * 90.0 * t).sin();
+                    pcm[start + offset] = amp * (1.0 - offset as f32 / 120.0) * tone;
+                }
+            }
+        }
+        let res = analyze_audio_samples(&pcm, sr as f64, 64);
+        let bpm = res.bpm.expect("expected BPM estimate");
+        assert!(
+            (bpm - 120.0).abs() < 4.0,
+            "expected BPM near 120, got {bpm}"
+        );
+        let conf = res.bpm_confidence.expect("expected BPM confidence");
+        assert!(conf > 0.35, "expected high BPM confidence, got {conf}");
+        assert!(
+            res.beats.len() >= 12,
+            "expected >= 12 DP beats, got {:?}",
+            res.beats
+        );
+        assert!(
+            res.downbeats_sec.len() >= 3,
+            "expected >= 3 downbeats, got {:?}",
+            res.downbeats_sec
+        );
+    }
+
+    #[test]
+    fn detects_energy_sections_across_dynamic_levels() {
+        let sr = 4000usize;
+        let mut pcm = vec![0.0_f32; sr * 6];
+        for (i, sample) in pcm.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let carrier = (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+            let amp = if t < 2.0 {
+                0.08
+            } else if t < 4.0 {
+                0.42
+            } else {
+                0.90
+            };
+            *sample = amp * carrier;
+        }
+        let sections = detect_energy_sections(&pcm, sr as f64);
+        assert!(
+            sections.len() >= 3,
+            "expected at least 3 sections, got {sections:?}"
+        );
+        assert_eq!(sections.first().unwrap().label, "low");
+        assert_eq!(sections.last().unwrap().label, "high");
+        assert!(sections.last().unwrap().energy_level > sections.first().unwrap().energy_level);
+    }
+
+    #[test]
+    fn detects_sfx_transient_onset_and_tail_decay() {
+        let sr = 4000usize;
+        let mut pcm = vec![0.0_f32; sr * 2];
+        let onset_sample = sr / 2; // 0.50s
+        let decay_samples = (sr as f32 * 0.45) as usize; // 0.45s tail
+        for offset in 0..decay_samples {
+            let idx = onset_sample + offset;
+            if idx < pcm.len() {
+                let env = (-6.0 * (offset as f32 / decay_samples as f32)).exp();
+                let sig = (2.0 * std::f32::consts::PI * 440.0 * (offset as f32 / sr as f32)).sin();
+                pcm[idx] = 0.95 * env * sig;
+            }
+        }
+        let (onset, tail) = detect_sfx_anchors(&pcm, sr as f64);
+        let onset = onset.expect("expected SFX onset");
+        let tail = tail.expect("expected SFX tail decay");
+        assert!(
+            (onset - 0.5).abs() < 0.05,
+            "expected onset near 0.5s, got {onset}"
+        );
+        assert!(
+            tail > 0.10 && tail < 0.60,
+            "expected tail decay in (0.10, 0.60)s, got {tail}"
+        );
     }
 }

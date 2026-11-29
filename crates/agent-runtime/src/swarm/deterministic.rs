@@ -133,6 +133,9 @@ pub(crate) async fn execute_deterministic_spine(
                         media_id: asset.id.clone(),
                         ken_burns: false,
                     },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
                 };
                 if backend
                     .apply_op(
@@ -206,6 +209,9 @@ pub(crate) async fn execute_deterministic_spine(
                             media_id: asset.id.clone(),
                             ken_burns: false,
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     };
                     if backend
                         .apply_op(
@@ -259,6 +265,9 @@ pub(crate) async fn execute_deterministic_spine(
                             media_id: img.id.clone(),
                             ken_burns: true,
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     };
                     if backend
                         .apply_op(
@@ -396,6 +405,9 @@ pub(crate) async fn execute_deterministic_specialist(
                         media_id: broll.id.clone(),
                         ken_burns: broll.kind == MediaKind::Image,
                     },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
                 };
                 if backend
                     .apply_op(
@@ -603,11 +615,15 @@ pub(crate) async fn execute_deterministic_specialist(
                             duck_target_db: -18.0,
                             fade_in_sec: fade_in,
                             fade_out_sec: fade_out,
+                            ..AudioSettings::default()
                         },
                         payload: ClipKind::Media {
                             media_id: music.id.clone(),
                             ken_burns: false,
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     };
                     if backend
                         .apply_op(
@@ -1109,6 +1125,9 @@ mod tests {
                                 highlight_color: "#F7B733".to_string(),
                             },
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     },
                 },
                 CommandMeta::default(),
@@ -1178,6 +1197,9 @@ mod tests {
                             media_id: "vo-1".to_string(),
                             ken_burns: false,
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     },
                 },
                 CommandMeta::default(),

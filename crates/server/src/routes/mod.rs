@@ -751,7 +751,10 @@ mod tests {
                     payload: ClipKind::Media {
                         media_id: "m1".to_string(),
                         ken_burns: false,
-                    }
+                    },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
                 }
             },
             "meta": {
@@ -1385,7 +1388,10 @@ mod tests {
             .unwrap();
         let pack_json: serde_json::Value = serde_json::from_slice(&exp_bytes).unwrap();
         assert_eq!(pack_json["schema_version"], "solaris.asset-pack/v1");
-        assert_eq!(pack_json["assets"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            pack_json["assets"].as_array().unwrap().len(),
+            solaris_core_ir::starter_code_assets().len()
+        );
 
         // 4. Reject unsafe <script src=...> on import
         let bad_pack = serde_json::json!({
@@ -1524,6 +1530,7 @@ mod tests {
                     asset_id: None,
                     props: serde_json::json!({}),
                     inline_html: Some("<script src=\"https://evil.test/x.js\"></script>".into()),
+                    motion_assertions: Vec::new(),
                 },
             }],
             summary: None,
@@ -1637,6 +1644,9 @@ mod tests {
                                 media_id: "ext_legacy".into(),
                                 ken_burns: false,
                             },
+                            transition_in: None,
+                            playback_rate: None,
+                            speed_ramp: None,
                         },
                     },
                     solaris_core_ir::CommandMeta::default(),
@@ -1712,6 +1722,9 @@ mod tests {
                                 media_id: "safe1".into(),
                                 ken_burns: false,
                             },
+                            transition_in: None,
+                            playback_rate: None,
+                            speed_ramp: None,
                         },
                     },
                     solaris_core_ir::CommandMeta::default(),

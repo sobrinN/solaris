@@ -20,9 +20,11 @@ import type {
   QaReport,
   SavedCodeAsset,
   SolarisEngineClient,
+  SpeedRampPreset,
   SwarmRunStatus,
   TimelineCommand,
   Transform2D,
+  TransitionSpec,
 } from "@solaris/engine-client";
 import { escapeHtml } from "@solaris/gfx-runtime";
 import { SolarisAudioEngine } from "../../lib/audioEngine";
@@ -539,8 +541,9 @@ export function StudioWorkspace({
           const url = found.path ? mediaStreamUrl(found) : null;
           const tr = clip.transform;
           const rf = tr.smart_reframe;
+          const trans = clip.transition_in;
           sigParts.push(
-            `${trackId}:${clip.id}:${url ?? ""}:${clip.start_sec}:${clip.duration_sec}:${clip.source_in_sec}:${clip.payload.ken_burns ? 1 : 0}:${tr.x}:${tr.y}:${tr.scale}:${tr.rotation_deg}:${tr.opacity}:${rf ? `${rf.x},${rf.y},${rf.width},${rf.height}` : ""}`,
+            `${trackId}:${clip.id}:${url ?? ""}:${clip.start_sec}:${clip.duration_sec}:${clip.source_in_sec}:${clip.payload.ken_burns ? 1 : 0}:${tr.x}:${tr.y}:${tr.scale}:${tr.rotation_deg}:${tr.opacity}:${rf ? `${rf.x},${rf.y},${rf.width},${rf.height}` : ""}:${clip.playback_rate ?? 1}:${clip.speed_ramp ?? ""}:${trans ? `${trans.kind},${trans.duration_sec}` : ""}`,
           );
           layers.push({
             trackId,
@@ -718,8 +721,9 @@ export function StudioWorkspace({
 
     const a1 = project.tracks.find((t) => t.id === "a1");
     const v1 = project.tracks.find((t) => t.id === "v1");
+    const v2 = project.tracks.find((t) => t.id === "v2");
     const a2 = project.tracks.find((t) => t.id === "a2");
-    const audioSolo = [a1, v1, a2].some((t) => t?.solo);
+    const audioSolo = [a1, v1, v2, a2].some((t) => t?.solo);
     const audible = (t: typeof a1) => Boolean(t && !t.muted && (!audioSolo || t.solo));
 
     const voiceClip = audible(a1)
@@ -1151,6 +1155,52 @@ export function StudioWorkspace({
     }
   };
 
+  const handleUpdateClipTransition = async (
+    trackId: string,
+    clipId: string,
+    transitionIn: TransitionSpec | null,
+  ) => {
+    try {
+      const res = await client.applyOp(
+        project.id,
+        {
+          type: "set_clip_transition",
+          track_id: trackId,
+          clip_id: clipId,
+          transition_in: transitionIn,
+        },
+        { agent_id: "user", role: "user" },
+      );
+      onProjectUpdate(res.project);
+    } catch (err) {
+      showErrorToast(err, "Failed to update clip transition");
+    }
+  };
+
+  const handleUpdateClipSpeed = async (
+    trackId: string,
+    clipId: string,
+    playbackRate: number | null,
+    speedRamp: SpeedRampPreset | null,
+  ) => {
+    try {
+      const res = await client.applyOp(
+        project.id,
+        {
+          type: "set_clip_speed",
+          track_id: trackId,
+          clip_id: clipId,
+          playback_rate: playbackRate,
+          speed_ramp: speedRamp,
+        },
+        { agent_id: "user", role: "user" },
+      );
+      onProjectUpdate(res.project);
+    } catch (err) {
+      showErrorToast(err, "Failed to update clip speed");
+    }
+  };
+
   const handleUpdateCaptionClip = async (
     trackId: string,
     clipId: string,
@@ -1481,6 +1531,9 @@ export function StudioWorkspace({
                 brightness: 0,
                 lut_path: null,
                 lut_intensity: 0.85,
+                vignette: 0,
+                grain: 0,
+                look_preset: null,
               },
             },
           },
@@ -1984,6 +2037,12 @@ export function StudioWorkspace({
             }
             onUpdateClipAudio={(trackId, clipId, audio) =>
               void handleUpdateClipAudio(trackId, clipId, audio)
+            }
+            onUpdateClipTransition={(trackId, clipId, transitionIn) =>
+              void handleUpdateClipTransition(trackId, clipId, transitionIn)
+            }
+            onUpdateClipSpeed={(trackId, clipId, rate, ramp) =>
+              void handleUpdateClipSpeed(trackId, clipId, rate, ramp)
             }
             onUpdateCaptionClip={(trackId, clipId, caption) =>
               void handleUpdateCaptionClip(trackId, clipId, caption)

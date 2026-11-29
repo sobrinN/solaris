@@ -1,9 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
 use solaris_core_ir::{AgentRole, LogEntry, LogLevel, Project, QaCheckItem, QaSeverity};
+use solaris_media_engine::{
+    ReviewSheetConfig, ReviewSheetMode, ReviewSheetTile, compose_review_sheet_png, decode_png_rgba,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::SolarisBackend;
@@ -16,7 +21,7 @@ use crate::swarm::llm::{route_models, strip_json_fence};
 
 const MAX_PROGRAMMATIC_QA_FRAMES: usize = 7;
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub(super) struct VisionClipFix {
     #[serde(default)]
     pub clip_id: String,
@@ -26,6 +31,14 @@ pub(super) struct VisionClipFix {
     pub defect: String,
     #[serde(default)]
     pub fix_instruction: String,
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub fix_hint: Option<String>,
+    #[serde(default)]
+    pub suggested_color: Option<String>,
+    #[serde(default)]
+    pub measured_ratio: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -320,6 +333,7 @@ pub(super) async fn inspect_playback_frames(
                 .to_string(),
             time_sec: None,
             auto_fixed: false,
+            ..Default::default()
         });
         return VisionQaInspection::default();
     }
@@ -334,6 +348,7 @@ pub(super) async fn inspect_playback_frames(
             ),
             time_sec: None,
             auto_fixed: false,
+            ..Default::default()
         });
     }
 
@@ -421,6 +436,39 @@ pub(super) async fn inspect_playback_frames(
                     url: format!("data:image/png;base64,{}", frame.png_base64),
                 },
             });
+        }
+        // Attach a 360px phone-legibility contact sheet when decodable PNGs exist (skipping mock stubs)
+        if only_clip_ids.is_none() && captured.len() >= 2 {
+            let tiles: Vec<ReviewSheetTile> = captured
+                .iter()
+                .filter_map(|frame| {
+                    let bytes = BASE64_STANDARD.decode(frame.png_base64.trim()).ok()?;
+                    decode_png_rgba(&bytes).ok()?;
+                    Some(ReviewSheetTile {
+                        label: format!("{:.2}s", frame.time_sec),
+                        time_sec: frame.time_sec,
+                        png_bytes: Some(bytes),
+                    })
+                })
+                .collect();
+            if tiles.len() >= 2 {
+                let cfg = ReviewSheetConfig::for_mode(
+                    ReviewSheetMode::Phone360,
+                    tiles.len(),
+                    project.canvas.width,
+                    project.canvas.height,
+                );
+                if let Ok((sheet_png, _, _)) = compose_review_sheet_png(&tiles, &cfg) {
+                    parts.push(ContentPart::ImageUrl {
+                        image_url: MediaUrlRef {
+                            url: format!(
+                                "data:image/png;base64,{}",
+                                BASE64_STANDARD.encode(&sheet_png)
+                            ),
+                        },
+                    });
+                }
+            }
         }
 
         let (req_model, req_models) = route_models(model, fallbacks);
@@ -513,6 +561,7 @@ pub(super) async fn inspect_playback_frames(
                     message: format!("Multimodal vision QA call failed: {safe_err}"),
                     time_sec: None,
                     auto_fixed: false,
+                    ..Default::default()
                 });
             }
         }
@@ -544,6 +593,7 @@ pub(super) fn parse_vision_qa_detailed(
             message: "Multimodal vision QA returned an empty response.".to_string(),
             time_sec: None,
             auto_fixed: false,
+            ..Default::default()
         });
         return (None, out, Vec::new());
     }
@@ -569,6 +619,7 @@ pub(super) fn parse_vision_qa_detailed(
                 message: issue,
                 time_sec: None,
                 auto_fixed: false,
+                ..Default::default()
             });
         }
         for (idx, w) in parsed
@@ -585,6 +636,7 @@ pub(super) fn parse_vision_qa_detailed(
                 message: w,
                 time_sec: None,
                 auto_fixed: false,
+                ..Default::default()
             });
         }
         let fixes: Vec<VisionClipFix> = parsed
@@ -606,6 +658,7 @@ pub(super) fn parse_vision_qa_detailed(
             message: format!("Multimodal vision QA returned non-JSON output: {snippet}"),
             time_sec: None,
             auto_fixed: false,
+            ..Default::default()
         });
         (Some(snippet), out, Vec::new())
     }
@@ -635,8 +688,12 @@ mod tests {
                         asset_id: None,
                         props: json!({}),
                         inline_html: Some("<div/>".into()),
+                        motion_assertions: Vec::new(),
                     },
                 },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
             });
         }
 

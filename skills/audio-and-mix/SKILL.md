@@ -10,9 +10,9 @@ Solaris routes `V1` (when unmuted and no `A1` voice track overrides it), `A1` (`
 ## 1. Inspect Loudness & Beats Before Mixing
 
 1. Call `media.get_manifest` for every audio-bearing asset (`V1`, `A1`, `A2`, `V2`).
-2. Read `integrated_lufs`, `silences`, and `beats`.
+2. Read `integrated_lufs`, `silences`, `beats`, `bpm`, `bpm_confidence`, `downbeats_sec`, `energy_sections`, `sfx_peak_onset_sec`, and `sfx_tail_decay_sec`.
 3. Confirm speech lives on **`V1`** (talking-head) or **`A1`** (voiceover narration), and music lives strictly on **`A2`** (placing voice on `A2` causes it to be ducked).
-4. Use `beats` on `A2` to align `V1`/`V2` cuts and `G1` entrances within `±0.10s` of musical downbeats, and match music energy to the 4-stage arc (Intro → Build → Drop → Outro).
+4. Use `beats`, `downbeats_sec`, and `energy_sections` on `A2` to align `V1`/`V2` cuts and `G1` entrances within `±0.10s` of musical downbeats, and match music energy to the 4-stage arc (Intro → Build → Drop → Outro). For SFX assets, use `sfx_peak_onset_sec` so the transient peak—not the file's silent lead-in—lands on the visual event (`+16.7ms`).
 
 ## 2. Voice First (`-14.0 LUFS` Broadcast Target)
 
@@ -29,9 +29,10 @@ Solaris routes `V1` (when unmuted and no `A1` voice track overrides it), `A1` (`
    - **Phone-speaker clarity**: Favor tracks with clean mid-range presence—avoid beds with `>55%` of their energy below `150 Hz`, which vanish on phone speakers while muddying dialog.
 2. Call **`audio.enable_ducking(project_id, duck_target_db=-18.0)`** (valid sweet spot: `-16.0` to `-20.0 dB`; QA requires `<= -12.0 dB`) so FFmpeg's `sidechaincompress` automatically dips `A2` whenever `V1`/`A1` speech is active.
    - **Unducked SFX Routing on `A2` & Ordering Hazard**: `A2` clips with `ducking_enabled: false` bypass sidechain compression cleanly (`unducked_music_labels`), making them ideal for transient SFX. **CRITICAL ORDERING RULE**: `audio.enable_ducking` enables ducking on **ALL** `A2` clips, so always call `audio.enable_ducking` **BEFORE** placing unducked SFX on `A2` (or reset `ducking_enabled: false` on SFX clips via `audio.set_mix` afterward).
-3. Shape bookends with **`audio.set_mix`**:
-   - Music entrance: `fade_in_sec: 0.15` to `0.30`.
-   - Music exit: `fade_out_sec: 0.60` to `1.20` (clamped `<= duration_sec`, never negative).
+3. Shape bookends, spectral carving & vocal polish with **`audio.set_mix`**:
+   - Music entrance: `fade_in_sec: 0.15` to `0.30`; music exit: `fade_out_sec: 0.60` to `1.20` (clamped `<= duration_sec`, never negative).
+   - **Spectral Voice Carving (`A2`)**: Set `carve_against_voice: true` on `A2` music clips so FFmpeg applies a `-3.5 dB` dip at `2.8 kHz` (`Q=1.4`) whenever speech is active, keeping dialog intelligible without pumping the entire music bed.
+   - **Vocal Polish (`V1`/`A1`)**: Use `highpass_hz: 80` (or `90–100` for boomy mics) to remove low-end rumble, `presence_db: 1.5` to `3.0` (3 kHz vocal clarity boost), and `compress: true` for even broadcast vocal dynamics.
 
 ## 4. Sound Event Discipline, J/L Cuts & Scratch-Audio Hygiene
 

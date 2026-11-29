@@ -5,7 +5,10 @@ import {
   applyColorLook,
   COLOR_LOOK_PRESETS,
   composeEffectiveGrade,
+  findColorLookPreset,
   matchingColorLookId,
+  normalizeLookPresetId,
+  resolveEffectiveColorGrade,
   sliderTrackGradient,
 } from "./colorLooks.ts";
 
@@ -23,20 +26,106 @@ const BASE_GRADE: ColorGrade = {
 };
 
 describe("colorLooks", () => {
-  it("applies preset while preserving lut_path and lut_intensity", () => {
-    const solar = COLOR_LOOK_PRESETS.find((p) => p.id === "solar_warm");
+  it("exposes natural plus the 5 canonical hyphenated presets matching export.rs", () => {
+    assert.deepEqual(
+      COLOR_LOOK_PRESETS.map((p) => p.id),
+      [
+        "natural",
+        "solar-warm",
+        "teal-orange",
+        "noir-contrast",
+        "clean-editorial",
+        "vintage-film",
+      ],
+    );
+  });
+
+  it("normalizes canonical and legacy look preset IDs", () => {
+    assert.equal(normalizeLookPresetId("solar-warm"), "solar-warm");
+    assert.equal(normalizeLookPresetId("  TEAL-ORANGE "), "teal-orange");
+    assert.equal(normalizeLookPresetId("solar_warm"), "solar-warm");
+    assert.equal(normalizeLookPresetId("obsidian_film"), "noir-contrast");
+    assert.equal(normalizeLookPresetId("crisp_broadcast"), "clean-editorial");
+    assert.equal(normalizeLookPresetId("golden_hour"), "solar-warm");
+    assert.equal(normalizeLookPresetId("high_contrast"), "noir-contrast");
+    assert.equal(normalizeLookPresetId("natural"), null);
+    assert.equal(normalizeLookPresetId(null), null);
+    assert.equal(normalizeLookPresetId("unknown-look"), null);
+
+    assert.equal(findColorLookPreset("natural")?.id, "natural");
+    assert.equal(findColorLookPreset("solar_warm")?.id, "solar-warm");
+    assert.equal(findColorLookPreset("vintage-film")?.id, "vintage-film");
+    assert.equal(findColorLookPreset("unknown"), undefined);
+  });
+
+  it("applies preset without double-applying deltas while preserving lut_path and lut_intensity", () => {
+    const solar = findColorLookPreset("solar-warm");
     assert.ok(solar);
     const next = applyColorLook(BASE_GRADE, solar);
     assert.equal(next.lut_path, "brands/demo/luts/film.cube");
     assert.equal(next.lut_intensity, 0.65);
-    assert.equal(next.temp, solar.grade.temp);
-    assert.equal(next.contrast, solar.grade.contrast);
+    assert.equal(next.look_preset, "solar-warm");
+    assert.equal(next.temp, 0);
+    assert.equal(next.contrast, 1);
+    assert.equal(next.saturation, 1);
     assert.equal(next.brightness, 0);
-    assert.equal(matchingColorLookId(next), "solar_warm");
-    assert.equal(matchingColorLookId({ ...next, brightness: 0.15 }), null);
+    assert.equal(next.vignette, 0.15);
+    assert.equal(next.grain, 0);
+    assert.equal(matchingColorLookId(next), "solar-warm");
+    // Tweaking brightness with look_preset still active retains the look tag until cleared
+    assert.equal(matchingColorLookId({ ...next, brightness: 0.15 }), "solar-warm");
+    assert.equal(
+      matchingColorLookId({ ...next, look_preset: null, brightness: 0.15 }),
+      null,
+    );
+
+    const natural = findColorLookPreset("natural");
+    assert.ok(natural);
+    const reset = applyColorLook(next, natural);
+    assert.equal(reset.look_preset, null);
+    assert.equal(reset.vignette, 0);
+    assert.equal(reset.grain, 0);
+    assert.equal(reset.lut_path, "brands/demo/luts/film.cube");
+    assert.equal(matchingColorLookId(reset), "natural");
   });
 
-  it("composes FX adjustment-layer grades onto base grade with LUT override rules", () => {
+  it("resolves effective color grade identically to Rust export.rs", () => {
+    const baseWithLook: ColorGrade = {
+      lift: { r: 0.02, g: 0, b: 0 },
+      gamma: { r: 0, g: 0, b: 0 },
+      gain: { r: 0, g: 0, b: 0 },
+      temp: 0.1,
+      tint: 0.05,
+      contrast: 1.1,
+      saturation: 1.0,
+      exposure: 0.1,
+      lut_path: null,
+      lut_intensity: 0.8,
+      vignette: 0,
+      grain: 0,
+      look_preset: "noir-contrast",
+    };
+    const eff = resolveEffectiveColorGrade(baseWithLook);
+    assert.ok(Math.abs(eff.lift.r - 0.0) < 1e-9);
+    assert.ok(Math.abs(eff.gain.r - 0.04) < 1e-9);
+    assert.ok(Math.abs(eff.contrast - 1.452) < 1e-9);
+    assert.ok(Math.abs(eff.saturation - 0.12) < 1e-9);
+    assert.ok(Math.abs(eff.exposure - 0.02) < 1e-9);
+    assert.equal(eff.vignette, 0.45);
+    assert.equal(eff.grain, 0.25);
+
+    const overrideVig = resolveEffectiveColorGrade({
+      ...baseWithLook,
+      vignette: 0.72,
+      grain: 0.12,
+    });
+    assert.equal(overrideVig.vignette, 0.72);
+    assert.equal(overrideVig.grain, 0.12);
+
+    assert.equal(resolveEffectiveColorGrade(BASE_GRADE), BASE_GRADE);
+  });
+
+  it("composes FX adjustment-layer grades onto base grade including vignette, grain, and look_preset", () => {
     assert.equal(composeEffectiveGrade(BASE_GRADE, null), BASE_GRADE);
 
     const fx: ColorGrade = {
@@ -51,20 +140,84 @@ describe("colorLooks", () => {
       brightness: 0.1,
       lut_path: null,
       lut_intensity: 0.5,
+      vignette: 0.35,
+      grain: 0.2,
+      look_preset: null,
     };
 
-    const stacked = composeEffectiveGrade(BASE_GRADE, fx);
-    assert.ok(Math.abs(stacked.lift.r - 0.15) < 1e-9);
-    assert.ok(Math.abs(stacked.gamma.g - 0.05) < 1e-9);
-    assert.ok(Math.abs(stacked.gain.b - -0.03) < 1e-9);
-    assert.ok(Math.abs(stacked.temp - 0.35) < 1e-9);
+    const stacked = composeEffectiveGrade(
+      { ...BASE_GRADE, vignette: 0.2, grain: 0.1, look_preset: "solar-warm" },
+      fx,
+    );
+    // solar-warm base deltas are resolved first: lift.r = 0.1 + 0.01 = 0.11, + fx 0.05 = 0.16
+    assert.ok(Math.abs(stacked.lift.r - 0.16) < 1e-9);
+    // gamma.g = 0.02 + 0.01 = 0.03, + fx 0.03 = 0.06
+    assert.ok(Math.abs(stacked.gamma.g - 0.06) < 1e-9);
+    // gain.b = 0 + (-0.04) = -0.04, + fx (-0.03) = -0.07
+    assert.ok(Math.abs(stacked.gain.b - -0.07) < 1e-9);
+    // temp = 0.25 + 0.35 + 0.1 = 0.70
+    assert.ok(Math.abs(stacked.temp - 0.7) < 1e-9);
     assert.ok(Math.abs(stacked.tint - -0.05) < 1e-9);
-    assert.ok(Math.abs(stacked.contrast - 1.38) < 1e-9);
-    assert.ok(Math.abs(stacked.saturation - 0.96) < 1e-9);
+    // contrast = (1.15 * 1.06) * 1.2 = 1.4628
+    assert.ok(Math.abs(stacked.contrast - 1.15 * 1.06 * 1.2) < 1e-9);
+    // saturation = (1.2 * 1.1) * 0.8 = 1.056
+    assert.ok(Math.abs(stacked.saturation - 1.2 * 1.1 * 0.8) < 1e-9);
     assert.ok(Math.abs(stacked.exposure - 0.35) < 1e-9);
     assert.ok(Math.abs((stacked.brightness ?? 0) - 0.1) < 1e-9);
+    assert.ok(Math.abs((stacked.vignette ?? 0) - 0.55) < 1e-9);
+    assert.ok(Math.abs((stacked.grain ?? 0) - 0.3) < 1e-9);
+    assert.equal(stacked.look_preset, null);
     assert.equal(stacked.lut_path, "brands/demo/luts/film.cube");
     assert.equal(stacked.lut_intensity, 0.65);
+    assert.deepEqual(resolveEffectiveColorGrade(stacked), stacked);
+
+    // When both base and fx carry a look_preset, both presets are resolved and composed idempotently
+    const neutral: ColorGrade = {
+      lift: { r: 0, g: 0, b: 0 },
+      gamma: { r: 0, g: 0, b: 0 },
+      gain: { r: 0, g: 0, b: 0 },
+      temp: 0,
+      tint: 0,
+      contrast: 1,
+      saturation: 1,
+      exposure: 0,
+      lut_path: null,
+      lut_intensity: 0.5,
+    };
+    const bothLooks = composeEffectiveGrade(
+      { ...neutral, look_preset: "clean-editorial" },
+      {
+        ...fx,
+        look_preset: "vintage-film",
+        vignette: 0.8,
+        grain: 0.9,
+      },
+    );
+    assert.equal(bothLooks.look_preset, null);
+    assert.ok(Math.abs(bothLooks.exposure - 0.3) < 1e-9); // 0.05 (clean-editorial) + 0.25 (fx)
+    assert.ok(Math.abs(bothLooks.temp - 0.3) < 1e-9); // 0.1 (fx) + 0.2 (vintage-film)
+    assert.ok(Math.abs((bothLooks.vignette ?? 0) - 0.85) < 1e-9); // min(1, 0.05 + 0.8)
+    assert.equal(bothLooks.grain, 0.9); // min(1, 0 + 0.9)
+    assert.deepEqual(resolveEffectiveColorGrade(bothLooks), bothLooks);
+
+    // Case A: base look_preset with vignette=0 + fx without look_preset and vignette=0.20 -> 0.15 + 0.20 = 0.35
+    const caseA = composeEffectiveGrade(
+      { ...neutral, vignette: 0, grain: 0, look_preset: "solar-warm" },
+      { ...neutral, vignette: 0.2, grain: 0, look_preset: null },
+    );
+    assert.equal(caseA.look_preset, null);
+    assert.ok(Math.abs((caseA.vignette ?? 0) - 0.35) < 1e-9);
+    assert.deepEqual(resolveEffectiveColorGrade(caseA), caseA);
+
+    // Case B: base clean-editorial (vignette 0.05) + fx vintage-film (vignette 0.30, grain 0.35) with 0 overrides -> 0.35, 0.35
+    const caseB = composeEffectiveGrade(
+      { ...neutral, vignette: 0, grain: 0, look_preset: "clean-editorial" },
+      { ...neutral, vignette: 0, grain: 0, look_preset: "vintage-film" },
+    );
+    assert.equal(caseB.look_preset, null);
+    assert.ok(Math.abs((caseB.vignette ?? 0) - 0.35) < 1e-9);
+    assert.ok(Math.abs((caseB.grain ?? 0) - 0.35) < 1e-9);
+    assert.deepEqual(resolveEffectiveColorGrade(caseB), caseB);
 
     const withFxLut = composeEffectiveGrade(BASE_GRADE, {
       ...fx,

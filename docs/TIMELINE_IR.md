@@ -59,20 +59,33 @@ To let parallel specialist agents (`caps`, `gfx`, `broll`, `grade`, `mix`) edit 
 | Command | Target Anchor (`ui_anchor`) | Behavior |
 | --- | --- | --- |
 | `AddMedia` | `media.pool` | Registers a `MediaAsset` in `project.media_pool` |
-| `UpdateMediaIntelligence` | `media.pool.<id>` | Attaches probed metadata, peaks, silences, LUFS, proxy path (non-undoable) |
+| `RemoveMedia` | `media.pool` | Removes a `MediaAsset` from `project.media_pool` |
+| `UpdateMediaRole` | `media.pool.<id>` | Updates a media asset's `role_hint` (`a_roll`, `b_roll`, `voice`, `music`, `sfx`, `still`) |
+| `UpdateMediaIntelligence` | `media.pool.<id>` | Attaches probed metadata, peaks, silences, LUFS, `bpm`/`bpm_confidence`/`downbeats_sec`, `energy_sections`, `sfx_peak_onset_sec`/`sfx_tail_decay_sec`, `scene_cuts`, `default_reframe`, `transcript`, and proxy path (non-undoable) |
 | `PlaceClip` | `timeline.track.<code_lower>` | Places a `Clip` onto a track (validates finite `duration_sec > 0` & unique ID) |
-| `SplitClip` | `timeline.clip.<id>` | Splits a clip at `split_at_timeline_sec` using caller-supplied `right_clip_id` (deterministic redo & selection), adjusting `source_in_sec` and partitioning `CaptionWord`s |
+| `SplitClip` | `timeline.clip.<id>` | Splits a clip at `split_at_timeline_sec` using caller-supplied `right_clip_id` (deterministic redo & selection), scaling `right_source_in` by `playback_rate` and partitioning `CaptionWord`s |
 | `TrimClip` | `timeline.clip.<id>` | Adjusts `start_sec`, `duration_sec`, and/or `source_in_sec` |
 | `DeleteClip` | `timeline.track.<code_lower>` | Removes a clip by ID |
 | `UpdateClipTransform` | `program.stage` | Updates `x`, `y`, `scale`, `rotation_deg`, `opacity`, or `smart_reframe` box |
-| `SetColorGrade` | `color.inspector` | Updates master `active_grade` or clip-scoped `ClipKind::Grade` Lift/Gamma/Gain, temp/tint/contrast/sat/exp, LUT |
+| `SetClipTransition` | `timeline.clip.<id>` | Sets or clears `transition_in` (`TransitionSpec`: `kind`, `duration_sec`) for native FFmpeg `xfade`/`acrossfade` |
+| `SetClipSpeed` | `timeline.clip.<id>` | Sets or clears `playback_rate` (`0.25–4.0`) and `speed_ramp` (`Uniform`, `EaseIn`, `EaseOut`, `Pulse`) |
+| `SetColorGrade` | `color.inspector` | Updates master `active_grade` or clip-scoped `ClipKind::Grade` Lift/Gamma/Gain, temp/tint/contrast/sat/exp/brightness, `.cube` LUT (`lut_path`, `lut_intensity`), `vignette`, `grain`, and `look_preset` |
 | `UpdateCaptionClip` | `captions.inspector` | Updates caption words, preset (`NeonGlow`, `MonoCaps`, `Karaoke`, `Minimal`), font, color (used by `captions.update_clip`) |
-| `PlaceGfx` | `timeline.track.g1` | Instantiates a saved `SavedCodeAsset` (with typed JSON props) or inline HTML/GSAP onto `G1` |
+| `PlaceGfx` | `timeline.track.g1` | Instantiates a saved `SavedCodeAsset` (with typed JSON props) or inline HTML/GSAP onto `G1` (including optional `motion_assertions`) |
 | `UpdateGfxProps` | `program.stage` | Updates typed JSON props on an existing `G1` GFX clip |
-| `SetAudioSettings` | `audio.mixer` | Updates `gain_db`, `ducking_enabled`, `duck_target_db`, fades |
+| `SetAudioSettings` | `audio.mixer` | Updates `gain_db`, `ducking_enabled`, `duck_target_db`, fades, `carve_against_voice`, `highpass_hz`, `presence_db`, and `compress` |
 | `SetTrackFlags` | `timeline.track.<code_lower>` | Toggles `muted`, `solo`, `locked` |
 | `SetBrandPlaybook` | `brand.playbook` | Switches active `brand_playbook_id` |
+| `SetCanvas` | `program.stage` | Switches project `CanvasConfig` (`width`, `height`, `fps_num`, `fps_den`, `aspect_preset`) |
 | `Batch` | `timeline` | Atomic group command (`commands`, optional `summary`). Snapshot-rolled back if any sub-command fails, checks track locks per sub-command, rejects nested `Batch` and `UpdateMediaIntelligence`, max 256 sub-commands, recorded as **one undo step** (also powers `gfx.update_clip` in-place edits and Studio multi-selection actions) |
+
+### Extended IR Value Types
+
+- **`TransitionSpec`**: `{ kind: "crossfade" | "wipe_left" | "wipe_right" | "dip_black" | "zoom_in", duration_sec: f64 }` on `Clip.transition_in`.
+- **`SpeedRampPreset`**: `"uniform" | "ease_in" | "ease_out" | "pulse"` paired with `Clip.playback_rate: Option<f64>` (`0.25..=4.0`).
+- **`ColorGrade` Looks & Film FX**: `look_preset: Option<String>` with 5 canonical hyphenated presets (`"solar-warm"`, `"teal-orange"`, `"noir-contrast"`, `"clean-editorial"`, `"vintage-film"`), plus `vignette: f64` (`0.0..=1.0`) and `grain: f64` (`0.0..=1.0`).
+- **`AudioSettings` Carving & FX**: `carve_against_voice: bool` (2.8 kHz spectral dip during active voiceover), `highpass_hz: Option<f64>`, `presence_db: Option<f64>` (3 kHz boost/cut), and `compress: bool`.
+- **`MotionAssertion`**: `{ selector: String, min_opacity: Option<f64>, visible_at_sec: Option<f64>, no_overflow: bool }` on `GfxInstance.motion_assertions`, evaluated during Chromium CDP QA audits.
 
 ---
 

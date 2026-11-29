@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     AudioSettings, CaptionBlock, Clip, ColorGrade, GfxInstance, MediaAsset,
-    MediaIntelligenceManifest, Project, Transform2D,
+    MediaIntelligenceManifest, Project, SpeedRampPreset, Transform2D, TransitionSpec,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +80,20 @@ pub enum TimelineCommand {
         clip_id: String,
         transform: Transform2D,
     },
+    SetClipTransition {
+        track_id: String,
+        clip_id: String,
+        #[serde(default)]
+        transition_in: Option<TransitionSpec>,
+    },
+    SetClipSpeed {
+        track_id: String,
+        clip_id: String,
+        #[serde(default)]
+        playback_rate: Option<f64>,
+        #[serde(default)]
+        speed_ramp: Option<SpeedRampPreset>,
+    },
     SetColorGrade {
         grade: ColorGrade,
         #[serde(default)]
@@ -147,6 +161,8 @@ impl TimelineCommand {
             Self::TrimClip { .. } => "trim_clip",
             Self::DeleteClip { .. } => "delete_clip",
             Self::UpdateClipTransform { .. } => "update_clip_transform",
+            Self::SetClipTransition { .. } => "set_clip_transition",
+            Self::SetClipSpeed { .. } => "set_clip_speed",
             Self::SetColorGrade { .. } => "set_color_grade",
             Self::UpdateCaptionClip { .. } => "update_caption_clip",
             Self::PlaceGfx { .. } => "place_gfx",
@@ -167,6 +183,8 @@ impl TimelineCommand {
             | Self::TrimClip { track_id, .. }
             | Self::DeleteClip { track_id, .. }
             | Self::UpdateClipTransform { track_id, .. }
+            | Self::SetClipTransition { track_id, .. }
+            | Self::SetClipSpeed { track_id, .. }
             | Self::UpdateCaptionClip { track_id, .. }
             | Self::PlaceGfx { track_id, .. }
             | Self::UpdateGfxProps { track_id, .. }

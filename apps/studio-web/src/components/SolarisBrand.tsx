@@ -1,6 +1,6 @@
 import { useId } from "react";
 
-export function SolarisEmblem({ size = 26 }: { size?: number }) {
+function SolarisEmblem({ size = 26 }: { size?: number }) {
   const gradId = useId();
   return (
     <svg
@@ -29,26 +29,6 @@ export function SolarisEmblem({ size = 26 }: { size?: number }) {
       <rect x="4" y="29" width="56" height="6" fill="#080404" />
       <circle cx="32" cy="32" r="25.5" stroke="rgba(247,245,239,0.22)" />
     </svg>
-  );
-}
-
-export function SolarisOrb({ size = 72 }: { size?: number }) {
-  return (
-    <div
-      className="relative grid place-items-center solar-orb-breathe"
-      style={{ width: size, height: size }}
-      aria-hidden="true"
-    >
-      <div
-        className="absolute inset-0 rounded-full"
-        style={{
-          background:
-            "radial-gradient(circle, rgba(240,90,0,0.42) 0%, rgba(195,24,24,0.18) 55%, transparent 75%)",
-          transform: "scale(1.55)",
-        }}
-      />
-      <SolarisEmblem size={size} />
-    </div>
   );
 }
 

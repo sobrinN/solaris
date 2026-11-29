@@ -839,7 +839,10 @@ mod tests {
             .handle_json_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .await
             .unwrap();
-        assert_eq!(tools.result.unwrap()["tools"].as_array().unwrap().len(), 37);
+        assert_eq!(
+            tools.result.unwrap()["tools"].as_array().unwrap().len(),
+            all_tools().len()
+        );
 
         let skill = server
             .handle_json_str(

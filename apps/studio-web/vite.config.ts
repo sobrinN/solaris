@@ -25,8 +25,7 @@ export default defineConfig({
           }
           if (
             normalized.includes("@solaris/gfx-runtime") ||
-            normalized.includes("/packages/gfx-runtime/") ||
-            normalized.includes("/node_modules/gsap/")
+            normalized.includes("/packages/gfx-runtime/")
           ) {
             return "gfx-runtime";
           }

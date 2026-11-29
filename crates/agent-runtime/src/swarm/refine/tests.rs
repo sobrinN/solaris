@@ -22,6 +22,9 @@ fn push_clip(project: &mut Project, track_id: &str, id: &str, payload: ClipKind)
         transform: Transform2D::default(),
         audio: AudioSettings::default(),
         payload,
+        transition_in: None,
+        playback_rate: None,
+        speed_ramp: None,
     });
 }
 
@@ -74,6 +77,7 @@ fn cut_project() -> Project {
                 asset_id: Some("stat-card".to_string()),
                 props: json!({}),
                 inline_html: None,
+                motion_assertions: Vec::new(),
             },
         },
     );

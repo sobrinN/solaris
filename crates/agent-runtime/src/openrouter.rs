@@ -531,15 +531,6 @@ impl OpenRouterClient {
         }
     }
 
-    pub fn set_stt_model(&self, model: Option<String>) {
-        let cleaned = model
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Ok(mut g) = self.config.write() {
-            g.stt_model = cleaned;
-        }
-    }
-
     pub fn is_configured(&self) -> bool {
         self.config()
             .api_key

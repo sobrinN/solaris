@@ -107,12 +107,18 @@ ${bodyContent}
 <script>
 (function() {
   const DURATION = ${safeDuration};
+  window.__solarisDuration = DURATION;
+  const authoredEl = document.querySelector("[data-duration]");
+  const authoredRaw = authoredEl ? parseFloat(authoredEl.getAttribute("data-duration") || "") : NaN;
+  const AUTHORED_DURATION = Number.isFinite(authoredRaw) && authoredRaw > 0.05 ? authoredRaw : DURATION;
+  const TIME_SCALE = DURATION > 0.05 ? AUTHORED_DURATION / DURATION : 1;
   let lastSeekTime = ${safeInitial};
   function seekAnimations(t) {
     const raw = Number(t);
     const clamped = Math.max(0, Math.min(DURATION, Number.isFinite(raw) ? raw : 0));
     lastSeekTime = clamped;
-    const ms = clamped * 1000;
+    const mappedT = Math.max(0, Math.min(AUTHORED_DURATION, clamped * TIME_SCALE));
+    const ms = mappedT * 1000;
     if (typeof document.getAnimations === "function") {
       for (const anim of document.getAnimations()) {
         try {
@@ -123,19 +129,19 @@ ${bodyContent}
     }
     if (window.gsap && window.gsap.globalTimeline && typeof window.gsap.globalTimeline.pause === "function") {
       try {
-        window.gsap.globalTimeline.pause(clamped, false);
+        window.gsap.globalTimeline.pause(mappedT, false);
       } catch (_) {}
     }
     if (window.__timelines && typeof window.__timelines === "object") {
       for (const tl of Object.values(window.__timelines)) {
         if (tl && typeof tl.pause === "function" && typeof tl.seek === "function") {
           tl.pause();
-          tl.seek(clamped, false);
+          tl.seek(mappedT, false);
         }
       }
     }
     if (typeof window.__solarisOnSeek === "function") {
-      window.__solarisOnSeek(clamped, DURATION);
+      window.__solarisOnSeek(mappedT, AUTHORED_DURATION);
     }
   }
   window.__solarisSeek = seekAnimations;

@@ -2998,6 +2998,7 @@ mod tests {
                     message: "All clean".into(),
                     time_sec: None,
                     auto_fixed: false,
+                    ..Default::default()
                 },
                 solaris_core_ir::QaCheckItem {
                     id: "vision-issue-0".into(),
@@ -3006,6 +3007,7 @@ mod tests {
                     message: "Headline overlaps card".into(),
                     time_sec: None,
                     auto_fixed: false,
+                    ..Default::default()
                 },
                 solaris_core_ir::QaCheckItem {
                     id: "vision-warn-0".into(),
@@ -3014,6 +3016,7 @@ mod tests {
                     message: "Tight margin".into(),
                     time_sec: None,
                     auto_fixed: false,
+                    ..Default::default()
                 },
             ],
             multimodal_summary: Some("Layout overlap on scene 2".into()),

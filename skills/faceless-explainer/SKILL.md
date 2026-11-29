@@ -32,7 +32,7 @@ Before placing clips, lock in **one Storyline Device × Camera Form** (`skill://
 
 ## 4. Structured Graphics Hierarchy (`G1` + `T1`)
 
-1. **Instrument, Not a Sentence**: Match each narrated beat to the exact visual archetype in `skill://captions-and-gfx/references/move-playbook.md` (and check `assets.search` first for Solaris's 5 starter cards when a lightweight overlay suffices):
+1. **Instrument, Not a Sentence**: Match each narrated beat to the exact visual archetype in `skill://captions-and-gfx/references/move-playbook.md` (and check `assets.search` first for Solaris's 26 built-in starter components across `titles`, `cards`, `charts`, `code`, `social`, `callouts`, `overlays`, and `textures` when a ready-made template fits):
    - **Hook (`0.0–2.5s`)**: Frame-0 ink immediately (no fade from black) + kinetic slam (`zoom` entrance), `headline-highlight`, or `chapter-title-solar` paired with the strongest visual payoff.
    - **Proof / Metrics**: `kpi-tiles`, `bar-race`, `waterfall-chart`, `line-reveal`, `funnel-stages`, or `stat-card-solar` landed within `0.10s` of spoken stats—**only use real sourced numbers; hide counters until they start**.
    - **Mechanism / Steps**: `tool-call-trace`, `terminal-run`, `code-diff`, `exploded-ui`, `spotlight-dim`, `agent-pipeline`, `bento-reveal`, or `progress-bar-solar` (top safe band `y: -0.30`).

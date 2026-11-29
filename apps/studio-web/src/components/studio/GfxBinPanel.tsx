@@ -162,6 +162,8 @@ export function GfxBinPanel({
     }
   };
 
+  const hasActiveFilter = query.trim() !== "" || activeCategory !== ALL_GFX_CATEGORIES;
+
   const clearFilters = () => {
     setQuery("");
     setCategory(ALL_GFX_CATEGORIES);
@@ -220,11 +222,11 @@ export function GfxBinPanel({
           type="search"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search name, id, or tag"
-          aria-label="Search GFX by name, id, or tag"
+          placeholder="Search name, id, tag, category, or prop"
+          aria-label="Search GFX by name, id, tag, category, or prop"
           className="h-7 w-full rounded-lg border border-areia/12 bg-void/70 px-2.5 text-[11px] text-areia placeholder:text-areia/50 focus:border-laranja-criacao/60"
         />
-        <div role="group" aria-label="Filter GFX by category" className="flex flex-wrap gap-1">
+        <div role="group" aria-label="Filter GFX by category" className="flex flex-wrap items-center gap-1">
           {pills.map((pill) => {
             const selected = pill.name === activeCategory;
             return (
@@ -244,6 +246,16 @@ export function GfxBinPanel({
               </button>
             );
           })}
+          {hasActiveFilter && (
+            <button
+              type="button"
+              onClick={clearFilters}
+              aria-label="Clear GFX filters"
+              className="rounded-full border border-areia/15 px-2 py-0.5 text-[10px] text-areia/75 hover:bg-accent hover:text-areia"
+            >
+              Clear
+            </button>
+          )}
         </div>
       </div>
 

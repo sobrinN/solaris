@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { AlignStartVertical, Lock, Minimize2, X } from "lucide-react";
-import type { CaptionPreset, TimelineCommand } from "@solaris/engine-client";
+import type { TimelineCommand } from "@solaris/engine-client";
 import {
   buildAudioFieldBatch,
   buildCaptionStyleBatch,
@@ -10,6 +10,7 @@ import {
   type AudioField,
   type TransformField,
 } from "../../lib/batchInspector";
+import { CAPTION_PRESETS, SLIDER_COMMIT_KEYS } from "../../lib/inspectorConstants";
 import {
   buildAlignStartsBatch,
   buildCloseGapsBatch,
@@ -24,30 +25,12 @@ interface BatchInspectorProps {
   onClearSelection: () => void;
 }
 
-const CAPTION_PRESETS: Array<{ id: CaptionPreset; label: string }> = [
-  { id: "neon_glow", label: "Neon Glow" },
-  { id: "mono_caps", label: "Mono Caps" },
-  { id: "karaoke", label: "Karaoke" },
-  { id: "minimal", label: "Minimal" },
-];
-
 const NUDGE_STEPS: Array<{ delta: number; label: string }> = [
   { delta: -1, label: "−1s" },
   { delta: -0.1, label: "−0.1s" },
   { delta: 0.1, label: "+0.1s" },
   { delta: 1, label: "+1s" },
 ];
-
-const SLIDER_COMMIT_KEYS = new Set([
-  "ArrowLeft",
-  "ArrowRight",
-  "ArrowUp",
-  "ArrowDown",
-  "Home",
-  "End",
-  "PageUp",
-  "PageDown",
-]);
 
 export function BatchInspector({
   selection,

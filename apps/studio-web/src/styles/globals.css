@@ -105,21 +105,6 @@ samp {
   transform: scale(0.98);
 }
 
-@keyframes solar-orb-breathe {
-  0%, 100% {
-    transform: scale(1);
-    opacity: 0.9;
-  }
-  50% {
-    transform: scale(1.04);
-    opacity: 1;
-  }
-}
-
-.solar-orb-breathe {
-  animation: solar-orb-breathe 5.5s ease-in-out infinite;
-}
-
 @keyframes pulse-dot {
   0%, 100% {
     transform: scale(1);
@@ -233,7 +218,6 @@ samp {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .solar-orb-breathe,
   .solar-pulse-dot {
     animation: none;
   }

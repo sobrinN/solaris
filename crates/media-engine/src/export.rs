@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 use solaris_core_ir::{
     Clip, ClipKind, ColorGrade, ExportFormat, ExportQuality, ExportRequest, MediaAsset, MediaKind,
-    Project, TrackKind,
+    Project, RgbTriplet, SpeedRampPreset, TrackKind, TransitionKind,
 };
 use uuid::Uuid;
 
@@ -117,8 +117,8 @@ pub fn build_export_plan_with_options(
     }
     let mut current_v = "[base0]".to_string();
     let mut v_idx = 0usize;
-    let mut a_roll_audio_sources: Vec<(usize, &Clip, bool)> = Vec::new();
-    let mut b_roll_audio_sources: Vec<(usize, &Clip, bool)> = Vec::new();
+    let mut a_roll_audio_sources: Vec<(usize, &Clip, bool, f64)> = Vec::new();
+    let mut b_roll_audio_sources: Vec<(usize, &Clip, bool, f64)> = Vec::new();
 
     // Respect track.solo across visual tracks (V1, V2)
     let any_visual_solo = project
@@ -134,6 +134,18 @@ pub fn build_export_plan_with_options(
         if track.muted || (any_visual_solo && !track.solo) {
             continue;
         }
+        struct VisualClipCandidate<'a> {
+            clip: &'a Clip,
+            asset: &'a MediaAsset,
+            ken_burns: bool,
+            start_sec: f64,
+            duration_sec: f64,
+            end_sec: f64,
+            source_in_sec: f64,
+            rate: f64,
+            pre_sec: f64,
+        }
+        let mut candidates: Vec<VisualClipCandidate<'_>> = Vec::new();
         for clip in &track.clips {
             let ClipKind::Media {
                 media_id,
@@ -151,31 +163,127 @@ pub fn build_export_plan_with_options(
             }
             validate_local_media_path(&asset.path)?;
 
+            let start_sec = sanitize_f64(clip.start_sec, 0.0, 0.0, 86_400.0);
+            let duration_sec = sanitize_f64(clip.duration_sec, 0.0, 0.0, 86_400.0);
+            let end_sec = start_sec + duration_sec;
+            let source_in_sec = sanitize_f64(clip.source_in_sec, 0.0, 0.0, 86_400.0);
+            let rate = clip
+                .playback_rate
+                .filter(|r| r.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.25, 4.0);
+
+            candidates.push(VisualClipCandidate {
+                clip,
+                asset,
+                ken_burns: *ken_burns,
+                start_sec,
+                duration_sec,
+                end_sec,
+                source_in_sec,
+                rate,
+                pre_sec: 0.0,
+            });
+        }
+
+        // Pre-compute timeline-preserving pre-roll (`pre_sec`) for contiguous transition groups
+        // before emitting `-ss`/`-t` inputs so `xfade` preserves IR timeline coordinates.
+        let mut group_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut g_idx = 0usize;
+        while g_idx < candidates.len() {
+            let group_start = candidates[g_idx].start_sec;
+            let mut running_dur = candidates[g_idx].duration_sec;
+            let mut g_end = g_idx + 1;
+            while g_end < candidates.len() {
+                let prev_end = candidates[g_end - 1].end_sec;
+                let curr_start = candidates[g_end].start_sec;
+                let curr_dur = candidates[g_end].duration_sec;
+                let curr_end = candidates[g_end].end_sec;
+                let is_adjacent = (curr_start - prev_end).abs() <= 0.15;
+                let Some(spec) = candidates[g_end].clip.transition_in.as_ref() else {
+                    break;
+                };
+                if !is_adjacent {
+                    break;
+                }
+                let Some(d) = clamp_transition_duration(spec.duration_sec, running_dur, curr_dur)
+                else {
+                    break;
+                };
+                let offset = (running_dur - d).max(0.0);
+                let pre_sec = (curr_end - group_start - offset - curr_dur).max(0.0);
+                candidates[g_end].pre_sec = pre_sec;
+                running_dur = offset + curr_dur + pre_sec;
+                g_end += 1;
+            }
+            group_ranges.push((g_idx, g_end));
+            g_idx = g_end;
+        }
+
+        struct PreparedVisualClip<'a> {
+            clip: &'a Clip,
+            clip_tag: String,
+            base_chain: String,
+            overlay_ox: i32,
+            overlay_oy: i32,
+            start_sec: f64,
+            duration_sec: f64,
+            end_sec: f64,
+            pre_sec: f64,
+        }
+        let mut prepared: Vec<PreparedVisualClip<'_>> = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let clip = cand.clip;
+            let asset = cand.asset;
+            let ken_burns = cand.ken_burns;
+            let pre_sec = cand.pre_sec;
+            let rate = if asset.kind == MediaKind::Image {
+                1.0
+            } else {
+                cand.rate
+            };
+            let src_pre = if asset.kind == MediaKind::Image {
+                0.0
+            } else {
+                (pre_sec * rate).min(cand.source_in_sec)
+            };
+            let eff_src_in = (cand.source_in_sec - src_pre).max(0.0);
+            let eff_src_dur = if asset.kind == MediaKind::Image {
+                cand.duration_sec + pre_sec
+            } else {
+                cand.duration_sec * rate + src_pre
+            };
+            let pad_pre = if asset.kind == MediaKind::Image {
+                0.0
+            } else {
+                (pre_sec - src_pre / rate).max(0.0)
+            };
+
             let input_idx = input_count;
             input_count += 1;
 
             let mut pre_trimmed = false;
             if asset.kind == MediaKind::Image {
-                if *ken_burns {
+                if ken_burns {
                     inputs.extend(["-i".into(), asset.path.clone()]);
                 } else {
                     inputs.extend([
                         "-loop".into(),
                         "1".into(),
                         "-t".into(),
-                        format!("{:.3}", clip.duration_sec),
+                        format!("{eff_src_dur:.3}"),
                         "-i".into(),
                         asset.path.clone(),
                     ]);
                 }
             } else {
                 // Fast input seeking (-ss / -t before -i) avoids O(N) full-file decoding on split clips.
-                if clip.source_in_sec > 0.001 {
+                if eff_src_in > 0.001 {
                     inputs.extend([
                         "-ss".into(),
-                        format!("{:.3}", clip.source_in_sec),
+                        format!("{eff_src_in:.3}"),
                         "-t".into(),
-                        format!("{:.3}", clip.duration_sec),
+                        format!("{eff_src_dur:.3}"),
                         "-i".into(),
                         asset.path.clone(),
                     ]);
@@ -184,19 +292,17 @@ pub fn build_export_plan_with_options(
                     inputs.extend(["-i".into(), asset.path.clone()]);
                 }
                 let gain_db = sanitize_f64(clip.audio.gain_db, 0.0, -120.0, 36.0);
-                let has_audio_stream = asset.intelligence.has_audio
-                    || !asset.intelligence.waveform_peaks.is_empty()
-                    || asset.intelligence.integrated_lufs.is_some();
+                let has_audio_stream = asset_has_audio(asset);
+                let video_src_pre = if pre_trimmed { src_pre } else { 0.0 };
                 if track_kind == TrackKind::ARoll && gain_db > -80.0 && has_audio_stream {
-                    a_roll_audio_sources.push((input_idx, clip, pre_trimmed));
+                    a_roll_audio_sources.push((input_idx, clip, pre_trimmed, video_src_pre));
                 } else if track_kind == TrackKind::BRoll && gain_db > -80.0 && has_audio_stream {
-                    b_roll_audio_sources.push((input_idx, clip, pre_trimmed));
+                    b_roll_audio_sources.push((input_idx, clip, pre_trimmed, video_src_pre));
                 }
             }
 
             v_idx += 1;
             let clip_tag = format!("vc{v_idx}");
-            let next_v = format!("[v{v_idx}]");
 
             let scale = sanitize_f64(clip.transform.scale, 1.0, 0.1, 4.0);
             let scaled_w = ensure_even(((w as f64 * scale).round() as u32).max(2));
@@ -274,8 +380,15 @@ pub fn build_export_plan_with_options(
                     String::new()
                 };
 
-            let mut chain = if asset.kind == MediaKind::Image && *ken_burns {
-                let total_frames = (clip.duration_sec * fps_float).max(1.0).round() as u32;
+            let setpts_zero = build_video_setpts_expr(rate, clip.speed_ramp, eff_src_dur, None);
+            let tpad_suffix = if pad_pre > 0.001 {
+                format!(",tpad=start_duration={pad_pre:.3}:start_mode=clone")
+            } else {
+                String::new()
+            };
+
+            let base_chain = if asset.kind == MediaKind::Image && ken_burns {
+                let total_frames = (eff_src_dur * fps_float).max(1.0).round() as u32;
                 let zoom_step = 0.12 / (total_frames.max(1) as f64);
                 let kb_w = ensure_even(w.saturating_mul(2));
                 let kb_h = ensure_even(h.saturating_mul(2));
@@ -298,43 +411,102 @@ pub fn build_export_plan_with_options(
                     format!("{scale_crop_or_pad},scale={kb_w}:{kb_h}:flags=lanczos")
                 };
                 format!(
-                    "[{input_idx}:v]{kb_pre},zoompan=z='min(zoom+{zoom_step:.6},1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={total_frames}:s={w}x{h}:fps={fps_float:.3},setpts=PTS-STARTPTS+{:.3}/TB{rotation_suffix}{opacity_suffix}[{clip_tag}]",
-                    clip.start_sec
+                    "[{input_idx}:v]{kb_pre},zoompan=z='min(zoom+{zoom_step:.6},1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={total_frames}:s={w}x{h}:fps={fps_float:.3},{setpts_zero}{rotation_suffix}{opacity_suffix}"
                 )
             } else if asset.kind == MediaKind::Image {
                 format!(
-                    "[{input_idx}:v]{scale_crop_or_pad},fps={fps_float:.3},setpts=PTS-STARTPTS+{:.3}/TB{rotation_suffix}{opacity_suffix}[{clip_tag}]",
-                    clip.start_sec
+                    "[{input_idx}:v]{scale_crop_or_pad},fps={fps_float:.3},{setpts_zero}{rotation_suffix}{opacity_suffix}"
                 )
             } else if pre_trimmed {
                 format!(
-                    "[{input_idx}:v]trim=duration={:.3},setpts=PTS-STARTPTS+{:.3}/TB,{scale_crop_or_pad}{rotation_suffix}{opacity_suffix}[{clip_tag}]",
-                    clip.duration_sec, clip.start_sec
+                    "[{input_idx}:v]trim=duration={eff_src_dur:.3},{setpts_zero}{tpad_suffix},{scale_crop_or_pad}{rotation_suffix}{opacity_suffix}"
                 )
             } else {
                 format!(
-                    "[{input_idx}:v]trim=start={:.3}:duration={:.3},setpts=PTS-STARTPTS+{:.3}/TB,{scale_crop_or_pad}{rotation_suffix}{opacity_suffix}[{clip_tag}]",
-                    clip.source_in_sec, clip.duration_sec, clip.start_sec
+                    "[{input_idx}:v]trim=start={eff_src_in:.3}:duration={eff_src_dur:.3},{setpts_zero}{tpad_suffix},{scale_crop_or_pad}{rotation_suffix}{opacity_suffix}"
                 )
             };
 
-            let end_sec = clip.start_sec + clip.duration_sec;
-            let pos_x = if overlay_ox == 0 {
-                "(W-w)/2".to_string()
+            prepared.push(PreparedVisualClip {
+                clip,
+                clip_tag,
+                base_chain,
+                overlay_ox,
+                overlay_oy,
+                start_sec: cand.start_sec,
+                duration_sec: cand.duration_sec,
+                end_sec: cand.end_sec,
+                pre_sec,
+            });
+        }
+
+        // Emit single clips or grouped adjacent clips compiled with FFmpeg `xfade`
+        // (preserving alpha formats when `is_alpha_format`).
+        for (idx, group_end_idx) in group_ranges {
+            if group_end_idx == idx + 1 {
+                let item = &prepared[idx];
+                let next_v = format!("[v{idx}_{v_idx}]");
+                let mut chain = format!(
+                    "{},setpts=PTS+{:.3}/TB[{}]",
+                    item.base_chain, item.start_sec, item.clip_tag
+                );
+                let pos_x = if item.overlay_ox == 0 {
+                    "(W-w)/2".to_string()
+                } else {
+                    format!("(W-w)/2+({})", item.overlay_ox)
+                };
+                let pos_y = if item.overlay_oy == 0 {
+                    "(H-h)/2".to_string()
+                } else {
+                    format!("(H-h)/2+({})", item.overlay_oy)
+                };
+                chain.push_str(&format!(
+                    ";{current_v}[{}]overlay={pos_x}:{pos_y}:enable='between(t,{:.3},{:.3})':eof_action=pass{ov_fmt}{next_v}",
+                    item.clip_tag, item.start_sec, item.end_sec
+                ));
+                filters.push(chain);
+                current_v = next_v;
             } else {
-                format!("(W-w)/2+({overlay_ox})")
-            };
-            let pos_y = if overlay_oy == 0 {
-                "(H-h)/2".to_string()
-            } else {
-                format!("(H-h)/2+({overlay_oy})")
-            };
-            chain.push_str(&format!(
-                ";{current_v}[{clip_tag}]overlay={pos_x}:{pos_y}:enable='between(t,{:.3},{:.3})':eof_action=pass{ov_fmt}{next_v}",
-                clip.start_sec, end_sec
-            ));
-            filters.push(chain);
-            current_v = next_v;
+                let xfade_fmt = if is_alpha_format { "rgba" } else { "yuv420p" };
+                let group_start = prepared[idx].start_sec;
+                let mut xfade_parts: Vec<String> = Vec::new();
+                for item in &prepared[idx..group_end_idx] {
+                    xfade_parts.push(format!(
+                        "{},format={xfade_fmt},fps={fps_expr}[{}]",
+                        item.base_chain, item.clip_tag
+                    ));
+                }
+                let mut running_tag = format!("[{}]", prepared[idx].clip_tag);
+                let mut running_dur = prepared[idx].duration_sec;
+                for (offset_i, item) in prepared[idx + 1..group_end_idx].iter().enumerate() {
+                    let (trans_name, raw_trans_dur) = match item.clip.transition_in.as_ref() {
+                        Some(spec) => (xfade_transition_name(spec.kind), spec.duration_sec),
+                        None => ("fade", 0.25),
+                    };
+                    let d =
+                        clamp_transition_duration(raw_trans_dur, running_dur, item.duration_sec)
+                            .unwrap_or(0.005);
+                    let offset = (running_dur - d).max(0.0);
+                    let xf_out = format!("[xf_{v_idx}_{offset_i}]");
+                    xfade_parts.push(format!(
+                        "{running_tag}[{}]xfade=transition={trans_name}:duration={d:.3}:offset={offset:.3}{xf_out}",
+                        item.clip_tag
+                    ));
+                    running_tag = xf_out;
+                    running_dur = offset + item.duration_sec + item.pre_sec;
+                }
+                let group_end = group_start + running_dur;
+                let shifted_tag = format!("[xf_shift_{v_idx}]");
+                xfade_parts.push(format!(
+                    "{running_tag}setpts=PTS-STARTPTS+{group_start:.3}/TB{shifted_tag}"
+                ));
+                let next_v = format!("[vxf_{v_idx}]");
+                xfade_parts.push(format!(
+                    "{current_v}{shifted_tag}overlay=(W-w)/2:(H-h)/2:enable='between(t,{group_start:.3},{group_end:.3})':eof_action=pass{ov_fmt}{next_v}"
+                ));
+                filters.push(xfade_parts.join(";"));
+                current_v = next_v;
+            }
         }
     }
 
@@ -438,17 +610,26 @@ pub fn build_export_plan_with_options(
     let mut unducked_music_labels: Vec<String> = Vec::new();
     let mut duck_target_db: Option<f64> = None;
     let mut a_idx = 0usize;
+    let mut active_voice_intervals: Vec<(f64, f64)> = Vec::new();
 
     let any_audio_solo = project.tracks.iter().any(|t| {
         matches!(
             t.kind,
-            TrackKind::ARoll | TrackKind::Voice | TrackKind::Music
+            TrackKind::ARoll | TrackKind::BRoll | TrackKind::Voice | TrackKind::Music
         ) && t.solo
     });
     let a_roll_track = project.tracks.iter().find(|t| t.kind == TrackKind::ARoll);
     let voice_track = project.tracks.iter().find(|t| t.kind == TrackKind::Voice);
     let voice_muted = voice_track.is_some_and(|t| t.muted);
     let voice_clips: &[Clip] = voice_track.map(|t| t.clips.as_slice()).unwrap_or(&[]);
+
+    if !voice_muted && (!any_audio_solo || voice_track.is_some_and(|t| t.solo)) {
+        for vc in voice_clips {
+            if vc.duration_sec > 0.0 && vc.audio.gain_db > -80.0 {
+                active_voice_intervals.push((vc.start_sec, vc.start_sec + vc.duration_sec));
+            }
+        }
+    }
 
     // Include V1 embedded audio whenever V1 is unmuted and solo permits, skipping individual V1
     // clips whose timeline span is substantially overlapped (>= 50%) by an explicit A1 clip.
@@ -457,28 +638,32 @@ pub fn build_export_plan_with_options(
             || a_roll_track.is_some_and(|t| t.solo)
             || voice_track.is_some_and(|t| t.solo))
     {
-        for (aroll_input_idx, clip, pre_trimmed) in a_roll_audio_sources {
-            let clip_start = clip.start_sec;
-            let clip_end = clip.start_sec + clip.duration_sec;
-            let overlapped_by_a1 = voice_clips.iter().any(|vc| {
-                let ov = (clip_end.min(vc.start_sec + vc.duration_sec)
-                    - clip_start.max(vc.start_sec))
-                .max(0.0);
-                ov >= clip.duration_sec * 0.5
-            });
-            if overlapped_by_a1 && (voice_muted || !voice_clips.is_empty()) {
-                continue;
+        let filtered_a_roll: Vec<(usize, &Clip, bool, f64)> = a_roll_audio_sources
+            .into_iter()
+            .filter(|(_, clip, _, _)| {
+                let clip_start = clip.start_sec;
+                let clip_end = clip.start_sec + clip.duration_sec;
+                let overlapped_by_a1 = voice_clips.iter().any(|vc| {
+                    let ov = (clip_end.min(vc.start_sec + vc.duration_sec)
+                        - clip_start.max(vc.start_sec))
+                    .max(0.0);
+                    ov >= clip.duration_sec * 0.5
+                });
+                !(overlapped_by_a1 && (voice_muted || !voice_clips.is_empty()))
+            })
+            .collect();
+        for (_, clip, _, _) in &filtered_a_roll {
+            if clip.duration_sec > 0.0 && clip.audio.gain_db > -80.0 {
+                active_voice_intervals.push((clip.start_sec, clip.start_sec + clip.duration_sec));
             }
-            a_idx += 1;
-            let tag = format!("[a{a_idx}]");
-            filters.push(build_audio_clip_chain(
-                aroll_input_idx,
-                clip,
-                &tag,
-                pre_trimmed,
-            ));
-            voice_labels.push(tag);
         }
+        emit_grouped_audio_clips(
+            &filtered_a_roll,
+            &[],
+            &mut a_idx,
+            &mut filters,
+            &mut voice_labels,
+        );
     }
 
     // Include unmuted V2 (B-Roll) video clips with audio (gain_db > -80.0).
@@ -486,17 +671,13 @@ pub fn build_export_plan_with_options(
     if !b_roll_track.is_some_and(|t| t.muted)
         && (!any_audio_solo || b_roll_track.is_some_and(|t| t.solo))
     {
-        for (broll_input_idx, clip, pre_trimmed) in b_roll_audio_sources {
-            a_idx += 1;
-            let tag = format!("[a{a_idx}]");
-            filters.push(build_audio_clip_chain(
-                broll_input_idx,
-                clip,
-                &tag,
-                pre_trimmed,
-            ));
-            unducked_music_labels.push(tag);
-        }
+        emit_grouped_audio_clips(
+            &b_roll_audio_sources,
+            &active_voice_intervals,
+            &mut a_idx,
+            &mut filters,
+            &mut unducked_music_labels,
+        );
     }
 
     for (kind, is_voice) in [(TrackKind::Voice, true), (TrackKind::Music, false)] {
@@ -511,14 +692,22 @@ pub fn build_export_plan_with_options(
                 continue;
             };
             validate_local_media_path(path)?;
+            let rate = clip
+                .playback_rate
+                .filter(|r| r.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.25, 4.0);
+            let dur = sanitize_f64(clip.duration_sec, 0.0, 0.0, 86_400.0);
+            let src_in = sanitize_f64(clip.source_in_sec, 0.0, 0.0, 86_400.0);
+            let src_duration = dur * rate;
             let input_idx = input_count;
             input_count += 1;
-            let pre_trimmed = if clip.source_in_sec > 0.001 {
+            let pre_trimmed = if src_in > 0.001 {
                 inputs.extend([
                     "-ss".into(),
-                    format!("{:.3}", clip.source_in_sec),
+                    format!("{src_in:.3}"),
                     "-t".into(),
-                    format!("{:.3}", clip.duration_sec),
+                    format!("{src_duration:.3}"),
                     "-i".into(),
                     path.to_string(),
                 ]);
@@ -529,7 +718,18 @@ pub fn build_export_plan_with_options(
             };
             a_idx += 1;
             let tag = format!("[a{a_idx}]");
-            filters.push(build_audio_clip_chain(input_idx, clip, &tag, pre_trimmed));
+            let carve_intervals = if is_voice {
+                &[][..]
+            } else {
+                active_voice_intervals.as_slice()
+            };
+            filters.push(build_audio_clip_chain(
+                input_idx,
+                clip,
+                &tag,
+                pre_trimmed,
+                carve_intervals,
+            ));
             if is_voice {
                 voice_labels.push(tag);
             } else if clip.audio.ducking_enabled {
@@ -611,26 +811,316 @@ pub fn build_export_plan_with_options(
     })
 }
 
-/// Shared normalized colorbalance + eq filter pair used by both export and preview/QA frames.
-pub fn build_color_grade_core_filters(
-    g: &ColorGrade,
+pub(crate) fn clamp_transition_duration(
+    raw_sec: f64,
+    running_dur: f64,
+    clip_dur: f64,
+) -> Option<f64> {
+    let raw = if raw_sec.is_finite() {
+        raw_sec.clamp(0.05, 5.0)
+    } else {
+        0.25
+    };
+    let max_d = (running_dur.max(0.0) * 0.49).min(clip_dur.max(0.0) * 0.49);
+    if !max_d.is_finite() || max_d < 0.005 {
+        return None;
+    }
+    Some(raw.min(max_d))
+}
+
+pub fn xfade_transition_name(kind: TransitionKind) -> &'static str {
+    match kind {
+        TransitionKind::Crossfade => "fade",
+        TransitionKind::WipeLeft => "wipeleft",
+        TransitionKind::WipeRight => "wiperight",
+        TransitionKind::DipBlack => "fadeblack",
+        TransitionKind::ZoomIn => "zoomin",
+    }
+}
+
+pub fn build_video_setpts_expr(
+    rate: f64,
+    ramp: Option<SpeedRampPreset>,
+    src_dur: f64,
+    start_sec: Option<f64>,
+) -> String {
+    let r = if rate.is_finite() {
+        rate.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let dur = if src_dur.is_finite() {
+        src_dur.max(0.05)
+    } else {
+        0.05
+    };
+    let u = format!("clip((PTS-STARTPTS)*TB/{dur:.3},0,1)");
+    let base = match ramp.unwrap_or(SpeedRampPreset::Uniform) {
+        SpeedRampPreset::Uniform => {
+            if (r - 1.0).abs() <= 0.001 {
+                "PTS-STARTPTS".to_string()
+            } else {
+                format!("(PTS-STARTPTS)/{r:.4}")
+            }
+        }
+        SpeedRampPreset::EaseIn => {
+            format!("({dur:.3}/({r:.4}*TB))*log(1+1.076923*{u})/0.730888")
+        }
+        SpeedRampPreset::EaseOut => {
+            format!("({dur:.3}/({r:.4}*TB))*(-log(1-0.518519*{u}))/0.730888")
+        }
+        SpeedRampPreset::Pulse => {
+            format!(
+                "({dur:.3}/({r:.4}*TB))*(1-atan((0.45*cos(0.5*PI*{u}))/(0.75*sin(0.5*PI*{u})+0.60*cos(0.5*PI*{u})))/0.643501)"
+            )
+        }
+    };
+    match start_sec.filter(|s| s.is_finite()) {
+        Some(s) => format!("setpts='{base}+{s:.3}/TB'"),
+        None => format!("setpts='{base}'"),
+    }
+}
+
+/// Split an arbitrary playback rate in `[0.25, 4.0]` into chained FFmpeg `atempo` stages,
+/// each within `[0.5, 2.0]`. Returns an empty string when `rate` is ~1.0.
+pub fn build_atempo_filters(rate: f64) -> String {
+    let mut rem = rate.clamp(0.25, 4.0);
+    if (rem - 1.0).abs() <= 0.001 {
+        return String::new();
+    }
+    let mut stages = Vec::new();
+    while rem < 0.5 - 1e-6 {
+        stages.push("atempo=0.5000".to_string());
+        rem /= 0.5;
+    }
+    while rem > 2.0 + 1e-6 {
+        stages.push("atempo=2.0000".to_string());
+        rem /= 2.0;
+    }
+    if (rem - 1.0).abs() > 0.001 {
+        stages.push(format!("atempo={rem:.4}"));
+    }
+    if stages.is_empty() {
+        String::new()
+    } else {
+        format!(",{}", stages.join(","))
+    }
+}
+
+pub struct LookPresetSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub lift: RgbTriplet,
+    pub gamma: RgbTriplet,
+    pub gain: RgbTriplet,
+    pub temp: f64,
+    pub tint: f64,
+    pub contrast_mul: f64,
+    pub saturation_mul: f64,
+    pub exposure_delta: f64,
+    pub vignette_default: f64,
+    pub grain_default: f64,
+}
+
+pub const NAMED_LOOK_PRESETS: &[LookPresetSpec] = &[
+    LookPresetSpec {
+        id: "solar-warm",
+        label: "Solar Warm",
+        lift: RgbTriplet {
+            r: 0.01,
+            g: 0.0,
+            b: -0.02,
+        },
+        gamma: RgbTriplet {
+            r: 0.02,
+            g: 0.01,
+            b: -0.02,
+        },
+        gain: RgbTriplet {
+            r: 0.06,
+            g: 0.02,
+            b: -0.04,
+        },
+        temp: 0.35,
+        tint: 0.0,
+        contrast_mul: 1.06,
+        saturation_mul: 1.10,
+        exposure_delta: 0.0,
+        vignette_default: 0.15,
+        grain_default: 0.0,
+    },
+    LookPresetSpec {
+        id: "teal-orange",
+        label: "Teal & Orange",
+        lift: RgbTriplet {
+            r: -0.05,
+            g: 0.02,
+            b: 0.06,
+        },
+        gamma: RgbTriplet {
+            r: 0.01,
+            g: 0.0,
+            b: -0.01,
+        },
+        gain: RgbTriplet {
+            r: 0.07,
+            g: 0.01,
+            b: -0.05,
+        },
+        temp: 0.15,
+        tint: -0.05,
+        contrast_mul: 1.10,
+        saturation_mul: 1.12,
+        exposure_delta: 0.0,
+        vignette_default: 0.20,
+        grain_default: 0.0,
+    },
+    LookPresetSpec {
+        id: "noir-contrast",
+        label: "Noir Contrast",
+        lift: RgbTriplet {
+            r: -0.02,
+            g: -0.02,
+            b: -0.02,
+        },
+        gamma: RgbTriplet {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+        },
+        gain: RgbTriplet {
+            r: 0.04,
+            g: 0.04,
+            b: 0.04,
+        },
+        temp: 0.0,
+        tint: 0.0,
+        contrast_mul: 1.32,
+        saturation_mul: 0.12,
+        exposure_delta: -0.08,
+        vignette_default: 0.45,
+        grain_default: 0.25,
+    },
+    LookPresetSpec {
+        id: "clean-editorial",
+        label: "Clean Editorial",
+        lift: RgbTriplet {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+        },
+        gamma: RgbTriplet {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+        },
+        gain: RgbTriplet {
+            r: 0.01,
+            g: 0.01,
+            b: 0.01,
+        },
+        temp: 0.0,
+        tint: 0.0,
+        contrast_mul: 1.05,
+        saturation_mul: 1.03,
+        exposure_delta: 0.05,
+        vignette_default: 0.05,
+        grain_default: 0.0,
+    },
+    LookPresetSpec {
+        id: "vintage-film",
+        label: "Vintage Film",
+        lift: RgbTriplet {
+            r: 0.03,
+            g: 0.02,
+            b: 0.01,
+        },
+        gamma: RgbTriplet {
+            r: 0.03,
+            g: 0.01,
+            b: -0.02,
+        },
+        gain: RgbTriplet {
+            r: 0.02,
+            g: 0.01,
+            b: -0.03,
+        },
+        temp: 0.20,
+        tint: 0.05,
+        contrast_mul: 0.94,
+        saturation_mul: 0.85,
+        exposure_delta: 0.0,
+        vignette_default: 0.30,
+        grain_default: 0.35,
+    },
+];
+
+pub fn resolve_effective_color_grade(g: &ColorGrade) -> ColorGrade {
+    let Some(preset_id) = g.look_preset.as_deref() else {
+        return g.clone();
+    };
+    let Some(spec) = NAMED_LOOK_PRESETS.iter().find(|p| p.id == preset_id) else {
+        return g.clone();
+    };
+    ColorGrade {
+        lift: RgbTriplet {
+            r: (g.lift.r + spec.lift.r).clamp(-1.0, 1.0),
+            g: (g.lift.g + spec.lift.g).clamp(-1.0, 1.0),
+            b: (g.lift.b + spec.lift.b).clamp(-1.0, 1.0),
+        },
+        gamma: RgbTriplet {
+            r: (g.gamma.r + spec.gamma.r).clamp(-1.0, 1.0),
+            g: (g.gamma.g + spec.gamma.g).clamp(-1.0, 1.0),
+            b: (g.gamma.b + spec.gamma.b).clamp(-1.0, 1.0),
+        },
+        gain: RgbTriplet {
+            r: (g.gain.r + spec.gain.r).clamp(-1.0, 1.0),
+            g: (g.gain.g + spec.gain.g).clamp(-1.0, 1.0),
+            b: (g.gain.b + spec.gain.b).clamp(-1.0, 1.0),
+        },
+        temp: (g.temp + spec.temp).clamp(-5.0, 5.0),
+        tint: (g.tint + spec.tint).clamp(-5.0, 5.0),
+        contrast: (g.contrast * spec.contrast_mul).clamp(0.4, 2.0),
+        saturation: (g.saturation * spec.saturation_mul).clamp(0.0, 3.0),
+        exposure: (g.exposure + spec.exposure_delta).clamp(-3.0, 3.0),
+        brightness: g.brightness,
+        lut_path: g.lut_path.clone(),
+        lut_intensity: g.lut_intensity,
+        vignette: if g.vignette.is_finite() && g.vignette > 0.001 {
+            g.vignette.clamp(0.0, 1.0)
+        } else {
+            spec.vignette_default
+        },
+        grain: if g.grain.is_finite() && g.grain > 0.001 {
+            g.grain.clamp(0.0, 1.0)
+        } else {
+            spec.grain_default
+        },
+        look_preset: g.look_preset.clone(),
+    }
+}
+
+/// Core colorbalance + eq filter pair from an already-resolved `ColorGrade`
+/// (avoids double-applying `look_preset` deltas and multipliers).
+pub(crate) fn build_color_grade_core_filters_from_effective(
+    eff: &ColorGrade,
     enable_expr: Option<&str>,
 ) -> (String, String) {
-    let exposure = sanitize_f64(g.exposure, 0.0, -3.0, 3.0);
-    let brightness = sanitize_f64(g.brightness, 0.0, -0.5, 0.5);
-    let contrast = sanitize_f64(g.contrast, 1.0, 0.4, 2.0);
-    let sat = sanitize_f64(g.saturation, 1.0, 0.0, 3.0);
-    let temp = sanitize_f64(g.temp, 0.0, -5.0, 5.0);
-    let tint = sanitize_f64(g.tint, 0.0, -5.0, 5.0);
-    let rs = sanitize_f64(g.lift.r, 0.0, -1.0, 1.0);
-    let gs = sanitize_f64(g.lift.g, 0.0, -1.0, 1.0);
-    let bs = sanitize_f64(g.lift.b, 0.0, -1.0, 1.0);
-    let rm = (sanitize_f64(g.gamma.r, 0.0, -1.0, 1.0) + temp * 0.16).clamp(-1.0, 1.0);
-    let gm = (sanitize_f64(g.gamma.g, 0.0, -1.0, 1.0) + tint * 0.14).clamp(-1.0, 1.0);
-    let bm = (sanitize_f64(g.gamma.b, 0.0, -1.0, 1.0) - temp * 0.16).clamp(-1.0, 1.0);
-    let rh = sanitize_f64(g.gain.r, 0.0, -1.0, 1.0);
-    let gh = sanitize_f64(g.gain.g, 0.0, -1.0, 1.0);
-    let bh = sanitize_f64(g.gain.b, 0.0, -1.0, 1.0);
+    let exposure = sanitize_f64(eff.exposure, 0.0, -3.0, 3.0);
+    let brightness = sanitize_f64(eff.brightness, 0.0, -0.5, 0.5);
+    let contrast = sanitize_f64(eff.contrast, 1.0, 0.4, 2.0);
+    let sat = sanitize_f64(eff.saturation, 1.0, 0.0, 3.0);
+    let temp = sanitize_f64(eff.temp, 0.0, -5.0, 5.0);
+    let tint = sanitize_f64(eff.tint, 0.0, -5.0, 5.0);
+    let rs = sanitize_f64(eff.lift.r, 0.0, -1.0, 1.0);
+    let gs = sanitize_f64(eff.lift.g, 0.0, -1.0, 1.0);
+    let bs = sanitize_f64(eff.lift.b, 0.0, -1.0, 1.0);
+    let rm = (sanitize_f64(eff.gamma.r, 0.0, -1.0, 1.0) + temp * 0.16).clamp(-1.0, 1.0);
+    let gm = (sanitize_f64(eff.gamma.g, 0.0, -1.0, 1.0) + tint * 0.14).clamp(-1.0, 1.0);
+    let bm = (sanitize_f64(eff.gamma.b, 0.0, -1.0, 1.0) - temp * 0.16).clamp(-1.0, 1.0);
+    let rh = sanitize_f64(eff.gain.r, 0.0, -1.0, 1.0);
+    let gh = sanitize_f64(eff.gain.g, 0.0, -1.0, 1.0);
+    let bh = sanitize_f64(eff.gain.b, 0.0, -1.0, 1.0);
 
     let enable_suffix = enable_expr
         .map(|expr| format!(":enable='{expr}'"))
@@ -650,7 +1140,16 @@ pub fn build_color_grade_core_filters(
     (cb, eq)
 }
 
-/// Shared color-grade + LUT intensity blend filter builder used by both export and frame capture.
+/// Shared normalized colorbalance + eq filter pair used by both export and preview/QA frames.
+pub fn build_color_grade_core_filters(
+    g: &ColorGrade,
+    enable_expr: Option<&str>,
+) -> (String, String) {
+    let eff = resolve_effective_color_grade(g);
+    build_color_grade_core_filters_from_effective(&eff, enable_expr)
+}
+
+/// Shared color-grade + LUT intensity blend + vignette/grain filter builder used by both export and frame capture.
 #[allow(clippy::too_many_arguments)]
 pub fn append_color_grade_filters(
     filters: &mut Vec<String>,
@@ -662,12 +1161,26 @@ pub fn append_color_grade_filters(
     preserve_alpha: bool,
     enable_expr: Option<&str>,
 ) {
-    let (cb, eq) = build_color_grade_core_filters(g, enable_expr);
-    let grade_core = format!("{cb},{eq}");
+    let eff = resolve_effective_color_grade(g);
+    let (cb, eq) = build_color_grade_core_filters_from_effective(&eff, enable_expr);
     let enable_suffix = enable_expr
         .map(|expr| format!(":enable='{expr}'"))
         .unwrap_or_default();
-    let lut_intensity = sanitize_f64(g.lut_intensity, 0.85, 0.0, 1.0);
+    let vignette = sanitize_f64(eff.vignette, 0.0, 0.0, 1.0);
+    let grain = sanitize_f64(eff.grain, 0.0, 0.0, 1.0);
+    let mut look_tail = String::new();
+    if vignette > 0.001 {
+        let angle = 0.2 + vignette * 0.65;
+        look_tail.push_str(&format!(",vignette=angle={angle:.3}{enable_suffix}"));
+    }
+    if grain > 0.001 {
+        let strength = (grain * 24.0).clamp(1.0, 24.0);
+        look_tail.push_str(&format!(
+            ",noise=alls={strength:.0}:allf=t+u{enable_suffix}"
+        ));
+    }
+    let grade_core = format!("{cb},{eq}");
+    let lut_intensity = sanitize_f64(eff.lut_intensity, 0.85, 0.0, 1.0);
 
     let build_rgb_chain = |in_lbl: &str, out_lbl: &str| -> String {
         if let Some(lut_path) = resolved_lut_path
@@ -675,18 +1188,20 @@ pub fn append_color_grade_filters(
         {
             let escaped = escape_ffmpeg_filter_path(&lut_path.to_string_lossy());
             if lut_intensity >= 0.999 {
-                format!("{in_lbl}{grade_core},lut3d=file={escaped}{enable_suffix}{out_lbl}")
+                format!(
+                    "{in_lbl}{grade_core},lut3d=file={escaped}{enable_suffix}{look_tail}{out_lbl}"
+                )
             } else {
                 let inv = 1.0 - lut_intensity;
                 let lo = format!("[{label_prefix}_lut_orig]");
                 let li = format!("[{label_prefix}_lut_in]");
                 let lout = format!("[{label_prefix}_lut_out]");
                 format!(
-                    "{in_lbl}{grade_core},split=2{lo}{li};{li}lut3d=file={escaped}{enable_suffix}{lout};{lo}{lout}blend=all_expr='A*{inv:.3}+B*{lut_intensity:.3}'{enable_suffix}{out_lbl}"
+                    "{in_lbl}{grade_core},split=2{lo}{li};{li}lut3d=file={escaped}{enable_suffix}{lout};{lo}{lout}blend=all_expr='A*{inv:.3}+B*{lut_intensity:.3}'{enable_suffix}{look_tail}{out_lbl}"
                 )
             }
         } else {
-            format!("{in_lbl}{grade_core}{out_lbl}")
+            format!("{in_lbl}{grade_core}{look_tail}{out_lbl}")
         }
     };
 
@@ -769,41 +1284,236 @@ pub fn escape_ffmpeg_filter_path(raw: &str) -> String {
     out
 }
 
+fn emit_grouped_audio_clips(
+    sources: &[(usize, &Clip, bool, f64)],
+    voice_intervals: &[(f64, f64)],
+    a_idx: &mut usize,
+    filters: &mut Vec<String>,
+    dest_labels: &mut Vec<String>,
+) {
+    let mut i = 0usize;
+    while i < sources.len() {
+        let group_start = sanitize_f64(sources[i].1.start_sec, 0.0, 0.0, 86_400.0);
+        let mut running_dur = sanitize_f64(sources[i].1.duration_sec, 0.0, 0.0, 86_400.0);
+        let mut group_params: Vec<(f64, f64)> = vec![(0.0, 0.0)]; // (trans_d, pre_sec)
+        let mut group_end = i + 1;
+        while group_end < sources.len() {
+            let prev = sources[group_end - 1].1;
+            let curr = sources[group_end].1;
+            let prev_end = sanitize_f64(prev.start_sec, 0.0, 0.0, 86_400.0)
+                + sanitize_f64(prev.duration_sec, 0.0, 0.0, 86_400.0);
+            let curr_start = sanitize_f64(curr.start_sec, 0.0, 0.0, 86_400.0);
+            let curr_dur = sanitize_f64(curr.duration_sec, 0.0, 0.0, 86_400.0);
+            let curr_end = curr_start + curr_dur;
+            let is_adjacent = (curr_start - prev_end).abs() <= 0.15;
+            let Some(spec) = curr.transition_in.as_ref() else {
+                break;
+            };
+            if !is_adjacent {
+                break;
+            }
+            let Some(d) = clamp_transition_duration(spec.duration_sec, running_dur, curr_dur)
+            else {
+                break;
+            };
+            let offset = (running_dur - d).max(0.0);
+            let pre_sec = (curr_end - group_start - offset - curr_dur).max(0.0);
+            group_params.push((d, pre_sec));
+            running_dur = offset + curr_dur + pre_sec;
+            group_end += 1;
+        }
+        if group_end == i + 1 {
+            let (input_idx, clip, pre_trimmed, video_src_pre) = sources[i];
+            *a_idx += 1;
+            let tag = format!("[a{}]", *a_idx);
+            filters.push(build_audio_clip_chain_inner(
+                input_idx,
+                clip,
+                &tag,
+                pre_trimmed,
+                video_src_pre,
+                0.0,
+                voice_intervals,
+                true,
+            ));
+            dest_labels.push(tag);
+        } else {
+            let mut parts = Vec::new();
+            let mut clip_tags = Vec::new();
+            for (&(input_idx, clip, pre_trimmed, video_src_pre), &(trans_d, pre_sec)) in
+                sources[i..group_end].iter().zip(group_params.iter())
+            {
+                *a_idx += 1;
+                let ctag = format!("[ac{}]", *a_idx);
+                parts.push(build_audio_clip_chain_inner(
+                    input_idx,
+                    clip,
+                    &ctag,
+                    pre_trimmed,
+                    video_src_pre,
+                    pre_sec,
+                    voice_intervals,
+                    false,
+                ));
+                clip_tags.push((ctag, trans_d));
+            }
+            let mut running_tag = clip_tags[0].0.clone();
+            for (k, (ctag, d)) in clip_tags.iter().enumerate().skip(1) {
+                let is_last = k + 1 == clip_tags.len();
+                if is_last {
+                    *a_idx += 1;
+                    let out_tag = format!("[a{}]", *a_idx);
+                    if group_start > 0.001 {
+                        // Avoid `acrossfade` -> `adelay > 0`: FFmpeg emits AV_NOPTS_VALUE on
+                        // delayed frames after acrossfade, deadlocking loudnorm + AAC encoding.
+                        // Prepend deterministic silence via `anullsrc` + `concat` instead.
+                        let raw_tag = format!("[axf_raw{}]", *a_idx);
+                        let sil_tag = format!("[asil{}]", *a_idx);
+                        parts.push(format!(
+                            "{running_tag}{ctag}acrossfade=d={d:.3}:c1=tri:c2=tri,aformat=sample_rates=48000:channel_layouts=stereo,asetpts=N/SR/TB{raw_tag};anullsrc=r=48000:cl=stereo,atrim=duration={group_start:.3},asetpts=N/SR/TB{sil_tag};{sil_tag}{raw_tag}concat=n=2:v=0:a=1{out_tag}"
+                        ));
+                    } else {
+                        parts.push(format!(
+                            "{running_tag}{ctag}acrossfade=d={d:.3}:c1=tri:c2=tri,asetpts=N/SR/TB{out_tag}"
+                        ));
+                    }
+                    dest_labels.push(out_tag);
+                } else {
+                    *a_idx += 1;
+                    let mid_tag = format!("[axf{}]", *a_idx);
+                    parts.push(format!(
+                        "{running_tag}{ctag}acrossfade=d={d:.3}:c1=tri:c2=tri{mid_tag}"
+                    ));
+                    running_tag = mid_tag;
+                }
+            }
+            filters.push(parts.join(";"));
+        }
+        i = group_end;
+    }
+}
+
 fn build_audio_clip_chain(
     input_idx: usize,
     clip: &Clip,
     out_tag: &str,
     pre_trimmed: bool,
+    voice_intervals: &[(f64, f64)],
 ) -> String {
-    let start_sec = if clip.start_sec.is_finite() {
-        clip.start_sec.max(0.0)
+    build_audio_clip_chain_inner(
+        input_idx,
+        clip,
+        out_tag,
+        pre_trimmed,
+        0.0,
+        0.0,
+        voice_intervals,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_audio_clip_chain_inner(
+    input_idx: usize,
+    clip: &Clip,
+    out_tag: &str,
+    pre_trimmed: bool,
+    video_src_pre: f64,
+    pre_sec: f64,
+    voice_intervals: &[(f64, f64)],
+    apply_delay: bool,
+) -> String {
+    let start_sec = sanitize_f64(clip.start_sec, 0.0, 0.0, 86_400.0);
+    let duration_sec = sanitize_f64(clip.duration_sec, 0.0, 0.0, 86_400.0);
+    let clip_src_in = sanitize_f64(clip.source_in_sec, 0.0, 0.0, 86_400.0);
+    let rate = clip
+        .playback_rate
+        .filter(|r| r.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.25, 4.0);
+    let audio_src_pre = if pre_sec > 0.0 {
+        (pre_sec * rate).min(clip_src_in)
     } else {
         0.0
     };
-    let duration_sec = if clip.duration_sec.is_finite() {
-        clip.duration_sec.max(0.0)
+    let audio_pad_pre = if pre_sec > 0.0 {
+        (pre_sec - audio_src_pre / rate).max(0.0)
     } else {
         0.0
     };
+    let src_duration = duration_sec * rate + audio_src_pre;
+    let out_duration = duration_sec + audio_src_pre / rate;
     let delay_ms = (start_sec * 1000.0).round() as u64;
     let gain_db = sanitize_f64(clip.audio.gain_db, 0.0, -120.0, 36.0);
     let mut chain = if pre_trimmed {
-        format!(
-            "[{input_idx}:a]atrim=duration={duration_sec:.3},asetpts=PTS-STARTPTS,volume={gain_db:.2}dB"
-        )
-    } else {
-        let src_in = if clip.source_in_sec.is_finite() {
-            clip.source_in_sec.max(0.0)
+        let skip = (video_src_pre - audio_src_pre).max(0.0);
+        if skip > 0.001 {
+            format!(
+                "[{input_idx}:a]atrim=start={skip:.3}:duration={src_duration:.3},asetpts=PTS-STARTPTS"
+            )
         } else {
-            0.0
-        };
+            format!("[{input_idx}:a]atrim=duration={src_duration:.3},asetpts=PTS-STARTPTS")
+        }
+    } else {
+        let eff_src_in = (clip_src_in - audio_src_pre).max(0.0);
         format!(
-            "[{input_idx}:a]atrim=start={src_in:.3}:duration={duration_sec:.3},asetpts=PTS-STARTPTS,volume={gain_db:.2}dB"
+            "[{input_idx}:a]atrim=start={eff_src_in:.3}:duration={src_duration:.3},asetpts=PTS-STARTPTS"
         )
     };
-    let fade_in_raw = sanitize_f64(clip.audio.fade_in_sec, 0.0, 0.0, duration_sec);
-    if fade_in_raw > 0.001 && duration_sec > 0.0 {
-        let fade_in = fade_in_raw.min(duration_sec);
+    chain.push_str(&build_atempo_filters(rate));
+    if let Some(hp_hz) = clip.audio.highpass_hz
+        && hp_hz.is_finite()
+        && hp_hz > 0.0
+    {
+        let hz = sanitize_f64(hp_hz, 80.0, 20.0, 1000.0);
+        chain.push_str(&format!(",highpass=f={hz:.0}"));
+    }
+    if let Some(presence_db) = clip.audio.presence_db
+        && presence_db.is_finite()
+        && presence_db.abs() > 0.05
+    {
+        let db = sanitize_f64(presence_db, 0.0, -18.0, 18.0);
+        chain.push_str(&format!(",equalizer=f=3000:t=q:w=1.2:g={db:.1}"));
+    }
+    if clip.audio.carve_against_voice && !voice_intervals.is_empty() && duration_sec > 0.0 {
+        let clip_end = start_sec + duration_sec;
+        let mut local_spans: Vec<(f64, f64)> = voice_intervals
+            .iter()
+            .filter_map(|&(vs, ve)| {
+                let s = vs.max(start_sec) - start_sec;
+                let e = ve.min(clip_end) - start_sec;
+                (e - s > 0.01).then_some((s.max(0.0), e.min(duration_sec)))
+            })
+            .collect();
+        local_spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (s, e) in local_spans {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1 + 0.05
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        if !merged.is_empty() {
+            let expr = merged
+                .into_iter()
+                .map(|(s, e)| format!("between(t,{s:.3},{e:.3})"))
+                .collect::<Vec<_>>()
+                .join("+");
+            chain.push_str(&format!(
+                ",equalizer=f=3000:t=q:w=1.5:g=-4.5:enable='{expr}'"
+            ));
+        }
+    }
+    if clip.audio.compress {
+        chain.push_str(",acompressor=threshold=-18dB:ratio=3:attack=10:release=120:makeup=2dB");
+    }
+    chain.push_str(&format!(",volume={gain_db:.2}dB"));
+    let fade_in_raw = sanitize_f64(clip.audio.fade_in_sec, 0.0, 0.0, out_duration);
+    if fade_in_raw > 0.001 && out_duration > 0.0 {
+        let fade_in = fade_in_raw.min(out_duration);
         chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.3}"));
     }
     let fade_out_raw = if clip.audio.fade_out_sec.is_finite() {
@@ -811,13 +1521,27 @@ fn build_audio_clip_chain(
     } else {
         0.0
     };
-    if fade_out_raw > 0.001 && duration_sec > 0.0 {
-        let fade_out = fade_out_raw.min(duration_sec);
-        let fade_start = (duration_sec - fade_out).max(0.0);
+    if fade_out_raw > 0.001 && out_duration > 0.0 {
+        let fade_out = fade_out_raw.min(out_duration);
+        let fade_start = (out_duration - fade_out).max(0.0);
         chain.push_str(&format!(",afade=t=out:st={fade_start:.3}:d={fade_out:.3}"));
     }
-    chain.push_str(&format!(",adelay={delay_ms}:all=1{out_tag}"));
+    if audio_pad_pre > 0.001 {
+        let pad_ms = (audio_pad_pre * 1000.0).round() as u64;
+        chain.push_str(&format!(",adelay={pad_ms}:all=1"));
+    }
+    if apply_delay {
+        chain.push_str(&format!(",adelay={delay_ms}:all=1{out_tag}"));
+    } else {
+        chain.push_str(out_tag);
+    }
     chain
+}
+
+fn asset_has_audio(asset: &MediaAsset) -> bool {
+    asset.intelligence.has_audio
+        || !asset.intelligence.waveform_peaks.is_empty()
+        || asset.intelligence.integrated_lufs.is_some()
 }
 
 fn media_path_for_audio<'a>(
@@ -830,10 +1554,7 @@ fn media_path_for_audio<'a>(
         match asset.kind {
             MediaKind::Audio => return Some(asset.path.as_str()),
             MediaKind::Video => {
-                if asset.intelligence.has_audio
-                    || !asset.intelligence.waveform_peaks.is_empty()
-                    || asset.intelligence.integrated_lufs.is_some()
-                {
+                if asset_has_audio(asset) {
                     return Some(asset.path.as_str());
                 }
             }
@@ -1209,6 +1930,9 @@ mod tests {
                 media_id: "m_aroll".into(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
         p.tracks[5].clips.push(Clip {
             id: "c_a1".into(),
@@ -1222,6 +1946,9 @@ mod tests {
                 media_id: "m_voice".into(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
         p.tracks[6].clips.push(Clip {
             id: "c_a2".into(),
@@ -1236,11 +1963,15 @@ mod tests {
                 duck_target_db: -18.0,
                 fade_in_sec: 0.25,
                 fade_out_sec: 0.5,
+                ..AudioSettings::default()
             },
             payload: ClipKind::Media {
                 media_id: "m_music".into(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
         p
     }
@@ -1308,6 +2039,9 @@ mod tests {
                 media_id: "m_img".into(),
                 ken_burns: true,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
         p.tracks[4].clips.push(Clip {
             id: "c_fx_1".into(),
@@ -1323,6 +2057,9 @@ mod tests {
                     ..ColorGrade::default()
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
 
         let req = ExportRequest {
@@ -1409,11 +2146,15 @@ mod tests {
                 duck_target_db: -18.0,
                 fade_in_sec: 0.0,
                 fade_out_sec: 0.8, // longer than duration_sec -> still emits clamped afade out
+                ..AudioSettings::default()
             },
             payload: ClipKind::Media {
                 media_id: "m_sfx".into(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
 
         let req = ExportRequest {
@@ -1604,6 +2345,9 @@ mod tests {
                 media_id: "m1".into(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
 
         let req = ExportRequest {
@@ -1683,6 +2427,9 @@ mod tests {
                 media_id: "m_v1".into(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
         p.tracks[3].clips.push(Clip {
             id: "v1_2".into(),
@@ -1696,6 +2443,9 @@ mod tests {
                 media_id: "m_v1".into(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
         // Two V2 clips: one unmuted (gain 0), one muted (gain -99)
         p.tracks[2].clips.push(Clip {
@@ -1710,6 +2460,9 @@ mod tests {
                 media_id: "m_v2_sound".into(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
         p.tracks[2].clips.push(Clip {
             id: "v2_2".into(),
@@ -1726,6 +2479,9 @@ mod tests {
                 media_id: "m_v2_muted".into(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
         // A1 voiceover covering only 4..8s
         p.tracks[5].clips.push(Clip {
@@ -1740,6 +2496,9 @@ mod tests {
                 media_id: "m_vo".into(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
 
         let req = ExportRequest {
@@ -1755,5 +2514,1181 @@ mod tests {
         assert!(plan.filter_complex.contains("[2:a]"));
         assert!(!plan.filter_complex.contains("[3:a]"));
         assert!(plan.filter_complex.contains("[4:a]"));
+    }
+
+    #[test]
+    fn builds_voice_cleanup_and_frequency_carving_audio_filters() {
+        let dir =
+            std::env::temp_dir().join(format!("solaris_export_audio_fx_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vo_path = dir.join("vo.wav");
+        let music_path = dir.join("music.wav");
+        std::fs::write(&vo_path, b"dummy").unwrap();
+        std::fs::write(&music_path, b"dummy").unwrap();
+
+        let mut p = Project::new_default("Audio FX", AspectPreset::Landscape16x9);
+        p.media_pool.push(MediaAsset {
+            id: "m_vo".into(),
+            name: "vo.wav".into(),
+            kind: MediaKind::Audio,
+            role_hint: "voice".into(),
+            path: vo_path.to_string_lossy().to_string(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        p.media_pool.push(MediaAsset {
+            id: "m_music".into(),
+            name: "music.wav".into(),
+            kind: MediaKind::Audio,
+            role_hint: "music".into(),
+            path: music_path.to_string_lossy().to_string(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+
+        p.tracks[5].clips.push(Clip {
+            id: "c_vo".into(),
+            label: "Voiceover".into(),
+            start_sec: 1.0,
+            duration_sec: 3.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings {
+                highpass_hz: Some(95.0),
+                presence_db: Some(2.5),
+                compress: true,
+                ..AudioSettings::default()
+            },
+            payload: ClipKind::Media {
+                media_id: "m_vo".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        p.tracks[6].clips.push(Clip {
+            id: "c_music".into(),
+            label: "Bed".into(),
+            start_sec: 0.0,
+            duration_sec: 5.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings {
+                carve_against_voice: true,
+                ..AudioSettings::default()
+            },
+            payload: ClipKind::Media {
+                media_id: "m_music".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Standard,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        assert!(
+            plan.filter_complex.contains("highpass=f=95"),
+            "missing highpass filter in: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.filter_complex
+                .contains("equalizer=f=3000:t=q:w=1.2:g=2.5"),
+            "missing presence equalizer filter in: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.filter_complex
+                .contains("acompressor=threshold=-18dB:ratio=3:attack=10:release=120:makeup=2dB"),
+            "missing acompressor filter in: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.filter_complex
+                .contains("equalizer=f=3000:t=q:w=1.5:g=-4.5:enable='between(t,1.000,4.000)'"),
+            "missing carve_against_voice equalizer filter in: {}",
+            plan.filter_complex
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiles_xfade_and_acrossfade_for_adjacent_clips_with_alpha_preservation() {
+        let dir = std::env::temp_dir().join(format!("solaris_xfade_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v1_path = dir.join("v1.mp4");
+        std::fs::write(&v1_path, b"fake").unwrap();
+
+        let mut p = Project::new_default("xfade_test", AspectPreset::Landscape16x9);
+        let intel = MediaIntelligenceManifest {
+            has_audio: true,
+            ..Default::default()
+        };
+        p.media_pool.push(MediaAsset {
+            id: "m1".into(),
+            name: "v1.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: v1_path.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: intel,
+        });
+        p.tracks[3].clips.push(Clip {
+            id: "c1".into(),
+            label: "C1".into(),
+            start_sec: 0.0,
+            duration_sec: 4.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        p.tracks[3].clips.push(Clip {
+            id: "c2".into(),
+            label: "C2".into(),
+            start_sec: 4.0,
+            duration_sec: 4.0,
+            source_in_sec: 4.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: Some(solaris_core_ir::TransitionSpec {
+                kind: TransitionKind::WipeLeft,
+                duration_sec: 0.5,
+            }),
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let req = ExportRequest {
+            format: ExportFormat::WebmAlpha,
+            quality: ExportQuality::Standard,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.webm"), None, &[]).unwrap();
+        assert!(
+            plan.filter_complex
+                .contains("xfade=transition=wipeleft:duration=0.500:offset=3.500"),
+            "missing xfade in: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.filter_complex.contains("format=rgba"),
+            "missing alpha format=rgba in: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.filter_complex
+                .contains("acrossfade=d=0.500:c1=tri:c2=tri"),
+            "missing acrossfade in: {}",
+            plan.filter_complex
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiles_speed_ramps_and_multi_stage_atempo() {
+        assert_eq!(build_atempo_filters(1.0), "");
+        assert_eq!(build_atempo_filters(0.25), ",atempo=0.5000,atempo=0.5000");
+        assert_eq!(build_atempo_filters(4.0), ",atempo=2.0000,atempo=2.0000");
+        assert_eq!(build_atempo_filters(3.0), ",atempo=2.0000,atempo=1.5000");
+
+        let dir = std::env::temp_dir().join(format!("solaris_speed_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v1_path = dir.join("v1.mp4");
+        std::fs::write(&v1_path, b"fake").unwrap();
+
+        let mut p = Project::new_default("speed_test", AspectPreset::Vertical9x16);
+        let intel = MediaIntelligenceManifest {
+            has_audio: true,
+            ..Default::default()
+        };
+        p.media_pool.push(MediaAsset {
+            id: "m1".into(),
+            name: "v1.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: v1_path.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: intel,
+        });
+        p.tracks[3].clips.push(Clip {
+            id: "c1".into(),
+            label: "Fast".into(),
+            start_sec: 0.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: Some(3.0),
+            speed_ramp: Some(SpeedRampPreset::EaseIn),
+        });
+
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Standard,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        assert!(
+            plan.filter_complex.contains(
+                "setpts='(6.000/(3.0000*TB))*log(1+1.076923*clip((PTS-STARTPTS)*TB/6.000,0,1))/0.730888'"
+            ),
+            "missing normalized speed ramp setpts in: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.filter_complex.contains("atempo=2.0000,atempo=1.5000"),
+            "missing chained atempo in: {}",
+            plan.filter_complex
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiles_look_preset_vignette_and_grain() {
+        let grade = ColorGrade {
+            look_preset: Some("noir-contrast".into()),
+            vignette: 0.5,
+            grain: 0.5,
+            ..ColorGrade::default()
+        };
+        let mut filters = Vec::new();
+        append_color_grade_filters(
+            &mut filters,
+            "[in]",
+            "[out]",
+            "test",
+            &grade,
+            None,
+            false,
+            None,
+        );
+        let joined = filters.join(";");
+        assert!(
+            joined.contains("vignette=angle="),
+            "missing vignette in: {joined}"
+        );
+        assert!(
+            joined.contains("noise=alls=12:allf=t+u"),
+            "missing grain in: {joined}"
+        );
+    }
+
+    #[test]
+    fn clamps_short_clip_transition_durations_without_exceeding_49_percent() {
+        assert_eq!(clamp_transition_duration(0.5, 4.0, 4.0), Some(0.5));
+        let short = clamp_transition_duration(0.5, 4.0, 0.08).unwrap();
+        assert!((short - 0.0392).abs() < 1e-6);
+        let very_short = clamp_transition_duration(0.5, 0.05, 0.05).unwrap();
+        assert!((very_short - 0.0245).abs() < 1e-6);
+        let tiny = clamp_transition_duration(0.5, 0.02, 0.02).unwrap();
+        assert!((tiny - 0.0098).abs() < 1e-6);
+        assert_eq!(clamp_transition_duration(0.5, 4.0, 0.009), None);
+        assert_eq!(clamp_transition_duration(f64::NAN, 4.0, 4.0), Some(0.25));
+        assert_eq!(clamp_transition_duration(0.5, f64::NAN, 4.0), None);
+
+        let mut p = Project::new_default("short_xfade", AspectPreset::Landscape16x9);
+        p.media_pool.push(MediaAsset {
+            id: "m1".into(),
+            name: "v1.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: "/tmp/v1.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                has_audio: true,
+                ..Default::default()
+            },
+        });
+        for (id, start, dur, trans) in [
+            ("c1", 0.0, 4.0, None),
+            (
+                "c2",
+                4.0,
+                0.08,
+                Some(solaris_core_ir::TransitionSpec {
+                    kind: TransitionKind::Crossfade,
+                    duration_sec: 0.5,
+                }),
+            ),
+        ] {
+            p.tracks[3].clips.push(Clip {
+                id: id.into(),
+                label: id.into(),
+                start_sec: start,
+                duration_sec: dur,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Media {
+                    media_id: "m1".into(),
+                    ken_burns: false,
+                },
+                transition_in: trans,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        }
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Draft,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        assert!(
+            plan.filter_complex
+                .contains("xfade=transition=fade:duration=0.039:offset=3.961"),
+            "short xfade not clamped below 49%: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.filter_complex
+                .contains("acrossfade=d=0.039:c1=tri:c2=tri"),
+            "short acrossfade not clamped below 49%: {}",
+            plan.filter_complex
+        );
+
+        // Clips < ~0.0102s fall back cleanly to hard cut (no xfade / acrossfade)
+        p.tracks[3].clips[1].duration_sec = 0.009;
+        let hard_plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        assert!(!hard_plan.filter_complex.contains("xfade="));
+        assert!(!hard_plan.filter_complex.contains("acrossfade="));
+    }
+
+    #[test]
+    fn xfade_preserves_timeline_duration_and_syncs_subsequent_clips_and_audio() {
+        let mut p = Project::new_default("xfade_sync", AspectPreset::Landscape16x9);
+        p.media_pool.push(MediaAsset {
+            id: "m1".into(),
+            name: "v1.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: "/tmp/v1.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                has_audio: true,
+                ..Default::default()
+            },
+        });
+        p.media_pool.push(MediaAsset {
+            id: "m_img".into(),
+            name: "still.png".into(),
+            kind: MediaKind::Image,
+            role_hint: "b_roll".into(),
+            path: "/tmp/still.png".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        p.tracks[3].clips.push(Clip {
+            id: "c1".into(),
+            label: "C1".into(),
+            start_sec: 0.0,
+            duration_sec: 4.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        p.tracks[3].clips.push(Clip {
+            id: "c2".into(),
+            label: "C2".into(),
+            start_sec: 4.0,
+            duration_sec: 4.0,
+            source_in_sec: 4.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: Some(solaris_core_ir::TransitionSpec {
+                kind: TransitionKind::Crossfade,
+                duration_sec: 0.5,
+            }),
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        p.tracks[3].clips.push(Clip {
+            id: "c3".into(),
+            label: "C3".into(),
+            start_sec: 8.0,
+            duration_sec: 4.0,
+            source_in_sec: 8.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        // Image on B-Roll with playback_rate=2.0 should ignore rate for image duration
+        p.tracks[2].clips.push(Clip {
+            id: "img1".into(),
+            label: "Still".into(),
+            start_sec: 1.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m_img".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: Some(2.0),
+            speed_ramp: None,
+        });
+
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Draft,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        assert!(
+            plan.filter_complex
+                .contains("xfade=transition=fade:duration=0.500:offset=3.500"),
+            "expected xfade offset 3.500: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.filter_complex
+                .contains("enable='between(t,0.000,8.000)'"),
+            "group_end should match 8.000: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.inputs
+                .windows(4)
+                .any(|w| w == ["-ss", "3.500", "-t", "4.500"]),
+            "expected c2 pre-roll -ss 3.500 -t 4.500 in inputs: {:?}",
+            plan.inputs
+        );
+        assert!(
+            plan.filter_complex
+                .contains("enable='between(t,8.000,12.000)'"),
+            "c3 overlay window should remain 8.000..12.000: {}",
+            plan.filter_complex
+        );
+        // Image with playback_rate=2.0 uses rate=1.0 (PTS-STARTPTS, not /2.0000)
+        assert!(
+            !plan.filter_complex.contains("/2.0000"),
+            "image clip should not apply playback_rate speed-up: {}",
+            plan.filter_complex
+        );
+
+        // If A1 overlaps c1 (0..4) so c2's audio is ungrouped, c2's audio must skip video's 0.5s pre-roll
+        p.media_pool.push(MediaAsset {
+            id: "m_vo".into(),
+            name: "vo.wav".into(),
+            kind: MediaKind::Audio,
+            role_hint: "voice".into(),
+            path: "/tmp/vo.wav".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        p.tracks[5].clips.push(Clip {
+            id: "vo_1".into(),
+            label: "VO".into(),
+            start_sec: 0.0,
+            duration_sec: 4.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m_vo".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        let split_audio_plan =
+            build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        assert!(
+            split_audio_plan
+                .filter_complex
+                .contains("[1:a]atrim=start=0.500:duration=4.000,asetpts=PTS-STARTPTS"),
+            "ungrouped pre-trimmed audio must skip video_src_pre: {}",
+            split_audio_plan.filter_complex
+        );
+
+        // Live FFmpeg verification when ffmpeg & ffprobe are present
+        let toolchain = MediaToolchain::from_env();
+        let (Some(ffmpeg), Some(ffprobe)) = (&toolchain.ffmpeg_path, &toolchain.ffprobe_path)
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("solaris_xfade_live_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_vid = dir.join("src.mp4");
+        let gen_out = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=30:duration=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=10",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&src_vid)
+            .output()
+            .unwrap();
+        assert!(gen_out.status.success(), "failed generating 10s test clip");
+
+        // Test both source_in=4.0 (pre-roll from source) and source_in=0.0 (tpad+adelay)
+        for (case_name, c2_src_in) in [("src_preroll", 4.0), ("tpad_adelay", 0.0)] {
+            let mut lp = Project::new_default(case_name, AspectPreset::Landscape16x9);
+            lp.canvas.width = 160;
+            lp.canvas.height = 120;
+            lp.media_pool.push(MediaAsset {
+                id: "m1".into(),
+                name: "src.mp4".into(),
+                kind: MediaKind::Video,
+                role_hint: "a_roll".into(),
+                path: src_vid.to_string_lossy().to_string(),
+                added_at: Utc::now(),
+                intelligence: MediaIntelligenceManifest {
+                    analyzed: true,
+                    duration_sec: 10.0,
+                    has_audio: true,
+                    ..Default::default()
+                },
+            });
+            lp.tracks[3].clips.push(Clip {
+                id: "c1".into(),
+                label: "C1".into(),
+                start_sec: 0.0,
+                duration_sec: 2.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Media {
+                    media_id: "m1".into(),
+                    ken_burns: false,
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+            lp.tracks[3].clips.push(Clip {
+                id: "c2".into(),
+                label: "C2".into(),
+                start_sec: 2.0,
+                duration_sec: 2.0,
+                source_in_sec: c2_src_in,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Media {
+                    media_id: "m1".into(),
+                    ken_burns: false,
+                },
+                transition_in: Some(solaris_core_ir::TransitionSpec {
+                    kind: TransitionKind::Crossfade,
+                    duration_sec: 0.5,
+                }),
+                playback_rate: None,
+                speed_ramp: None,
+            });
+            let out_mp4 = dir.join(format!("{case_name}.mp4"));
+            let live_req = ExportRequest {
+                format: ExportFormat::Mp4,
+                quality: ExportQuality::Draft,
+                target_lufs: -14.0,
+                output_name: None,
+            };
+            execute_export(&toolchain, &lp, &live_req, &out_mp4, None).unwrap();
+            let probe = Command::new(ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,duration",
+                    "-of",
+                    "default=nw=1",
+                ])
+                .arg(&out_mp4)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&probe.stdout);
+            for line in stdout.lines() {
+                if let Some(d_str) = line.strip_prefix("duration=") {
+                    let dur: f64 = d_str.trim().parse().unwrap();
+                    assert!(
+                        (dur - 4.0).abs() <= 0.08,
+                        "{case_name}: expected ~4.0s stream duration, got {dur} ({stdout})"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speed_ramp_presets_quote_commas_and_render_exact_duration() {
+        let u_default = build_video_setpts_expr(1.0, Some(SpeedRampPreset::Uniform), 6.0, None);
+        assert_eq!(u_default, "setpts='PTS-STARTPTS'");
+        let u_fast = build_video_setpts_expr(2.0, Some(SpeedRampPreset::Uniform), 6.0, Some(1.5));
+        assert_eq!(u_fast, "setpts='(PTS-STARTPTS)/2.0000+1.500/TB'");
+
+        for (ramp, expected_fn) in [
+            (SpeedRampPreset::EaseIn, "log(1+1.076923*"),
+            (SpeedRampPreset::EaseOut, "-log(1-0.518519*"),
+            (SpeedRampPreset::Pulse, "atan((0.45*cos("),
+        ] {
+            let expr = build_video_setpts_expr(3.0, Some(ramp), 6.0, Some(1.5));
+            assert!(
+                expr.starts_with("setpts='") && expr.ends_with('\''),
+                "{expr}"
+            );
+            assert!(
+                expr.contains(expected_fn),
+                "missing {expected_fn} in {expr}"
+            );
+            assert!(expr.contains("+1.500/TB'"), "missing start_sec in {expr}");
+        }
+
+        let toolchain = MediaToolchain::from_env();
+        let (Some(ffmpeg), Some(ffprobe)) = (&toolchain.ffmpeg_path, &toolchain.ffprobe_path)
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("solaris_ramp_live_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_vid = dir.join("src6s.mp4");
+        let gen_out = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=30:duration=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=6",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&src_vid)
+            .output()
+            .unwrap();
+        assert!(gen_out.status.success());
+
+        for (name, ramp) in [
+            ("ease_in", SpeedRampPreset::EaseIn),
+            ("ease_out", SpeedRampPreset::EaseOut),
+            ("pulse", SpeedRampPreset::Pulse),
+        ] {
+            let mut lp = Project::new_default(name, AspectPreset::Landscape16x9);
+            lp.canvas.width = 160;
+            lp.canvas.height = 120;
+            lp.media_pool.push(MediaAsset {
+                id: "m1".into(),
+                name: "src6s.mp4".into(),
+                kind: MediaKind::Video,
+                role_hint: "a_roll".into(),
+                path: src_vid.to_string_lossy().to_string(),
+                added_at: Utc::now(),
+                intelligence: MediaIntelligenceManifest {
+                    analyzed: true,
+                    duration_sec: 6.0,
+                    has_audio: true,
+                    ..Default::default()
+                },
+            });
+            lp.tracks[3].clips.push(Clip {
+                id: "c1".into(),
+                label: "Ramped".into(),
+                start_sec: 0.0,
+                duration_sec: 2.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Media {
+                    media_id: "m1".into(),
+                    ken_burns: false,
+                },
+                transition_in: None,
+                playback_rate: Some(3.0),
+                speed_ramp: Some(ramp),
+            });
+            let out_mp4 = dir.join(format!("{name}.mp4"));
+            let req = ExportRequest {
+                format: ExportFormat::Mp4,
+                quality: ExportQuality::Draft,
+                target_lufs: -14.0,
+                output_name: None,
+            };
+            execute_export(&toolchain, &lp, &req, &out_mp4, None).unwrap();
+            let probe = Command::new(ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=duration,nb_frames",
+                    "-of",
+                    "default=nw=1",
+                ])
+                .arg(&out_mp4)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&probe.stdout);
+            let dur: f64 = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("duration="))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                (dur - 2.0).abs() <= 0.06,
+                "{name}: expected ~2.000s output duration, got {dur} ({stdout})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_and_music_pretrim_scales_duration_by_playback_rate() {
+        let mut p = seeded_project();
+        // Voice: source_in=1.0, dur=2.0, rate=2.0 -> -ss 1.000 -t 4.000
+        p.tracks[5].clips[0].source_in_sec = 1.0;
+        p.tracks[5].clips[0].duration_sec = 2.0;
+        p.tracks[5].clips[0].playback_rate = Some(2.0);
+        // Music: source_in=0.5, dur=1.5, rate=0.5 -> -ss 0.500 -t 0.750
+        p.tracks[6].clips[0].source_in_sec = 0.5;
+        p.tracks[6].clips[0].duration_sec = 1.5;
+        p.tracks[6].clips[0].playback_rate = Some(0.5);
+
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Draft,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        assert!(
+            plan.inputs
+                .windows(4)
+                .any(|w| w == ["-ss", "1.000", "-t", "4.000"]),
+            "Voice pre-trim did not scale by rate: {:?}",
+            plan.inputs
+        );
+        assert!(
+            plan.inputs
+                .windows(4)
+                .any(|w| w == ["-ss", "0.500", "-t", "0.750"]),
+            "Music pre-trim did not scale by rate: {:?}",
+            plan.inputs
+        );
+        assert!(
+            plan.filter_complex
+                .contains("atrim=duration=4.000,asetpts=PTS-STARTPTS,atempo=2.0000")
+        );
+        assert!(
+            plan.filter_complex
+                .contains("atrim=duration=0.750,asetpts=PTS-STARTPTS,atempo=0.5000")
+        );
+    }
+
+    #[test]
+    fn audio_solo_on_b_roll_mutes_voice_aroll_and_music() {
+        let mut p = seeded_project();
+        p.media_pool[0].intelligence.has_audio = true;
+        p.media_pool.push(MediaAsset {
+            id: "m_broll".into(),
+            name: "broll.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "b_roll".into(),
+            path: "/tmp/broll.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                has_audio: true,
+                ..Default::default()
+            },
+        });
+        p.tracks[2].clips.push(Clip {
+            id: "c_broll".into(),
+            label: "B-Roll".into(),
+            start_sec: 0.0,
+            duration_sec: 3.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m_broll".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        p.tracks[2].solo = true;
+
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Draft,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        // Input 0 is A-Roll (muted in visual+audio), input 0 after skip is B-Roll (soloed)
+        assert!(plan.filter_complex.contains("[0:a]"));
+        assert!(!plan.inputs.iter().any(|a| a.contains("voice.wav")));
+        assert!(!plan.inputs.iter().any(|a| a.contains("beat.wav")));
+        assert!(!plan.inputs.iter().any(|a| a.contains("aroll.mp4")));
+    }
+
+    #[test]
+    fn look_preset_applies_once_and_allows_vignette_grain_override() {
+        let base_grade = ColorGrade {
+            look_preset: Some("noir-contrast".into()),
+            ..ColorGrade::default()
+        };
+        let (cb, eq) = build_color_grade_core_filters(&base_grade, None);
+        let mut filters = Vec::new();
+        append_color_grade_filters(
+            &mut filters,
+            "[in]",
+            "[out]",
+            "once",
+            &base_grade,
+            None,
+            false,
+            None,
+        );
+        let joined = filters.join(";");
+        assert!(joined.contains(&cb), "core colorbalance mismatch: {joined}");
+        assert!(joined.contains(&eq), "core eq mismatch: {joined}");
+        assert!(
+            joined.contains("contrast=1.320:saturation=0.120"),
+            "noir-contrast must apply once (not squared): {joined}"
+        );
+        assert!(
+            joined.contains("exposure=exposure=-0.080"),
+            "noir-contrast exposure must apply once (not doubled): {joined}"
+        );
+        // Default vignette=0.45 -> 0.2 + 0.45*0.65 = 0.4925 -> 0.493, grain=0.25 -> 6
+        assert!(joined.contains("vignette=angle=0.493"), "{joined}");
+        assert!(joined.contains("noise=alls=6:allf=t+u"), "{joined}");
+
+        // Explicit > 0.001 overrides preset defaults, and NaN falls back to preset default
+        let override_grade = ColorGrade {
+            look_preset: Some("noir-contrast".into()),
+            vignette: 0.8,
+            grain: f64::NAN,
+            ..ColorGrade::default()
+        };
+        let mut ov_filters = Vec::new();
+        append_color_grade_filters(
+            &mut ov_filters,
+            "[in]",
+            "[out]",
+            "ov",
+            &override_grade,
+            None,
+            false,
+            None,
+        );
+        let ov_joined = ov_filters.join(";");
+        // 0.2 + 0.8*0.65 = 0.720; grain NaN -> preset default 0.25 -> 6
+        assert!(ov_joined.contains("vignette=angle=0.720"), "{ov_joined}");
+        assert!(ov_joined.contains("noise=alls=6:allf=t+u"), "{ov_joined}");
+    }
+
+    #[test]
+    fn xfade_group_after_audioless_clip_prepends_anullsrc_and_exports_cleanly_live() {
+        let mut p = Project::new_default("ImageThenAudioXfade", AspectPreset::Landscape16x9);
+        p.canvas.width = 320;
+        p.canvas.height = 180;
+        p.canvas.fps_num = 30;
+        p.canvas.fps_den = 1;
+
+        let tmp = std::env::temp_dir().join(format!("solaris_xfade_1f_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _guard = TempDirCleanup(tmp.clone());
+
+        let img_path = tmp.join("c1.png");
+        let v2_path = tmp.join("c2.mp4");
+        let v3_path = tmp.join("c3.mp4");
+        let out_path = tmp.join("out.mp4");
+
+        p.media_pool.push(MediaAsset {
+            id: "m_img".into(),
+            name: "c1.png".into(),
+            kind: MediaKind::Image,
+            role_hint: "a_roll".into(),
+            path: img_path.to_string_lossy().into_owned(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        for (id, name, path) in [("m_v2", "c2.mp4", &v2_path), ("m_v3", "c3.mp4", &v3_path)] {
+            p.media_pool.push(MediaAsset {
+                id: id.into(),
+                name: name.into(),
+                kind: MediaKind::Video,
+                role_hint: "a_roll".into(),
+                path: path.to_string_lossy().into_owned(),
+                added_at: Utc::now(),
+                intelligence: MediaIntelligenceManifest {
+                    has_audio: true,
+                    ..Default::default()
+                },
+            });
+        }
+
+        let v1 = p
+            .tracks
+            .iter_mut()
+            .find(|t| t.kind == TrackKind::ARoll)
+            .unwrap();
+        v1.clips.push(Clip {
+            id: "c1".into(),
+            label: "Still".into(),
+            start_sec: 0.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m_img".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        v1.clips.push(Clip {
+            id: "c2".into(),
+            label: "Clip2".into(),
+            start_sec: 2.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m_v2".into(),
+                ken_burns: false,
+            },
+            transition_in: Some(solaris_core_ir::TransitionSpec {
+                kind: TransitionKind::Crossfade,
+                duration_sec: 0.5,
+            }),
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        v1.clips.push(Clip {
+            id: "c3".into(),
+            label: "Clip3".into(),
+            start_sec: 4.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m_v3".into(),
+                ken_burns: false,
+            },
+            transition_in: Some(solaris_core_ir::TransitionSpec {
+                kind: TransitionKind::WipeRight,
+                duration_sec: 0.5,
+            }),
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Draft,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan(&p, &req, &out_path, None, &[]).unwrap();
+        assert!(
+            plan.filter_complex
+                .contains("anullsrc=r=48000:cl=stereo,atrim=duration=2.000"),
+            "delayed acrossfade group must prepend anullsrc silence instead of adelay: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.filter_complex.contains("concat=n=2:v=0:a=1"),
+            "missing concat for delayed acrossfade group: {}",
+            plan.filter_complex
+        );
+        assert!(
+            !plan
+                .filter_complex
+                .contains("acrossfade=d=0.500:c1=tri:c2=tri,adelay="),
+            "must not emit adelay directly after acrossfade: {}",
+            plan.filter_complex
+        );
+
+        let tc = MediaToolchain::from_env();
+        let (Some(ffmpeg), Some(ffprobe)) = (tc.ffmpeg_path.as_ref(), tc.ffprobe_path.as_ref())
+        else {
+            return;
+        };
+
+        assert!(
+            Command::new(ffmpeg)
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=red:s=320x180:d=1",
+                    "-frames:v",
+                    "1",
+                    img_path.to_string_lossy().as_ref(),
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        for (path, color, freq) in [(&v2_path, "green", 440), (&v3_path, "blue", 880)] {
+            assert!(
+                Command::new(ffmpeg)
+                    .args([
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &format!("color=c={color}:s=320x180:r=30:d=3"),
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &format!("sine=f={freq}:r=48000:d=3"),
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        path.to_string_lossy().as_ref(),
+                    ])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+
+        let started = std::time::Instant::now();
+        execute_export(&tc, &p, &req, &out_path, None).expect("live export must not deadlock");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "export took too long: {:?}",
+            started.elapsed()
+        );
+
+        let probe = Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration",
+                "-of",
+                "csv=p=0",
+                out_path.to_string_lossy().as_ref(),
+            ])
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        let mut video_dur: Option<f64> = None;
+        let mut audio_dur: Option<f64> = None;
+        for line in stdout.lines() {
+            let mut parts = line.split(',');
+            if let (Some(kind), Some(dur_str)) = (parts.next(), parts.next())
+                && let Ok(dur) = dur_str.trim().parse::<f64>()
+            {
+                match kind.trim() {
+                    "video" => video_dur = Some(dur),
+                    "audio" => audio_dur = Some(dur),
+                    _ => {}
+                }
+            }
+        }
+        let v_dur = video_dur.expect("exported mp4 missing video stream");
+        let a_dur = audio_dur.expect("exported mp4 missing audio stream");
+        assert!(
+            (v_dur - 6.0).abs() < 0.25,
+            "expected ~6.0s video, got {v_dur}s"
+        );
+        assert!(
+            (a_dur - 6.0).abs() < 0.25,
+            "expected ~6.0s audio, got {a_dur}s"
+        );
+    }
+
+    struct TempDirCleanup(PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }

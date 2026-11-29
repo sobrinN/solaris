@@ -12,7 +12,7 @@ interface LogsDrawerProps {
 
 type LevelFilter = "all" | "error" | "warn" | "info";
 
-export function formatLogsForCopy(logs: LogEntry[]): string {
+function formatLogsForCopy(logs: LogEntry[]): string {
   return logs
     .map((entry) => {
       const header = `[${entry.timestamp}] [${entry.level.toUpperCase()}] [${entry.source}${

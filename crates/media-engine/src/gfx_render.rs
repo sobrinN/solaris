@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -11,14 +11,17 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use ring::digest;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use solaris_core_ir::{
-    BrandTokens, CaptionBlock, CaptionPreset, Clip, ClipKind, Project, SavedCodeAsset, TrackKind,
+    BrandTokens, CaptionBlock, CaptionPreset, Clip, ClipKind, Project, QaSeverity, SavedCodeAsset,
+    TrackKind,
 };
 use uuid::Uuid;
 
 use crate::error::MediaError;
 use crate::ffmpeg::MediaToolchain;
+use crate::frames::decode_png_rgba;
 
 const CHROMIUM_CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHROMIUM_CDP_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -521,13 +524,33 @@ impl ChromiumCdpSession {
                 html_path.display()
             ))
         })?;
+        self.navigate_url_and_wait(&file_url)
+    }
 
+    fn navigate_html_in_memory(
+        &mut self,
+        html: &str,
+        fallback_dir: &Path,
+        clip_idx: usize,
+    ) -> Result<(), MediaError> {
+        let b64 = BASE64_STANDARD.encode(html.as_bytes());
+        if b64.len() <= 1_500_000 {
+            let data_url = format!("data:text/html;charset=utf-8;base64,{b64}");
+            self.navigate_url_and_wait(&data_url)
+        } else {
+            let fallback_path = fallback_dir.join(format!("audit_{clip_idx}.html"));
+            fs::write(&fallback_path, html)?;
+            self.navigate_and_wait(&fallback_path)
+        }
+    }
+
+    fn navigate_url_and_wait(&mut self, url: &str) -> Result<(), MediaError> {
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({
             "id": id,
             "method": "Page.navigate",
-            "params": { "url": file_url },
+            "params": { "url": url },
         })
         .to_string();
         self.ws.send_text(&payload)?;
@@ -561,10 +584,9 @@ impl ChromiumCdpSession {
             }
         }
         if !(got_reply && got_load) {
-            return Err(MediaError::ProcessFailed(format!(
-                "timed out waiting for Page.loadEventFired on '{}'",
-                html_path.display()
-            )));
+            return Err(MediaError::ProcessFailed(
+                "timed out waiting for Page.loadEventFired".to_string(),
+            ));
         }
 
         // Ensure bundled Sora & brand @font-face fonts have finished decoding before capture
@@ -591,7 +613,7 @@ impl ChromiumCdpSession {
         Ok(res)
     }
 
-    fn capture_png(&mut self, png_path: &Path) -> Result<(), MediaError> {
+    fn capture_png_bytes(&mut self) -> Result<Vec<u8>, MediaError> {
         let res = self.send_command(
             "Page.captureScreenshot",
             json!({
@@ -615,6 +637,11 @@ impl ChromiumCdpSession {
                 "CDP Page.captureScreenshot decoded to 0 bytes".to_string(),
             ));
         }
+        Ok(png_bytes)
+    }
+
+    fn capture_png(&mut self, png_path: &Path) -> Result<(), MediaError> {
+        let png_bytes = self.capture_png_bytes()?;
         fs::write(png_path, &png_bytes)?;
         Ok(())
     }
@@ -1269,10 +1296,16 @@ html, body {{
 <script>
 (function() {{
   const DURATION = {safe_duration:.3};
+  window.__solarisDuration = DURATION;
+  const authoredEl = document.querySelector("[data-duration]");
+  const authoredRaw = authoredEl ? parseFloat(authoredEl.getAttribute("data-duration") || "") : NaN;
+  const AUTHORED_DURATION = Number.isFinite(authoredRaw) && authoredRaw > 0.05 ? authoredRaw : DURATION;
+  const TIME_SCALE = DURATION > 0.05 ? AUTHORED_DURATION / DURATION : 1;
   const INITIAL_T = {safe_seek:.3};
   window.__solarisSeek = function(sec) {{
     const raw = typeof sec === "number" && isFinite(sec) ? sec : INITIAL_T;
-    const t = Math.max(0, Math.min(DURATION, raw));
+    const clamped = Math.max(0, Math.min(DURATION, raw));
+    const t = Math.max(0, Math.min(AUTHORED_DURATION, clamped * TIME_SCALE));
     if (typeof document.getAnimations === "function") {{
       for (const anim of document.getAnimations()) {{
         try {{ anim.pause(); anim.currentTime = t * 1000; }} catch (_) {{}}
@@ -1290,7 +1323,7 @@ html, body {{
       }}
     }}
     if (typeof window.__solarisOnSeek === "function") {{
-      window.__solarisOnSeek(t, DURATION);
+      window.__solarisOnSeek(t, AUTHORED_DURATION);
     }}
   }};
   window.__solarisSeek(INITIAL_T);
@@ -1731,6 +1764,7 @@ where
                     );
                     fs::write(&html_path, doc)?;
                     session.navigate_and_wait(&html_path)?;
+                    let mut hold_tracker = StaticHoldTracker::default();
                     for f in 0..frame_count {
                         let t = if frame_count <= 1 {
                             0.0
@@ -1738,10 +1772,12 @@ where
                             (f as f64 / (frame_count - 1) as f64) * clip.duration_sec
                         };
                         let png_path = seq_dir.join(format!("frame_{:06}.png", f + 1));
-                        session.evaluate_js(&format!(
-                            "window.__solarisSeek({t:.6}); void document.body.offsetHeight;"
-                        ))?;
-                        session.capture_png(&png_path)?;
+                        let state_val = session.evaluate_js(&build_static_hold_probe_js(t))?;
+                        let (anim_pending, sig) = parse_static_hold_eval(&state_val);
+                        if !hold_tracker.try_reuse_previous(&png_path, anim_pending, sig)? {
+                            session.capture_png(&png_path)?;
+                            hold_tracker.record_captured(png_path, anim_pending, sig.to_string());
+                        }
                         on_frame_done();
                     }
                 } else {
@@ -1920,7 +1956,107 @@ where
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn build_static_hold_probe_js(t: f64) -> String {
+    format!(
+        "(() => {{ \
+            window.__solarisSeek({t:.6}); \
+            void document.body.offsetHeight; \
+            let anim = typeof window.__solarisOnSeek === 'function'; \
+            if (!anim && typeof document.getAnimations === 'function') {{ \
+                for (const a of document.getAnimations()) {{ \
+                    if (a.playState === 'running') {{ anim = true; break; }} \
+                    const timing = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null; \
+                    if (timing && typeof a.currentTime === 'number' && isFinite(a.currentTime)) {{ \
+                        const delay = typeof timing.delay === 'number' ? timing.delay : 0; \
+                        const endTime = typeof timing.endTime === 'number' ? timing.endTime : 0; \
+                        if (a.currentTime >= delay - 0.5 && a.currentTime < endTime - 0.5) {{ anim = true; break; }} \
+                    }} \
+                }} \
+            }} \
+            if (!anim) {{ \
+                const roots = []; \
+                if (window.gsap && window.gsap.globalTimeline) roots.push(window.gsap.globalTimeline); \
+                if (window.__timelines && typeof window.__timelines === 'object') {{ \
+                    for (const tl of Object.values(window.__timelines)) {{ if (tl) roots.push(tl); }} \
+                }} \
+                for (const root of roots) {{ \
+                    if (typeof root.getChildren !== 'function') continue; \
+                    for (const tw of root.getChildren(true, true, false)) {{ \
+                        const dur = typeof tw.totalDuration === 'function' ? tw.totalDuration() : 0; \
+                        if (!(dur > 0)) continue; \
+                        const tt = typeof tw.totalTime === 'function' ? tw.totalTime() : 0; \
+                        const pt = tw.parent && typeof tw.parent.time === 'function' ? tw.parent.time() : tt; \
+                        const st = typeof tw.startTime === 'function' ? tw.startTime() : 0; \
+                        const et = typeof tw.endTime === 'function' ? tw.endTime() : dur; \
+                        const rep = typeof tw.repeat === 'function' ? tw.repeat() : 0; \
+                        if ((tt > 1e-6 && tt < dur - 1e-6) || (pt >= st - 1e-6 && pt < et - 1e-6) || (rep === -1 && pt >= st - 1e-6)) {{ \
+                            anim = true; \
+                            break; \
+                        }} \
+                    }} \
+                    if (anim) break; \
+                }} \
+            }} \
+            const els = Array.from(document.querySelectorAll('*')).slice(0, 64).map(el => {{ \
+                const s = getComputedStyle(el); \
+                return s.opacity + '|' + s.transform + '|' + (el.textContent ? el.textContent.length : 0); \
+            }}).join(';'); \
+            return {{ anim_pending: anim, sig: els }}; \
+        }})()"
+    )
+}
+
+fn parse_static_hold_eval(eval_res: &serde_json::Value) -> (bool, &str) {
+    let val = eval_res
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .unwrap_or(eval_res);
+    let anim_pending = val
+        .get("anim_pending")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let sig = val.get("sig").and_then(|v| v.as_str()).unwrap_or_default();
+    (anim_pending, sig)
+}
+
+#[derive(Debug, Default)]
+struct StaticHoldTracker {
+    last_png_path: Option<PathBuf>,
+    last_anim_pending: bool,
+    last_signature: Option<String>,
+    reused_count: usize,
+}
+
+impl StaticHoldTracker {
+    fn try_reuse_previous(
+        &mut self,
+        dest_png: &Path,
+        anim_pending: bool,
+        signature: &str,
+    ) -> Result<bool, MediaError> {
+        if anim_pending || self.last_anim_pending {
+            return Ok(false);
+        }
+        let (Some(prev_path), Some(prev_sig)) = (&self.last_png_path, &self.last_signature) else {
+            return Ok(false);
+        };
+        if prev_sig != signature || !prev_path.exists() {
+            return Ok(false);
+        }
+        if fs::hard_link(prev_path, dest_png).is_err() {
+            fs::copy(prev_path, dest_png)?;
+        }
+        self.reused_count += 1;
+        Ok(true)
+    }
+
+    fn record_captured(&mut self, png_path: PathBuf, anim_pending: bool, signature: String) {
+        self.last_png_path = Some(png_path);
+        self.last_anim_pending = anim_pending;
+        self.last_signature = Some(signature);
+    }
+}
+
 pub fn render_project_overlays_via_chromium_with_progress<F>(
     toolchain: &MediaToolchain,
     project: &Project,
@@ -2142,7 +2278,6 @@ where
 
 /// Renders all unmuted active `G1` (first) and `T1` (on top) clips at `time_sec` into transparent
 /// RGBA PNGs using the same persistent CDP Chromium pipeline for `preview.capture_frame` & Vision QA.
-#[allow(clippy::too_many_arguments)]
 pub fn render_single_frame_overlays_via_chromium(
     toolchain: &MediaToolchain,
     project: &Project,
@@ -2246,6 +2381,1859 @@ pub fn render_single_frame_overlays_via_chromium(
     Ok(pngs)
 }
 
+// ---------------------------------------------------------------------------
+// F3 & F4: Deterministic Chromium CDP DOM, Safe-Zone, Craft, Motion & WCAG Audit
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GfxDomAuditFinding {
+    pub code: String,
+    pub severity: QaSeverity,
+    pub timestamp_sec: f64,
+    pub selector: String,
+    pub message: String,
+    pub fix_hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GfxDomAuditReport {
+    pub sample_times_sec: Vec<f64>,
+    pub findings: Vec<GfxDomAuditFinding>,
+    pub first_frame_ink_ratio: f64,
+    pub static_span_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipGfxDomAudit {
+    pub clip_id: String,
+    pub clip_label: String,
+    pub clip_start_sec: f64,
+    pub report: GfxDomAuditReport,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsInstantFinding {
+    code: String,
+    severity: String,
+    selector: String,
+    message: String,
+    fix_hint: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsReadableBlock {
+    selector: String,
+    text: String,
+    words: usize,
+    visible: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsRotatingBox {
+    selector: String,
+    cx: f64,
+    cy: f64,
+    angle_deg: f64,
+    long_side: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsSvgPointer {
+    selector: String,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    angle_deg: f64,
+    len: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsSvgHub {
+    hx: f64,
+    hy: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsContrastCandidate {
+    selector: String,
+    text: String,
+    fg_rgba: [u8; 4],
+    stroke_rgba: Option<[u8; 4]>,
+    font_px: f64,
+    font_weight: u32,
+    bbox: JsRect,
+    css_bg_rgb: Option<[u8; 3]>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JsAuditSample {
+    inner_w: f64,
+    inner_h: f64,
+    painted: bool,
+    ink_ratio: f64,
+    quantized_sig: String,
+    raw_sig: String,
+    anim_pending: bool,
+    instant_findings: Vec<JsInstantFinding>,
+    readable_blocks: Vec<JsReadableBlock>,
+    rotating_boxes: Vec<JsRotatingBox>,
+    svg_pointers: Vec<JsSvgPointer>,
+    svg_hubs: Vec<JsSvgHub>,
+    contrast_candidates: Vec<JsContrastCandidate>,
+}
+
+const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
+  if (window.__solarisAuditInstalled) return true;
+  window.__solarisAuditInstalled = true;
+  window.__solarisContrastRestores = [];
+
+  function clamp01(v) { return Math.max(0, Math.min(1, v)); }
+
+  function parseCssColor(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    const s = raw.trim().toLowerCase();
+    if (s === 'transparent') return [0, 0, 0, 0];
+    let m = s.match(/^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/);
+    if (m) {
+      let a = 1;
+      if (m[4] !== undefined) {
+        a = m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+      }
+      return [
+        Math.round(Math.max(0, Math.min(255, parseFloat(m[1])))),
+        Math.round(Math.max(0, Math.min(255, parseFloat(m[2])))),
+        Math.round(Math.max(0, Math.min(255, parseFloat(m[3])))),
+        Math.round(clamp01(isFinite(a) ? a : 1) * 255)
+      ];
+    }
+    return null;
+  }
+
+  function uniqueSelectorFor(el) {
+    if (!el || el.nodeType !== 1) return 'body';
+    if (el === document.body) return 'body';
+    if (el.id) {
+      const esc = '#' + (window.CSS && CSS.escape ? CSS.escape(el.id) : el.id);
+      try { if (document.querySelectorAll(esc).length === 1) return esc; } catch (_) {}
+    }
+    const tag = el.tagName.toLowerCase();
+    for (const attr of ['data-layout-name', 'data-composition-id', 'data-start']) {
+      const val = el.getAttribute(attr);
+      if (val !== null && val !== '') {
+        const sel = tag + '[' + attr + '="' + val.replace(/"/g, '\\"') + '"]';
+        try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+      }
+    }
+    if (el.classList && el.classList.length > 0) {
+      const cls = Array.from(el.classList).slice(0, 2).map(c => '.' + (window.CSS && CSS.escape ? CSS.escape(c) : c)).join('');
+      const sel = tag + cls;
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+    }
+    const parent = el.parentElement;
+    if (!parent || parent === document.documentElement) return tag;
+    let idx = 1;
+    let sib = el.previousElementSibling;
+    while (sib) {
+      if (sib.tagName === el.tagName) idx++;
+      sib = sib.previousElementSibling;
+    }
+    return uniqueSelectorFor(parent) + ' > ' + tag + ':nth-of-type(' + idx + ')';
+  }
+
+  function opacityChain(el) {
+    let op = 1;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return 0;
+      const v = parseFloat(cs.opacity);
+      if (isFinite(v)) op *= v;
+      if (op <= 0.005) return 0;
+      cur = cur.parentElement;
+    }
+    return op;
+  }
+
+  function isClippedAway(el, rect) {
+    const cs = getComputedStyle(el);
+    if (!cs.clipPath || cs.clipPath === 'none') return false;
+    const xs = [0.1, 0.3, 0.5, 0.7, 0.9];
+    const ys = [0.25, 0.5, 0.75];
+    for (const fx of xs) {
+      for (const fy of ys) {
+        const px = rect.left + rect.width * fx;
+        const py = rect.top + rect.height * fy;
+        const hits = document.elementsFromPoint(px, py);
+        if (hits.some(h => h === el || el.contains(h) || h.contains(el))) return false;
+      }
+    }
+    return true;
+  }
+
+  function isIgnored(el) {
+    if (!el || el.nodeType !== 1) return true;
+    const tag = el.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT' || tag === 'META' || tag === 'LINK' || tag === 'HEAD') return true;
+    return !!el.closest('[data-layout-ignore]');
+  }
+
+  function directText(el) {
+    let txt = '';
+    for (const n of el.childNodes) {
+      if (n.nodeType === 3) txt += n.nodeValue || '';
+    }
+    return txt.replace(/\s+/g, ' ').trim();
+  }
+
+  function textLineRects(el) {
+    const rects = [];
+    for (const n of el.childNodes) {
+      if (n.nodeType !== 3 || !(n.nodeValue || '').trim()) continue;
+      const r = document.createRange();
+      r.selectNodeContents(n);
+      for (const cr of r.getClientRects()) {
+        if (cr.width > 0.5 && cr.height > 0.5) {
+          rects.push({ left: cr.left, top: cr.top, right: cr.right, bottom: cr.bottom, width: cr.width, height: cr.height });
+        }
+      }
+    }
+    return rects;
+  }
+
+  function unionRect(rects) {
+    if (!rects.length) return null;
+    let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+    for (const x of rects) {
+      if (x.left < l) l = x.left;
+      if (x.top < t) t = x.top;
+      if (x.right > r) r = x.right;
+      if (x.bottom > b) b = x.bottom;
+    }
+    return { left: l, top: t, right: r, bottom: b, width: Math.max(0, r - l), height: Math.max(0, b - t) };
+  }
+
+  function effectiveScale(el) {
+    let s = 1;
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+      const tf = getComputedStyle(cur).transform;
+      if (tf && tf !== 'none') {
+        try {
+          const m = new DOMMatrix(tf);
+          const det = Math.abs(m.a * m.d - m.b * m.c);
+          if (det > 0) s *= Math.sqrt(det);
+        } catch (_) {}
+      }
+      cur = cur.parentElement;
+    }
+    if (el instanceof SVGElement && typeof el.getScreenCTM === 'function') {
+      try {
+        const ctm = el.getScreenCTM();
+        if (ctm) {
+          const det = Math.abs(ctm.a * ctm.d - ctm.b * ctm.c);
+          if (det > 0) return Math.sqrt(det);
+        }
+      } catch (_) {}
+    }
+    return s;
+  }
+
+  function matrixAngleDeg(el) {
+    const tf = getComputedStyle(el).transform;
+    if (tf && tf !== 'none') {
+      try {
+        const m = new DOMMatrix(tf);
+        return Math.atan2(m.b, m.a) * 180 / Math.PI;
+      } catch (_) {}
+    }
+    return 0;
+  }
+
+  function clipsOverflow(cs) {
+    return (cs.overflowX && cs.overflowX !== 'visible' && cs.overflowX !== 'clip') ||
+           (cs.overflowY && cs.overflowY !== 'visible' && cs.overflowY !== 'clip') ||
+           cs.overflowX === 'clip' || cs.overflowY === 'clip' ||
+           cs.overflowX === 'hidden' || cs.overflowY === 'hidden';
+  }
+
+  function nearestConstraint(el, rootRect) {
+    let cur = el.parentElement;
+    while (cur && cur !== document.documentElement && cur !== document.body) {
+      const cs = getComputedStyle(cur);
+      const r = cur.getBoundingClientRect();
+      const hasBox = clipsOverflow(cs) ||
+        (parseCssColor(cs.backgroundColor) || [0,0,0,0])[3] > 12 ||
+        parseFloat(cs.borderTopWidth) > 0 || parseFloat(cs.borderLeftWidth) > 0 ||
+        (cs.backgroundImage && cs.backgroundImage !== 'none');
+      if (hasBox && r.width > 1 && r.height > 1 && !(r.width >= rootRect.width * 0.96 && r.height >= rootRect.height * 0.96)) {
+        return { el: cur, rect: r, clips: clipsOverflow(cs), selector: uniqueSelectorFor(cur) };
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function sharedFlexOrGridFlow(a, b) {
+    const ca = getComputedStyle(a);
+    const cb = getComputedStyle(b);
+    if (ca.position === 'absolute' || ca.position === 'fixed' || cb.position === 'absolute' || cb.position === 'fixed') return false;
+    let pa = a.parentElement;
+    while (pa && pa !== document.body) {
+      if (pa.contains(b)) {
+        const pd = getComputedStyle(pa).display || '';
+        return pd.includes('flex') || pd.includes('grid');
+      }
+      pa = pa.parentElement;
+    }
+    return false;
+  }
+
+  function countWords(text) {
+    const matches = text.match(/[\p{L}\p{N}%$]+/gu);
+    return matches ? matches.length : 0;
+  }
+
+  function computeSolidCssBg(el, allRects) {
+    // Fast-path only when element or ancestor has opaque backgroundColor, no gradients/filters/opacity<1,
+    // and no intersecting sibling covers it.
+    let bg = null;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (parseFloat(cs.opacity) < 0.99 || (cs.filter && cs.filter !== 'none') ||
+          (cs.backdropFilter && cs.backdropFilter !== 'none') ||
+          (cs.mixBlendMode && cs.mixBlendMode !== 'normal') ||
+          (cs.backgroundImage && cs.backgroundImage !== 'none')) {
+        return null;
+      }
+      const c = parseCssColor(cs.backgroundColor);
+      if (c && c[3] >= 252) {
+        bg = [c[0], c[1], c[2]];
+        break;
+      }
+      if (c && c[3] > 5) return null; // semi-transparent needs raster sampling
+      cur = cur.parentElement;
+    }
+    if (!bg) return null;
+    const er = el.getBoundingClientRect();
+    for (const other of allRects) {
+      if (other.el === el || other.el.contains(el) || el.contains(other.el)) continue;
+      if (other.rect.left < er.right && other.rect.right > er.left && other.rect.top < er.bottom && other.rect.bottom > er.top) {
+        return null; // potential sibling paint overlap; sample raster
+      }
+    }
+    return bg;
+  }
+
+  window.__solarisAuditSample = function(ctx) {
+    const rootW = window.innerWidth || 540;
+    const rootH = window.innerHeight || 960;
+    const dpr = window.devicePixelRatio || 1;
+    const shortSide = Math.min(rootW, rootH);
+    const rootRect = { left: 0, top: 0, right: rootW, bottom: rootH, width: rootW, height: rootH };
+    const rootArea = Math.max(1, rootW * rootH);
+
+    const floorPx = Math.round(0.026 * shortSide);
+    const readMinH = 15 * (shortSide / 540);
+    const safeTop = rootH * 0.06;
+    const safeBot = rootH * (ctx.aspect === '9:16' ? 0.88 : 0.92);
+    const safeLeft = rootW * 0.05;
+    const safeRight = rootW * 0.95;
+
+    const allEls = Array.from(document.body.querySelectorAll('*'));
+    const instant_findings = [];
+    const readable_blocks = [];
+    const rotating_boxes = [];
+    const svg_pointers = [];
+    const svg_hubs = [];
+    const contrast_candidates = [];
+    const textItems = [];
+    const visiblePaintedRects = [];
+
+    let painted = false;
+    let inkArea = 0;
+    const quantParts = [];
+    const rawParts = [];
+
+    // Also inspect direct text nodes on document.body itself if any
+    const inspectEls = [document.body, ...allEls];
+
+    for (const el of inspectEls) {
+      if (isIgnored(el)) continue;
+      const cs = getComputedStyle(el);
+      const op = opacityChain(el);
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0.5 || rect.height <= 0.5) continue;
+      const isFullWrapper = rect.width >= rootW * 0.92 && rect.height >= rootH * 0.92;
+      const clipped = op > 0.01 ? isClippedAway(el, rect) : true;
+      const visible = op >= 0.2 && !clipped;
+
+      const sel = uniqueSelectorFor(el);
+      const txt = directText(el);
+      const lRects = txt ? textLineRects(el) : [];
+      const uTextRect = unionRect(lRects);
+
+      if (visible) {
+        visiblePaintedRects.push({ el, rect });
+        if (txt && uTextRect && uTextRect.width > 0.5 && uTextRect.height > 0.5) {
+          painted = true;
+          const cw = Math.max(0, Math.min(rootW, uTextRect.right) - Math.max(0, uTextRect.left));
+          const ch = Math.max(0, Math.min(rootH, uTextRect.bottom) - Math.max(0, uTextRect.top));
+          inkArea += cw * ch;
+        } else if ((el.tagName === 'IMG' || el.tagName === 'SVG' || el.tagName === 'CANVAS' || el.tagName === 'VIDEO') &&
+                   rect.width >= 4 && rect.height >= 4 &&
+                   rect.right > 0 && rect.left < rootW && rect.bottom > 0 && rect.top < rootH) {
+          // For full-bleed SVG grids/backdrops, require at least one painted shape/path/circle
+          if (el.tagName === 'SVG') {
+            if (el.querySelector('path,circle,rect,line,polygon,polyline,ellipse,text')) {
+              painted = true;
+              if (!isFullWrapper) inkArea += Math.min(rootArea, rect.width * rect.height);
+            }
+          } else {
+            painted = true;
+            if (!isFullWrapper) inkArea += Math.min(rootArea, rect.width * rect.height);
+          }
+        } else if (!isFullWrapper) {
+          const bgc = parseCssColor(cs.backgroundColor);
+          if ((bgc && bgc[3] > 20) || (cs.backgroundImage && cs.backgroundImage !== 'none')) {
+            const cw = Math.max(0, Math.min(rootW, rect.right) - Math.max(0, rect.left));
+            const ch = Math.max(0, Math.min(rootH, rect.bottom) - Math.max(0, rect.top));
+            inkArea += cw * ch * 0.5;
+          }
+        }
+      }
+
+      // Signature parts for dead_stretch / sweep_static
+      if (el !== document.body && op > 0.01 && !el.closest('[data-hold]')) {
+        const qx = Math.round(rect.left / 2) * 2;
+        const qy = Math.round(rect.top / 2) * 2;
+        const qw = Math.round(rect.width / 2) * 2;
+        const qh = Math.round(rect.height / 2) * 2;
+        const qop = Math.round(op * 12) / 12;
+        quantParts.push(sel + ':' + qx + ',' + qy + ',' + qw + ',' + qh + '@' + qop + ':' + cs.color + ':' + cs.backgroundColor + ':' + (cs.strokeDashoffset || ''));
+        rawParts.push(sel + ':' + rect.left.toFixed(1) + ',' + rect.top.toFixed(1) + ',' + rect.width.toFixed(1) + ',' + rect.height.toFixed(1) + '@' + op.toFixed(2) + ':' + cs.transform + ':' + (cs.strokeDashoffset || ''));
+      }
+
+      // 1. Clipped text inside overflow box
+      if (visible && txt && el !== document.body && clipsOverflow(cs)) {
+        const ow = el.scrollWidth - el.clientWidth;
+        const oh = el.scrollHeight - el.clientHeight;
+        if (ow > 3 || oh > 3) {
+          const maxOv = Math.round(Math.max(ow, oh));
+          instant_findings.push({
+            code: 'clipped_text',
+            severity: 'issue',
+            selector: sel,
+            message: `Text "${txt.slice(0, 40)}" inside ${sel} is clipped by ${maxOv}px.`,
+            fix_hint: `Increase dimensions of ${sel}, remove overflow:hidden, or reduce font-size/text length.`
+          });
+        }
+      }
+
+      // 2. Canvas overflow & text_box_overflow
+      if (visible && txt && uTextRect) {
+        if (!el.closest('[data-layout-allow-overflow]')) {
+          const edges = [];
+          let maxEx = 0;
+          if (uTextRect.left < -3) { edges.push('left'); maxEx = Math.max(maxEx, -uTextRect.left); }
+          if (uTextRect.right > rootW + 3) { edges.push('right'); maxEx = Math.max(maxEx, uTextRect.right - rootW); }
+          if (uTextRect.top < -3) { edges.push('top'); maxEx = Math.max(maxEx, -uTextRect.top); }
+          if (uTextRect.bottom > rootH + 3) { edges.push('bottom'); maxEx = Math.max(maxEx, uTextRect.bottom - rootH); }
+          if (edges.length > 0) {
+            instant_findings.push({
+              code: 'canvas_overflow',
+              severity: 'issue',
+              selector: sel,
+              message: `Text "${txt.slice(0, 40)}" overflows canvas (${edges.join('/')} by ${Math.round(maxEx)}px).`,
+              fix_hint: `Move ${sel} inward, add horizontal padding, reduce font-size, or wrap lines.`
+            });
+          }
+        }
+
+        const constraint = nearestConstraint(el, rootRect);
+        if (constraint) {
+          const fPx = parseFloat(cs.fontSize || '16');
+          const vTol = constraint.clips ? 2.5 : Math.max(2.5, fPx * 0.25);
+          const cr = constraint.rect;
+          const exH = Math.max(cr.left - uTextRect.left, uTextRect.right - cr.right);
+          const exV = Math.max(cr.top - uTextRect.top, uTextRect.bottom - cr.bottom);
+          if (exH > 2.5 || exV > vTol) {
+            const maxPx = Math.round(Math.max(exH, exV));
+            instant_findings.push({
+              code: 'text_box_overflow',
+              severity: 'issue',
+              selector: sel,
+              message: `Text "${txt.slice(0, 40)}" overflows container ${constraint.selector} by ${maxPx}px.`,
+              fix_hint: `Widen/heighten ${constraint.selector}, increase padding, or reduce font-size on ${sel}.`
+            });
+          }
+        }
+
+        // 3. Text below 2.6% short-side floor
+        const renderedPx = parseFloat(cs.fontSize || '16') * effectiveScale(el);
+        if (renderedPx < floorPx - 0.5) {
+          instant_findings.push({
+            code: 'text_below_floor',
+            severity: 'warning',
+            selector: sel,
+            message: `Text "${txt.slice(0, 40)}" renders at ${renderedPx.toFixed(1)}px CSS (${(renderedPx * dpr).toFixed(0)}px phys), below ${floorPx}px CSS floor.`,
+            fix_hint: `Increase font-size on ${sel} to at least ${floorPx}px CSS.`
+          });
+        }
+
+        // 4. Readable block for line_unread
+        const words = countWords(txt);
+        if (words > 0 && uTextRect.height >= readMinH && op >= 0.5) {
+          readable_blocks.push({ selector: sel, text: txt.slice(0, 60), words, visible: true });
+        }
+
+        // 5. Overlap tracking candidate
+        const col = parseCssColor(cs.color);
+        if ((!col || col[3] >= 89) && !el.closest('[data-layout-allow-overlap]') && uTextRect.width > 1 && uTextRect.height > 1) {
+          textItems.push({ el, sel, txt, rect: uTextRect, lRects });
+        }
+
+        // 6. Contrast candidate (only on primary contrast frames)
+        if (ctx.collectContrast && op > 0.05 && rect.width >= 8 && rect.height >= 8) {
+          const isSvgText = el instanceof SVGElement;
+          const fgRaw = isSvgText ? cs.fill : (cs.webkitTextFillColor || cs.color);
+          const fg = parseCssColor(fgRaw);
+          if (fg && fg[3] > 3) {
+            const strokeW = parseFloat(cs.webkitTextStrokeWidth || '0');
+            const strokeRgba = strokeW > 0.5 ? parseCssColor(cs.webkitTextStrokeColor) : null;
+            const fw = parseInt(cs.fontWeight || '400', 10) || 400;
+            const b = uTextRect;
+            if (b.right > 2 && b.left < rootW - 2 && b.bottom > 2 && b.top < rootH - 2) {
+              contrast_candidates.push({
+                selector: sel,
+                text: txt.slice(0, 48),
+                fg_rgba: fg,
+                stroke_rgba: strokeRgba,
+                font_px: renderedPx,
+                font_weight: fw,
+                bbox: {
+                  x: Math.max(0, b.left),
+                  y: Math.max(0, b.top),
+                  w: Math.max(2, Math.min(rootW, b.right) - Math.max(0, b.left)),
+                  h: Math.max(2, Math.min(rootH, b.bottom) - Math.max(0, b.top))
+                },
+                css_bg_rgb: null // resolved below once visiblePaintedRects is populated
+              });
+            }
+          }
+        }
+      }
+
+      // 7. Safe zone & T1 caption-band collision (foreground non-full-canvas elements)
+      if (visible && !isFullWrapper && el !== document.body) {
+        const isForeground = !!txt || ['IMG', 'CANVAS', 'VIDEO'].includes(el.tagName) ||
+          ((parseCssColor(cs.backgroundColor) || [0,0,0,0])[3] > 30 && rect.width < rootW * 0.90 && rect.height < rootH * 0.90);
+        if (isForeground) {
+          const checkRect = uTextRect || rect;
+          if (!el.closest('[data-layout-allow-safe-zone]')) {
+            const badEdges = [];
+            if (checkRect.left < safeLeft - 1) badEdges.push('left');
+            if (checkRect.right > safeRight + 1) badEdges.push('right');
+            if (checkRect.top < safeTop - 1) badEdges.push('top');
+            if (checkRect.bottom > safeBot + 1) badEdges.push('bottom');
+            if (badEdges.length > 0) {
+              instant_findings.push({
+                code: 'outside_safe_zone',
+                severity: 'warning',
+                selector: sel,
+                message: `Foreground element ${sel} crosses safe margin (${badEdges.join('/')} edge).`,
+                fix_hint: `Move ${sel} inside 6vh..88vh and >= 5vw horizontal margins.`
+              });
+            }
+          }
+          if (ctx.captionBandFrac && !el.closest('[data-layout-allow-caption-zone]')) {
+            const zy0 = ctx.captionBandFrac[0] * rootH;
+            const zy1 = ctx.captionBandFrac[1] * rootH;
+            if (checkRect.bottom > zy0 + 2 && checkRect.top < zy1 - 2 && checkRect.height < rootH * 0.85) {
+              instant_findings.push({
+                code: 'caption_zone_collision',
+                severity: 'issue',
+                selector: sel,
+                message: `Foreground ${sel} enters active T1 caption band (${Math.round(ctx.captionBandFrac[0]*100)}vh..${Math.round(ctx.captionBandFrac[1]*100)}vh).`,
+                fix_hint: `Keep foreground above ${Math.round(ctx.captionBandFrac[0]*100)}vh or offset floating G1 via timeline.set_transform.`
+              });
+            }
+          }
+        }
+      }
+
+      // 8. Rotation tracking (DOM boxes + SVG elongated pointers + static hubs)
+      if (visible && el !== document.body) {
+        const area = rect.width * rect.height;
+        const longSide = Math.max(rect.width, rect.height);
+        const shortElem = Math.min(rect.width, rect.height);
+        if (area >= 2500 / (dpr * dpr)) {
+          rotating_boxes.push({
+            selector: sel,
+            cx: rect.left + rect.width * 0.5,
+            cy: rect.top + rect.height * 0.5,
+            angle_deg: matrixAngleDeg(el),
+            long_side: longSide
+          });
+        }
+        if (el instanceof SVGElement) {
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'circle') {
+            svg_hubs.push({ hx: rect.left + rect.width * 0.5, hy: rect.top + rect.height * 0.5 });
+          } else if (['path', 'polygon', 'line', 'rect', 'polyline', 'g'].includes(tag) &&
+                     shortElem > 0.5 && longSide / shortElem >= 2.5 && longSide >= 40 / dpr) {
+            try {
+              const bb = el.getBBox();
+              const ctm = el.getScreenCTM();
+              if (ctm && bb && (bb.width > 1 || bb.height > 1)) {
+                const horiz = bb.width >= bb.height;
+                const pA = new DOMPoint(horiz ? bb.x : bb.x + bb.width * 0.5, horiz ? bb.y + bb.height * 0.5 : bb.y).matrixTransform(ctm);
+                const pB = new DOMPoint(horiz ? bb.x + bb.width : bb.x + bb.width * 0.5, horiz ? bb.y + bb.height * 0.5 : bb.y + bb.height).matrixTransform(ctm);
+                const dx = pB.x - pA.x;
+                const dy = pB.y - pA.y;
+                const len = Math.hypot(dx, dy);
+                if (len >= 20 / dpr) {
+                  svg_pointers.push({
+                    selector: sel,
+                    ax: pA.x, ay: pA.y,
+                    bx: pB.x, by: pB.y,
+                    angle_deg: Math.atan2(dy, dx) * 180 / Math.PI,
+                    len
+                  });
+                }
+              }
+            } catch (_) {}
+          }
+        }
+      }
+    }
+
+    // Populate css_bg_rgb fast-path on contrast candidates
+    if (ctx.collectContrast && contrast_candidates.length > 0) {
+      for (const cand of contrast_candidates) {
+        try {
+          const el = document.querySelector(cand.selector);
+          if (el) cand.css_bg_rgb = computeSolidCssBg(el, visiblePaintedRects);
+        } catch (_) {}
+      }
+    }
+
+    // Pairwise DOM overlap check
+    for (let i = 0; i < textItems.length; i++) {
+      for (let j = i + 1; j < textItems.length; j++) {
+        const a = textItems[i];
+        const b = textItems[j];
+        if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+        if (sharedFlexOrGridFlow(a.el, b.el)) continue;
+        const ix = Math.max(0, Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left));
+        const iy = Math.max(0, Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top));
+        if (ix <= 1 || iy <= 1) continue;
+        const interArea = ix * iy;
+        const minArea = Math.min(a.rect.width * a.rect.height, b.rect.width * b.rect.height);
+        if (minArea > 0 && interArea > minArea * 0.20) {
+          // Verify line-level overlap too
+          let lineOverlap = false;
+          for (const la of a.lRects) {
+            for (const lb of b.lRects) {
+              const lix = Math.max(0, Math.min(la.right, lb.right) - Math.max(la.left, lb.left));
+              const liy = Math.max(0, Math.min(la.bottom, lb.bottom) - Math.max(la.top, lb.top));
+              const lMin = Math.min(la.width * la.height, lb.width * lb.height);
+              if (lMin > 0 && lix * liy > lMin * 0.20) { lineOverlap = true; break; }
+            }
+            if (lineOverlap) break;
+          }
+          if (lineOverlap) {
+            const pairKey = a.sel < b.sel ? a.sel + ' || ' + b.sel : b.sel + ' || ' + a.sel;
+            instant_findings.push({
+              code: 'dom_overlap',
+              severity: 'issue',
+              selector: pairKey,
+              message: `Text "${a.txt.slice(0, 28)}" (${a.sel}) overlaps "${b.txt.slice(0, 28)}" (${b.sel}).`,
+              fix_hint: `Separate ${a.sel} and ${b.sel} into distinct Grid/Flex rows or adjust spacing/offsets.`
+            });
+          }
+        }
+      }
+    }
+
+    let anim_pending = false;
+    try {
+      if (typeof document.getAnimations === 'function') {
+        for (const anim of document.getAnimations()) {
+          if (anim.playState === 'running' || anim.playState === 'paused') {
+            anim_pending = true; break;
+          }
+        }
+      }
+      if (!anim_pending && window.gsap && window.gsap.globalTimeline && window.gsap.globalTimeline.totalDuration() > 0.05) {
+        anim_pending = true;
+      }
+    } catch (_) {}
+
+    return {
+      inner_w: rootW,
+      inner_h: rootH,
+      painted: painted,
+      ink_ratio: Math.max(0, Math.min(1, inkArea / rootArea)),
+      quantized_sig: quantParts.join('|'),
+      raw_sig: rawParts.join('|'),
+      anim_pending: anim_pending,
+      instant_findings: instant_findings,
+      readable_blocks: readable_blocks,
+      rotating_boxes: rotating_boxes,
+      svg_pointers: svg_pointers,
+      svg_hubs: svg_hubs,
+      contrast_candidates: contrast_candidates
+    };
+  };
+
+  window.__solarisContrastPrepare = function(selectors) {
+    window.__solarisContrastRestore();
+    for (const sel of selectors) {
+      let el = null;
+      try { el = document.querySelector(sel); } catch (_) {}
+      if (!el) continue;
+      const saved = {
+        el: el,
+        color: el.style.getPropertyValue('color'),
+        colorP: el.style.getPropertyPriority('color'),
+        webkit: el.style.getPropertyValue('-webkit-text-fill-color'),
+        webkitP: el.style.getPropertyPriority('-webkit-text-fill-color'),
+        shadow: el.style.getPropertyValue('text-shadow'),
+        shadowP: el.style.getPropertyPriority('text-shadow'),
+        fill: el.style.getPropertyValue('fill'),
+        fillP: el.style.getPropertyPriority('fill'),
+        stroke: el.style.getPropertyValue('stroke'),
+        strokeP: el.style.getPropertyPriority('stroke'),
+        trans: el.style.getPropertyValue('transition'),
+        transP: el.style.getPropertyPriority('transition')
+      };
+      window.__solarisContrastRestores.push(saved);
+      el.style.setProperty('transition', 'none', 'important');
+      el.style.setProperty('color', 'transparent', 'important');
+      el.style.setProperty('-webkit-text-fill-color', 'transparent', 'important');
+      el.style.setProperty('text-shadow', 'none', 'important');
+      if (el instanceof SVGElement) {
+        el.style.setProperty('fill', 'transparent', 'important');
+        el.style.setProperty('stroke', 'transparent', 'important');
+      }
+    }
+    void document.body.offsetHeight;
+    return true;
+  };
+
+  window.__solarisContrastRestore = function() {
+    const list = window.__solarisContrastRestores || [];
+    for (let i = list.length - 1; i >= 0; i--) {
+      const s = list[i];
+      const restore = (prop, val, prio) => {
+        if (val) s.el.style.setProperty(prop, val, prio);
+        else s.el.style.removeProperty(prop);
+      };
+      restore('color', s.color, s.colorP);
+      restore('-webkit-text-fill-color', s.webkit, s.webkitP);
+      restore('text-shadow', s.shadow, s.shadowP);
+      restore('fill', s.fill, s.fillP);
+      restore('stroke', s.stroke, s.strokeP);
+      restore('transition', s.trans, s.transP);
+    }
+    window.__solarisContrastRestores = [];
+    void document.body.offsetHeight;
+    return true;
+  };
+  return true;
+})();"##;
+
+fn parse_hex_rgb_or_default(hex: &str, default: [u8; 3]) -> [u8; 3] {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() >= 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&trimmed[0..2], 16),
+            u8::from_str_radix(&trimmed[2..4], 16),
+            u8::from_str_radix(&trimmed[4..6], 16),
+        )
+    {
+        return [r, g, b];
+    }
+    default
+}
+
+fn srgb_relative_luminance(rgb: [u8; 3]) -> f64 {
+    let lin = |c: u8| -> f64 {
+        let s = f64::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+pub fn wcag_contrast_ratio(fg: [u8; 3], bg: [u8; 3]) -> f64 {
+    let l1 = srgb_relative_luminance(fg);
+    let l2 = srgb_relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn composite_over_rgb(fg_rgba: [u8; 4], bg_rgb: [u8; 3]) -> [u8; 3] {
+    let a = f64::from(fg_rgba[3]) / 255.0;
+    let inv = 1.0 - a;
+    [
+        (f64::from(fg_rgba[0]) * a + f64::from(bg_rgb[0]) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f64::from(fg_rgba[1]) * a + f64::from(bg_rgb[1]) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f64::from(fg_rgba[2]) * a + f64::from(bg_rgb[2]) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
+pub fn suggest_compliant_foreground_color(fg: [u8; 3], bg: [u8; 3], required_ratio: f64) -> String {
+    if wcag_contrast_ratio(fg, bg) >= required_ratio {
+        return format!("#{:02X}{:02X}{:02X}", fg[0], fg[1], fg[2]);
+    }
+    let white = [255u8, 255, 255];
+    let black = [0u8, 0, 0];
+    let target = if wcag_contrast_ratio(white, bg) >= wcag_contrast_ratio(black, bg) {
+        white
+    } else {
+        black
+    };
+    for step in 1..=255 {
+        let amt = f64::from(step) / 255.0;
+        let cand = [
+            (f64::from(fg[0]) + (f64::from(target[0]) - f64::from(fg[0])) * amt)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            (f64::from(fg[1]) + (f64::from(target[1]) - f64::from(fg[1])) * amt)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            (f64::from(fg[2]) + (f64::from(target[2]) - f64::from(fg[2])) * amt)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+        ];
+        if wcag_contrast_ratio(cand, bg) >= required_ratio {
+            return format!("#{:02X}{:02X}{:02X}", cand[0], cand[1], cand[2]);
+        }
+    }
+    format!("#{:02X}{:02X}{:02X}", target[0], target[1], target[2])
+}
+
+fn sample_median_rgba_in_bbox(
+    rgba: &[u8],
+    img_w: u32,
+    img_h: u32,
+    css_w: f64,
+    css_h: f64,
+    bbox: &JsRect,
+) -> Option<[u8; 4]> {
+    if img_w == 0 || img_h == 0 || css_w <= 0.0 || css_h <= 0.0 {
+        return None;
+    }
+    let sx = f64::from(img_w) / css_w;
+    let sy = f64::from(img_h) / css_h;
+    let x0 = ((bbox.x * sx).round() as i64 + 1).clamp(0, i64::from(img_w) - 1) as u32;
+    let y0 = ((bbox.y * sy).round() as i64 + 1).clamp(0, i64::from(img_h) - 1) as u32;
+    let x1 = (((bbox.x + bbox.w) * sx).round() as i64 - 1)
+        .clamp(i64::from(x0), i64::from(img_w) - 1) as u32;
+    let y1 = (((bbox.y + bbox.h) * sy).round() as i64 - 1)
+        .clamp(i64::from(y0), i64::from(img_h) - 1) as u32;
+
+    let step_x = ((x1 - x0) / 10).max(1);
+    let step_y = ((y1 - y0) / 5).max(1);
+
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let mut alphas = Vec::new();
+    let mut y = y0;
+    while y <= y1 {
+        let mut x = x0;
+        while x <= x1 {
+            let idx = ((y as usize) * (img_w as usize) + (x as usize)) * 4;
+            if idx + 3 < rgba.len() {
+                rs.push(rgba[idx]);
+                gs.push(rgba[idx + 1]);
+                bs.push(rgba[idx + 2]);
+                alphas.push(rgba[idx + 3]);
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if rs.is_empty() {
+        return None;
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    alphas.sort_unstable();
+    let mid = rs.len() / 2;
+    Some([rs[mid], gs[mid], bs[mid], alphas[mid]])
+}
+
+fn kasa_circle_fit(points: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
+    if points.len() < 4 {
+        return None;
+    }
+    let n = points.len() as f64;
+    let (mut mx, mut my) = (0.0, 0.0);
+    for &(x, y) in points {
+        mx += x;
+        my += y;
+    }
+    mx /= n;
+    my /= n;
+
+    let (mut suu, mut suv, mut svv, mut suuu, mut suvv, mut svvv, mut svuu) =
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for &(x, y) in points {
+        let u = x - mx;
+        let v = y - my;
+        let uu = u * u;
+        let vv = v * v;
+        suu += uu;
+        svv += vv;
+        suv += u * v;
+        suuu += uu * u;
+        svvv += vv * v;
+        suvv += u * vv;
+        svuu += v * uu;
+    }
+    let det = suu * svv - suv * suv;
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let rhs1 = 0.5 * (suuu + suvv);
+    let rhs2 = 0.5 * (svvv + svuu);
+    let uc = (rhs1 * svv - rhs2 * suv) / det;
+    let vc = (suu * rhs2 - suv * rhs1) / det;
+    let cx = mx + uc;
+    let cy = my + vc;
+    let r = (uc * uc + vc * vc + (suu + svv) / n).sqrt();
+    if !r.is_finite() || r < 1.0 {
+        return None;
+    }
+    let mut sum_sq = 0.0;
+    for &(x, y) in points {
+        let err = ((x - cx).hypot(y - cy)) - r;
+        sum_sq += err * err;
+    }
+    let rms = (sum_sq / n).sqrt();
+    Some((cx, cy, r, rms))
+}
+
+fn unwrap_angle_spread_deg(angles: &[f64]) -> f64 {
+    if angles.len() < 2 {
+        return 0.0;
+    }
+    let mut min_a = angles[0];
+    let mut max_a = angles[0];
+    let mut cur = angles[0];
+    for &raw in &angles[1..] {
+        let mut diff = raw - (cur % 360.0);
+        while diff > 180.0 {
+            diff -= 360.0;
+        }
+        while diff < -180.0 {
+            diff += 360.0;
+        }
+        cur += diff;
+        min_a = min_a.min(cur);
+        max_a = max_a.max(cur);
+    }
+    max_a - min_a
+}
+
+fn settled_audit_offset(dur: f64) -> f64 {
+    if dur >= 1.8 {
+        (dur * 0.68).clamp(1.2, dur - 0.45)
+    } else if dur >= 1.0 {
+        (dur * 0.65).clamp(0.65, dur - 0.25)
+    } else {
+        dur * 0.60
+    }
+}
+
+fn clip_html_is_full_canvas(body_html: &str) -> bool {
+    let lower = body_html.to_ascii_lowercase();
+    if lower.contains("100vw") && (lower.contains("100vh") || lower.contains("100dvh")) {
+        return true;
+    }
+    let has_fixed_full = |block: &str| -> bool {
+        let c: String = block.chars().filter(|ch| !ch.is_whitespace()).collect();
+        c.contains("position:fixed")
+            && (c.contains("inset:0")
+                || (c.contains("top:0")
+                    && c.contains("left:0")
+                    && c.contains("right:0")
+                    && c.contains("bottom:0"))
+                || (c.contains("width:100%") && c.contains("height:100%")))
+    };
+    let mut rest = lower.as_str();
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}') {
+            if has_fixed_full(&after[..close]) {
+                return true;
+            }
+            rest = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+    for q in ['"', '\''] {
+        let needle = format!("style={q}");
+        let mut s = lower.as_str();
+        while let Some(pos) = s.find(&needle) {
+            let after = &s[pos + needle.len()..];
+            if let Some(end) = after.find(q) {
+                if has_fixed_full(&after[..end]) {
+                    return true;
+                }
+                s = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn build_clip_audit_timestamps(duration_sec: f64, is_dynamic: bool) -> (Vec<f64>, HashSet<usize>) {
+    let dur = duration_sec.max(0.0);
+    let max_t = (dur - 0.03).max(0.0);
+    let primary_raw: Vec<f64> = if is_dynamic && dur > 0.15 {
+        vec![
+            0.0,
+            (dur * 0.2).min(0.35).clamp(0.0, max_t),
+            (dur * 0.5).clamp(0.0, max_t),
+            settled_audit_offset(dur).clamp(0.0, max_t),
+            (dur - 0.15).max(0.0).clamp(0.0, max_t),
+        ]
+    } else if dur > 0.1 {
+        vec![0.0, (dur * 0.5).clamp(0.0, max_t)]
+    } else {
+        vec![0.0]
+    };
+
+    let mut all_times: Vec<(f64, bool)> = primary_raw.into_iter().map(|t| (t, true)).collect();
+    if is_dynamic && dur >= 0.4 {
+        let steps = ((dur / 0.25).ceil() as usize).clamp(4, 24);
+        for i in 0..=steps {
+            let t = (max_t * (i as f64) / (steps as f64)).clamp(0.0, max_t);
+            all_times.push((t, false));
+        }
+    }
+    all_times.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut times: Vec<f64> = Vec::new();
+    let mut contrast_indices = HashSet::new();
+    for (t, is_primary) in all_times {
+        if let Some(last) = times.last().copied()
+            && (t - last).abs() < 0.025
+        {
+            if is_primary {
+                contrast_indices.insert(times.len() - 1);
+            }
+            continue;
+        }
+        let idx = times.len();
+        times.push((t * 1000.0).round() / 1000.0);
+        if is_primary {
+            contrast_indices.insert(idx);
+        }
+    }
+    (times, contrast_indices)
+}
+
+struct WcagEvalContext {
+    css_w: f64,
+    css_h: f64,
+    brand_bg_rgb: [u8; 3],
+    has_video_backdrop: bool,
+    timestamp_sec: f64,
+}
+
+fn evaluate_wcag_for_sample(
+    candidates: &[JsContrastCandidate],
+    png_rgba: Option<&(u32, u32, Vec<u8>)>,
+    ctx: &WcagEvalContext,
+) -> Vec<GfxDomAuditFinding> {
+    let mut findings = Vec::new();
+    for cand in candidates {
+        let resolved_bg: Option<([u8; 3], Option<[u8; 3]>)> = if let Some(css_bg) = cand.css_bg_rgb
+        {
+            Some((css_bg, None))
+        } else if let Some((img_w, img_h, rgba)) = png_rgba
+            && let Some(med) =
+                sample_median_rgba_in_bbox(rgba, *img_w, *img_h, ctx.css_w, ctx.css_h, &cand.bbox)
+        {
+            if !ctx.has_video_backdrop {
+                Some((composite_over_rgb(med, ctx.brand_bg_rgb), None))
+            } else if med[3] >= 215 {
+                // Opaque/near-opaque card over unknown footage: verify worst-case against black & white
+                let over_black = composite_over_rgb(med, [0, 0, 0]);
+                let over_white = composite_over_rgb(med, [255, 255, 255]);
+                Some((over_black, Some(over_white)))
+            } else {
+                // Bare text or translucent scrim over video footage: skip isolated DOM check
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some((bg_primary, bg_alt)) = resolved_bg else {
+            continue;
+        };
+
+        // Evaluate WCAG 2.1 large-text threshold in design-space CSS pixels (not physical DPR-scaled px)
+        let is_large = cand.font_px >= 24.0 || (cand.font_px >= 19.0 && cand.font_weight >= 700);
+        let required = if is_large { 3.0 } else { 4.5 };
+
+        let fg_on_primary = composite_over_rgb(cand.fg_rgba, bg_primary);
+        let mut ratio = wcag_contrast_ratio(fg_on_primary, bg_primary);
+        let mut worst_bg = bg_primary;
+        if let Some(alt_bg) = bg_alt {
+            let fg_on_alt = composite_over_rgb(cand.fg_rgba, alt_bg);
+            let alt_ratio = wcag_contrast_ratio(fg_on_alt, alt_bg);
+            if alt_ratio < ratio {
+                ratio = alt_ratio;
+                worst_bg = alt_bg;
+            }
+        }
+        if let Some(stroke) = cand.stroke_rgba
+            && stroke[3] >= 200
+        {
+            let stroke_ratio = wcag_contrast_ratio(composite_over_rgb(stroke, worst_bg), worst_bg);
+            ratio = ratio.max(stroke_ratio);
+        }
+
+        if ratio + 0.01 < required {
+            let suggested = suggest_compliant_foreground_color(
+                [cand.fg_rgba[0], cand.fg_rgba[1], cand.fg_rgba[2]],
+                worst_bg,
+                required,
+            );
+            let rounded_ratio = (ratio * 100.0).round() / 100.0;
+            findings.push(GfxDomAuditFinding {
+                code: "contrast_aa_failure".to_string(),
+                severity: QaSeverity::Issue,
+                timestamp_sec: ctx.timestamp_sec,
+                selector: cand.selector.clone(),
+                message: format!(
+                    "Text '{}' ({}) has {rounded_ratio:.2}:1 contrast against #{:02X}{:02X}{:02X} (WCAG AA requires {required:.1}:1).",
+                    cand.text, cand.selector, worst_bg[0], worst_bg[1], worst_bg[2]
+                ),
+                fix_hint: format!(
+                    "Update text color on {} to {suggested} (or darken/opaque its backdrop card) to pass {required:.1}:1 WCAG AA.",
+                    cand.selector
+                ),
+                suggested_color: Some(suggested),
+                measured_ratio: Some(rounded_ratio),
+            });
+        }
+    }
+    findings
+}
+
+/// Runs the deterministic Chromium CDP DOM, Safe-Zone, Craft, Motion & Pixel-Sampled WCAG AA
+/// Contrast Audit (F3 + F4) across active `G1` clips without writing HTML/PNG audit artifacts to disk.
+pub fn audit_project_gfx_via_chromium(
+    toolchain: &MediaToolchain,
+    project: &Project,
+    brand_tokens: &BrandTokens,
+    saved_assets: &[SavedCodeAsset],
+    brand_fonts: &[BrandFontData],
+    only_clip_ids: Option<&HashSet<String>>,
+) -> Result<Vec<ClipGfxDomAudit>, MediaError> {
+    let Some(g1) = project.tracks.iter().find(|t| t.id == "g1" && !t.muted) else {
+        return Ok(Vec::new());
+    };
+    let target_clips: Vec<&Clip> = g1
+        .clips
+        .iter()
+        .filter(|c| {
+            matches!(c.payload, ClipKind::Gfx { .. })
+                && c.duration_sec.is_finite()
+                && c.duration_sec > 0.05
+                && only_clip_ids.is_none_or(|ids| ids.contains(&c.id))
+        })
+        .collect();
+    if target_clips.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let chrome = toolchain.chromium_path.as_ref().ok_or_else(|| {
+        MediaError::ToolchainUnavailable(
+            "headless Chromium not found; skipping deterministic DOM/contrast audit".to_string(),
+        )
+    })?;
+
+    let w = project.canvas.width.max(2);
+    let h = project.canvas.height.max(2);
+    let (gfx_w, gfx_h, gfx_dpr) = gfx_design_viewport(w, h);
+    let aspect_str = if h > w {
+        "9:16"
+    } else if w > h {
+        "16:9"
+    } else {
+        "1:1"
+    };
+    let is_portrait = h > w;
+
+    let profile_root = std::env::temp_dir().join(format!("solaris-cdp-audit-{}", Uuid::new_v4()));
+    fs::create_dir_all(&profile_root)?;
+    let _profile_guard = TempDirGuard(profile_root.clone());
+
+    let mut session = ChromiumCdpSession::launch(chrome, gfx_w, gfx_h, &profile_root)?;
+    session.set_viewport(gfx_w, gfx_h, gfx_dpr)?;
+
+    let brand_bg_rgb = parse_hex_rgb_or_default(&brand_tokens.bg, [8, 4, 4]);
+    let v_clips: Vec<&Clip> = project
+        .tracks
+        .iter()
+        .filter(|t| (t.id == "v1" || t.id == "v2") && !t.muted)
+        .flat_map(|t| t.clips.iter())
+        .filter(|c| c.duration_sec > 0.0)
+        .collect();
+    let t1_clips: Vec<&Clip> = project
+        .tracks
+        .iter()
+        .find(|t| t.id == "t1" && !t.muted)
+        .map(|t| t.clips.iter().filter(|c| c.duration_sec > 0.0).collect())
+        .unwrap_or_default();
+
+    let mut audits = Vec::with_capacity(target_clips.len());
+
+    for (clip_idx, clip) in target_clips.into_iter().enumerate() {
+        let Some(body_html) = resolve_gfx_body_html(clip, saved_assets) else {
+            continue;
+        };
+        let is_dynamic = has_dynamic_gfx_animation(&body_html);
+        let is_full_canvas = clip_html_is_full_canvas(&body_html);
+        let clip_end = clip.start_sec + clip.duration_sec;
+
+        let has_video_backdrop = v_clips
+            .iter()
+            .any(|v| clip.start_sec < v.start_sec + v.duration_sec && v.start_sec < clip_end);
+
+        // Compute active overlapping T1 caption vertical band fraction (64vh..76vh in 9:16 default)
+        let caption_band_frac: Option<[f64; 2]> = t1_clips
+            .iter()
+            .find(|cap| {
+                clip.start_sec < cap.start_sec + cap.duration_sec && cap.start_sec < clip_end
+            })
+            .map(|cap| {
+                let raw_y = if cap.transform.y.is_finite() {
+                    cap.transform.y
+                } else {
+                    0.0
+                };
+                let max_y = if is_portrait { 0.32 } else { 0.42 };
+                let clamped_y = raw_y.clamp(-0.35, max_y);
+                let max_top = if is_portrait { 76.0 } else { 84.0 };
+                let top_pct = (50.0 + clamped_y * 78.0).clamp(12.0, max_top) / 100.0;
+                [(top_pct - 0.055).max(0.0), (top_pct + 0.065).min(1.0)]
+            });
+
+        let doc = build_overlay_html(
+            &body_html,
+            brand_tokens,
+            brand_fonts,
+            clip.duration_sec,
+            0.0,
+        );
+        session.navigate_html_in_memory(&doc, &profile_root, clip_idx)?;
+        session.evaluate_js(GFX_AUDIT_PROBE_JS)?;
+
+        let (sample_times, contrast_indices) =
+            build_clip_audit_timestamps(clip.duration_sec, is_dynamic);
+        let mut samples: Vec<(f64, JsAuditSample)> = Vec::with_capacity(sample_times.len());
+        let mut raw_contrast_findings: Vec<GfxDomAuditFinding> = Vec::new();
+
+        for (idx, &local_t) in sample_times.iter().enumerate() {
+            let collect_contrast = contrast_indices.contains(&idx);
+            session.evaluate_js(&format!(
+                "window.__solarisSeek({local_t:.6}); void document.body.offsetHeight;"
+            ))?;
+            let ctx_json = json!({
+                "aspect": aspect_str,
+                "captionBandFrac": caption_band_frac,
+                "collectContrast": collect_contrast,
+            });
+            let eval_res =
+                session.evaluate_js(&format!("window.__solarisAuditSample({ctx_json})"))?;
+            let val = eval_res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .cloned()
+                .ok_or_else(|| {
+                    MediaError::ParseError("CDP __solarisAuditSample returned no value".to_string())
+                })?;
+            let sample: JsAuditSample = serde_json::from_value(val).map_err(|e| {
+                MediaError::ParseError(format!("failed to parse __solarisAuditSample: {e}"))
+            })?;
+
+            if collect_contrast && !sample.contrast_candidates.is_empty() {
+                let need_screenshot = sample
+                    .contrast_candidates
+                    .iter()
+                    .any(|c| c.css_bg_rgb.is_none());
+                let decoded_png = if need_screenshot {
+                    let hide_selectors: Vec<&str> = sample
+                        .contrast_candidates
+                        .iter()
+                        .filter(|c| c.css_bg_rgb.is_none())
+                        .map(|c| c.selector.as_str())
+                        .collect();
+                    let sel_json =
+                        serde_json::to_string(&hide_selectors).unwrap_or_else(|_| "[]".into());
+                    session.evaluate_js(&format!("window.__solarisContrastPrepare({sel_json})"))?;
+                    let png_res = session.capture_png_bytes();
+                    // ALWAYS restore glyph paint before handling screenshot errors
+                    let _ = session.evaluate_js(
+                        "window.__solarisContrastRestore && window.__solarisContrastRestore();",
+                    );
+                    let png_bytes = png_res?;
+                    decode_png_rgba(&png_bytes).ok()
+                } else {
+                    None
+                };
+
+                let wcag_ctx = WcagEvalContext {
+                    css_w: sample.inner_w,
+                    css_h: sample.inner_h,
+                    brand_bg_rgb,
+                    has_video_backdrop,
+                    timestamp_sec: local_t,
+                };
+                let c_findings = evaluate_wcag_for_sample(
+                    &sample.contrast_candidates,
+                    decoded_png.as_ref(),
+                    &wcag_ctx,
+                );
+                raw_contrast_findings.extend(c_findings);
+            }
+
+            samples.push((local_t, sample));
+        }
+
+        let mut report = aggregate_clip_samples(
+            clip.duration_sec,
+            is_dynamic,
+            is_full_canvas,
+            sample_times,
+            &samples,
+            raw_contrast_findings,
+        );
+        if let ClipKind::Gfx { gfx } = &clip.payload
+            && !gfx.motion_assertions.is_empty()
+        {
+            let assertion_findings = evaluate_motion_assertions(
+                &mut session,
+                clip.duration_sec,
+                &gfx.motion_assertions,
+            )?;
+            report.findings.extend(assertion_findings);
+        }
+        audits.push(ClipGfxDomAudit {
+            clip_id: clip.id.clone(),
+            clip_label: clip.label.clone(),
+            clip_start_sec: clip.start_sec,
+            report,
+        });
+    }
+
+    Ok(audits)
+}
+
+fn evaluate_motion_assertions(
+    session: &mut ChromiumCdpSession,
+    clip_duration_sec: f64,
+    assertions: &[solaris_core_ir::MotionAssertion],
+) -> Result<Vec<GfxDomAuditFinding>, MediaError> {
+    let mut findings = Vec::new();
+    for assertion in assertions {
+        let t = assertion
+            .visible_at_sec
+            .filter(|v| v.is_finite())
+            .unwrap_or(clip_duration_sec * 0.5)
+            .clamp(0.0, clip_duration_sec.max(0.0));
+        session.evaluate_js(&format!(
+            "window.__solarisSeek({t:.6}); void document.body.offsetHeight;"
+        ))?;
+        let sel_json = serde_json::to_string(&assertion.selector).unwrap_or_else(|_| "\"\"".into());
+        let js = format!(
+            r#"(() => {{
+  const el = document.querySelector({sel_json});
+  if (!el) return {{ found: false, visible: false, opacity: 0, overflow: false }};
+  const cs = getComputedStyle(el);
+  const r = el.getBoundingClientRect();
+  const opacity = parseFloat(cs.opacity || "1");
+  const visible = cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0 && r.height > 0;
+  const overflow = el.scrollWidth > el.clientWidth + 1
+    || el.scrollHeight > el.clientHeight + 1
+    || r.left < -1
+    || r.top < -1
+    || r.right > window.innerWidth + 1
+    || r.bottom > window.innerHeight + 1;
+  return {{
+    found: true,
+    visible,
+    opacity: Number.isFinite(opacity) ? opacity : 1,
+    overflow
+  }};
+}})()"#
+        );
+        let eval_res = session.evaluate_js(&js)?;
+        let val = eval_res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .cloned()
+            .unwrap_or_default();
+        let found = val.get("found").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !found {
+            findings.push(GfxDomAuditFinding {
+                code: "motion-assertion-missing".to_string(),
+                severity: QaSeverity::Issue,
+                timestamp_sec: t,
+                selector: assertion.selector.clone(),
+                message: format!(
+                    "Motion assertion failed at {t:.2}s: selector '{}' not found in DOM.",
+                    assertion.selector
+                ),
+                fix_hint: format!(
+                    "Ensure element matching '{}' exists in the GFX template.",
+                    assertion.selector
+                ),
+                measured_ratio: None,
+                suggested_color: None,
+            });
+            continue;
+        }
+        let visible = val
+            .get("visible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let opacity = val.get("opacity").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let overflow = val
+            .get("overflow")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if !visible {
+            findings.push(GfxDomAuditFinding {
+                code: "motion-assertion-hidden".to_string(),
+                severity: QaSeverity::Issue,
+                timestamp_sec: t,
+                selector: assertion.selector.clone(),
+                message: format!(
+                    "Motion assertion failed at {t:.2}s: '{}' is not visible (display:none, visibility:hidden, or zero box).",
+                    assertion.selector
+                ),
+                fix_hint: format!(
+                    "Make '{}' visible by {t:.2}s in the GSAP timeline or CSS.",
+                    assertion.selector
+                ),
+                measured_ratio: None,
+                suggested_color: None,
+            });
+        }
+        if let Some(min_op) = assertion.min_opacity
+            && opacity + 1e-4 < min_op
+        {
+            findings.push(GfxDomAuditFinding {
+                code: "motion-assertion-opacity".to_string(),
+                severity: QaSeverity::Issue,
+                timestamp_sec: t,
+                selector: assertion.selector.clone(),
+                message: format!(
+                    "Motion assertion failed at {t:.2}s: '{}' opacity {opacity:.2} < min_opacity {min_op:.2}.",
+                    assertion.selector
+                ),
+                fix_hint: format!(
+                    "Adjust reveal timing so '{}' reaches opacity >= {min_op:.2} by {t:.2}s.",
+                    assertion.selector
+                ),
+                measured_ratio: Some(opacity),
+                suggested_color: None,
+            });
+        }
+        if assertion.no_overflow && overflow {
+            findings.push(GfxDomAuditFinding {
+                code: "motion-assertion-overflow".to_string(),
+                severity: QaSeverity::Issue,
+                timestamp_sec: t,
+                selector: assertion.selector.clone(),
+                message: format!(
+                    "Motion assertion failed at {t:.2}s: '{}' overflows its container or viewport.",
+                    assertion.selector
+                ),
+                fix_hint: format!(
+                    "Reduce font size, padding, or width on '{}' so it fits without overflow.",
+                    assertion.selector
+                ),
+                measured_ratio: None,
+                suggested_color: None,
+            });
+        }
+    }
+    Ok(findings)
+}
+
+fn aggregate_clip_samples(
+    duration_sec: f64,
+    is_dynamic: bool,
+    is_full_canvas: bool,
+    sample_times_sec: Vec<f64>,
+    samples: &[(f64, JsAuditSample)],
+    raw_contrast_findings: Vec<GfxDomAuditFinding>,
+) -> GfxDomAuditReport {
+    let mut findings: Vec<GfxDomAuditFinding> = Vec::new();
+    let first_frame_ink_ratio = samples.first().map(|(_, s)| s.ink_ratio).unwrap_or(0.0);
+
+    // 1. First frame empty check at t = 0.0
+    if let Some((t0, s0)) = samples.first()
+        && *t0 <= 0.05
+        && (!s0.painted || s0.ink_ratio < 0.0002)
+    {
+        findings.push(GfxDomAuditFinding {
+            code: "first_frame_empty".to_string(),
+            severity: if is_full_canvas {
+                QaSeverity::Issue
+            } else {
+                QaSeverity::Warning
+            },
+            timestamp_sec: *t0,
+            selector: ".clip".to_string(),
+            message: format!(
+                "Frame 0 has no visible foreground ink (first_frame_ink_ratio={:.4}).",
+                s0.ink_ratio
+            ),
+            fix_hint: "Have the primary headline or hero visual visible at t=0 (opacity >= 0.85) instead of fading in from opacity: 0.".to_string(),
+            suggested_color: None,
+            measured_ratio: Some((s0.ink_ratio * 1000.0).round() / 1000.0),
+        });
+    }
+
+    // 2. Collapse instant DOM/layout findings across timestamps
+    #[derive(Clone)]
+    struct AggInstant {
+        first_t: f64,
+        last_t: f64,
+        count: usize,
+        finding: JsInstantFinding,
+    }
+    let mut grouped: HashMap<(String, String), AggInstant> = HashMap::new();
+    for (t, sample) in samples {
+        for f in &sample.instant_findings {
+            let key = (f.code.clone(), f.selector.clone());
+            grouped
+                .entry(key)
+                .and_modify(|e| {
+                    e.last_t = *t;
+                    e.count += 1;
+                })
+                .or_insert_with(|| AggInstant {
+                    first_t: *t,
+                    last_t: *t,
+                    count: 1,
+                    finding: f.clone(),
+                });
+        }
+    }
+    for ((code, _), agg) in grouped {
+        let held_sec = agg.last_t - agg.first_t;
+        let severity = match code.as_str() {
+            "dom_overlap" => {
+                if !is_dynamic || (agg.count >= 2 && held_sec >= 0.45) {
+                    QaSeverity::Issue
+                } else {
+                    QaSeverity::Warning
+                }
+            }
+            "text_below_floor" => {
+                if is_dynamic && samples.len() >= 2 && agg.count < 2 && held_sec < 0.45 {
+                    continue;
+                }
+                QaSeverity::Warning
+            }
+            "outside_safe_zone" => QaSeverity::Warning,
+            _ => {
+                if agg.finding.severity.eq_ignore_ascii_case("issue") {
+                    QaSeverity::Issue
+                } else {
+                    QaSeverity::Warning
+                }
+            }
+        };
+        findings.push(GfxDomAuditFinding {
+            code,
+            severity,
+            timestamp_sec: agg.first_t,
+            selector: agg.finding.selector,
+            message: agg.finding.message,
+            fix_hint: agg.finding.fix_hint,
+            suggested_color: None,
+            measured_ratio: None,
+        });
+    }
+
+    // 3. Contrast persistence collapse
+    let mut contrast_grouped: HashMap<String, (usize, GfxDomAuditFinding)> = HashMap::new();
+    for cf in raw_contrast_findings {
+        contrast_grouped
+            .entry(cf.selector.clone())
+            .and_modify(|(cnt, _)| *cnt += 1)
+            .or_insert((1, cf));
+    }
+    for (_, (count, mut cf)) in contrast_grouped {
+        if is_dynamic && samples.len() >= 2 && count < 2 {
+            cf.severity = QaSeverity::Warning;
+        }
+        findings.push(cf);
+    }
+
+    // 4. Static span / dead_stretch / sweep_static (only on dynamic clips)
+    let mut max_static_span = 0.0_f64;
+    if is_dynamic && samples.len() >= 2 {
+        let mut run_start = samples[0].0;
+        let mut prev_sig = samples[0].1.quantized_sig.as_str();
+        for (t, sample) in &samples[1..] {
+            if sample.quantized_sig == prev_sig {
+                let effective_end = if duration_sec >= 6.5 {
+                    (*t).min((duration_sec - 2.5).max(run_start))
+                } else {
+                    *t
+                };
+                max_static_span = max_static_span.max(effective_end - run_start);
+            } else {
+                run_start = *t;
+                prev_sig = sample.quantized_sig.as_str();
+            }
+        }
+        if max_static_span > 3.0 {
+            findings.push(GfxDomAuditFinding {
+                code: "dead_stretch".to_string(),
+                severity: QaSeverity::Warning,
+                timestamp_sec: run_start,
+                selector: ".clip".to_string(),
+                message: format!(
+                    "Scene is visually static for {max_static_span:.1}s (> 3.0s dead stretch)."
+                ),
+                fix_hint: "Add subtle continuous deterministic GSAP motion (ambient drift, stroke-dashoffset pulse, or scale push) so no span stays frozen > 3.0s.".to_string(),
+                suggested_color: None,
+                measured_ratio: None,
+            });
+        }
+
+        let first_raw = &samples[0].1.raw_sig;
+        if duration_sec >= 3.0 && samples.iter().all(|(_, s)| &s.raw_sig == first_raw) {
+            let stuck_clock = samples.iter().any(|(_, s)| s.anim_pending);
+            findings.push(GfxDomAuditFinding {
+                code: "sweep_static".to_string(),
+                severity: if stuck_clock {
+                    QaSeverity::Issue
+                } else {
+                    QaSeverity::Warning
+                },
+                timestamp_sec: 0.0,
+                selector: ".clip".to_string(),
+                message: "Timeline did not change across sampled timestamps under window.__solarisSeek(t).".to_string(),
+                fix_hint: "Register paused GSAP timelines in window.__timelines = { main: tl } or drive frame state in window.__solarisOnSeek(t, duration).".to_string(),
+                suggested_color: None,
+                measured_ratio: None,
+            });
+        }
+    }
+
+    // 5. Reading-time floor (line_unread) across dynamic scenes
+    if is_dynamic && samples.len() >= 3 {
+        let mut block_spans: HashMap<String, (String, usize, f64, f64)> = HashMap::new();
+        for (idx, (t, sample)) in samples.iter().enumerate() {
+            let next_t = samples
+                .get(idx + 1)
+                .map(|(nt, _)| *nt)
+                .unwrap_or(duration_sec);
+            let dt = (next_t - *t).max(0.0);
+            for blk in &sample.readable_blocks {
+                if !blk.visible {
+                    continue;
+                }
+                block_spans
+                    .entry(blk.selector.clone())
+                    .and_modify(|(_, _, first_t, total_held)| {
+                        *first_t = first_t.min(*t);
+                        *total_held += dt;
+                    })
+                    .or_insert_with(|| (blk.text.clone(), blk.words, *t, dt));
+            }
+        }
+        for (sel, (text, words, first_t, held)) in block_spans {
+            if words == 0 {
+                continue;
+            }
+            let target = 0.5 + 0.3 * (words as f64);
+            let floor = if words <= 2 { 0.4 } else { 0.75 * target };
+            if duration_sec >= floor && held + 0.04 < floor {
+                findings.push(GfxDomAuditFinding {
+                    code: "line_unread".to_string(),
+                    severity: QaSeverity::Warning,
+                    timestamp_sec: first_t,
+                    selector: sel.clone(),
+                    message: format!(
+                        "Text '{text}' ({words} words) is visible for {held:.2}s, below {floor:.2}s reading floor."
+                    ),
+                    fix_hint: format!(
+                        "Extend hold duration for {sel} to >= {target:.2}s (0.5s + 0.3s * words) or shorten copy."
+                    ),
+                    suggested_color: None,
+                    measured_ratio: None,
+                });
+            }
+        }
+    }
+
+    // 6. Rotation pivot drift & SVG off-pivot rotation (Kasa circle fit)
+    if is_dynamic && samples.len() >= 3 {
+        let short_side = samples[0].1.inner_w.min(samples[0].1.inner_h);
+        let mut rot_tracks: HashMap<String, Vec<(f64, f64, f64, f64)>> = HashMap::new();
+        for (_, sample) in samples {
+            for rb in &sample.rotating_boxes {
+                rot_tracks.entry(rb.selector.clone()).or_default().push((
+                    rb.cx,
+                    rb.cy,
+                    rb.angle_deg,
+                    rb.long_side,
+                ));
+            }
+        }
+        for (sel, pts) in rot_tracks {
+            if pts.len() < 3 {
+                continue;
+            }
+            let angles: Vec<f64> = pts.iter().map(|p| p.2).collect();
+            if unwrap_angle_spread_deg(&angles) <= 20.0 {
+                continue;
+            }
+            let mut max_drift = 0.0_f64;
+            let (cx0, cy0, _, _) = pts[0];
+            for &(cx, cy, _, _) in &pts[1..] {
+                max_drift = max_drift.max((cx - cx0).hypot(cy - cy0));
+            }
+            let mut longs: Vec<f64> = pts.iter().map(|p| p.3).collect();
+            longs.sort_by(f64::total_cmp);
+            let median_long = longs[longs.len() / 2];
+            let drift_thresh = (0.10 * median_long).max(0.02 * short_side);
+            if max_drift > drift_thresh {
+                findings.push(GfxDomAuditFinding {
+                    code: "rotation_pivot_drift".to_string(),
+                    severity: QaSeverity::Warning,
+                    timestamp_sec: samples[0].0,
+                    selector: sel.clone(),
+                    message: format!(
+                        "Rotating element {sel} center drifts {max_drift:.1}px during rotation."
+                    ),
+                    fix_hint: format!(
+                        "Set transform-origin: center center (or svgOrigin matching center) on {sel}."
+                    ),
+                    suggested_color: None,
+                    measured_ratio: None,
+                });
+            }
+        }
+    }
+
+    if is_dynamic && samples.len() >= 5 {
+        type SvgPointerPoint = (f64, f64, f64, f64, f64, f64);
+        let mut ptr_tracks: HashMap<String, Vec<SvgPointerPoint>> = HashMap::new();
+        let mut hubs: Vec<(f64, f64)> = Vec::new();
+        for (_, sample) in samples {
+            for h in &sample.svg_hubs {
+                hubs.push((h.hx, h.hy));
+            }
+            for sp in &sample.svg_pointers {
+                ptr_tracks.entry(sp.selector.clone()).or_default().push((
+                    sp.ax,
+                    sp.ay,
+                    sp.bx,
+                    sp.by,
+                    sp.angle_deg,
+                    sp.len,
+                ));
+            }
+        }
+        if !hubs.is_empty() {
+            let hx = hubs.iter().map(|h| h.0).sum::<f64>() / (hubs.len() as f64);
+            let hy = hubs.iter().map(|h| h.1).sum::<f64>() / (hubs.len() as f64);
+            for (sel, pts) in ptr_tracks {
+                if pts.len() < 5 {
+                    continue;
+                }
+                let angles: Vec<f64> = pts.iter().map(|p| p.4).collect();
+                if unwrap_angle_spread_deg(&angles) <= 20.0 {
+                    continue;
+                }
+                let a_pts: Vec<(f64, f64)> = pts.iter().map(|p| (p.0, p.1)).collect();
+                let b_pts: Vec<(f64, f64)> = pts.iter().map(|p| (p.2, p.3)).collect();
+                let mut lens: Vec<f64> = pts.iter().map(|p| p.5).collect();
+                lens.sort_by(f64::total_cmp);
+                let median_len = lens[lens.len() / 2];
+
+                let fit = kasa_circle_fit(&b_pts).or_else(|| kasa_circle_fit(&a_pts));
+                if let Some((px, py, r, rms)) = fit
+                    && rms <= 0.08 * r
+                {
+                    let hub_dist = (px - hx).hypot(py - hy);
+                    if hub_dist > 0.35 * median_len {
+                        findings.push(GfxDomAuditFinding {
+                            code: "off_pivot_rotation".to_string(),
+                            severity: QaSeverity::Warning,
+                            timestamp_sec: samples[0].0,
+                            selector: sel.clone(),
+                            message: format!(
+                                "Rotating SVG element {sel} pivots {hub_dist:.1}px away from dial hub."
+                            ),
+                            fix_hint: format!(
+                                "Set explicit svgOrigin matching the dial hub on {sel} so it rotates cleanly around center."
+                            ),
+                            suggested_color: None,
+                            measured_ratio: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    GfxDomAuditReport {
+        sample_times_sec,
+        findings,
+        first_frame_ink_ratio: (first_frame_ink_ratio * 10_000.0).round() / 10_000.0,
+        static_span_sec: (max_static_span * 100.0).round() / 100.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2303,6 +4291,8 @@ mod tests {
         assert!(!doc.contains("EvilB64"));
         assert!(!doc.contains("EvilMime"));
         assert!(doc.contains("window.__solarisSeek"));
+        assert!(doc.contains("window.__solarisDuration = DURATION"));
+        assert!(doc.contains("AUTHORED_DURATION"));
         assert!(doc.contains("DOMContentLoaded"));
         assert!(doc.contains("window.addEventListener(\"load\""));
         assert!(doc.contains("globalTimeline.pause"));
@@ -2336,8 +4326,12 @@ mod tests {
                     asset_id: Some("stat-card-solar".into()),
                     props: serde_json::json!({ "value": "99%" }),
                     inline_html: None,
+                    motion_assertions: Vec::new(),
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
         let resolved = resolve_gfx_body_html(&gfx_clip, &[asset]).unwrap();
         assert_eq!(
@@ -2373,6 +4367,9 @@ mod tests {
             payload: ClipKind::Caption {
                 caption: cap.clone(),
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
         let default_html = build_caption_overlay_html(&default_cap_clip, &cap, Some(1), 1080, 1920);
         assert!(default_html.contains("top:50.00%"));
@@ -2423,6 +4420,9 @@ mod tests {
             payload: ClipKind::Caption {
                 caption: cap.clone(),
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
         // Previously panicked when w_start + 0.02 > clip_end
         let slices = compute_caption_word_slices(&clip, &cap);
@@ -2502,6 +4502,9 @@ mod tests {
             payload: ClipKind::Caption {
                 caption: cap.clone(),
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
 
         let landscape_html = build_caption_overlay_html(&clip, &cap, Some(0), 1920, 1080);
@@ -2611,5 +4614,583 @@ mod tests {
         assert_eq!(resolve_overlay_worker_count(2, 180, Some(6)), 2);
         assert_eq!(resolve_overlay_worker_count(12, 900, Some(99)), 8);
         assert_eq!(resolve_overlay_worker_count(6, 180, Some(1)), 1);
+    }
+
+    #[test]
+    fn wcag_contrast_and_no_chrome_audit_degradation() {
+        let low = wcag_contrast_ratio([40, 28, 28], [26, 14, 14]);
+        assert!(low < 2.0);
+        let suggested = suggest_compliant_foreground_color([40, 28, 28], [26, 14, 14], 4.5);
+        let sug_rgb = parse_hex_rgb_or_default(&suggested, [0, 0, 0]);
+        assert!(wcag_contrast_ratio(sug_rgb, [26, 14, 14]) >= 4.5);
+
+        let no_chrome = MediaToolchain {
+            ffmpeg_path: None,
+            ffprobe_path: None,
+            chromium_path: None,
+            whisper_cli_path: None,
+        };
+        let mut proj = Project::new_default("audit_no_chrome", AspectPreset::Vertical9x16);
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        assert!(
+            audit_project_gfx_via_chromium(&no_chrome, &proj, &tokens, &[], &[], None)
+                .unwrap()
+                .is_empty()
+        );
+        proj.tracks[1].clips.push(Clip {
+            id: "g1-nc".into(),
+            label: "NC".into(),
+            start_sec: 0.0,
+            duration_sec: 3.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: serde_json::json!({}),
+                    inline_html: Some("<div class=\"clip\">Hi</div>".into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        assert!(matches!(
+            audit_project_gfx_via_chromium(&no_chrome, &proj, &tokens, &[], &[], None),
+            Err(MediaError::ToolchainUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn cdp_dom_and_contrast_audit_detects_real_defects_and_passes_clean_scene_when_chrome_available()
+     {
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+
+        let make_clip = |id: &str, dur: f64, html: &str| Clip {
+            id: id.into(),
+            label: id.into(),
+            start_sec: 0.0,
+            duration_sec: dur,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: serde_json::json!({}),
+                    inline_html: Some(html.into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        };
+
+        // 1. Defect suite: clipped_text, dom_overlap, text_below_floor, first_frame_empty,
+        //    caption_zone_collision, contrast_aa_failure, sweep_static, line_unread
+        let mut proj = Project::new_default("cdp_defects", AspectPreset::Vertical9x16);
+        // Active T1 caption at y=0.24 -> ~68.7vh band
+        proj.tracks[0].clips.push(Clip {
+            id: "t1-cap".into(),
+            label: "CAP".into(),
+            start_sec: 0.0,
+            duration_sec: 5.0,
+            source_in_sec: 0.0,
+            transform: Transform2D {
+                y: 0.24,
+                ..Transform2D::default()
+            },
+            audio: AudioSettings::default(),
+            payload: ClipKind::Caption {
+                caption: CaptionBlock {
+                    words: vec![],
+                    preset: CaptionPreset::Minimal,
+                    font_family: "Sora".into(),
+                    highlight_color: "#F7B733".into(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let defect_html = r#"
+        <div class="clip" data-start="0" data-duration="5" style="position:fixed;inset:0;width:100vw;height:100vh;opacity:0;">
+          <div id="tiny" style="position:absolute;top:10vh;left:8vw;font-size:9px;color:#F7F5EF;">Micro copy</div>
+          <div id="clipped" style="position:absolute;top:20vh;left:8vw;width:80px;height:22px;overflow:hidden;white-space:nowrap;font-size:20px;color:#F7F5EF;">Super Long Overflowing Headline Text</div>
+          <div id="ovA" style="position:absolute;top:32vh;left:8vw;font-size:24px;color:#F7F5EF;">Layer Alpha</div>
+          <div id="ovB" style="position:absolute;top:32.2vh;left:8.5vw;font-size:24px;color:#F7F5EF;">Layer Beta</div>
+          <div id="low-contrast-card" style="position:absolute;top:44vh;left:8vw;padding:16px;background:linear-gradient(135deg,#1A0E0E,#241414);">
+            <p id="bad-contrast" style="font-size:18px;color:#2E1C1C;">Unreadable dark text on dark gradient</p>
+          </div>
+          <div id="cap-collide" style="position:absolute;top:68vh;left:10vw;font-size:22px;color:#F7F5EF;">Collides with T1</div>
+        </div>
+        <script>
+          window.__timelines = {};
+          const tl = gsap.timeline({paused: true});
+          tl.to(".clip", { opacity: 1, duration: 0.4 }, 0.3);
+          window.__timelines.main = tl;
+        </script>"#;
+        proj.tracks[1]
+            .clips
+            .push(make_clip("g-defects", 5.0, defect_html));
+
+        // Second clip: unregistered timeline -> sweep_static + dead_stretch + off_pivot_rotation/drift
+        let static_html = r#"
+        <div class="clip" data-start="0" data-duration="4.5" style="position:fixed;inset:0;width:100vw;height:100vh;">
+          <h1 id="frozen" style="position:absolute;top:14vh;left:8vw;font-size:24px;color:#F7F5EF;">Static Scene</h1>
+        </div>
+        <script>
+          // Intentionally never registers timeline so __solarisSeek sees no movement
+          const unused = gsap.timeline({paused: false});
+        </script>"#;
+        proj.tracks[1]
+            .clips
+            .push(make_clip("g-static", 4.5, static_html));
+
+        let audits = audit_project_gfx_via_chromium(&toolchain, &proj, &tokens, &[], &[], None)
+            .expect("CDP audit must succeed");
+        assert_eq!(audits.len(), 2);
+
+        let f1 = &audits[0].report.findings;
+        let codes1: HashSet<&str> = f1.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes1.contains("first_frame_empty"), "codes={codes1:?}");
+        assert!(codes1.contains("text_below_floor"), "codes={codes1:?}");
+        assert!(codes1.contains("clipped_text"), "codes={codes1:?}");
+        assert!(codes1.contains("dom_overlap"), "codes={codes1:?}");
+        assert!(
+            codes1.contains("caption_zone_collision"),
+            "codes={codes1:?}"
+        );
+        assert!(codes1.contains("contrast_aa_failure"), "codes={codes1:?}");
+        let contrast_f = f1.iter().find(|f| f.code == "contrast_aa_failure").unwrap();
+        assert!(contrast_f.measured_ratio.unwrap_or(99.0) < 4.5);
+        assert!(contrast_f.suggested_color.is_some());
+
+        let f2 = &audits[1].report.findings;
+        let codes2: HashSet<&str> = f2.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes2.contains("sweep_static"), "codes={codes2:?}");
+        assert!(codes2.contains("dead_stretch"), "codes={codes2:?}");
+
+        // 2. Clean well-contrasted continuously animated scene -> zero Issues
+        let mut clean_proj = Project::new_default("cdp_clean", AspectPreset::Vertical9x16);
+        let clean_html = r#"
+        <div class="clip" data-start="0" data-duration="4" style="position:fixed;inset:0;width:100vw;height:100vh;padding:8vh 7vw;display:flex;flex-direction:column;gap:2vh;background:#080404;">
+          <div id="pill" style="display:inline-block;padding:8px 16px;background:#1A0E0E;border-radius:12px;font-size:16px;color:#F7B733;">FEATURED</div>
+          <h1 id="headline" style="font-size:32px;line-height:1.15;color:#F7F5EF;">CLEAN MOTION TITLE</h1>
+          <p id="sub" style="font-size:18px;line-height:1.35;color:#F7F5EF;">Readable copy inside the safe band.</p>
+        </div>
+        <script>
+          window.__timelines = {};
+          const tl = gsap.timeline({paused: true});
+          tl.fromTo('#headline', { y: 14 }, { y: -6, duration: 3.8, ease: 'none' }, 0);
+          window.__timelines.main = tl;
+        </script>"#;
+        clean_proj.tracks[1]
+            .clips
+            .push(make_clip("g-clean", 4.0, clean_html));
+        let clean_audits =
+            audit_project_gfx_via_chromium(&toolchain, &clean_proj, &tokens, &[], &[], None)
+                .unwrap();
+        assert_eq!(clean_audits.len(), 1);
+        assert!(clean_audits[0].report.first_frame_ink_ratio > 0.02);
+        let hard_issues: Vec<_> = clean_audits[0]
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.severity == QaSeverity::Issue)
+            .collect();
+        assert!(
+            hard_issues.is_empty(),
+            "unexpected hard issues: {hard_issues:?}"
+        );
+    }
+
+    #[test]
+    fn cdp_audit_detects_rotation_drift_off_pivot_and_line_unread_and_video_backdrop_contrast() {
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let mut proj = Project::new_default("cdp_motion_craft", AspectPreset::Vertical9x16);
+        let html = r##"
+        <div class="clip" data-start="0" data-duration="4" style="position:fixed;inset:0;width:100vw;height:100vh;padding:8vh 7vw;">
+          <div id="rotor" style="position:absolute;top:16vh;left:25vw;width:120px;height:120px;background:#F05A00;transform-origin:0 0;">ROTATE</div>
+          <svg viewBox="0 0 200 200" style="position:absolute;top:40vh;left:20vw;width:180px;height:180px;">
+            <circle cx="100" cy="100" r="8" fill="#F7B733"/>
+            <rect id="needle" x="100" y="96" width="70" height="8" fill="#F7F5EF"/>
+          </svg>
+          <p id="flash-line" style="position:absolute;top:72vh;left:10vw;font-size:18px;color:#F7F5EF;opacity:0;">Ten long words flashing very briefly on screen before vanishing</p>
+        </div>
+        <script>
+          window.__timelines = {};
+          const tl = gsap.timeline({paused: true});
+          tl.to('#rotor', { rotation: 90, duration: 3.5, ease: 'none' }, 0);
+          tl.to('#needle', { rotation: 180, transformOrigin: '50% 50%', duration: 3.5, ease: 'none' }, 0);
+          tl.to('#flash-line', { opacity: 1, duration: 0.1 }, 1.0);
+          tl.to('#flash-line', { opacity: 0, duration: 0.1 }, 1.3);
+          window.__timelines.main = tl;
+        </script>"##;
+        proj.tracks[1].clips.push(Clip {
+            id: "g-motion".into(),
+            label: "Motion".into(),
+            start_sec: 0.0,
+            duration_sec: 4.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: serde_json::json!({}),
+                    inline_html: Some(html.into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let audits = audit_project_gfx_via_chromium(&toolchain, &proj, &tokens, &[], &[], None)
+            .expect("CDP motion/craft audit must succeed");
+        let codes: HashSet<&str> = audits[0]
+            .report
+            .findings
+            .iter()
+            .map(|f| f.code.as_str())
+            .collect();
+        assert!(codes.contains("rotation_pivot_drift"), "codes={codes:?}");
+        assert!(codes.contains("off_pivot_rotation"), "codes={codes:?}");
+        assert!(codes.contains("line_unread"), "codes={codes:?}");
+
+        // Video backdrop contrast: bare transparent text over video is skipped, opaque card is checked against black/white
+        let cand_bare = JsContrastCandidate {
+            selector: "#bare".into(),
+            text: "Bare".into(),
+            fg_rgba: [247, 245, 239, 255],
+            stroke_rgba: None,
+            font_px: 20.0,
+            font_weight: 600,
+            bbox: JsRect {
+                x: 10.0,
+                y: 10.0,
+                w: 40.0,
+                h: 20.0,
+            },
+            css_bg_rgb: None,
+        };
+        let transparent_png = (200u32, 200u32, vec![0u8; 200 * 200 * 4]);
+        let bare_res = evaluate_wcag_for_sample(
+            &[cand_bare],
+            Some(&transparent_png),
+            &WcagEvalContext {
+                css_w: 200.0,
+                css_h: 200.0,
+                brand_bg_rgb: [8, 4, 4],
+                has_video_backdrop: true,
+                timestamp_sec: 1.0,
+            },
+        );
+        assert!(
+            bare_res.is_empty(),
+            "bare text over unknown video must not false-fail"
+        );
+
+        // Mid-gray opaque card over video fails contrast against black/white worst case
+        let mut gray_card = vec![0u8; 200 * 200 * 4];
+        for px in gray_card.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[130, 130, 130, 240]);
+        }
+        let cand_card = JsContrastCandidate {
+            selector: "#card-txt".into(),
+            text: "Low".into(),
+            fg_rgba: [150, 150, 150, 255],
+            stroke_rgba: None,
+            font_px: 16.0,
+            font_weight: 400,
+            bbox: JsRect {
+                x: 10.0,
+                y: 10.0,
+                w: 60.0,
+                h: 30.0,
+            },
+            css_bg_rgb: None,
+        };
+        let card_res = evaluate_wcag_for_sample(
+            &[cand_card],
+            Some(&(200, 200, gray_card)),
+            &WcagEvalContext {
+                css_w: 200.0,
+                css_h: 200.0,
+                brand_bg_rgb: [8, 4, 4],
+                has_video_backdrop: true,
+                timestamp_sec: 1.0,
+            },
+        );
+        assert_eq!(card_res.len(), 1);
+        assert_eq!(card_res[0].code, "contrast_aa_failure");
+    }
+
+    #[test]
+    fn wcag_enforces_4_5_for_normal_css_text_at_dpr_2() {
+        // #6C6C6C on #000000 has ~3.94:1 contrast: fails 4.5:1 (normal 16px) but passes 3.0:1 (large 28px)
+        let normal_cand = JsContrastCandidate {
+            selector: "#normal-body".into(),
+            text: "Body text".into(),
+            fg_rgba: [108, 108, 108, 255],
+            stroke_rgba: None,
+            font_px: 16.0,
+            font_weight: 400,
+            bbox: JsRect {
+                x: 10.0,
+                y: 10.0,
+                w: 100.0,
+                h: 24.0,
+            },
+            css_bg_rgb: Some([0, 0, 0]),
+        };
+        let large_cand = JsContrastCandidate {
+            selector: "#large-head".into(),
+            text: "Heading".into(),
+            fg_rgba: [108, 108, 108, 255],
+            stroke_rgba: None,
+            font_px: 28.0,
+            font_weight: 400,
+            bbox: JsRect {
+                x: 10.0,
+                y: 50.0,
+                w: 160.0,
+                h: 36.0,
+            },
+            css_bg_rgb: Some([0, 0, 0]),
+        };
+        let res = evaluate_wcag_for_sample(
+            &[normal_cand, large_cand],
+            None,
+            &WcagEvalContext {
+                css_w: 540.0,
+                css_h: 960.0,
+                brand_bg_rgb: [0, 0, 0],
+                has_video_backdrop: false,
+                timestamp_sec: 1.0,
+            },
+        );
+        assert_eq!(
+            res.len(),
+            1,
+            "only normal 16px text should fail 4.5:1: {res:?}"
+        );
+        assert_eq!(res[0].selector, "#normal-body");
+        assert_eq!(res[0].code, "contrast_aa_failure");
+    }
+
+    #[test]
+    fn static_hold_dedup_reuses_identical_static_frames() {
+        let dir = std::env::temp_dir().join(format!("solaris_dedup_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("frame_000001.png");
+        let f2 = dir.join("frame_000002.png");
+        let f3 = dir.join("frame_000003.png");
+        fs::write(&f1, b"png-frame-1").unwrap();
+
+        let mut tracker = StaticHoldTracker::default();
+        assert!(!tracker.try_reuse_previous(&f1, false, "sigA").unwrap());
+        tracker.record_captured(f1.clone(), false, "sigA".to_string());
+
+        // Identical static signature -> reused
+        assert!(tracker.try_reuse_previous(&f2, false, "sigA").unwrap());
+        assert_eq!(fs::read(&f2).unwrap(), b"png-frame-1");
+        assert_eq!(tracker.reused_count, 1);
+
+        // Changed signature or active animation -> not reused
+        assert!(!tracker.try_reuse_previous(&f3, true, "sigA").unwrap());
+        assert!(!tracker.try_reuse_previous(&f3, false, "sigB").unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn js_audit_sample_deserializes_without_removed_dead_fields() {
+        let json_payload = serde_json::json!({
+            "inner_w": 1080.0,
+            "inner_h": 1920.0,
+            "painted": true,
+            "ink_ratio": 0.25,
+            "quantized_sig": "1|matrix(1,0,0,1,0,0)",
+            "raw_sig": "1|matrix(1,0,0,1,0,0)",
+            "anim_pending": false,
+            "instant_findings": [],
+            "readable_blocks": [],
+            "rotating_boxes": [{
+                "selector": "#card",
+                "cx": 540.0,
+                "cy": 960.0,
+                "angle_deg": 12.5,
+                "long_side": 320.0
+            }],
+            "svg_pointers": [],
+            "svg_hubs": [],
+            "contrast_candidates": []
+        });
+        let sample: JsAuditSample =
+            serde_json::from_value(json_payload).expect("JsAuditSample should deserialize");
+        assert_eq!(sample.inner_w, 1080.0);
+        assert_eq!(sample.inner_h, 1920.0);
+        assert!(sample.painted);
+        assert_eq!(sample.rotating_boxes.len(), 1);
+        assert_eq!(sample.rotating_boxes[0].selector, "#card");
+        assert!((sample.rotating_boxes[0].angle_deg - 12.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_static_hold_eval_unwraps_cdp_result_value() {
+        let cdp_envelope = serde_json::json!({
+            "result": {
+                "type": "object",
+                "value": {
+                    "anim_pending": false,
+                    "sig": "1|matrix(1,0,0,1,0,0)|5"
+                }
+            }
+        });
+        assert_eq!(
+            parse_static_hold_eval(&cdp_envelope),
+            (false, "1|matrix(1,0,0,1,0,0)|5")
+        );
+
+        let malformed = serde_json::json!({});
+        assert_eq!(parse_static_hold_eval(&malformed), (true, ""));
+    }
+
+    #[test]
+    fn build_static_hold_probe_js_checks_children_not_global_is_active() {
+        let js = build_static_hold_probe_js(1.25);
+        assert!(js.contains("window.__solarisSeek(1.250000)"));
+        assert!(
+            !js.contains("globalTimeline.isActive"),
+            "must not use GSAP 3 globalTimeline.isActive() which stays true when paused"
+        );
+        assert!(js.contains("getChildren(true, true, false)"));
+        assert!(js.contains("window.__timelines"));
+        assert!(js.contains("window.__solarisOnSeek"));
+        assert!(js.contains("getComputedTiming"));
+    }
+
+    #[test]
+    fn static_hold_tracker_deduplicates_held_frames_in_live_chromium_cdp() {
+        let tc = MediaToolchain::from_env();
+        if tc.chromium_path.is_none() {
+            return;
+        }
+        let mut p = Project::new_default(
+            "StaticHoldCdp",
+            solaris_core_ir::AspectPreset::Landscape16x9,
+        );
+        p.canvas.width = 320;
+        p.canvas.height = 180;
+        p.canvas.fps_num = 30;
+        p.canvas.fps_den = 1;
+
+        let gfx_track = p
+            .tracks
+            .iter_mut()
+            .find(|t| t.kind == TrackKind::Gfx)
+            .unwrap();
+        gfx_track.clips.push(Clip {
+            id: "gfx_hold".into(),
+            label: "HoldTest".into(),
+            start_sec: 0.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: solaris_core_ir::Transform2D::default(),
+            audio: solaris_core_ir::AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: solaris_core_ir::GfxInstance {
+                    asset_id: None,
+                    inline_html: Some(
+                        r##"<div id="badge" style="width:120px;height:40px;background:#f7b733;opacity:0;transform:translateY(24px);">HOLD</div>
+<script>
+const tl = gsap.timeline();
+tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
+</script>"##
+                            .to_string(),
+                    ),
+                    props: serde_json::json!({}),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let tmp = std::env::temp_dir().join(format!("solaris_cdp_hold_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TempDirGuard(tmp.clone());
+
+        let tokens = BrandTokens {
+            bg: "#080404".into(),
+            surface: "#1A0E0E".into(),
+            ink: "#F7F5EF".into(),
+            accent: "#F05A00".into(),
+            accent_secondary: "#F7B733".into(),
+            font_display: "Sora".into(),
+            font_body: "Sora".into(),
+        };
+        let specs = render_project_overlays_via_chromium(&tc, &p, &tokens, &tmp)
+            .expect("live CDP overlay render should succeed");
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].is_sequence);
+
+        let seq_dir = specs[0].path.parent().unwrap();
+        let mut pngs: Vec<PathBuf> = fs::read_dir(seq_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+            .collect();
+        pngs.sort();
+        assert!(
+            pngs.len() >= 30,
+            "expected >= 30 rendered frames, got {}",
+            pngs.len()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut inos = HashSet::new();
+            let mut max_nlink = 0u64;
+            for png in &pngs {
+                let meta = fs::metadata(png).unwrap();
+                inos.insert(meta.ino());
+                max_nlink = max_nlink.max(meta.nlink());
+            }
+            assert!(
+                inos.len() < pngs.len(),
+                "expected StaticHoldTracker to reuse held frames (unique_inos={}, total_frames={})",
+                inos.len(),
+                pngs.len()
+            );
+            assert!(
+                max_nlink > 1,
+                "expected hardlinked static hold frames (max_nlink={max_nlink})"
+            );
+            // Animated segment (frame 1 at t=0.0 vs mid-flight frame 8 at t~0.24s) must remain distinct
+            let first_ino = fs::metadata(&pngs[0]).unwrap().ino();
+            let mid_ino = fs::metadata(&pngs[7]).unwrap().ino();
+            assert_ne!(
+                first_ino, mid_ino,
+                "animated frames during 0..0.5s must not be collapsed into a single hold frame"
+            );
+        }
     }
 }

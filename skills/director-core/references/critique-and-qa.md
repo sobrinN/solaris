@@ -24,6 +24,8 @@
 | **GFX Safe Zone (`G1`)** | `y ∈ [-0.35, 0.35]`; `x ∈ [-0.20, 0.20]` (9:16) or `[-0.35, 0.35]` (16:9/1:1); `scale ∈ [0.50, 1.50]` | Clamps out-of-bounds `x`, `y`, and `scale`. |
 | **T1 / G1 Collision** | Overlapping floating `G1` & `T1` clips must satisfy `|gfx.y - cap.y| >= 0.08` (**full-canvas programmatic `G1` scenes are exempt** and stay at `(0,0)`) | Auto-offsets colliding floating `G1` clip to a collision-free vertical band (`±0.22`, `0.0`, `±0.30`), or warns if no free band exists. |
 | **GFX Sandbox Lint** | Every `G1` clip passes `gfx.lint_html` (`class="clip"`, `data-start`, `data-duration`, no forbidden APIs/URLs) | Flags hard `issue` (must fix HTML and replace clip). |
+| **Chromium CDP DOM / Contrast / Craft Audit** | When Chromium is available, `audit_project_gfx_via_chromium` verifies WCAG AA text contrast (`>= 4.5:1` normal / `>= 3.0:1` large), zero viewport/text overflow, brand font loading, and motion-craft stability across sampled timestamps | Surfaces exact `code`, `clip_id`, `selector`, `fix_hint`, `measured_ratio`, and `suggested_color` directly into the Repair loop. |
+| **Motion Assertions (`G1`)** | Any `motion_assertions` attached via `gfx.place`/`gfx.update_clip` (`selector`, `min_opacity`, `visible_at_sec`, `no_overflow`) evaluate true in Chromium CDP | Flags hard `issue` naming the failing `clip_id` and `selector`. |
 | **Voice Loudness (`V1`/`A1`)** | Effective loudness (`integrated_lufs + gain_db`) within `±2.5 LUFS` of `-14.0` (skips muted tracks & clips `<= -90 dB`; gain clamped to `[-12, +12]` dB) | Applies gain delta toward `-14.0 LUFS` within `±12 dB` clamp. |
 | **Music Ducking (`A2`)** | When speech exists: `ducking_enabled: true`, `duck_target_db <= -12.0`, AND `gain_db <= -8.0` | Enables ducking (`-18.0 dB`) and lowers excessive `gain_db` to `-12.0 dB`. |
 
@@ -31,11 +33,11 @@
 
 ## 2. Multi-Timestamp Visual Sampling Strategy
 
-Never judge a timeline from a single midpoint frame—most defects live at entrances, transitions, and overlay overlaps. Call `preview.seek` + `preview.capture_frame` at **3 to 5 deliberate timestamps**:
+Never judge a timeline from a single midpoint frame—most defects live at entrances, transitions, and overlay overlaps. Use `preview.capture_review_sheets` (`cut_seams`, `beats`, `phone_360`) for fast contact-sheet sweeps, `preview.compare_reference` when matching a reference look/frame (returns SSIM/PSNR + diff heatmap), and `preview.seek` + `preview.capture_frame` at **3 to 5 deliberate timestamps**:
 
 1. **Hook (`0.3–0.6s`)**: Confirm frame is populated with strong ink (no black start), eyes/subject sit cleanly in upper third, and hook title does not cover the speaker's face.
 2. **First Overlay Overlap**: Pick a timestamp where `T1` captions AND a `G1` card are simultaneously active. Confirm clean vertical separation, high contrast, and zero edge clipping.
-3. **B-Roll / Programmatic Midpoint**: Confirm `V2` framing / `9:16` crop alignment / color match, OR in programmatic `G1` verify the full `100vh` atmosphere is alive (no pitch-black bottom void).
+3. **B-Roll / Programmatic Midpoint & Cut-Seam Windows (`cut ± 0.1–0.2s`)**: Confirm `V2` framing / `9:16` crop alignment / color match, OR in programmatic `G1` verify the full `100vh` atmosphere is alive (no pitch-black bottom void). Sample **`cut - 0.1s`, `cut`, and `cut + 0.1–0.2s`** across adjacent `G1` seams to verify opaque stage ground (zero white flash), matched motion axis/Z-sign, and mid-motion handoff.
 4. **Climax / Stat Reveal**: Verify numbers and labels are legible at **360px phone width** and brand tokens match `brand.get_playbook`.
 5. **Outro / Last Second**: Confirm clean end framing without frozen/orphaned overlays or premature fade-to-black.
 
@@ -67,8 +69,9 @@ Before scoring `Motion & Pacing >= 8`, verify these measurable checks:
 - **No opacity-only major state changes**: major card/state swaps must pair `opacity` with transform/clip or secondary reaction (`feels flat/cheap` otherwise).
 - **Focal discipline (`<= 1/3` concurrent motion)**: never animate `> 1/3` of visible elements simultaneously (`distracting`).
 - **Stagger cap (`<= 500ms`)**: total entrance stagger across a beat must finish within `<= 500ms`.
-- **Secondary layer present**: hero arrivals require a `30–50%` secondary reaction at `+50–100ms` (`--sheen`, shadow lift, ring pulse).
-- **Personality consistency**: all scenes honor the locked Motion Personality (`Playful` / `Premium` / `Corporate` / `Energetic`).
+- **Secondary layer present**: hero arrivals require a `30–50%` secondary reaction at `+50–100ms` (`--sheen`, shadow lift, ring pulse), with causal reactions starting ON the exact causing frame `t`.
+- **Personality & Vector continuity**: all scenes honor the locked Motion Personality (`Playful` / `Premium` / `Corporate` / `Energetic`), dominant Film Current, and signed Vector/Z-sign continuity across seams (no Z-mirror reversals or uncaused direction ping-pongs).
+- **Sustained-Motion Route & Dramatic Comma**: zero idle sine wobble/breathing on landed UI (use one of the 5 Sustained-Motion Routes in `direction-and-pacing.md`) and a `0.30–0.75s` dramatic comma before the climax payoff.
 
 ---
 
@@ -85,7 +88,7 @@ When one of these real-world defects appears on a captured frame, stop tweaking 
 | **"Hairline seam through letters"** | `letter-spacing` tighter than `-0.025em`. | Clamp `letter-spacing >= -0.025em`. |
 | **"Stale blur frozen on card"** | `filter: blur()` tweened with `back.out` / `elastic` ease. | Move `back.out` to transform only; tween `blur` and `opacity` with `power2.out` / `expo.out`. |
 | **"Earlier frame shows exit state"** | Exit or repeated `fromTo` missing `immediateRender: false`. | Add `immediateRender: false` to all exits and repeated tweens. |
-| **"Counter shows $0 before counting"** | Counter text pre-rendered at `t=0`. | Hide with `tl.set(el, { opacity: 0 }, 0)` until count start `t`, then count + stamp. |
+| **"Counter shows $0 before counting"** | Counter text pre-rendered at `t=0` or zero-duration `tl.set(..., 0)` flashed at paused frame 0. | Hide with CSS `opacity: 0` or standalone `gsap.set(el, { opacity: 0 })`, then reveal via `tl.fromTo(el, { opacity: 0 }, { opacity: 1, ... }, t)` and count + stamp. |
 | **"Boxes move robotically"** | Uniform sequential stagger or per-item wobble loop. | Overlap entrances 30–50%, vary eases by role, freeze landed titles. |
 | **"GFX collides with T1 captions"** | Floating `G1` left at default `y: 0` or full-canvas content spilled below `62vh`. | Offset floating `G1` via `timeline.set_transform(y=-0.24)`; keep 9:16 full-canvas foreground inside `6vh..62vh`. |
 | **"Useless progress bars or `01/06` / `ETAPA 02` counters"** | Slide-deck chrome stamped onto video scenes. | Remove unrequested bottom loading/progress bars and scene/step counters (`01/06`, `ETAPA 02`, `STEP 2`) via `gfx.update_clip`; let the visual storytelling carry the frame. |
@@ -100,6 +103,11 @@ When one of these real-world defects appears on a captured frame, stop tweaking 
 | **"SVG sparkline/path never draws"** | Mixed `path.style.strokeDashoffset = L` with GSAP `attr: { "stroke-dashoffset": 0 }`. | Animate CSS `{ strokeDashoffset: 0 }` directly (never mix inline style and SVG `attr`). |
 | **"WebGL/3D canvas blank in export"** | Chromium runs with `--disable-gpu`. | Replace WebGL/Three.js with HTML/CSS 3D transforms, inline SVG, or Canvas 2D driven by `window.__solarisOnSeek`. |
 | **"Too busy / competing focal points"** | `> 1/3` elements moving at once or ambient energy `> 20%`. | Enforce 1 hero per beat, dim non-hero elements to `45–55%`, and cap total stagger `< 500ms`. |
+| **"White flash at cut/transition seam"** | Summed wrapper opacity drops `< 1` (`cut-the-curve` or `zoom-through`) over a transparent stage root. | Set an opaque stage ground (`background: var(--brand-bg, #080404)`) on the full-canvas `.clip`/`.world` root. |
+| **"Zoom cut reversal / pop"** | Outgoing Z pull (`scale: 1 → 0.8`) followed by grow-from-small entry (`0.75 → 1`), flipping `d(scale)/dt`. | Match Z scale-sign across the seam (`1 → 1.2` out / `0.75 → 1` in for push; `1 → 0.8` out / `1.25 → 1` in for pull) and keep incoming elements composed inside `cut + 0.5s`. |
+| **"Dead or reset seam between beats"** | Outgoing scene settles to a stop before cut and incoming scene starts from `0px` rest. | Use a Cut-the-Curve seam (`power4.in` exit over `~12%` span → `power4.out` entry from `opacity: 0.35` mid-path) so motion flows continuously across the cut. |
+| **"Idle breathing / wobbling UI"** | Continuous sine float/pulse loop on landed cards or headlines. | Freeze landed typography and replace wobble loops with one of the 5 Sustained-Motion Routes (`direction-and-pacing.md`). |
+| **"Frame-0 hidden-element flash"** | Element relied on `tl.set(el, { opacity: 0 }, 0)` inside a paused timeline instead of initial CSS/standalone hide. | Set initial hidden state via CSS `opacity: 0` or standalone `gsap.set(el, { opacity: 0 })` and reveal with `tl.fromTo(..., { opacity: 0 }, { opacity: 1, ... })`. |
 
 ---
 

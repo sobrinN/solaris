@@ -6,21 +6,21 @@ Solaris treats **MCP** and **Skills** as two complementary halves of agentic vid
 
 ---
 
-## 1. Canonical MCP Tool Surface (36 Tools)
+## 1. Canonical MCP Tool Surface (44 Tools)
 
 Transport: `stdio` (CLI coding agents) + `Streamable HTTP` (`/mcp`) with bearer token auth, `Origin`/`Host` validation, `Content-Type: application/json`, and tracked `Mcp-Session-Id` lifecycle (`POST` / `DELETE`).
 
 | Group | Tools |
 | --- | --- |
-| `project.*` | `project.list`, `project.create` (supports `template_id`), `project.get`, `project.run_qa`, `project.undo`, `project.redo`, `project.lock_track`, `project.unlock_track` |
-| `media.*` | `media.import`, `media.get_manifest` (silences, beats, scene cuts, peaks, LUFS, transcript), `media.extract_keyframes`, `media.transcribe` |
-| `timeline.*` | `timeline.place_clip`, `timeline.split_clip`, `timeline.trim_clip`, `timeline.delete_clip`, `timeline.set_transform` |
-| `color.*` | `color.set_grade` (Lift/Gamma/Gain, temp, tint, contrast, sat, exp, LUT), `color.get_scope_stats` (grade/LUT/log metadata; pair with `preview.capture_frame` for visual verification) |
-| `captions.*` | `captions.generate_from_transcript`, `captions.place_script`, `captions.set_style`, `captions.update_clip` |
-| `gfx.*` & `assets.*` | `assets.search`, `assets.save`, `gfx.place`, `gfx.update_clip` (both accept `html`/`html_source` aliases for `inline_html` and strip hallucinated `asset_id` when `inline_html` is provided), `gfx.lint_html` |
-| `audio.*` | `audio.set_mix`, `audio.normalize_lufs`, `audio.enable_ducking` |
-| `brand.*` | `brand.get_playbook`, `brand.list_playbooks` |
-| `preview.*` & `render.*` | `preview.seek`, `preview.capture_frame` (returns composited/graded PNG for multimodal QA), `render.export` |
+| `project.*` (8) | `project.list`, `project.create` (supports `template_id`), `project.get`, `project.run_qa`, `project.undo`, `project.redo`, `project.lock_track`, `project.unlock_track` |
+| `media.*` (4) | `media.import`, `media.get_manifest` (silences, beats, `bpm`/`bpm_confidence`/`downbeats_sec`, `energy_sections`, `sfx_peak_onset_sec`/`sfx_tail_decay_sec`, scene cuts, peaks, LUFS, transcript), `media.extract_keyframes`, `media.transcribe` |
+| `timeline.*` (9) | `timeline.place_clip`, `timeline.split_clip`, `timeline.trim_clip`, `timeline.delete_clip`, `timeline.set_transform`, `timeline.set_transition`, `timeline.set_speed`, `timeline.batch` (atomic multi-command batch with `dry_run` preflight), `timeline.inspect_clip` |
+| `color.*` (4) | `color.set_grade` (Lift/Gamma/Gain, temp, tint, contrast, sat, exp, brightness, LUT, `vignette`, `grain`, `look_preset`), `color.compare_looks` (2x2 or 5-look contact sheet), `color.place_grade_clip` (FX adjustment clip with full grade + look/vignette/grain), `color.get_scope_stats` (grade/LUT/log metadata; pair with `preview.capture_frame` for visual verification) |
+| `captions.*` (4) | `captions.generate_from_transcript`, `captions.place_script`, `captions.set_style`, `captions.update_clip` |
+| `gfx.*` & `assets.*` (5) | `assets.search` (synonym-aware intent search across 26 starter + saved assets), `assets.save`, `gfx.place`, `gfx.update_clip` (both accept `html`/`html_source` aliases for `inline_html`, strip hallucinated `asset_id` when `inline_html` is provided, and accept `motion_assertions`), `gfx.lint_html` |
+| `audio.*` (3) | `audio.set_mix` (`gain_db`, fades, `carve_against_voice`, `highpass_hz`, `presence_db`, `compress`), `audio.normalize_lufs`, `audio.enable_ducking` |
+| `brand.*` (2) | `brand.get_playbook`, `brand.list_playbooks` |
+| `preview.*` & `render.*` (5) | `preview.seek`, `preview.capture_frame` (returns composited/graded PNG for multimodal QA), `preview.capture_review_sheets` (`cut_seams`, `beats`, `phone_360` contact sheets), `preview.compare_reference` (SSIM/PSNR + diff heatmap against a reference image), `render.export` |
 
 Every external MCP tool call passes `AgentRole::McpExternal` into `ProjectEngine::apply(...)`, automatically animating the external agent's cursor inside the Studio UI in real time.
 
@@ -43,5 +43,5 @@ Skills live in `solaris/skills/`, are compiled into the Rust binary via `include
 2. **`talking-head-shorts`**: 0–3s hook framing, breath-safe jump-cut math (`>0.25s` silences with `0.12s` breath pads, contiguous placement), `1.00`↔`1.08–1.14` punch-in zooms, smart `9:16` eye-line framing, `V2` B-roll J/L cutaways every `3–5s`, and spoken-cue transparent `G1` overlay placement (`>= 4.0s` spacing).
 3. **`faceless-explainer`**: Under-`3.5s` visual density contract, `A1` voiceover spine, cohesive Visual World selection, mandatory `ken_burns: true` on stills, beat-synced cutting (`±0.10s`), 10-category move-playbook alignment, and caption sync.
 4. **`color-and-look`**: Honest `color.get_scope_stats` metadata check paired with `preview.capture_frame` visual verification, Log-to-Rec.709 numerical recovery table, global vs existing `fx` clip rules, brand `.cube` LUT blending (`0.65–0.85`), skin-tone discipline, and `G1`/`T1` overlay-surface contrast hygiene.
-5. **`captions-and-gfx`** (`SKILL.md` + 4 references: `motion-craft.md`, `move-playbook.md`, `gfx-contract.md`, `starter-assets.md`): Caption-aware social `9:16`/`16:9` safe zones (`8vh..84vh` full stage on `9:16` when no `T1` captions exist), visual hygiene rules (no blurred ghost cards, uniform badges/icons, non-redundant copy), all 4 caption presets (`neon_glow`, `karaoke`, `mono_caps`, `minimal`), 9 Visual Worlds CSS system, role-based GSAP motion physics & 12 kinetic typography entrances, 10-category 266-move programmatic GFX playbook + scrub-safe Solaris blueprints, searching all 5 starter assets first, mandatory post-place `timeline.set_transform` offset on floating `g1`, and the full deterministic offline HTML/CSS/GSAP seekable sandbox contract (`window.gsap`, bundled `Sora` + Brand `@font-face`, 4 seek hooks, `{{prop}}` escaping, 128 KB limit).
+5. **`captions-and-gfx`** (`SKILL.md` + 5 references: `motion-craft.md`, `move-playbook.md`, `gfx-contract.md`, `starter-assets.md`, `visual-worlds.md`): Caption-aware social `9:16`/`16:9` safe zones (`8vh..84vh` full stage on `9:16` when no `T1` captions exist), visual hygiene rules (no blurred ghost cards, uniform badges/icons, non-redundant copy), all 4 caption presets (`neon_glow`, `karaoke`, `mono_caps`, `minimal`), 9 Visual Worlds CSS system, role-based GSAP motion physics, 15 kinetic typography entrances + 8 exits, 14 choreography primitives, 10-category 266-move programmatic GFX playbook + scrub-safe Solaris blueprints, searching all 26 starter assets across 8 categories first, mandatory post-place `timeline.set_transform` offset on floating `g1`, `motion_assertions` verification, and the full deterministic offline HTML/CSS/GSAP seekable sandbox contract (`window.gsap`, bundled `Sora` + Brand `@font-face`, elastic `window.__solarisDuration` scaling, 4 seek hooks, `{{prop}}` escaping, 128 KB limit).
 6. **`audio-and-mix`**: Voice-first `-14.0 LUFS` normalization (respecting the `±12 dB` safety clamp), `A2` music beds (`-14` to `-18 dB` base gain) with `-18.0 dB` FFmpeg sidechain ducking, click-free `0.05–0.20s` fades, event-locked SFX peak discipline, muted B-roll scratch audio, and honest "measured via LUFS, not listened to" reporting.

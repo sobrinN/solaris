@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   brandTokensToCss,
   buildSandboxedGfxDoc,
@@ -82,8 +85,12 @@ test("lintGfxHtml blocks CSS imports/URLs, new Date, WebSocket, meta refresh, em
   const safeText =
     '<style>@keyframes slide { from { transform: translateY(8px); } to { transform: translateY(0); } } .badge { background: url("data:image/png;base64,iVBORw0KGgo="); clip-path: url(#mask); }</style>' +
     '<!-- fetch("https://example.com") new Date() -->' +
-    '<div data-start="0" data-duration="2" style="color:var(--brand-ink)">How fetch() works<img src="data:image/png;base64,iVBORw0KGgo=" srcset="data:image/png;base64,iVBORw0KGgo= 1x" /><svg><image href="data:image/png;base64,iVBORw0KGgo=" /></svg><script>const $fetch = (x) => x; $fetch(1);</script></div>';
+    '<div data-start="0" data-duration="2" style="color:var(--brand-ink)">How fetch() works<img src="data:image/png;base64,iVBORw0KGgo=" srcset="data:image/png;base64,iVBORw0KGgo= 1x" /><svg><image href="data:image/png;base64,iVBORw0KGgo=" /></svg></div>';
   assert.deepEqual(lintGfxHtml(safeText), []);
+  const dollarFetch = lintGfxHtml(
+    '<div data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>const $fetch = (x) => x; $fetch(1);</script></div>',
+  );
+  assert.ok(dollarFetch.some((i) => i.severity === "error" && i.code === "no-fetch"));
 
   const cssImport = lintGfxHtml(
     '<style>@import url("https://fonts.example.com/font.css");</style><div data-start="0" data-duration="2" style="color:var(--brand-ink)">Hi</div>',
@@ -244,5 +251,101 @@ test("lintGfxHtml warns on descendant svg position:absolute trap and allows dire
     '<div class="clip funnel" data-start="0" data-duration="4" style="color:var(--brand-ink)">' +
     '<svg viewBox="0 0 100 100"></svg><div class="ic"><svg viewBox="0 0 24 24"></svg></div></div>';
   assert.deepEqual(lintGfxHtml(scoped), []);
+});
+
+test("lintGfxHtml matches shared lint_parity_cases.json 1:1 with Rust linter and emits actionable Fix: hints", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const casesPath = path.join(here, "lint_parity_cases.json");
+  const cases = JSON.parse(fs.readFileSync(casesPath, "utf8"));
+  assert.ok(cases.length >= 25);
+
+  for (const tc of cases) {
+    const issues = lintGfxHtml(tc.html);
+    const actualErrors = [...new Set(issues.filter((i) => i.severity === "error").map((i) => i.code))].sort();
+    const actualWarnings = [...new Set(issues.filter((i) => i.severity === "warning").map((i) => i.code))].sort();
+    const expectedErrors = [...new Set(tc.expected_error_codes)].sort();
+    const expectedWarnings = [...new Set(tc.expected_warning_codes)].sort();
+
+    assert.equal(
+      actualErrors.length === 0,
+      tc.expected_valid,
+      `case '${tc.name}' valid mismatch: ${JSON.stringify(issues)}`,
+    );
+    assert.deepEqual(
+      actualErrors,
+      expectedErrors,
+      `case '${tc.name}' error codes mismatch: ${JSON.stringify(issues)}`,
+    );
+    assert.deepEqual(
+      actualWarnings,
+      expectedWarnings,
+      `case '${tc.name}' warning codes mismatch: ${JSON.stringify(issues)}`,
+    );
+
+    for (const issue of issues) {
+      assert.ok(
+        issue.message.includes("Fix: "),
+        `case '${tc.name}' issue ${issue.code} missing 'Fix: ' in message: ${issue.message}`,
+      );
+      assert.ok(
+        typeof issue.fixHint === "string" && issue.fixHint.trim().length > 0,
+        `case '${tc.name}' issue ${issue.code} missing non-empty fixHint`,
+      );
+    }
+  }
+});
+
+test("buildSandboxedGfxDoc exposes __solarisDuration and scales seek time proportionally to data-duration", async () => {
+  const vm = await import("node:vm");
+  const doc = buildSandboxedGfxDoc({
+    htmlSource: '<div class="clip" data-start="0" data-duration="2.5">Hello</div>',
+    props: {},
+    brandTokens: {
+      bg: "#080404",
+      surface: "#1A0E0E",
+      ink: "#F7F5EF",
+      accent: "#F05A00",
+      accent_secondary: "#F7B733",
+      font_display: "Sora",
+      font_body: "Sora",
+    },
+    durationSec: 5.0,
+    initialTimeSec: 0,
+  });
+
+  assert.match(doc, /window\.__solarisDuration = DURATION/);
+  assert.match(doc, /querySelector\("\[data-duration\]"\)/);
+
+  // Extract the final runtime <script>...</script> block and execute it against a minimal DOM/window mock
+  const startIdx = doc.lastIndexOf("<script>");
+  const endIdx = doc.lastIndexOf("</script>");
+  assert.ok(startIdx !== -1 && endIdx > startIdx, "expected runtime script block");
+  const runtimeScript = doc.slice(startIdx + "<script>".length, endIdx);
+
+  const seekCalls = [];
+  const win = {
+    parent: null,
+    addEventListener: () => {},
+    __solarisOnSeek: (t, dur) => seekCalls.push({ t, dur }),
+  };
+  win.parent = win;
+  const docMock = {
+    querySelector: (sel) =>
+      sel === "[data-duration]"
+        ? { getAttribute: (attr) => (attr === "data-duration" ? "2.5" : null) }
+        : null,
+    getAnimations: () => [],
+    addEventListener: () => {},
+  };
+  vm.runInNewContext(runtimeScript, { window: win, document: docMock, Number, Math });
+
+  assert.equal(win.__solarisDuration, 5.0);
+  seekCalls.length = 0;
+  win.__solarisSeek(2.5);
+  win.__solarisSeek(5.0);
+  assert.deepEqual(seekCalls, [
+    { t: 1.25, dur: 2.5 },
+    { t: 2.5, dur: 2.5 },
+  ]);
 });
 

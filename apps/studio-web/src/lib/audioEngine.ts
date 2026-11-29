@@ -1,4 +1,5 @@
 import type { Clip, MediaAsset, Track } from "@solaris/engine-client";
+import { computeClipSourceTiming } from "./clipSpeed.ts";
 
 export interface AudioBusSource {
   clip: Clip;
@@ -10,6 +11,33 @@ export interface LiveAudioLevels {
   voicePct: number;
   musicPct: number;
   momentaryLufs: number | null;
+}
+
+export interface AudioTrackAudibility {
+  anySolo: boolean;
+  a1: Track | undefined;
+  v1: Track | undefined;
+  v2: Track | undefined;
+  a2: Track | undefined;
+  isAudible: (track: Track | undefined) => boolean;
+}
+
+export function computeAudioTrackSoloState(
+  tracks: readonly Track[],
+): AudioTrackAudibility {
+  const a1 = tracks.find((t) => t.id === "a1");
+  const v1 = tracks.find((t) => t.id === "v1");
+  const v2 = tracks.find((t) => t.id === "v2");
+  const a2 = tracks.find((t) => t.id === "a2");
+  const anySolo = [a1, v1, v2, a2].some((t) => Boolean(t?.solo));
+  return {
+    anySolo,
+    a1,
+    v1,
+    v2,
+    a2,
+    isAudible: (t: Track | undefined) => Boolean(t && !t.muted && (!anySolo || t.solo)),
+  };
 }
 
 interface ClipAudioSlot {
@@ -186,17 +214,8 @@ export class SolarisAudioEngine {
     getStreamUrl: (mediaId: string) => string;
   }): void {
     const { tracks, mediaPool, playheadSec, isPlaying, getStreamUrl } = params;
-    const audioTracks = tracks.filter(
-      (t) => t.id === "a1" || t.id === "a2" || t.id === "v1",
-    );
-    const anySolo = audioTracks.some((t) => t.solo);
-    const trackAudible = (t: Track | undefined) =>
-      Boolean(t && !t.muted && (!anySolo || t.solo));
-
-    const a1 = tracks.find((t) => t.id === "a1");
-    const v1 = tracks.find((t) => t.id === "v1");
-    const v2 = tracks.find((t) => t.id === "v2");
-    const a2 = tracks.find((t) => t.id === "a2");
+    const { a1, v1, v2, a2, isAudible: trackAudible } =
+      computeAudioTrackSoloState(tracks);
 
     const activeSources: AudioBusSource[] = [];
     const activeAt = (t: Track | undefined) =>
@@ -317,9 +336,9 @@ export class SolarisAudioEngine {
       const slot = this.getOrCreateSlot(item);
       if (!slot) continue;
 
-      const rawTarget = Math.max(
-        0,
-        item.clip.source_in_sec + (playheadSec - item.clip.start_sec),
+      const { sourceSec: rawTarget, instantaneousRate } = computeClipSourceTiming(
+        item.clip,
+        playheadSec,
       );
       const dur = Number.isFinite(slot.el.duration) && slot.el.duration > 0
         ? slot.el.duration
@@ -331,6 +350,14 @@ export class SolarisAudioEngine {
         slot.gainNode.gain.setTargetAtTime(0, now, 0.015);
         if (!slot.el.paused) slot.el.pause();
         continue;
+      }
+
+      if (Math.abs(slot.el.playbackRate - instantaneousRate) > 0.01) {
+        try {
+          slot.el.playbackRate = instantaneousRate;
+        } catch {
+          // Ignore unsupported rate
+        }
       }
 
       if (slot.el.readyState < 1) {

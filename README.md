@@ -8,12 +8,12 @@ Prompt a video in chat, attach raw footage and references, apply your brand play
 ## Core Capabilities
 
 - **Chat-First Intake & Project Lifecycle**: Start in an obsidian **MediaComposer** chat—attach A-roll, B-roll, voiceovers, music, and scripts, choose a Brand Playbook and aspect ratio (`9:16`, `16:9`, `1:1`), and transition straight into the live NLE studio. Switch, rename, create blank projects, or delete projects with inline confirmation from both the Studio header (`ProjectManagerPopover`) and the home screen's Recent dropdown.
-- **Aspect-Aware Live NLE & Multi-Selection**: Media-first studio layout with a 3-zone header, left **Director & Swarm** panel (`Prompt | Activity | Logs` + one-click `Enhance` QA auto-fix), center **Program / Source Monitor** that dynamically adapts its column width to `9:16`, `1:1`, or `16:9` (eliminating wasted black sidebars on portrait/square videos), toggleable **Broadcast Scopes** (Luma Waveform, Vectorscope, `-14 LUFS` loudness), segmented **Color / Captions / Clip Inspector**, and a 7-track semantic timeline (`T1 TEXT`, `G1 GFX`, `V2 B-ROLL`, `V1 A-ROLL`, `FX GRADE`, `A1 VOICE`, `A2 MUSIC`) with Media/GFX library drawer, Ctrl/Cmd-click, Shift-range, marquee selection, group drag, and single-undo batch edits.
+- **Aspect-Aware Live NLE & Multi-Selection**: Media-first studio layout with a 3-zone header, left **Director & Swarm** panel (`Prompt | Activity | Logs` + one-click `Repair` QA auto-fix), center **Program / Source Monitor** that dynamically adapts its column width to `9:16`, `1:1`, or `16:9` (eliminating wasted black sidebars on portrait/square videos), toggleable **Broadcast Scopes** (Luma Waveform, Vectorscope, `-14 LUFS` loudness), segmented **Color / Captions / Clip Inspector** (with 5 canonical look presets, vignette/grain, transitions, speed ramps, and audio carving/EQ/compression), and a 7-track semantic timeline (`T1 TEXT`, `G1 GFX`, `V2 B-ROLL`, `V1 A-ROLL`, `FX GRADE`, `A1 VOICE`, `A2 MUSIC`) with searchable Media/26-asset GFX library drawer, Ctrl/Cmd-click, Shift-range, marquee selection, group drag, and single-undo batch edits.
 - **In-Studio Director Refinement & Narration-Only Captions**: Prompts automatically refine existing cuts in place using selected clips, playhead context, quick refinement chips, and per-project history—or generate from scratch on blank projects. Captions are generated strictly from real narrated speech transcripts (`>= 3` spoken words after stripping sound tags) and stay in sync.
 - **OpenRouter BYOK + Model Advisor**: Bring your own OpenRouter API key. Solaris inspects live model modalities (`video`, `audio`, `image`, `text`, `tools`) and recommends true omni-modal models for best results, with automatic keyframe + transcript fallbacks for vision/text models.
-- **Unified MCP + Skills**: Connect Codex, Antigravity, Gemini, Claude Code, or Cursor directly to the live NLE via MCP (`stdio` + Streamable HTTP) backed by a canonical `skills/` pack (`director-core`, `talking-head-shorts`, `faceless-explainer`, `color-and-look`, `captions-and-gfx`, `audio-and-mix`) with progressive-disclosure craft references (`motion-craft.md`, `move-playbook.md`, `gfx-contract.md`, `critique-and-qa.md`).
-- **Brand Playbooks & Reusable Code Assets**: Store `BRAND.md` directing rules, CSS design tokens, custom fonts, and `.cube` LUTs. Save any LLM-authored HTML/GSAP motion graphic with a typed JSON Schema so future videos reuse it in milliseconds.
-- **Hybrid Dual-Path Engine & Parallel Chromium Pool**: Native Rust + FFmpeg 8/9 + WebGL2 handles footage, grading, reframing, and audio mixing; zero-build HTML/GSAP overlays render with true RGBA alpha via a parallel multi-worker Chromium CDP pool (`SOLARIS_GFX_WORKERS`) with live diagnostic log milestones.
+- **Unified MCP + Skills (44 Tools)**: Connect Codex, Antigravity, Gemini, Claude Code, or Cursor directly to the live NLE via MCP (`stdio` + Streamable HTTP) backed by a canonical `skills/` pack (`director-core`, `talking-head-shorts`, `faceless-explainer`, `color-and-look`, `captions-and-gfx`, `audio-and-mix`) with progressive-disclosure craft references (`motion-craft.md`, `move-playbook.md`, `gfx-contract.md`, `critique-and-qa.md`), `dry_run` batch validation, clip preflight inspection, review contact sheets, and SSIM/PSNR reference diffing.
+- **Brand Playbooks & 26 Reusable Starter GFX Assets**: Store `BRAND.md` directing rules, CSS design tokens, custom fonts, and `.cube` LUTs. Search 26 built-in zero-warning HTML/GSAP starter components across 8 categories with synonym-aware intent matching, or save any LLM-authored motion graphic with a typed JSON Schema and elastic `window.__solarisDuration` timing.
+- **Hybrid Dual-Path Engine, Parallel Chromium Pool & CDP QA**: Native Rust + FFmpeg 8/9 + WebGL2 handles footage, `xfade`/`acrossfade` seam transitions, speed ramps, grading/looks, FFT beat/energy analysis, voiceover spectral carving, and `-14 LUFS` audio mixing; zero-build HTML/GSAP overlays render with true RGBA alpha via a parallel multi-worker Chromium CDP pool (`SOLARIS_GFX_WORKERS`) with static-hold frame deduplication and automated DOM/WCAG-contrast/motion-craft QA auditing.
 - **Local-First Desktop & Web-Ready**: Runs as a lightweight local Rust daemon (`axum` + `tokio`) with Tauri v2 desktop packaging (native folder picker) and web export delivery (default Browser Downloads + deferred `Save As` picker via `showSaveFilePicker`).
 
 ---
@@ -35,29 +35,31 @@ Prompt a video in chat, attach raw footage and references, apply your brand play
 ```text
 solaris/
 ├── Cargo.toml                 # Rust workspace
-├── package.json               # npm workspaces (engine-client + studio-web)
+├── package.json               # npm workspaces (engine-client + gfx-runtime + studio-web)
 ├── ARCHITECTURE.md            # 4-layer architecture & transport boundary
 ├── DESIGN.md                  # Solaris Solar Horizon design system
 ├── AGENTS.md                  # Engineering & agent rules
 ├── docs/
 │   ├── ASSET_PACK_SPEC.md     # solaris.asset-pack/v1 community GFX exchange spec
 │   ├── TIMELINE_IR.md         # Canonical Timeline IR, commands & WebSocket events
-│   ├── MCP_AND_SKILLS.md      # MCP tools, resources & skills pack spec
-│   └── ROADMAP.md             # 4-phase delivery roadmap
+│   ├── MCP_AND_SKILLS.md      # 44-tool MCP surface, resources & skills pack spec
+│   └── ROADMAP.md             # Delivery roadmap & M1–M6 capability milestones
 ├── tasks/
 │   ├── todo.md                # Active phase checklist
 │   └── lessons.md             # Architectural decisions & lessons learned
 ├── crates/
-│   ├── core-ir/               # Timeline IR, undo/redo, track locks, brands, assets
-│   ├── media-engine/          # AssetStorage trait, FFmpeg/FFprobe probing, LUTs, STT & export
-│   ├── agent-runtime/         # OpenRouter SSE client, ModelAdvisor, 36-tool runtime & Swarm
+│   ├── core-ir/               # Timeline IR, undo/redo, track locks, brands, 26 starter GFX assets
+│   ├── media-engine/          # AssetStorage trait, FFmpeg/FFprobe, FFT audio, PNG/SSIM, CDP audit & export
+│   ├── agent-runtime/         # OpenRouter SSE client, ModelAdvisor, 44-tool runtime, GFX linter & Swarm
 │   ├── mcp-server/            # Built-in MCP server (stdio + Streamable HTTP /mcp) & solaris-mcp CLI
 │   └── server/
 │       └── src/routes/        # Modular axum HTTP/WS/MCP routes (shared by Desktop & Web)
 ├── skills/                    # 6 embedded domain editing skills (include_dir! + skill://*)
 ├── packages/
 │   ├── engine-client/         # Typed TS HTTP + WebSocket client
-│   └── gfx-runtime/           # Deterministic seekable HTML/GSAP runtime & schema extractor
+│   └── gfx-runtime/           # Deterministic seekable HTML/GSAP runtime, static linter & parity cases
+├── tests/
+│   └── e2e/                   # Zero-dep Node.js opaque-box E2E harness (run-e2e.mjs)
 └── apps/
     ├── desktop/src-tauri/     # Thin Tauri v2 desktop wrapper embedding solaris-server
     └── studio-web/            # Pre-Editor Chat + Aspect-Aware NLE + ProjectManagerPopover + WebGL2 Scopes + Swarm Cursors
@@ -131,7 +133,11 @@ cargo test --workspace
 
 # TypeScript & Frontend
 npm run typecheck
+npm test
 npm run build
+
+# Opaque-Box E2E Smoke Suite
+node tests/e2e/run-e2e.mjs --smoke --build
 ```
 
 ---

@@ -11,6 +11,8 @@ import type {
   SolarisEngineClient,
 } from "@solaris/engine-client";
 import { buildSandboxedGfxDoc, escapeHtml } from "@solaris/gfx-runtime";
+import { computeClipSourceTiming } from "../../lib/clipSpeed";
+import { resolveEffectiveColorGrade } from "../../lib/colorLooks";
 import type { SampledPixelFrame } from "./BroadcastScopes";
 import { SandboxedGfxFrame } from "./SandboxedGfxFrame";
 
@@ -21,6 +23,36 @@ export interface StageVisualLayer {
   clip: Clip;
   media: MediaAsset;
   url: string | null;
+}
+
+function computeTransitionPreviewStyle(
+  layers: StageVisualLayer[],
+  nowSec: number,
+): React.CSSProperties | undefined {
+  for (let i = layers.length - 1; i >= 0; i -= 1) {
+    const trans = layers[i].clip.transition_in;
+    if (!trans) continue;
+    const elapsed = nowSec - layers[i].clip.start_sec;
+    if (elapsed >= 0 && elapsed < trans.duration_sec && trans.duration_sec > 0.01) {
+      const p = Math.max(0, Math.min(1, elapsed / trans.duration_sec));
+      switch (trans.kind) {
+        case "crossfade":
+          return { opacity: p };
+        case "dip_black":
+          return { opacity: p < 0.5 ? 0 : (p - 0.5) * 2 };
+        case "wipe_left":
+          return { transform: `translateX(${((1 - p) * 100).toFixed(2)}%)` };
+        case "wipe_right":
+          return { transform: `translateX(${(-(1 - p) * 100).toFixed(2)}%)` };
+        case "zoom_in":
+          return {
+            opacity: p,
+            transform: `scale(${(0.88 + 0.12 * p).toFixed(4)})`,
+          };
+      }
+    }
+  }
+  return undefined;
 }
 
 interface WebGLProgramStageProps {
@@ -78,6 +110,9 @@ uniform vec2 u_translate;
 uniform float u_scale;
 uniform float u_rotation;
 uniform float u_opacity;
+uniform float u_vignette;
+uniform float u_grain;
+uniform float u_time;
 uniform vec4 u_reframe;
 uniform float u_srcAspect;
 uniform float u_dstAspect;
@@ -141,6 +176,17 @@ void main() {
     lutCoord = (lutCoord * (u_lutSize - 1.0) + 0.5) / u_lutSize;
     vec3 lutCol = texture(u_lut, lutCoord).rgb;
     col = mix(col, lutCol, clamp(u_lutIntensity, 0.0, 1.0));
+  }
+
+  if (u_vignette > 0.001) {
+    float dist = distance(v_uv, vec2(0.5));
+    float vig = smoothstep(0.85, 0.25, dist * (0.8 + u_vignette * 0.7));
+    col *= mix(1.0, vig, clamp(u_vignette, 0.0, 1.0));
+  }
+
+  if (u_grain > 0.001) {
+    float seed = fract(sin(dot(v_uv * 512.0 + u_time * 13.7, vec2(12.9898, 78.233))) * 43758.5453);
+    col = clamp(col + (seed - 0.5) * u_grain * 0.14, 0.0, 1.0);
   }
 
   outColor = vec4(col, texel.a * clamp(u_opacity, 0.0, 1.0));
@@ -329,6 +375,9 @@ export function WebGLProgramStage({
       "u_scale",
       "u_rotation",
       "u_opacity",
+      "u_vignette",
+      "u_grain",
+      "u_time",
       "u_reframe",
       "u_srcAspect",
       "u_dstAspect",
@@ -375,7 +424,8 @@ export function WebGLProgramStage({
     const currentLayers = playableLayersRef.current;
     if (currentLayers.length === 0) return;
 
-    const currentGrade = gradeRef.current;
+    const rawGrade = gradeRef.current;
+    const currentGrade = resolveEffectiveColorGrade(rawGrade);
 
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -400,6 +450,9 @@ export function WebGLProgramStage({
     gl.uniform1f(uniforms.u_sat, currentGrade.saturation);
     gl.uniform1f(uniforms.u_exp, currentGrade.exposure);
     gl.uniform1f(uniforms.u_brightness, currentGrade.brightness ?? 0);
+    gl.uniform1f(uniforms.u_vignette, currentGrade.vignette ?? 0);
+    gl.uniform1f(uniforms.u_grain, currentGrade.grain ?? 0);
+    gl.uniform1f(uniforms.u_time, playheadRef.current);
     gl.uniform1f(uniforms.u_dstAspect, width / Math.max(1, height));
 
     let drewAny = false;
@@ -537,14 +590,22 @@ export function WebGLProgramStage({
       const vid = videoRefs.current[key];
       if (!vid) continue;
 
-      const rawTarget = Math.max(
-        0,
-        playheadSec - layer.clip.start_sec + layer.clip.source_in_sec,
+      const { sourceSec: rawTarget, instantaneousRate } = computeClipSourceTiming(
+        layer.clip,
+        playheadSec,
       );
       const vidDur =
         Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null;
       const targetSec =
         vidDur !== null ? Math.min(rawTarget, Math.max(0, vidDur - 0.04)) : rawTarget;
+
+      if (Math.abs(vid.playbackRate - instantaneousRate) > 0.01) {
+        try {
+          vid.playbackRate = instantaneousRate;
+        } catch {
+          // Ignore unsupported rate
+        }
+      }
 
       const threshold = isPlaying ? 0.10 : 0.015;
       if (vid.readyState < 1) {
@@ -826,11 +887,16 @@ export function WebGLProgramStage({
           ? Math.min(Math.max(width, 720), Math.max(540, Math.round(fittedDims.w * dpr)))
           : 720;
         const targetH = Math.max(2, Math.round((targetW * height) / Math.max(1, width)));
+        const transitionStyle = computeTransitionPreviewStyle(
+          playableLayers,
+          playheadSec,
+        );
         return (
           <canvas
             ref={canvasRef}
             width={targetW}
             height={targetH}
+            style={transitionStyle}
             className={`h-full w-full object-cover ${
               hasVisualMedia ? "opacity-100" : "pointer-events-none opacity-0"
             }`}

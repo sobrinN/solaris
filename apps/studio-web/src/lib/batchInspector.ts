@@ -1,5 +1,5 @@
 import type { CaptionPreset, TimelineCommand } from "@solaris/engine-client";
-import type { SelectedClip } from "./timelineSelection.ts";
+import { countOf, type SelectedClip } from "./timelineSelection.ts";
 
 export type TransformField = "x" | "y" | "scale" | "rotation_deg" | "opacity";
 export type AudioField = "gain_db" | "fade_in_sec" | "fade_out_sec";
@@ -102,10 +102,6 @@ export function buildCaptionStyleBatch(
 
 function batchOf(commands: TimelineCommand[], summary: string): TimelineCommand | null {
   return commands.length > 0 ? { type: "batch", commands, summary } : null;
-}
-
-function countOf(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
 function isValidTransformValue(field: TransformField, value: number): boolean {

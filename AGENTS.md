@@ -58,5 +58,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 npm run typecheck
+npm test
 npm run build
+node tests/e2e/run-e2e.mjs --smoke --build
 ```

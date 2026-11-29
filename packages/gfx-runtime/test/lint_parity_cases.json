@@ -1,0 +1,247 @@
+[
+  {
+    "name": "clean-solaris-card-with-brand-tokens",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"3.0\" style=\"color:var(--brand-ink);\"><div id=\"card\">Hello</div><script>const tl = gsap.timeline({ paused: true }); tl.fromTo(\"#card\", { y: 20, opacity: 0 }, { y: 0, opacity: 1, duration: 0.4, ease: \"expo.out\" }, 0); tl.to(\"#card\", { y: -12, opacity: 0, duration: 0.3, ease: \"power3.in\", immediateRender: false }, 2.7);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-missing-immediate-render-repeated-fromto",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"3.0\" style=\"color:var(--brand-ink);\"><div id=\"dot\"></div><script>const tl = gsap.timeline({ paused: true }); tl.fromTo(\"#dot\", { scale: 1.4, opacity: 1 }, { scale: 1, opacity: 0.5, duration: 0.3 }, 0.2); tl.fromTo(\"#dot\", { scale: 1.4, opacity: 1 }, { scale: 1, opacity: 0.5, duration: 0.3 }, 1.0);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": ["gsap-missing-immediate-render"]
+  },
+  {
+    "name": "gsap-missing-immediate-render-loop-static-selector",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"3.0\" style=\"color:var(--brand-ink);\"><div id=\"pulse\"></div><script>const tl = gsap.timeline({ paused: true }); [0.5, 1.5].forEach((t) => { tl.fromTo(\"#pulse\", { scale: 1.3 }, { scale: 1, duration: 0.3 }, t); });</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": ["gsap-missing-immediate-render"]
+  },
+  {
+    "name": "gsap-missing-immediate-render-guard-split-props-and-immediate-false",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"3.0\" style=\"color:var(--brand-ink);\"><div id=\"nw\"></div><div id=\"dot\"></div><script>const tl = gsap.timeline({ paused: true }); tl.fromTo(\"#nw\", { y: 14, scale: 1.15 }, { y: 0, scale: 1, duration: 0.38, ease: \"back.out(2)\" }, 0.85); tl.fromTo(\"#nw\", { opacity: 0 }, { opacity: 1, duration: 0.22, ease: \"power2.out\" }, 0.85); [0.5, 1.5].forEach((t) => { tl.fromTo(\"#dot\", { scale: 1.4 }, { scale: 1, duration: 0.3, immediateRender: false }, t); });</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-overlapping-tweens-positive",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"3.0\" style=\"color:var(--brand-ink);\"><div id=\"box\"></div><script>const tl = gsap.timeline({ paused: true }); tl.to(\"#box\", { x: 100, duration: 1.0 }, 0.0); tl.to(\"#box\", { x: 200, duration: 0.5 }, 0.5);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": ["gsap-overlapping-tweens"]
+  },
+  {
+    "name": "gsap-overlapping-tweens-guard-overwrite-auto-and-chained-cursor",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"3.0\" style=\"color:var(--brand-ink);\"><div class=\"solar-card\"></div><div id=\"ow\"></div><script>const el = document.querySelector(\".solar-card\"); const tl = gsap.timeline({ paused: true }); tl.fromTo(el, { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.4 }).to(el, { opacity: 1, duration: 1.5 }).to(el, { opacity: 0, duration: 0.3 }); tl.to(\"#ow\", { x: 10, duration: 1.0 }, 0).to(\"#ow\", { x: 20, duration: 0.4, overwrite: \"auto\" }, 0.2);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-css-transform-conflict-positive",
+    "html": "<style>.pill { transform: translateX(40px); }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div class=\"pill\" id=\"p0\">Hi</div><script>const tl = gsap.timeline({ paused: true }); tl.to(\"#p0\", { x: 0, duration: 0.4 }, 0);</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["gsap-css-transform-conflict"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-css-transform-conflict-guard-fromto-rotate-and-scalex0",
+    "html": "<style>.strike { transform: scaleX(0); } .cube { transform: rotateY(-18deg); } .card { transform: translateY(20px); }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><span class=\"strike\" id=\"st\"></span><div class=\"cube\" id=\"cb\"></div><div class=\"card\" id=\"cd\"></div><script>const tl = gsap.timeline({ paused: true }); tl.to(\"#st\", { scaleX: 1, duration: 0.3 }, 0); tl.to(\"#cb\", { rotationY: 0, duration: 0.4 }, 0); tl.fromTo(\"#cd\", { y: 20 }, { y: 0, duration: 0.4 }, 0);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-from-opacity-noop-css-and-standalone-set",
+    "html": "<style>.hero { opacity: 0; }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div class=\"hero\" id=\"h0\">Title</div><script>gsap.from(\"#h0\", { opacity: 0, duration: 0.4 });</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["gsap-from-opacity-noop"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-from-opacity-noop-guard-fractional-and-callback",
+    "html": "<style>.soft { opacity: 0.98; }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div class=\"soft\">Soft</div><div id=\"later\">Later</div><script>const tl = gsap.timeline({ paused: true, onComplete: () => { gsap.set(\"#later\", { opacity: 0 }); } }); tl.from(\".soft\", { opacity: 0, duration: 0.3 }, 0); tl.from(\"#later\", { opacity: 0, duration: 0.3 }, 0);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-cold-seek-hidden-fromto-positive",
+    "html": "<style>.badge { opacity: 0; }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div class=\"badge\" id=\"b1\">New</div><script>const tl = gsap.timeline({ paused: true }); tl.fromTo(\"#b1\", { opacity: 1, y: 10 }, { y: 0, duration: 0.3 }, 0.2);</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["gsap-cold-seek-hidden-fromto"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-cold-seek-hidden-fromto-guard-explicit-to-opacity",
+    "html": "<style>.badge { opacity: 0; }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div class=\"badge\" id=\"b1\">New</div><script>const tl = gsap.timeline({ paused: true }); tl.fromTo(\"#b1\", { scale: 2.0 }, { scale: 1, duration: 0.3 }, 0.2); tl.fromTo(\"#b1\", { opacity: 0 }, { opacity: 1, duration: 0.2 }, 0.2);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-layout-reflow-tween-positive",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div id=\"box\">Hi</div><script>const tl = gsap.timeline({ paused: true }); tl.to(\"#box\", { left: 40, width: 320, duration: 0.5 }, 0);</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["gsap-layout-reflow-tween"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-layout-reflow-tween-guard-set-and-static-css-width",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div id=\"bar\" style=\"width:94%\"></div><script>const tl = gsap.timeline({ paused: true }); tl.set(\"#bar\", { width: \"94%\" }, 0); tl.to(\"#bar\", { scaleX: 1, duration: 0.5 }, 0.1);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-blur-overshoot-ease-positive",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div id=\"card\">Card</div><script>gsap.fromTo(\"#card\", { filter: \"blur(12px)\" }, { filter: \"blur(0px)\", ease: \"back.out(1.7)\", duration: 0.4 });</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["gsap-blur-overshoot-ease"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-blur-overshoot-ease-guard-split-tweens",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div id=\"card\">Card</div><script>const tl = gsap.timeline({ paused: true }); tl.fromTo(\"#card\", { y: 20 }, { y: 0, ease: \"back.out(1.7)\", duration: 0.4 }, 0); tl.fromTo(\"#card\", { filter: \"blur(12px)\" }, { filter: \"blur(0px)\", ease: \"power2.out\", duration: 0.3 }, 0);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "svg-stroke-dashoffset-attr-conflict-positive",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><svg viewBox=\"0 0 100 100\"><path id=\"p\" d=\"M0 50 L100 50\" /></svg><script>const p = document.querySelector(\"#p\"); p.style.strokeDashoffset = 100; gsap.to(\"#p\", { attr: { \"stroke-dashoffset\": 0 }, duration: 1 });</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["svg-stroke-dashoffset-attr-conflict"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "svg-stroke-dashoffset-attr-conflict-guard-css-only",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><svg viewBox=\"0 0 100 100\"><path id=\"p\" d=\"M0 50 L100 50\" /></svg><script>const p = document.querySelector(\"#p\"); const L = p.getTotalLength(); p.style.strokeDasharray = L; p.style.strokeDashoffset = L; gsap.to(p, { strokeDashoffset: 0, duration: 1 });</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "svg-drawon-css-dasharray-conflict-positive",
+    "html": "<style>.line { stroke-dasharray: 10 10; }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><svg viewBox=\"0 0 100 100\"><path class=\"line\" id=\"ln\" d=\"M0 50 L100 50\" /></svg><script>gsap.to(\"#ln\", { strokeDasharray: 200, duration: 1 });</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["svg-drawon-css-dasharray-conflict"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "svg-drawon-css-dasharray-conflict-guard-svg-attr",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><svg viewBox=\"0 0 100 100\"><circle id=\"c\" cx=\"50\" cy=\"50\" r=\"20\" stroke-dasharray=\"10 12\" /></svg><script>gsap.to(\"#c\", { opacity: 1, duration: 0.5 });</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-relative-second-writer-active-overlap",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"3.0\" style=\"color:var(--brand-ink);\"><div id=\"card\">Card</div><script>const tl = gsap.timeline({ paused: true }); tl.to(\"#card\", { x: 100, duration: 1.0 }, 0); tl.to(\"#card\", { x: \"+=50\", duration: 0.5 }, 0.4);</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["gsap-relative-second-writer"],
+    "expected_warning_codes": ["gsap-overlapping-tweens"]
+  },
+  {
+    "name": "gsap-relative-second-writer-repeat-refresh",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"3.0\" style=\"color:var(--brand-ink);\"><div id=\"card\">Card</div><script>gsap.to(\"#card\", { x: \"+=50\", repeat: 2, repeatRefresh: true, duration: 0.4 });</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["gsap-relative-second-writer"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-relative-second-writer-guard-completed-earlier-writer",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"3.0\" style=\"color:var(--brand-ink);\"><div id=\"card\">Card</div><script>const tl = gsap.timeline({ paused: true }); tl.to(\"#card\", { x: 100, duration: 0.5 }, 0); tl.to(\"#card\", { x: \"+=50\", duration: 0.4 }, 0.5);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "gsap-infinite-repeat-warning-with-finite-duration",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"4.0\" style=\"color:var(--brand-ink);\"><div id=\"orb\"></div><script>gsap.to(\"#orb\", { y: 12, duration: 1.0, repeat: -1, yoyo: true });</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": ["gsap-infinite-repeat"]
+  },
+  {
+    "name": "gsap-infinite-repeat-error-without-duration",
+    "html": "<div class=\"clip\" style=\"color:var(--brand-ink);\"><div id=\"orb\"></div><script>gsap.to(\"#orb\", { y: 12, duration: 1.0, repeat: -1 });</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["gsap-infinite-repeat"],
+    "expected_warning_codes": ["missing-timing-attrs"]
+  },
+  {
+    "name": "undefined-css-var-positive",
+    "html": "<style>.card { background: var(--panel-bg); color: var(--brand-ink); }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\"><div class=\"card\">Hi</div></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": ["undefined-css-var"]
+  },
+  {
+    "name": "undefined-css-var-guard-fallback-and-gsap-defined",
+    "html": "<style>:root { --custom-glow: #fff; } .card { color: var(--brand-ink); background: var(--custom-glow); border-color: var(--sheen, -40%); transform: translateX(var(--bx, 0px)); }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\"><div class=\"card\" id=\"c\">Hi</div><script>gsap.fromTo(\"#c\", { \"--bx\": \"-10px\" }, { \"--bx\": \"0px\", duration: 0.4 });</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "css-tight-letter-spacing-positive",
+    "html": "<style>.h1 { letter-spacing: -0.04em; }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div class=\"h1\">Tight</div></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": ["css-tight-letter-spacing"]
+  },
+  {
+    "name": "css-tight-letter-spacing-guard-exact-floor",
+    "html": "<style>.h1 { letter-spacing: -0.025em; } .h2 { letter-spacing: -0.025rem; }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div class=\"h1\">Exact</div><div class=\"h2\">Exact</div></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "no-webgl-threejs-positive-webgl2-and-three",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><canvas id=\"c\"></canvas><script>const gl = document.querySelector(\"#c\").getContext(\"webgl2\"); const scene = new THREE.Scene();</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["no-webgl-threejs"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "no-webgl-threejs-guard-canvas2d-and-comments",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><canvas id=\"c\"></canvas><script>// Never use THREE.Scene or getContext('webgl')\nconst ctx = document.querySelector(\"#c\").getContext(\"2d\"); ctx.fillRect(0, 0, 10, 10);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "first-tl-call-no-pos-arg-overlap",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div id=\"box\">Box</div><script>const tl = gsap.timeline({ paused: true }); tl.to('#box', { x: 100, duration: 1.0 }); tl.to('#box', { x: 200, duration: 0.5 }, 0.5);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": ["gsap-overlapping-tweens"]
+  },
+  {
+    "name": "first-tl-call-no-pos-arg-immediate-render",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"3.0\" style=\"color:var(--brand-ink);\"><div id=\"box\">Box</div><script>const tl = gsap.timeline({ paused: true }); tl.to('#box', { opacity: 1, duration: 0.4 }); tl.fromTo('#box', { opacity: 1 }, { opacity: 0, duration: 0.3 }, 2.0);</script></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": ["gsap-missing-immediate-render"]
+  },
+  {
+    "name": "dollar-fetch-parity-and-svg-rotation-string-guard",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"10\"/></svg><script>const $fetch = (x) => x; $fetch('local'); const label = 'rotation';</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["no-fetch"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "scientific-letter-spacing-parity",
+    "html": "<style>.t { letter-spacing: -4e-2em; }</style><div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><div class=\"t\">Hi</div></div>",
+    "expected_valid": true,
+    "expected_error_codes": [],
+    "expected_warning_codes": []
+  }
+]

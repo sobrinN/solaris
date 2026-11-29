@@ -219,6 +219,7 @@ async fn request_repaired_html(
          - SVG & DIAGRAM ANTI-COLLISION & CENTERING: NEVER leave a cyan/accent dot or circle sitting on top of text (like a central panel title). Move multi-word labels, risk cards, or callouts into clean HTML CSS Flex/Grid containers rather than cramped `<text x y>` over dense SVG paths. Keep short SVG labels cleanly outside node radii (`>= 16px` clearance), center hero diagrams symmetrically at `(W/2, H/2)`, and keep `>= 32px` inner padding inside enclosing shields/rings so labels never cross outlines. Whenever GSAP animates `rotation` or `scale` on an SVG element, ALWAYS specify explicit `svgOrigin: \"<cx> <cy>\"` matching the `viewBox` center so rotating globes/rings never swing off-center. Populate any empty placeholder node circle with a crisp linear icon or solid glowing core dot.\n\
          - REMOVE any unsolicited scene/step counter badges (`01 / 06`, `02/06`, `ETAPA 02`, `PASSO 1`, `STEP 2`, `Scene 1/6`) and REMOVE any useless bottom loading/progress bars unless the defect explicitly asks to keep them.\n\
          - Keep at least `16px` (`3vw`) padding inside cards/viewport so zero characters clip, keep secondary footers/disclaimers `>= 13px` at `>= 0.70` ink opacity, and never let absolute-positioned badges overlap captions or headlines.\n\
+         - DETERMINISTIC DOM & CONTRAST REPAIRS: When a defect includes `selector`, `fix_hint`, `suggested_color`, or `measured_ratio`, target that exact `selector` and use `suggested_color` (or darken/opaque the card backdrop) to pass WCAG 2.1 AA contrast (`4.5:1` normal / `3.0:1` large).\n\
          - {brand_palette_note}\n\
          - Keep strict Solaris sandbox rules: root `<div class=\"clip\" data-start=\"0\" data-duration=\"<duration_sec from user JSON>\">`, full-canvas `position:fixed;inset:0;width:100vw;height:100vh;overflow:hidden;`, inline GSAP (`window.gsap`) ONLY, ZERO `<script src=...>`, ZERO `<link>`, ZERO external URLs/CDNs, ZERO `Math.random`/`Date.now`/`setInterval`/`setTimeout`/`requestAnimationFrame`/`fetch`.\n\
          - Return ONLY a valid JSON object: {{\"inline_html\": \"<complete repaired HTML>\"}} (no markdown fences, no commentary)."
@@ -232,6 +233,10 @@ async fn request_repaired_html(
                 "severity": d.severity,
                 "defect": d.defect,
                 "fix_instruction": d.fix_instruction,
+                "selector": d.selector,
+                "fix_hint": d.fix_hint,
+                "suggested_color": d.suggested_color,
+                "measured_ratio": d.measured_ratio,
             })
         })
         .collect();
@@ -496,6 +501,7 @@ pub(super) async fn repair_gfx_clips_from_vision(
             ),
             time_sec: Some(plan.clip.start_sec),
             auto_fixed: true,
+            ..Default::default()
         });
         backend.emit_log(LogEntry {
             id: uuid::Uuid::new_v4().to_string(),
@@ -568,8 +574,12 @@ mod tests {
                             r#"<div class="clip" data-start="0" data-duration="4">Scene</div>"#
                                 .into(),
                         ),
+                        motion_assertions: Vec::new(),
                     },
                 },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
             });
         }
         let fixes = vec![
@@ -578,18 +588,21 @@ mod tests {
                 severity: "issue".into(),
                 defect: "Ghost".into(),
                 fix_instruction: "Ignore".into(),
+                ..Default::default()
             },
             VisionClipFix {
                 clip_id: "s1".into(),
                 severity: "warning".into(),
                 defect: "Progress bar".into(),
                 fix_instruction: "Remove progress bar".into(),
+                ..Default::default()
             },
             VisionClipFix {
                 clip_id: "s2".into(),
                 severity: "issue".into(),
                 defect: "Clipped label".into(),
                 fix_instruction: "Add padding".into(),
+                ..Default::default()
             },
         ];
         let plans = group_actionable_fixes(&proj, &fixes, &HashMap::new());

@@ -170,4 +170,10 @@ pub trait SolarisBackend: Send + Sync {
 
     /// Emit a structured diagnostic log entry to the workspace log bus / UI Logs panel.
     fn emit_log(&self, _entry: LogEntry) {}
+
+    /// Directories (e.g., workspace `uploads/`, `brands_media/`, `exports/`) that
+    /// `preview.compare_reference` is permitted to read reference frames from.
+    fn allowed_reference_dirs(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }

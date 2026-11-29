@@ -367,9 +367,78 @@ pub fn all_tools() -> Vec<ToolSpec> {
             annotations: MUTATE_IDEMPOTENT,
         },
         ToolSpec {
+            mcp_name: "timeline.set_transition",
+            llm_name: "timeline_set_transition",
+            description: "Set or clear an incoming seam transition (crossfade, wipe_left, wipe_right, dip_black, zoom_in) on a clip.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "track_id": {"type": "string"},
+                    "clip_id": {"type": "string"},
+                    "kind": {"type": ["string", "null"], "enum": ["crossfade", "wipe_left", "wipe_right", "dip_black", "zoom_in", null]},
+                    "duration_sec": {"type": "number"}
+                },
+                "required": ["project_id", "track_id", "clip_id"]
+            }),
+            annotations: MUTATE_IDEMPOTENT,
+        },
+        ToolSpec {
+            mcp_name: "timeline.set_speed",
+            llm_name: "timeline_set_speed",
+            description: "Set playback_rate (0.25..=4.0) and optional speed_ramp preset (uniform, ease_in, ease_out, pulse) on a clip.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "track_id": {"type": "string"},
+                    "clip_id": {"type": "string"},
+                    "playback_rate": {"type": ["number", "null"]},
+                    "speed_ramp": {"type": ["string", "null"], "enum": ["uniform", "ease_in", "ease_out", "pulse", null]}
+                },
+                "required": ["project_id", "track_id", "clip_id"]
+            }),
+            annotations: MUTATE_IDEMPOTENT,
+        },
+        ToolSpec {
+            mcp_name: "timeline.batch",
+            llm_name: "timeline_batch",
+            description: "Apply multiple TimelineCommand operations atomically, or validate them with dry_run: true without mutating the live project.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "commands": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Array of TimelineCommand objects to execute in order."
+                    },
+                    "summary": {"type": "string"},
+                    "dry_run": {"type": "boolean"}
+                },
+                "required": ["project_id", "commands"]
+            }),
+            annotations: MUTATE_NON_IDEMPOTENT,
+        },
+        ToolSpec {
+            mcp_name: "timeline.inspect_clip",
+            llm_name: "timeline_inspect_clip",
+            description: "Inspect a clip's preflight editability, track lock state, overlaps, timing, playback_rate, and transition_in.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "track_id": {"type": "string"},
+                    "clip_id": {"type": "string"}
+                },
+                "required": ["project_id", "track_id", "clip_id"]
+            }),
+            annotations: READ_ONLY,
+        },
+        ToolSpec {
             mcp_name: "color.set_grade",
             llm_name: "color_set_grade",
-            description: "Set project active_grade (or clip-scoped FX grade) with Lift/Gamma/Gain, temp, tint, contrast, saturation, exposure, brightness, and LUT.",
+            description: "Set project active_grade (or clip-scoped FX grade) with Lift/Gamma/Gain, temp, tint, contrast, saturation, exposure, brightness, vignette, grain, look_preset, and LUT.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -386,11 +455,30 @@ pub fn all_tools() -> Vec<ToolSpec> {
                     "temp": {"type": "number"},
                     "tint": {"type": "number"},
                     "lut_path": {"type": ["string", "null"]},
-                    "lut_intensity": {"type": "number"}
+                    "lut_intensity": {"type": "number"},
+                    "vignette": {"type": "number"},
+                    "grain": {"type": "number"},
+                    "look_preset": {"type": ["string", "null"]}
                 },
                 "required": ["project_id"]
             }),
             annotations: MUTATE_IDEMPOTENT,
+        },
+        ToolSpec {
+            mcp_name: "color.compare_looks",
+            llm_name: "color_compare_looks",
+            description: "Render candidate look presets (solar-warm, teal-orange, noir-contrast, clean-editorial, vintage-film) at a sample timestamp into a contact-sheet PNG.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "time_sec": {"type": "number"},
+                    "presets": {"type": "array", "items": {"type": "string"}},
+                    "tile_width": {"type": "integer"}
+                },
+                "required": ["project_id"]
+            }),
+            annotations: READ_ONLY,
         },
         ToolSpec {
             mcp_name: "color.place_grade_clip",
@@ -414,7 +502,10 @@ pub fn all_tools() -> Vec<ToolSpec> {
                     "temp": {"type": "number"},
                     "tint": {"type": "number"},
                     "lut_path": {"type": ["string", "null"]},
-                    "lut_intensity": {"type": "number"}
+                    "lut_intensity": {"type": "number"},
+                    "vignette": {"type": "number"},
+                    "grain": {"type": "number"},
+                    "look_preset": {"type": ["string", "null"]}
                 },
                 "required": ["project_id", "clip_id", "start_sec", "duration_sec"]
             }),
@@ -565,6 +656,20 @@ pub fn all_tools() -> Vec<ToolSpec> {
                     "inline_html": {
                         "type": "string",
                         "description": "Full seekable HTML/CSS/SVG/GSAP snippet (<div class=\"clip\" data-start=\"0\" data-duration=\"...\">...</div>). Required unless referencing a saved template via asset_id."
+                    },
+                    "motion_assertions": {
+                        "type": "array",
+                        "description": "Optional DOM/visibility assertions verified by Chromium CDP QA.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "selector": {"type": "string"},
+                                "min_opacity": {"type": ["number", "null"], "minimum": 0.0, "maximum": 1.0},
+                                "visible_at_sec": {"type": ["number", "null"], "minimum": 0.0},
+                                "no_overflow": {"type": "boolean"}
+                            },
+                            "required": ["selector"]
+                        }
                     }
                 },
                 "required": ["project_id", "clip_id", "label", "start_sec", "duration_sec"]
@@ -574,7 +679,7 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "gfx.update_clip",
             llm_name: "gfx_update_clip",
-            description: "Surgically edit ONE existing G1 GFX clip in place (same clip_id, single undo step): change label, start_sec, duration_sec, inline_html (auto-linted), asset_id, or deep-merge props. Use this instead of placing a duplicate clip when refining.",
+            description: "Surgically edit ONE existing G1 GFX clip in place (same clip_id, single undo step): change label, start_sec, duration_sec, inline_html (auto-linted), asset_id, motion_assertions, or deep-merge props. Use this instead of placing a duplicate clip when refining.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -585,7 +690,21 @@ pub fn all_tools() -> Vec<ToolSpec> {
                     "duration_sec": {"type": "number", "minimum": 0.05},
                     "asset_id": {"type": "string"},
                     "props": {"type": "object"},
-                    "inline_html": {"type": "string"}
+                    "inline_html": {"type": "string"},
+                    "motion_assertions": {
+                        "type": "array",
+                        "description": "Optional DOM/visibility assertions verified by Chromium CDP QA (replaces existing assertions when provided).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "selector": {"type": "string"},
+                                "min_opacity": {"type": ["number", "null"], "minimum": 0.0, "maximum": 1.0},
+                                "visible_at_sec": {"type": ["number", "null"], "minimum": 0.0},
+                                "no_overflow": {"type": "boolean"}
+                            },
+                            "required": ["selector"]
+                        }
+                    }
                 },
                 "required": ["project_id", "clip_id"]
             }),
@@ -605,7 +724,7 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "audio.set_mix",
             llm_name: "audio_set_mix",
-            description: "Set gain_db, ducking, and fade_in/fade_out on a timeline clip.",
+            description: "Set gain_db, ducking, fade_in/fade_out, voice spectral carving, highpass_hz, presence_db, and compression on a timeline clip.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -616,7 +735,11 @@ pub fn all_tools() -> Vec<ToolSpec> {
                     "ducking_enabled": {"type": "boolean"},
                     "duck_target_db": {"type": "number"},
                     "fade_in_sec": {"type": "number"},
-                    "fade_out_sec": {"type": "number"}
+                    "fade_out_sec": {"type": "number"},
+                    "carve_against_voice": {"type": "boolean"},
+                    "highpass_hz": {"type": ["number", "null"]},
+                    "presence_db": {"type": ["number", "null"]},
+                    "compress": {"type": "boolean"}
                 },
                 "required": ["project_id", "track_id", "clip_id"]
             }),
@@ -697,6 +820,46 @@ pub fn all_tools() -> Vec<ToolSpec> {
             annotations: READ_ONLY,
         },
         ToolSpec {
+            mcp_name: "preview.capture_review_sheets",
+            llm_name: "preview_capture_review_sheets",
+            description: "Generate multi-mode PNG visual review contact sheets ('cut_seams', 'beats', 'phone_360') across timeline seams and scene beats.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "modes": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["cut_seams", "beats", "phone_360"]
+                        },
+                        "description": "Defaults to [\"cut_seams\", \"beats\", \"phone_360\"]."
+                    },
+                    "max_seams": {"type": "integer", "minimum": 1, "maximum": 12},
+                    "max_beats": {"type": "integer", "minimum": 1, "maximum": 16},
+                    "include_hook": {"type": "boolean"}
+                },
+                "required": ["project_id"]
+            }),
+            annotations: READ_ONLY,
+        },
+        ToolSpec {
+            mcp_name: "preview.compare_reference",
+            llm_name: "preview_compare_reference",
+            description: "Compare a rendered project preview frame at time_sec against a reference image or video frame, returning SSIM, PSNR (dB), and mean_abs_diff.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "time_sec": {"type": "number"},
+                    "reference_path": {"type": "string"},
+                    "reference_time_sec": {"type": "number"}
+                },
+                "required": ["project_id", "time_sec", "reference_path"]
+            }),
+            annotations: READ_ONLY,
+        },
+        ToolSpec {
             mcp_name: "render.export",
             llm_name: "render_export",
             description: "Start a dual-path FFmpeg + Chromium export job.",
@@ -727,7 +890,11 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
             "brand.get_playbook",
             "color.get_scope_stats",
             "assets.search",
+            "timeline.inspect_clip",
+            "timeline.batch",
             "preview.capture_frame",
+            "preview.capture_review_sheets",
+            "preview.compare_reference",
         ],
         AgentRole::Razor => &[
             "project.get",
@@ -739,6 +906,10 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
             "timeline.trim_clip",
             "timeline.delete_clip",
             "timeline.set_transform",
+            "timeline.set_transition",
+            "timeline.set_speed",
+            "timeline.batch",
+            "timeline.inspect_clip",
             "preview.capture_frame",
         ],
         AgentRole::BRoll => &[
@@ -750,6 +921,10 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
             "timeline.trim_clip",
             "timeline.delete_clip",
             "timeline.set_transform",
+            "timeline.set_transition",
+            "timeline.set_speed",
+            "timeline.batch",
+            "timeline.inspect_clip",
             "preview.capture_frame",
         ],
         AgentRole::Grade => &[
@@ -760,6 +935,8 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
             "color.get_scope_stats",
             "color.set_grade",
             "color.place_grade_clip",
+            "color.compare_looks",
+            "timeline.inspect_clip",
             "preview.capture_frame",
         ],
         // Captions come strictly from transcribed narration; scripted captions are not
@@ -775,6 +952,8 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
             "timeline.trim_clip",
             "timeline.delete_clip",
             "timeline.set_transform",
+            "timeline.batch",
+            "timeline.inspect_clip",
             "preview.capture_frame",
         ],
         AgentRole::Gfx => &[
@@ -790,6 +969,8 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
             "timeline.trim_clip",
             "timeline.delete_clip",
             "timeline.set_transform",
+            "timeline.batch",
+            "timeline.inspect_clip",
             "preview.capture_frame",
         ],
         AgentRole::Mix => &[
@@ -798,6 +979,8 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
             "timeline.place_clip",
             "timeline.trim_clip",
             "timeline.delete_clip",
+            "timeline.batch",
+            "timeline.inspect_clip",
             "audio.set_mix",
             "audio.normalize_lufs",
             "audio.enable_ducking",
@@ -862,9 +1045,14 @@ pub fn normalize_tool_name(raw: &str) -> &str {
         ("timeline_trim_clip", "timeline.trim_clip"),
         ("timeline_delete_clip", "timeline.delete_clip"),
         ("timeline_set_transform", "timeline.set_transform"),
+        ("timeline_set_transition", "timeline.set_transition"),
+        ("timeline_set_speed", "timeline.set_speed"),
+        ("timeline_batch", "timeline.batch"),
+        ("timeline_inspect_clip", "timeline.inspect_clip"),
         ("color_set_grade", "color.set_grade"),
         ("color_place_grade_clip", "color.place_grade_clip"),
         ("color_get_scope_stats", "color.get_scope_stats"),
+        ("color_compare_looks", "color.compare_looks"),
         (
             "captions_generate_from_transcript",
             "captions.generate_from_transcript",
@@ -884,6 +1072,11 @@ pub fn normalize_tool_name(raw: &str) -> &str {
         ("brand_get_playbook", "brand.get_playbook"),
         ("preview_seek", "preview.seek"),
         ("preview_capture_frame", "preview.capture_frame"),
+        (
+            "preview_capture_review_sheets",
+            "preview.capture_review_sheets",
+        ),
+        ("preview_compare_reference", "preview.compare_reference"),
         ("render_export", "render.export"),
     ] {
         if raw == spec.0 {

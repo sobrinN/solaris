@@ -50,7 +50,7 @@ export function isOmniModalModel(candidate: ModelCandidate): boolean {
   );
 }
 
-export function isVisionFallbackModel(candidate: ModelCandidate): boolean {
+function isVisionFallbackModel(candidate: ModelCandidate): boolean {
   if (candidate.match_tier) {
     return candidate.match_tier === "smart_fallback";
   }

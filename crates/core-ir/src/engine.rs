@@ -9,7 +9,7 @@ use crate::commands::{AgentRole, CommandMeta, EngineEvent, OpResult, TimelineCom
 use crate::error::CoreError;
 use crate::model::{
     AudioSettings, CaptionBlock, Clip, ClipKind, ColorGrade, GfxInstance,
-    MediaIntelligenceManifest, OpLogEntry, Project, SmartReframeBox, Transform2D,
+    MediaIntelligenceManifest, OpLogEntry, Project, SmartReframeBox, Transform2D, TransitionSpec,
 };
 use crate::registry::MAX_GFX_HTML_BYTES;
 
@@ -44,6 +44,29 @@ fn validate_gfx_instance(gfx: &GfxInstance) -> Result<(), CoreError> {
         return Err(CoreError::InvalidOperation(format!(
             "gfx inline_html exceeds maximum size of {MAX_GFX_HTML_BYTES} bytes"
         )));
+    }
+    for (idx, assertion) in gfx.motion_assertions.iter().enumerate() {
+        if assertion.selector.trim().is_empty() {
+            return Err(CoreError::InvalidOperation(format!(
+                "gfx motion_assertions[{idx}].selector cannot be empty"
+            )));
+        }
+        if let Some(min_op) = assertion.min_opacity {
+            ensure_finite(min_op, &format!("motion_assertions[{idx}].min_opacity"))?;
+            if !(0.0..=1.0).contains(&min_op) {
+                return Err(CoreError::InvalidOperation(format!(
+                    "gfx motion_assertions[{idx}].min_opacity must be within [0.0, 1.0]"
+                )));
+            }
+        }
+        if let Some(vis_t) = assertion.visible_at_sec {
+            ensure_finite(vis_t, &format!("motion_assertions[{idx}].visible_at_sec"))?;
+            if vis_t < 0.0 {
+                return Err(CoreError::InvalidOperation(format!(
+                    "gfx motion_assertions[{idx}].visible_at_sec must be >= 0"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -93,6 +116,17 @@ fn validate_audio_settings(audio: &AudioSettings) -> Result<(), CoreError> {
             "audio fade_in_sec and fade_out_sec must be >= 0".to_string(),
         ));
     }
+    if let Some(hz) = audio.highpass_hz {
+        ensure_finite(hz, "audio.highpass_hz")?;
+        if hz <= 0.0 {
+            return Err(CoreError::InvalidOperation(
+                "audio highpass_hz must be > 0".to_string(),
+            ));
+        }
+    }
+    if let Some(db) = audio.presence_db {
+        ensure_finite(db, "audio.presence_db")?;
+    }
     Ok(())
 }
 
@@ -112,7 +146,10 @@ fn validate_color_grade(grade: &ColorGrade) -> Result<(), CoreError> {
         (grade.contrast, "contrast"),
         (grade.saturation, "saturation"),
         (grade.exposure, "exposure"),
+        (grade.brightness, "brightness"),
         (grade.lut_intensity, "lut_intensity"),
+        (grade.vignette, "vignette"),
+        (grade.grain, "grain"),
     ] {
         ensure_finite(val, label)?;
     }
@@ -124,6 +161,36 @@ fn validate_color_grade(grade: &ColorGrade) -> Result<(), CoreError> {
     if !(0.0..=1.0).contains(&grade.lut_intensity) {
         return Err(CoreError::InvalidOperation(
             "grade lut_intensity must be within [0.0, 1.0]".to_string(),
+        ));
+    }
+    if !(0.0..=1.0).contains(&grade.vignette) {
+        return Err(CoreError::InvalidOperation(
+            "grade vignette must be within [0.0, 1.0]".to_string(),
+        ));
+    }
+    if !(0.0..=1.0).contains(&grade.grain) {
+        return Err(CoreError::InvalidOperation(
+            "grade grain must be within [0.0, 1.0]".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_transition(spec: &TransitionSpec) -> Result<(), CoreError> {
+    ensure_finite(spec.duration_sec, "transition_in.duration_sec")?;
+    if !(0.05..=5.0).contains(&spec.duration_sec) {
+        return Err(CoreError::InvalidOperation(
+            "transition duration_sec must be within [0.05, 5.0]".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_playback_rate(rate: f64) -> Result<(), CoreError> {
+    ensure_finite(rate, "playback_rate")?;
+    if !(0.25..=4.0).contains(&rate) {
+        return Err(CoreError::InvalidOperation(
+            "playback_rate must be within [0.25, 4.0]".to_string(),
         ));
     }
     Ok(())
@@ -666,6 +733,12 @@ impl ProjectEngine {
                 ensure_finite_span(clip.start_sec, clip.duration_sec, clip.source_in_sec)?;
                 validate_transform(&clip.transform)?;
                 validate_audio_settings(&clip.audio)?;
+                if let Some(ref trans) = clip.transition_in {
+                    validate_transition(trans)?;
+                }
+                if let Some(rate) = clip.playback_rate {
+                    validate_playback_rate(rate)?;
+                }
                 match &clip.payload {
                     ClipKind::Caption { caption } => validate_caption_block(caption)?,
                     ClipKind::Grade { grade } => validate_color_grade(grade)?,
@@ -744,13 +817,15 @@ impl ProjectEngine {
                 }
                 let left_duration = split_at_timeline_sec - left.start_sec;
                 let right_duration = clip_end - split_at_timeline_sec;
-                let right_source_in = left.source_in_sec + left_duration;
+                let rate = left.playback_rate.unwrap_or(1.0);
+                let right_source_in = left.source_in_sec + left_duration * rate;
                 ensure_finite_span(split_at_timeline_sec, right_duration, right_source_in)?;
                 let mut right = left.clone();
                 right.id = right_clip_id;
                 right.start_sec = split_at_timeline_sec;
                 right.duration_sec = right_duration;
                 right.source_in_sec = right_source_in;
+                right.transition_in = None;
                 left.duration_sec = left_duration;
 
                 if let (
@@ -895,6 +970,65 @@ impl ProjectEngine {
                     "program.stage".to_string(),
                 ))
             }
+            TimelineCommand::SetClipTransition {
+                track_id,
+                clip_id,
+                transition_in,
+            } => {
+                if let Some(ref spec) = transition_in {
+                    validate_transition(spec)?;
+                }
+                let track = self
+                    .project
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == track_id)
+                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
+                let clip = track
+                    .clips
+                    .iter_mut()
+                    .find(|c| c.id == clip_id)
+                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                clip.transition_in = transition_in.clone();
+                let summary = match transition_in {
+                    Some(spec) => format!(
+                        "set {:?} transition ({:.2}s) on '{}'",
+                        spec.kind, spec.duration_sec, clip.label
+                    ),
+                    None => format!("cleared transition on '{}'", clip.label),
+                };
+                Ok((summary, format!("timeline.clip.{clip_id}")))
+            }
+            TimelineCommand::SetClipSpeed {
+                track_id,
+                clip_id,
+                playback_rate,
+                speed_ramp,
+            } => {
+                if let Some(rate) = playback_rate {
+                    validate_playback_rate(rate)?;
+                }
+                let track = self
+                    .project
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == track_id)
+                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
+                let clip = track
+                    .clips
+                    .iter_mut()
+                    .find(|c| c.id == clip_id)
+                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                clip.playback_rate = playback_rate;
+                clip.speed_ramp = speed_ramp;
+                let summary = format!(
+                    "set speed {:.2}x ({:?}) on '{}'",
+                    playback_rate.unwrap_or(1.0),
+                    speed_ramp,
+                    clip.label
+                );
+                Ok((summary, format!("timeline.clip.{clip_id}")))
+            }
             TimelineCommand::SetColorGrade {
                 grade,
                 track_id,
@@ -1013,6 +1147,9 @@ impl ProjectEngine {
                     transform: Transform2D::default(),
                     audio: AudioSettings::default(),
                     payload: ClipKind::Gfx { gfx },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
                 });
                 track
                     .clips
@@ -1228,7 +1365,9 @@ pub fn load_project(path: &Path) -> Result<Project, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{AspectPreset, ColorGrade, RgbTriplet};
+    use crate::model::{
+        AspectPreset, ColorGrade, MotionAssertion, RgbTriplet, SpeedRampPreset, TransitionKind,
+    };
 
     fn sample_clip(id: &str, start: f64, duration: f64) -> Clip {
         Clip {
@@ -1243,6 +1382,9 @@ mod tests {
                 media_id: "m1".to_string(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         }
     }
 
@@ -1397,6 +1539,7 @@ mod tests {
                         asset_id: Some("stat-card-solar".to_string()),
                         props: serde_json::json!({ "value": "10 HRS" }),
                         inline_html: None,
+                        motion_assertions: Vec::new(),
                     },
                 },
                 CommandMeta {
@@ -1629,6 +1772,9 @@ mod tests {
                     highlight_color: "#F7B733".into(),
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
         engine
             .apply(
@@ -1683,6 +1829,9 @@ mod tests {
                         payload: ClipKind::Grade {
                             grade: ColorGrade::default(),
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     },
                 },
                 CommandMeta::default(),
@@ -1793,6 +1942,7 @@ mod tests {
                             asset_id: None,
                             props: serde_json::json!({}),
                             inline_html: Some(oversized.clone()),
+                            motion_assertions: Vec::new(),
                         },
                     },
                     meta.clone(),
@@ -1812,8 +1962,12 @@ mod tests {
                     asset_id: None,
                     props: serde_json::json!({}),
                     inline_html: Some(oversized),
+                    motion_assertions: Vec::new(),
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
         assert!(
             engine
@@ -1895,6 +2049,7 @@ mod tests {
                             asset_id: None,
                             props: serde_json::json!({}),
                             inline_html: None,
+                            motion_assertions: Vec::new(),
                         },
                     },
                     meta.clone(),
@@ -2231,6 +2386,9 @@ mod tests {
                     highlight_color: "#F7B733".into(),
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
         engine
             .apply(
@@ -2268,5 +2426,385 @@ mod tests {
         assert!((caption.words[0].end_sec - 4.0).abs() < 1e-6);
         assert!((caption.words[1].start_sec - 4.1).abs() < 1e-6);
         assert!((caption.words[1].end_sec - 4.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn set_clip_transition_validates_and_undoes() {
+        let mut engine =
+            ProjectEngine::new(Project::new_default("trans", AspectPreset::Vertical9x16));
+        let meta = CommandMeta::default();
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "v1".into(),
+                    clip: sample_clip("c1", 0.0, 4.0),
+                },
+                meta.clone(),
+            )
+            .unwrap();
+
+        // Reject out-of-range duration
+        assert!(
+            engine
+                .apply(
+                    TimelineCommand::SetClipTransition {
+                        track_id: "v1".into(),
+                        clip_id: "c1".into(),
+                        transition_in: Some(TransitionSpec {
+                            kind: TransitionKind::Crossfade,
+                            duration_sec: 0.01,
+                        }),
+                    },
+                    meta.clone(),
+                )
+                .is_err()
+        );
+
+        engine
+            .apply(
+                TimelineCommand::SetClipTransition {
+                    track_id: "v1".into(),
+                    clip_id: "c1".into(),
+                    transition_in: Some(TransitionSpec {
+                        kind: TransitionKind::WipeLeft,
+                        duration_sec: 0.5,
+                    }),
+                },
+                meta.clone(),
+            )
+            .unwrap();
+
+        let v1 = engine
+            .project()
+            .tracks
+            .iter()
+            .find(|t| t.id == "v1")
+            .unwrap();
+        assert_eq!(
+            v1.clips[0].transition_in,
+            Some(TransitionSpec {
+                kind: TransitionKind::WipeLeft,
+                duration_sec: 0.5,
+            })
+        );
+
+        engine.undo().unwrap();
+        let v1 = engine
+            .project()
+            .tracks
+            .iter()
+            .find(|t| t.id == "v1")
+            .unwrap();
+        assert_eq!(v1.clips[0].transition_in, None);
+    }
+
+    #[test]
+    fn set_clip_speed_validates_and_applies() {
+        let mut engine =
+            ProjectEngine::new(Project::new_default("speed", AspectPreset::Vertical9x16));
+        let meta = CommandMeta::default();
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "v1".into(),
+                    clip: sample_clip("c1", 0.0, 4.0),
+                },
+                meta.clone(),
+            )
+            .unwrap();
+
+        assert!(
+            engine
+                .apply(
+                    TimelineCommand::SetClipSpeed {
+                        track_id: "v1".into(),
+                        clip_id: "c1".into(),
+                        playback_rate: Some(5.0),
+                        speed_ramp: None,
+                    },
+                    meta.clone(),
+                )
+                .is_err()
+        );
+
+        engine
+            .apply(
+                TimelineCommand::SetClipSpeed {
+                    track_id: "v1".into(),
+                    clip_id: "c1".into(),
+                    playback_rate: Some(1.5),
+                    speed_ramp: Some(SpeedRampPreset::EaseIn),
+                },
+                meta,
+            )
+            .unwrap();
+
+        let v1 = engine
+            .project()
+            .tracks
+            .iter()
+            .find(|t| t.id == "v1")
+            .unwrap();
+        assert_eq!(v1.clips[0].playback_rate, Some(1.5));
+        assert_eq!(v1.clips[0].speed_ramp, Some(SpeedRampPreset::EaseIn));
+    }
+
+    #[test]
+    fn color_grade_validates_vignette_and_grain() {
+        let mut engine =
+            ProjectEngine::new(Project::new_default("grade", AspectPreset::Vertical9x16));
+        let meta = CommandMeta::default();
+        let bad = ColorGrade {
+            vignette: 1.5,
+            ..ColorGrade::default()
+        };
+        assert!(
+            engine
+                .apply(
+                    TimelineCommand::SetColorGrade {
+                        grade: bad,
+                        track_id: None,
+                        clip_id: None,
+                    },
+                    meta.clone(),
+                )
+                .is_err()
+        );
+
+        let good = ColorGrade {
+            vignette: 0.35,
+            grain: 0.2,
+            look_preset: Some("solar-warm".to_string()),
+            ..ColorGrade::default()
+        };
+        engine
+            .apply(
+                TimelineCommand::SetColorGrade {
+                    grade: good,
+                    track_id: None,
+                    clip_id: None,
+                },
+                meta,
+            )
+            .unwrap();
+        assert_eq!(engine.project().active_grade.vignette, 0.35);
+        assert_eq!(engine.project().active_grade.grain, 0.2);
+        assert_eq!(
+            engine.project().active_grade.look_preset.as_deref(),
+            Some("solar-warm")
+        );
+    }
+
+    #[test]
+    fn color_grade_rejects_non_finite_brightness() {
+        let mut engine =
+            ProjectEngine::new(Project::new_default("bright", AspectPreset::Vertical9x16));
+        let meta = CommandMeta::default();
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bad = ColorGrade {
+                brightness: bad_val,
+                ..ColorGrade::default()
+            };
+            assert!(
+                engine
+                    .apply(
+                        TimelineCommand::SetColorGrade {
+                            grade: bad,
+                            track_id: None,
+                            clip_id: None,
+                        },
+                        meta.clone(),
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn gfx_validates_motion_assertions() {
+        let mut engine =
+            ProjectEngine::new(Project::new_default("gfx-ma", AspectPreset::Vertical9x16));
+        let meta = CommandMeta::default();
+
+        let bad_cases = vec![
+            MotionAssertion {
+                selector: "   ".to_string(),
+                min_opacity: Some(0.9),
+                visible_at_sec: Some(0.5),
+                no_overflow: true,
+            },
+            MotionAssertion {
+                selector: ".headline".to_string(),
+                min_opacity: Some(1.5),
+                visible_at_sec: Some(0.5),
+                no_overflow: false,
+            },
+            MotionAssertion {
+                selector: ".headline".to_string(),
+                min_opacity: Some(f64::NAN),
+                visible_at_sec: Some(0.5),
+                no_overflow: false,
+            },
+            MotionAssertion {
+                selector: ".headline".to_string(),
+                min_opacity: Some(0.8),
+                visible_at_sec: Some(-0.1),
+                no_overflow: false,
+            },
+            MotionAssertion {
+                selector: ".headline".to_string(),
+                min_opacity: Some(0.8),
+                visible_at_sec: Some(f64::INFINITY),
+                no_overflow: false,
+            },
+        ];
+
+        for (i, assertion) in bad_cases.into_iter().enumerate() {
+            let res = engine.apply(
+                TimelineCommand::PlaceGfx {
+                    track_id: "g1".to_string(),
+                    clip_id: format!("bad-{i}"),
+                    label: "Bad GFX".to_string(),
+                    start_sec: 0.0,
+                    duration_sec: 2.0,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: serde_json::json!({}),
+                        inline_html: Some("<div class=\"clip\"></div>".to_string()),
+                        motion_assertions: vec![assertion],
+                    },
+                },
+                meta.clone(),
+            );
+            assert!(res.is_err(), "expected case {i} to fail validation");
+        }
+
+        engine
+            .apply(
+                TimelineCommand::PlaceGfx {
+                    track_id: "g1".to_string(),
+                    clip_id: "good-gfx".to_string(),
+                    label: "Good GFX".to_string(),
+                    start_sec: 0.0,
+                    duration_sec: 2.0,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: serde_json::json!({}),
+                        inline_html: Some("<div class=\"clip\"></div>".to_string()),
+                        motion_assertions: vec![MotionAssertion {
+                            selector: ".headline".to_string(),
+                            min_opacity: Some(0.95),
+                            visible_at_sec: Some(0.5),
+                            no_overflow: true,
+                        }],
+                    },
+                },
+                meta,
+            )
+            .unwrap();
+        let g1 = engine
+            .project()
+            .tracks
+            .iter()
+            .find(|t| t.id == "g1")
+            .unwrap();
+        let ClipKind::Gfx { gfx } = &g1.clips[0].payload else {
+            panic!("expected Gfx payload");
+        };
+        assert_eq!(gfx.motion_assertions.len(), 1);
+        assert_eq!(gfx.motion_assertions[0].selector, ".headline");
+    }
+
+    #[test]
+    fn split_clip_scales_right_source_in_by_playback_rate() {
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "split-rate",
+            AspectPreset::Vertical9x16,
+        ));
+        let meta = CommandMeta::default();
+        let clip = Clip {
+            id: "c1".to_string(),
+            label: "Fast Clip".to_string(),
+            start_sec: 1.0,
+            duration_sec: 4.0,
+            source_in_sec: 2.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".to_string(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: Some(2.0),
+            speed_ramp: None,
+        };
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "v1".to_string(),
+                    clip,
+                },
+                meta.clone(),
+            )
+            .unwrap();
+
+        // Split 1.5s into the 4.0s clip (timeline t=2.5s): at 2.0x playback, 3.0s of source elapsed.
+        engine
+            .apply(
+                TimelineCommand::SplitClip {
+                    track_id: "v1".to_string(),
+                    clip_id: "c1".to_string(),
+                    split_at_timeline_sec: 2.5,
+                    right_clip_id: "c2".to_string(),
+                },
+                meta.clone(),
+            )
+            .unwrap();
+
+        let v1 = engine
+            .project()
+            .tracks
+            .iter()
+            .find(|t| t.id == "v1")
+            .unwrap();
+        let left = v1.clips.iter().find(|c| c.id == "c1").unwrap();
+        let right = v1.clips.iter().find(|c| c.id == "c2").unwrap();
+        assert!((left.duration_sec - 1.5).abs() < 1e-9);
+        assert!((right.duration_sec - 2.5).abs() < 1e-9);
+        assert!((right.source_in_sec - (2.0 + 1.5 * 2.0)).abs() < 1e-9);
+        assert_eq!(right.playback_rate, Some(2.0));
+
+        // Now split the right clip at 0.5x playback rate
+        engine
+            .apply(
+                TimelineCommand::SetClipSpeed {
+                    track_id: "v1".to_string(),
+                    clip_id: "c2".to_string(),
+                    playback_rate: Some(0.5),
+                    speed_ramp: None,
+                },
+                meta.clone(),
+            )
+            .unwrap();
+        engine
+            .apply(
+                TimelineCommand::SplitClip {
+                    track_id: "v1".to_string(),
+                    clip_id: "c2".to_string(),
+                    split_at_timeline_sec: 3.5,
+                    right_clip_id: "c3".to_string(),
+                },
+                meta,
+            )
+            .unwrap();
+        let v1 = engine
+            .project()
+            .tracks
+            .iter()
+            .find(|t| t.id == "v1")
+            .unwrap();
+        let c3 = v1.clips.iter().find(|c| c.id == "c3").unwrap();
+        // c2 started at 2.5 with source_in 5.0; split at 3.5 => 1.0s * 0.5 = 0.5s source elapsed => 5.5
+        assert!((c3.source_in_sec - 5.5).abs() < 1e-9);
     }
 }

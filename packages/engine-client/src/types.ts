@@ -62,6 +62,9 @@ export interface ColorGrade {
   brightness?: number;
   lut_path?: string | null;
   lut_intensity: number;
+  vignette?: number;
+  grain?: number;
+  look_preset?: string | null;
 }
 
 export type CaptionPreset = "neon_glow" | "mono_caps" | "karaoke" | "minimal";
@@ -79,10 +82,18 @@ export interface CaptionBlock {
   highlight_color: string;
 }
 
+export interface MotionAssertion {
+  selector: string;
+  min_opacity?: number | null;
+  visible_at_sec?: number | null;
+  no_overflow: boolean;
+}
+
 export interface GfxInstance {
   asset_id?: string | null;
   props: Record<string, unknown>;
   inline_html?: string | null;
+  motion_assertions?: MotionAssertion[];
 }
 
 export interface AudioSettings {
@@ -91,6 +102,10 @@ export interface AudioSettings {
   duck_target_db: number;
   fade_in_sec: number;
   fade_out_sec: number;
+  carve_against_voice?: boolean;
+  highpass_hz?: number | null;
+  presence_db?: number | null;
+  compress?: boolean;
 }
 
 export type ClipKind =
@@ -98,6 +113,20 @@ export type ClipKind =
   | { kind: "caption"; caption: CaptionBlock }
   | { kind: "gfx"; gfx: GfxInstance }
   | { kind: "grade"; grade: ColorGrade };
+
+export type TransitionKind =
+  | "crossfade"
+  | "wipe_left"
+  | "wipe_right"
+  | "dip_black"
+  | "zoom_in";
+
+export interface TransitionSpec {
+  kind: TransitionKind;
+  duration_sec: number;
+}
+
+export type SpeedRampPreset = "uniform" | "ease_in" | "ease_out" | "pulse";
 
 export interface Clip {
   id: string;
@@ -108,6 +137,9 @@ export interface Clip {
   transform: Transform2D;
   audio: AudioSettings;
   payload: ClipKind;
+  transition_in?: TransitionSpec | null;
+  playback_rate?: number | null;
+  speed_ramp?: SpeedRampPreset | null;
 }
 
 export interface Track {
@@ -135,6 +167,13 @@ export interface TranscriptWord {
   end_sec: number;
 }
 
+export interface AudioEnergySection {
+  start_sec: number;
+  end_sec: number;
+  energy_level: number;
+  label: string;
+}
+
 export interface MediaIntelligenceManifest {
   analyzed: boolean;
   duration_sec: number;
@@ -147,6 +186,12 @@ export interface MediaIntelligenceManifest {
   waveform_peaks: number[];
   silences: TimeSpan[];
   beats: number[];
+  bpm?: number | null;
+  bpm_confidence?: number | null;
+  downbeats_sec?: number[];
+  energy_sections?: AudioEnergySection[];
+  sfx_peak_onset_sec?: number | null;
+  sfx_tail_decay_sec?: number | null;
   scene_cuts?: number[];
   default_reframe?: SmartReframeBox | null;
   transcript: TranscriptWord[];
@@ -229,6 +274,12 @@ export interface QaCheckItem {
   message: string;
   time_sec?: number | null;
   auto_fixed: boolean;
+  code?: string | null;
+  clip_id?: string | null;
+  selector?: string | null;
+  fix_hint?: string | null;
+  suggested_color?: string | null;
+  measured_ratio?: number | null;
 }
 
 export interface QaReport {
@@ -554,6 +605,19 @@ export type TimelineCommand =
       track_id: string;
       clip_id: string;
       transform: Transform2D;
+    }
+  | {
+      type: "set_clip_transition";
+      track_id: string;
+      clip_id: string;
+      transition_in?: TransitionSpec | null;
+    }
+  | {
+      type: "set_clip_speed";
+      track_id: string;
+      clip_id: string;
+      playback_rate?: number | null;
+      speed_ramp?: SpeedRampPreset | null;
     }
   | {
       type: "set_color_grade";

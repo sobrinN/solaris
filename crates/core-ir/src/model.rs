@@ -125,6 +125,12 @@ pub struct ColorGrade {
     #[serde(default)]
     pub lut_path: Option<String>,
     pub lut_intensity: f64,
+    #[serde(default)]
+    pub vignette: f64,
+    #[serde(default)]
+    pub grain: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_preset: Option<String>,
 }
 
 impl Default for ColorGrade {
@@ -141,6 +147,9 @@ impl Default for ColorGrade {
             brightness: 0.0,
             lut_path: None,
             lut_intensity: 0.85,
+            vignette: 0.0,
+            grain: 0.0,
+            look_preset: None,
         }
     }
 }
@@ -170,12 +179,25 @@ pub struct CaptionBlock {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionAssertion {
+    pub selector: String,
+    #[serde(default)]
+    pub min_opacity: Option<f64>,
+    #[serde(default)]
+    pub visible_at_sec: Option<f64>,
+    #[serde(default)]
+    pub no_overflow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GfxInstance {
     #[serde(default)]
     pub asset_id: Option<String>,
     pub props: serde_json::Value,
     #[serde(default)]
     pub inline_html: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub motion_assertions: Vec<MotionAssertion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -185,6 +207,14 @@ pub struct AudioSettings {
     pub duck_target_db: f64,
     pub fade_in_sec: f64,
     pub fade_out_sec: f64,
+    #[serde(default)]
+    pub carve_against_voice: bool,
+    #[serde(default)]
+    pub highpass_hz: Option<f64>,
+    #[serde(default)]
+    pub presence_db: Option<f64>,
+    #[serde(default)]
+    pub compress: bool,
 }
 
 impl Default for AudioSettings {
@@ -195,6 +225,10 @@ impl Default for AudioSettings {
             duck_target_db: -18.0,
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
+            carve_against_voice: false,
+            highpass_hz: None,
+            presence_db: None,
+            compress: false,
         }
     }
 }
@@ -218,6 +252,31 @@ pub enum ClipKind {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    Crossfade,
+    WipeLeft,
+    WipeRight,
+    DipBlack,
+    ZoomIn,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransitionSpec {
+    pub kind: TransitionKind,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedRampPreset {
+    Uniform,
+    EaseIn,
+    EaseOut,
+    Pulse,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: String,
@@ -228,6 +287,12 @@ pub struct Clip {
     pub transform: Transform2D,
     pub audio: AudioSettings,
     pub payload: ClipKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_in: Option<TransitionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_ramp: Option<SpeedRampPreset>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +317,14 @@ pub struct TranscriptWord {
     pub end_sec: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioEnergySection {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub energy_level: f64,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct MediaIntelligenceManifest {
     pub analyzed: bool,
@@ -273,6 +346,18 @@ pub struct MediaIntelligenceManifest {
     pub silences: Vec<TimeSpan>,
     #[serde(default)]
     pub beats: Vec<f64>,
+    #[serde(default)]
+    pub bpm: Option<f64>,
+    #[serde(default)]
+    pub bpm_confidence: Option<f64>,
+    #[serde(default)]
+    pub downbeats_sec: Vec<f64>,
+    #[serde(default)]
+    pub energy_sections: Vec<AudioEnergySection>,
+    #[serde(default)]
+    pub sfx_peak_onset_sec: Option<f64>,
+    #[serde(default)]
+    pub sfx_tail_decay_sec: Option<f64>,
     #[serde(default)]
     pub scene_cuts: Vec<f64>,
     #[serde(default)]
@@ -454,16 +539,17 @@ pub struct SavedCodeAsset {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QaSeverity {
+    #[default]
     Pass,
     Warning,
     Fixed,
     Issue,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QaCheckItem {
     pub id: String,
     pub category: String,
@@ -472,6 +558,18 @@ pub struct QaCheckItem {
     #[serde(default)]
     pub time_sec: Option<f64>,
     pub auto_fixed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_ratio: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -677,4 +775,100 @@ pub fn default_tracks() -> Vec<Track> {
             clips: Vec::new(),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qa_check_item_deserializes_legacy_json_and_omits_none_fields() {
+        let legacy_json = r#"{
+            "passed": true,
+            "score": 95,
+            "frames_inspected": 3,
+            "auto_fixes_applied": 0,
+            "checks": [
+                {
+                    "id": "gfx-lint-clean",
+                    "category": "gfx",
+                    "severity": "pass",
+                    "message": "Clean",
+                    "time_sec": null,
+                    "auto_fixed": false
+                }
+            ],
+            "checked_at": "2026-11-28T00:00:00Z"
+        }"#;
+        let report: QaReport =
+            serde_json::from_str(legacy_json).expect("legacy QaReport JSON must deserialize");
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(report.checks[0].code, None);
+        assert_eq!(report.checks[0].clip_id, None);
+        assert_eq!(report.checks[0].selector, None);
+        assert_eq!(report.checks[0].fix_hint, None);
+        assert_eq!(report.checks[0].suggested_color, None);
+        assert_eq!(report.checks[0].measured_ratio, None);
+
+        let serialized = serde_json::to_value(&report.checks[0]).unwrap();
+        let obj = serialized.as_object().unwrap();
+        assert!(!obj.contains_key("code"));
+        assert!(!obj.contains_key("clip_id"));
+        assert!(!obj.contains_key("selector"));
+        assert!(!obj.contains_key("fix_hint"));
+        assert!(!obj.contains_key("suggested_color"));
+        assert!(!obj.contains_key("measured_ratio"));
+
+        let enriched = QaCheckItem {
+            id: "dom-audit-1".into(),
+            category: "gfx".into(),
+            severity: QaSeverity::Issue,
+            message: "Low contrast".into(),
+            time_sec: Some(1.5),
+            auto_fixed: false,
+            code: Some("contrast_aa_failure".into()),
+            clip_id: Some("c1".into()),
+            selector: Some(".card > h1".into()),
+            fix_hint: Some("Use #F7F5EF".into()),
+            suggested_color: Some("#F7F5EF".into()),
+            measured_ratio: Some(2.4),
+        };
+        let enriched_json = serde_json::to_string(&enriched).unwrap();
+        let round_trip: QaCheckItem = serde_json::from_str(&enriched_json).unwrap();
+        assert_eq!(round_trip, enriched);
+    }
+
+    #[test]
+    fn legacy_audio_settings_and_manifest_deserialize_with_defaults() {
+        let legacy_audio = r#"{
+            "gain_db": -3.5,
+            "ducking_enabled": true,
+            "duck_target_db": -18.0,
+            "fade_in_sec": 0.2,
+            "fade_out_sec": 0.4
+        }"#;
+        let audio: AudioSettings = serde_json::from_str(legacy_audio).unwrap();
+        assert!((audio.gain_db - (-3.5)).abs() < 1e-6);
+        assert!(audio.ducking_enabled);
+        assert!(!audio.carve_against_voice);
+        assert_eq!(audio.highpass_hz, None);
+        assert_eq!(audio.presence_db, None);
+        assert!(!audio.compress);
+
+        let legacy_manifest = r#"{
+            "analyzed": true,
+            "duration_sec": 12.5,
+            "is_log_footage": false,
+            "beats": [0.5, 1.0]
+        }"#;
+        let manifest: MediaIntelligenceManifest = serde_json::from_str(legacy_manifest).unwrap();
+        assert!(manifest.analyzed);
+        assert_eq!(manifest.beats, vec![0.5, 1.0]);
+        assert_eq!(manifest.bpm, None);
+        assert_eq!(manifest.bpm_confidence, None);
+        assert!(manifest.downbeats_sec.is_empty());
+        assert!(manifest.energy_sections.is_empty());
+        assert_eq!(manifest.sfx_peak_onset_sec, None);
+        assert_eq!(manifest.sfx_tail_decay_sec, None);
+    }
 }

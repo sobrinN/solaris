@@ -1347,7 +1347,6 @@ dependencies = [
  "solaris-agent-runtime",
  "solaris-core-ir",
  "tokio",
- "tracing",
  "tracing-subscriber",
  "uuid",
 ]
@@ -1358,6 +1357,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "futures-util",
  "reqwest",
  "ring",
@@ -1386,7 +1386,6 @@ dependencies = [
  "solaris-core-ir",
  "solaris-mcp-server",
  "solaris-media-engine",
- "thiserror",
  "tokio",
  "tokio-util",
  "tower",

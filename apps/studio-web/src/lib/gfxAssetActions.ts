@@ -1,13 +1,34 @@
 const MAX_GFX_ID_LENGTH = 64;
 const MAX_GFX_NAME_LENGTH = 80;
 
-// Mirrors starter_code_assets() in crates/server/src/state.rs.
+// Mirrors starter_code_assets() in crates/core-ir/src/starter_assets.rs.
 export const STARTER_GFX_IDS = [
   "chapter-title-solar",
   "stat-card-solar",
   "comment-bubble-solar",
   "lower-third-solar",
   "progress-bar-solar",
+  "kinetic-hook-title",
+  "section-divider-banner",
+  "kpi-dual-grid",
+  "kpi-counter-pill",
+  "quote-spotlight-card",
+  "comparison-vs-card",
+  "bar-chart-vertical",
+  "horizontal-bar-race",
+  "donut-progress-ring",
+  "sparkline-trend-card",
+  "code-diff-card",
+  "terminal-command-card",
+  "checklist-steps-card",
+  "toast-notification-pill",
+  "cta-subscribe-badge",
+  "callout-arrow-tag",
+  "spotlight-highlight-box",
+  "timeline-milestone-strip",
+  "subtle-grid-backdrop",
+  "ambient-glow-backdrop",
+  "film-vignette-frame",
 ] as const;
 
 export interface Point {

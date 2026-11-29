@@ -173,6 +173,9 @@ mod tests {
                 media_id: media_id.to_string(),
                 ken_burns: false,
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
     }
 

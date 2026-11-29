@@ -14,8 +14,8 @@ use crate::openrouter::OpenRouterClient;
 use crate::swarm::TrackLockGuard;
 
 use checks::{
-    check_and_fix_audio, check_and_fix_log_grade, check_and_fix_safe_zones, check_gfx_lint,
-    check_timeline_pacing,
+    check_and_fix_audio, check_and_fix_log_grade, check_and_fix_safe_zones,
+    check_gfx_dom_and_contrast, check_gfx_lint, check_timeline_pacing,
 };
 use repair::repair_gfx_clips_from_vision;
 use vision::inspect_playback_frames;
@@ -95,6 +95,7 @@ pub async fn run_qa_pass_with_options(
                 message: format!("Specialist reported an error: {err}"),
                 time_sec: None,
                 auto_fixed: false,
+                ..Default::default()
             });
         }
     }
@@ -109,6 +110,7 @@ pub async fn run_qa_pass_with_options(
                 message: format!("Failed to load project for QA: {err}"),
                 time_sec: None,
                 auto_fixed: false,
+                ..Default::default()
             });
             return finalize_report(checks, 0, 0, None);
         }
@@ -138,6 +140,7 @@ pub async fn run_qa_pass_with_options(
                 message: "Timeline has 0 clips placed across all 7 tracks.".to_string(),
                 time_sec: Some(0.0),
                 auto_fixed: false,
+                ..Default::default()
             });
         } else {
             check_timeline_pacing(&project, &mut checks);
@@ -193,9 +196,12 @@ pub async fn run_qa_pass_with_options(
         project = updated;
     }
 
-    // 4. Deterministic GFX HTML lint
+    // 4. Deterministic GFX HTML lint + Chromium CDP DOM/motion/WCAG-contrast audit
+    let mut dom_clip_fixes = Vec::new();
     if !cancel.is_cancelled() {
         check_gfx_lint(&project, &assets, &mut checks);
+        dom_clip_fixes =
+            check_gfx_dom_and_contrast(&project, brand.as_ref(), &assets, None, &mut checks).await;
     }
 
     // 5. Playback frame capture & optional OpenRouter multimodal vision critique
@@ -216,6 +222,21 @@ pub async fn run_qa_pass_with_options(
         &mut checks,
     )
     .await;
+    if !dom_clip_fixes.is_empty() {
+        let mut seen_fixes: HashSet<(String, String)> = vision_res
+            .clip_fixes
+            .iter()
+            .map(|f| (f.clip_id.trim().to_string(), f.defect.trim().to_string()))
+            .collect();
+        for fix in dom_clip_fixes {
+            if seen_fixes.insert((
+                fix.clip_id.trim().to_string(),
+                fix.defect.trim().to_string(),
+            )) {
+                vision_res.clip_fixes.push(fix);
+            }
+        }
+    }
     let mut total_frames_inspected = vision_res.frames_inspected;
     if !cancel.is_cancelled() {
         report_progress(0.60, "Director reviewing Vision QA findings");
@@ -287,6 +308,14 @@ pub async fn run_qa_pass_with_options(
 
             let round_set: HashSet<String> = round_repaired_ids.into_iter().collect();
             let mut verify_checks = Vec::new();
+            let verified_dom_fixes = check_gfx_dom_and_contrast(
+                &project,
+                brand.as_ref(),
+                &assets,
+                Some(&round_set),
+                &mut verify_checks,
+            )
+            .await;
             let verified = inspect_playback_frames(
                 backend,
                 openrouter,
@@ -319,6 +348,10 @@ pub async fn run_qa_pass_with_options(
                 !c.id.starts_with("vision-issue-")
                     && !c.id.starts_with("vision-warn-")
                     && !c.id.starts_with("vision-unresolved-")
+                    && !(c.id.starts_with("dom-audit-")
+                        && c.clip_id
+                            .as_deref()
+                            .is_some_and(|cid| round_set.contains(cid)))
             });
             for (idx, f) in untouched_fixes.iter().enumerate() {
                 checks.push(QaCheckItem {
@@ -332,10 +365,24 @@ pub async fn run_qa_pass_with_options(
                     message: format!("Clip '{}': {}", f.clip_id, f.defect),
                     time_sec: None,
                     auto_fixed: false,
+                    clip_id: (!f.clip_id.trim().is_empty()).then(|| f.clip_id.clone()),
+                    selector: f.selector.clone(),
+                    fix_hint: f.fix_hint.clone(),
+                    suggested_color: f.suggested_color.clone(),
+                    measured_ratio: f.measured_ratio,
+                    ..Default::default()
                 });
             }
             checks.extend(verify_checks);
 
+            for dom_fix in verified_dom_fixes {
+                if seen_untouched.insert((
+                    dom_fix.clip_id.trim().to_string(),
+                    dom_fix.defect.trim().to_string(),
+                )) {
+                    untouched_fixes.push(dom_fix);
+                }
+            }
             untouched_fixes.extend(verified.clip_fixes);
             vision_res.clip_fixes = untouched_fixes;
             if verified.multimodal_summary.is_some() {
@@ -352,6 +399,7 @@ pub async fn run_qa_pass_with_options(
             message: "QA pass was cancelled before completion.".to_string(),
             time_sec: None,
             auto_fixed: false,
+            ..Default::default()
         });
     } else {
         report_progress(1.0, "Director finalizing Stage-3 QA report");
@@ -668,6 +716,9 @@ mod tests {
                             media_id: "m1".into(),
                             ken_burns: false,
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     },
                 },
                 meta.clone(),
@@ -689,6 +740,9 @@ mod tests {
                             media_id: "m2".into(),
                             ken_burns: false,
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     },
                 },
                 meta.clone(),
@@ -721,6 +775,9 @@ mod tests {
                                 highlight_color: "#F7B733".into(),
                             },
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     },
                 },
                 meta.clone(),
@@ -740,6 +797,7 @@ mod tests {
                         inline_html: Some(
                             r#"<script src="https://evil.test/x.js"></script>"#.into(),
                         ),
+                        motion_assertions: Vec::new(),
                     },
                 },
                 meta,
@@ -810,6 +868,9 @@ mod tests {
                                 highlight_color: "#F05A00".into(),
                             },
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     },
                 },
                 meta.clone(),
@@ -830,6 +891,7 @@ mod tests {
                             r#"<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink);">Hi</div>"#
                                 .into(),
                         ),
+                        motion_assertions: Vec::new(),
                     },
                 },
                 meta.clone(),
@@ -913,6 +975,9 @@ mod tests {
                             media_id: "m1".into(),
                             ken_burns: false,
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     },
                 },
                 meta.clone(),
@@ -937,6 +1002,9 @@ mod tests {
                                 ..solaris_core_ir::ColorGrade::default()
                             },
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     },
                 },
                 meta,
@@ -999,6 +1067,9 @@ mod tests {
                                 highlight_color: "#F7B733".into(),
                             },
                         },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
                     },
                 },
                 meta.clone(),
@@ -1063,6 +1134,7 @@ mod tests {
                             "<div class=\"clip\" data-start=\"0\" data-duration=\"4\" style=\"position:fixed;inset:0;width:100vw;height:100vh;\">Scene</div>"
                                 .into(),
                         ),
+                        motion_assertions: Vec::new(),
                     },
                 },
                 meta.clone(),
@@ -1143,8 +1215,12 @@ mod tests {
                             r#"<div class="clip" data-start="0" data-duration="2">Scene</div>"#
                                 .into(),
                         ),
+                        motion_assertions: Vec::new(),
                     },
                 },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
             });
         }
         let mut checks = Vec::new();
@@ -1179,8 +1255,12 @@ mod tests {
                         r#"<div class="clip" data-start="0" data-duration="4" style="position:fixed; top:0; left:0; right:0; bottom:0;">BG</div>"#
                             .into(),
                     ),
+                    motion_assertions: Vec::new(),
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
         assert!(checks::is_full_canvas_gfx(&fixed_clip, &[]));
 
@@ -1200,8 +1280,12 @@ mod tests {
                         r#"<style>.card { position: relative; width: 320px; } .card::before { content: ""; position: absolute; inset: 0; }</style><div class="clip card" data-start="0" data-duration="4">Card</div>"#
                             .into(),
                     ),
+                    motion_assertions: Vec::new(),
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
         assert!(!checks::is_full_canvas_gfx(&floating_card, &[]));
 
@@ -1231,8 +1315,12 @@ mod tests {
                     asset_id: Some("full-bg".into()),
                     props: json!({}),
                     inline_html: None,
+                    motion_assertions: Vec::new(),
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
         assert!(checks::is_full_canvas_gfx(&asset_clip, &[saved_asset]));
     }
@@ -1285,6 +1373,7 @@ mod tests {
                 message: "Lint failed".into(),
                 time_sec: Some(0.0),
                 auto_fixed: false,
+                ..Default::default()
             }],
             3,
             0,
@@ -1339,6 +1428,9 @@ mod tests {
                                     highlight_color: "#F7B733".into(),
                                 },
                             },
+                            transition_in: None,
+                            playback_rate: None,
+                            speed_ramp: None,
                         },
                     },
                     meta.clone(),
@@ -1360,6 +1452,7 @@ mod tests {
                             r#"<div class="clip" data-start="0" data-duration="3">Badge</div>"#
                                 .into(),
                         ),
+                        motion_assertions: Vec::new(),
                     },
                 },
                 meta,
@@ -1412,8 +1505,12 @@ mod tests {
                             r#"<div class="clip" data-start="0" data-duration="4">Scene</div>"#
                                 .into(),
                         ),
+                        motion_assertions: Vec::new(),
                     },
                 },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
             });
         }
         let samples = vision::compute_project_sample_timestamps(&proj, 0.0, 24.0);
@@ -1432,5 +1529,84 @@ mod tests {
             "got {}",
             samples[5]
         );
+    }
+
+    #[tokio::test]
+    async fn qa_runs_deterministic_cdp_dom_and_contrast_audit_without_openrouter_key() {
+        let proj = Project::new_default("qa_cdp_det", AspectPreset::Vertical9x16);
+        let pid = proj.id.clone();
+        let mut engine = ProjectEngine::new(proj);
+        let meta = CommandMeta::default();
+        let bad_html = r##"
+        <div class="clip" data-start="0" data-duration="4" style="position:fixed;inset:0;width:100vw;height:100vh;padding:8vh 6vw;">
+          <div id="card" style="padding:16px;background:#1A0E0E;">
+            <p id="dim-copy" style="font-size:18px;color:#2E1C1C;">Too dim to read</p>
+          </div>
+          <div id="clipped-box" style="margin-top:12px;width:70px;height:20px;overflow:hidden;white-space:nowrap;font-size:18px;color:#F7F5EF;">Clipped Headline Content</div>
+        </div>"##;
+
+        engine
+            .apply(
+                TimelineCommand::PlaceGfx {
+                    track_id: "g1".into(),
+                    clip_id: "g-bad-cdp".into(),
+                    label: "Bad Contrast Scene".into(),
+                    start_sec: 0.0,
+                    duration_sec: 4.0,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: json!({}),
+                        inline_html: Some(bad_html.into()),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                meta,
+            )
+            .unwrap();
+
+        let backend = QaMockBackend {
+            engine: RwLock::new(engine),
+        };
+        let report = run_qa_pass(
+            &backend,
+            None,
+            None,
+            &pid,
+            false,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+
+        let toolchain = solaris_media_engine::MediaToolchain::from_env();
+        if toolchain.chromium_path.is_some() {
+            assert!(
+                !report.passed,
+                "expected deterministic CDP audit failure: {report:?}"
+            );
+            let contrast_check = report
+                .checks
+                .iter()
+                .find(|c| c.code.as_deref() == Some("contrast_aa_failure"))
+                .expect("expected contrast_aa_failure check");
+            assert_eq!(contrast_check.clip_id.as_deref(), Some("g-bad-cdp"));
+            assert!(contrast_check.selector.is_some());
+            assert!(contrast_check.fix_hint.is_some());
+            assert!(contrast_check.suggested_color.is_some());
+            assert!(contrast_check.measured_ratio.unwrap_or(99.0) < 4.5);
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .any(|c| c.code.as_deref() == Some("clipped_text"))
+            );
+        } else {
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .any(|c| c.id == "dom-audit-skipped" && c.severity == QaSeverity::Warning)
+            );
+        }
     }
 }

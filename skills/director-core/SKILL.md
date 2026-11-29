@@ -20,15 +20,15 @@ Read only the files needed for the current task (progressive disclosure):
 
 | Need | Read |
 | --- | --- |
-| Full 36-tool parameter guide, `role_hint` taxonomy, `Transform2D` math, MCP resources | [references/tool-reference.md](references/tool-reference.md) |
-| Storyline devices × camera forms, beat-grid tempo math, 10-point jaw-drop checklist, BANNED defaults | [references/direction-and-pacing.md](references/direction-and-pacing.md) |
-| Closed multi-round QA rubric (1–10), Stranger/360px visual audit, repeated-notes diagnosis, fix lines | [references/critique-and-qa.md](references/critique-and-qa.md) |
+| Full 44-tool parameter guide, `role_hint` taxonomy, `Transform2D` math, MCP resources | [references/tool-reference.md](references/tool-reference.md) |
+| Storyline devices × camera forms, Seam Continuity / Vector Law, Film Current, 5 Sustained-Motion Routes, beat-grid math, BANNED defaults | [references/direction-and-pacing.md](references/direction-and-pacing.md) |
+| Closed multi-round QA rubric (1–10), cut-seam & Z-sign audit, Stranger/360px visual checks, mechanism diagnosis | [references/critique-and-qa.md](references/critique-and-qa.md) |
 | Error recovery (locked tracks, missing transcripts, Chromium/FFmpeg, capture errors) | [references/failure-recovery.md](references/failure-recovery.md) |
 | Talking-head shorts / Reels / TikToks (jump cuts, punch-ins, 9:16 reframing, spoken-cue overlays) | `skill://talking-head-shorts` |
 | Faceless explainers / product demos / zero-asset films (Ken Burns stills, beat-sync, visual worlds) | `skill://faceless-explainer` |
 | Log recovery, Lift/Gamma/Gain, brand `.cube` LUTs, skin-tone & overlay-contrast checks | `skill://color-and-look` |
 | Captions, social safe zones, starter GFX, 9 Visual Worlds, GSAP motion craft, 10-category move playbook | `skill://captions-and-gfx` |
-| Motion physics, 12 kinetic type entrances, 3D camera/DOF/SVG choreography, Motion Personalities | `skill://captions-and-gfx/references/motion-craft.md` |
+| Motion physics, 15 kinetic type entrances + 8 exits, 14 choreography primitives, Motion Personalities | `skill://captions-and-gfx/references/motion-craft.md` |
 | 9 Visual Worlds complete token, lighting, material, and typography lookbook | `skill://captions-and-gfx/references/visual-worlds.md` |
 | 10-category spoken-cue → visual-move taxonomy + 8 lint-clean Solaris blueprints | `skill://captions-and-gfx/references/move-playbook.md` |
 | `-14 LUFS` voice normalization, `-18 dB` music ducking, event-locked sound discipline, J/L cuts | `skill://audio-and-mix` |
@@ -54,9 +54,9 @@ Inspect existing state before creating or overwriting anything:
 
 ### Stage 2: Direction & Shotlist Gate
 
-Read [references/direction-and-pacing.md](references/direction-and-pacing.md). Choose **one Storyline Device × one Camera Form**, **one Visual World** (`glass`, `studio`, `monochrome`, `product-ui`, `logo-build`, `retro-print`, `editorial-paper`, `glass-folder`, `kinetic-type`), and **one Motion Personality** (`Playful` / `Premium` / `Corporate` / `Energetic`), then build a compact, numbers-only **Cut & Look Plan** covering:
+Read [references/direction-and-pacing.md](references/direction-and-pacing.md). Choose **one Storyline Device × one Camera Form**, **one Visual World** (`glass`, `studio`, `monochrome`, `product-ui`, `logo-build`, `retro-print`, `editorial-paper`, `glass-folder`, `kinetic-type`), **one Motion Personality** (`Playful` / `Premium` / `Corporate` / `Energetic`), and **one Film Current** (house default `LEFT`, max `2–3` seam types across the film), then build a compact, numbers-only **Cut & Look Plan** covering:
 - **Hook (`0.0–3.0s`)**: exact first clip/source-in or frame-0 kinetic slam, first spoken word or visual payoff, and opening card/punch-in.
-- **Spine (`V1`/`A1`) or Scene Grid (`G1`)**: silence threshold (`>0.25s`), breath pad (`0.12s`), target duration, BPM/beat cadence, and 4-stage energy arc (Intro → Build → Drop signature moment → Outro hold).
+- **Spine (`V1`/`A1`) or Scene Grid (`G1`)**: silence threshold (`>0.25s`), breath pad (`0.12s`), target duration, BPM/beat cadence, 4-stage energy arc (Intro → Build → Drop signature moment → Outro hold), **Seam Continuity Vector** (`axis + signed direction + seam type`) across boundaries, and a named **Sustained-Motion Route** per scene.
 - **Visuals (`V2`/`FX`)**: B-roll cutaway timestamps (every `3.0–5.0s`), Ken Burns still moves, Log recovery + brand LUT intensity.
 - **Overlays (`T1`/`G1`)**: caption preset (`neon_glow`, `mono_caps`, `karaoke`, `minimal`), words per burst (`2–4`), spoken-cue GFX moves (`move-playbook.md`) + `y` positions clear of captions (`>= 4.0s` spacing between floating overlays).
 - **Mix (`A2`)**: `-14.0 LUFS` voice target, music bed base gain (`-14` to `-18 dB`), `-18 dB` sidechain ducking.
@@ -66,7 +66,7 @@ Read [references/direction-and-pacing.md](references/direction-and-pacing.md). C
 ### Stage 3: Spine First (`V1` + `A1`)
 
 1. Lock `v1` and `a1` with `project.lock_track` before editing (avoid overwriting user-locked tracks; never try to unlock a user lock).
-2. Assemble the primary spine first using `timeline.place_clip`, `timeline.split_clip`, `timeline.trim_clip`, `timeline.delete_clip`, and `timeline.set_transform`.
+2. Assemble the primary spine first using `timeline.place_clip`, `timeline.split_clip`, `timeline.trim_clip`, `timeline.delete_clip`, `timeline.set_transform`, `timeline.set_transition`, and `timeline.set_speed` (use `timeline.batch` with `dry_run: true` to preflight multi-op edits and `timeline.inspect_clip` to inspect clip state before modifying).
 3. Ensure the first visual clip starts at `<= 0.50s` (ideally `0.0s`) and leave **no uncovered V1 gaps `> 0.40s`**.
 4. Release locks with `project.unlock_track` as soon as the spine is locked in.
 
@@ -74,16 +74,16 @@ Read [references/direction-and-pacing.md](references/direction-and-pacing.md). C
 
 Execute in dependency order (or parallel tracks after spine settles):
 1. **B-Roll (`v2`)**: Insert cutaways/stills (`ken_burns: true` on images) every `3.0–5.0s`; set `gain_db: -99` on B-roll clips unless natural ambience is desired.
-2. **Color (`fx` / global)**: Call `color.get_scope_stats`, then `color.set_grade` for Log recovery and brand LUT blending (`0.65–0.85`).
+2. **Color (`fx` / global)**: Call `color.get_scope_stats`, optionally preview looks via `color.compare_looks`, then apply `color.set_grade` (global) or `color.place_grade_clip` (range-scoped `FX` clip) for Log recovery, canonical `look_preset` (`solar-warm`, `teal-orange`, `noir-contrast`, `clean-editorial`, `vintage-film`), `vignette`/`grain`, and brand LUT blending (`0.65–0.85`).
 3. **Captions (`t1`)**: Call `captions.generate_from_transcript` (maps against `V1` and `A1`, replaces prior auto-captions cleanly), then tune style with `captions.set_style`.
-4. **Graphics (`g1`)**: Call `assets.search` first. Place via `gfx.place` (`gfx.place` enforces `lint_gfx_html` server-side automatically; call `gfx.lint_html` only to pre-verify or debug rejections). When authoring custom HTML/GSAP, follow `motion-craft.md` + `move-playbook.md` (role-based eases, `immediateRender: false`, zero `Math.random`, zero em/en dashes, hero fills `40%+`). For floating cards/badges, follow with `timeline.set_transform` on `g1` so GFX never collides with `T1` captions (`|gfx.y - cap.y| >= 0.08`). **Exception**: full-canvas programmatic `G1` scenes stay at `(0,0)` and on `9:16` use `6vh..62vh` when `T1` captions exist or fill `8vh..84vh` evenly when no `T1` captions exist.
-5. **Audio Mix (`a1`/`a2`)**: Call `audio.normalize_lufs` (`target_lufs: -14.0`), place music on `a2` (`gain_db: -14` to `-18`), call `audio.enable_ducking` (`duck_target_db: -18.0`), and add `0.05–0.20s` fades with `audio.set_mix`.
+4. **Graphics (`g1`)**: Call `assets.search` first (26 built-in starter assets with synonym-aware search). Place via `gfx.place` (supports optional `motion_assertions`; enforces `lint_gfx_html` server-side automatically; call `gfx.lint_html` only to pre-verify or debug rejections). When authoring custom HTML/GSAP, follow `motion-craft.md` + `move-playbook.md` (role-based eases, `immediateRender: false`, opaque stage ground `background: var(--brand-bg, #080404)` on full-canvas scenes, same-frame causal ignition, zero idle sine wobble, zero `Math.random`, zero em/en dashes, hero fills `40%+`). For floating cards/badges, follow with `timeline.set_transform` on `g1` so GFX never collides with `T1` captions (`|gfx.y - cap.y| >= 0.08`). **Exception**: full-canvas programmatic `G1` scenes stay at `(0,0)` and on `9:16` use `6vh..62vh` when `T1` captions exist or fill `8vh..84vh` evenly when no `T1` captions exist.
+5. **Audio Mix (`a1`/`a2`)**: Call `audio.normalize_lufs` (`target_lufs: -14.0`), place music on `a2` (`gain_db: -14` to `-18`), call `audio.enable_ducking` (`duck_target_db: -18.0`), and tune fades + vocal carving/EQ/compression (`carve_against_voice`, `highpass_hz`, `presence_db`, `compress`) with `audio.set_mix`.
 
 ### Stage 5: Closed Multimodal QA & Critique Loop (Max 3 Rounds)
 
 Read [references/critique-and-qa.md](references/critique-and-qa.md) before scoring:
-1. Run `project.run_qa` with `auto_fix: true` first to catch structural, loudness, safe-zone, and GFX lint defects.
-2. Sync the Studio playhead (`preview.seek`) and inspect composited frames with `preview.capture_frame` at **at least 3–5 timestamps**: hook (`0.3–0.6s`), first B-roll/GFX reveal, mid-cut, caption+GFX overlap check, and climax/outro. Apply the **Stranger Test**, **Cover-the-Words Test**, and **360px Phone-Width Test**.
+1. Run `project.run_qa` with `auto_fix: true` first to catch structural, loudness, safe-zone, GFX lint, Chromium CDP DOM/WCAG-contrast, and `motion_assertions` defects.
+2. Sync the Studio playhead (`preview.seek`) and inspect composited frames with `preview.capture_frame` at **at least 3–5 timestamps** (or batch-inspect via `preview.capture_review_sheets` with `cut_seams`, `beats`, `phone_360`, and diff against a target style frame via `preview.compare_reference`): hook (`0.3–0.6s`), first B-roll/GFX reveal, mid-cut, caption+GFX overlap check, and climax/outro. Apply the **Stranger Test**, **Cover-the-Words Test**, and **360px Phone-Width Test**.
 3. Score the 6 axes (`hook`, `brand`, `motion & pacing`, `readability`, `color & framing`, `audio & polish`, 1–10). Any measured QA issue caps that axis at `<= 7`.
 4. For every axis `< 8`, diagnose the root mechanism (not surface restyling), write exact scoped fix lines (`t=4.2s · track · problem -> exact tool call`), apply them ("change nothing else"), and re-verify (max **3 rounds**). If an edit worsens the frame, revert immediately with `project.undo`.
 
@@ -98,4 +98,5 @@ Read [references/critique-and-qa.md](references/critique-and-qa.md) before scori
 - Never leave dead air or black frames at `0.0s` (`start_sec <= 0.50s` required).
 - Never invent on-screen statistics, quotes, or pre-roll `"$0"` counters; source every claim from the transcript, script document, or Brand Playbook.
 - Never violate `lint_gfx_html` rules or emit non-deterministic JS (`Date.now`, `Math.random`, `setInterval`, `requestAnimationFrame`, external URLs) inside GFX HTML.
+- Never allow uncaused direction ping-pongs or Z scale-sign mirroring across cuts, never leave full-canvas `G1` stages without an opaque ground (`var(--brand-bg, #080404)`), and never loop idle sine wobble on landed titles or UI.
 - Always pair `project.lock_track` with `project.unlock_track`, and always respect user-locked tracks and existing manual edits.

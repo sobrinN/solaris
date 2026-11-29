@@ -1,8 +1,14 @@
+use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::AtomicU32;
 
+use base64::Engine as _;
 use solaris_core_ir::{
-    AspectPreset, Clip, ClipKind, ColorGrade, Project, QaCheckItem, QaSeverity, SavedCodeAsset,
-    TimelineCommand, TrackKind,
+    AspectPreset, BrandPlaybook, BrandReferenceKind, Clip, ClipKind, ColorGrade, Project,
+    QaCheckItem, QaSeverity, SavedCodeAsset, TimelineCommand, TrackKind,
+};
+use solaris_media_engine::{
+    BrandFontData, MediaError, MediaToolchain, audit_project_gfx_via_chromium,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -10,6 +16,7 @@ use crate::backend::SolarisBackend;
 use crate::lint::lint_gfx_html;
 
 use super::apply_locked_op;
+use super::vision::VisionClipFix;
 
 fn is_interval_covered_by_track(project: &Project, track_id: &str, start: f64, end: f64) -> bool {
     let Some(track) = project.tracks.iter().find(|t| t.id == track_id && !t.muted) else {
@@ -58,6 +65,7 @@ pub(super) fn check_timeline_pacing(project: &Project, checks: &mut Vec<QaCheckI
                     .to_string(),
             time_sec: Some(0.0),
             auto_fixed: false,
+            ..Default::default()
         });
         return;
     }
@@ -88,6 +96,7 @@ pub(super) fn check_timeline_pacing(project: &Project, checks: &mut Vec<QaCheckI
             ),
             time_sec: Some(0.0),
             auto_fixed: false,
+            ..Default::default()
         });
     }
 
@@ -124,6 +133,7 @@ pub(super) fn check_timeline_pacing(project: &Project, checks: &mut Vec<QaCheckI
                         ),
                         time_sec: Some(prev_end),
                         auto_fixed: false,
+                        ..Default::default()
                     });
                     gap_reported = true;
                 }
@@ -160,6 +170,7 @@ pub(super) fn check_timeline_pacing(project: &Project, checks: &mut Vec<QaCheckI
                     ),
                     time_sec: Some(0.0),
                     auto_fixed: false,
+                    ..Default::default()
                 });
             }
         }
@@ -223,6 +234,7 @@ pub(super) async fn check_and_fix_log_grade(
             message: "Log footage has an active Rec.709 recovery grade applied.".to_string(),
             time_sec: None,
             auto_fixed: false,
+            ..Default::default()
         });
         return false;
     }
@@ -235,6 +247,7 @@ pub(super) async fn check_and_fix_log_grade(
             message: "Log footage detected on timeline with neutral color grade.".to_string(),
             time_sec: None,
             auto_fixed: false,
+            ..Default::default()
         });
         return false;
     }
@@ -278,6 +291,7 @@ pub(super) async fn check_and_fix_log_grade(
         },
         time_sec: None,
         auto_fixed: fixed,
+        ..Default::default()
     });
     fixed
 }
@@ -369,6 +383,7 @@ pub(super) async fn check_and_fix_audio(
                             },
                             time_sec: Some(clip.start_sec),
                             auto_fixed: fixed,
+                            ..Default::default()
                         });
                     } else {
                         checks.push(QaCheckItem {
@@ -381,6 +396,7 @@ pub(super) async fn check_and_fix_audio(
                             ),
                             time_sec: Some(clip.start_sec),
                             auto_fixed: false,
+                            ..Default::default()
                         });
                     }
                 }
@@ -396,6 +412,7 @@ pub(super) async fn check_and_fix_audio(
             message: "Dialogue/A-Roll levels are within -14 LUFS broadcast tolerance.".to_string(),
             time_sec: None,
             auto_fixed: false,
+            ..Default::default()
         });
     }
 
@@ -457,6 +474,7 @@ pub(super) async fn check_and_fix_audio(
                         },
                         time_sec: Some(music.start_sec),
                         auto_fixed: fixed,
+                        ..Default::default()
                     });
                 } else {
                     checks.push(QaCheckItem {
@@ -469,6 +487,7 @@ pub(super) async fn check_and_fix_audio(
                         ),
                         time_sec: Some(music.start_sec),
                         auto_fixed: false,
+                        ..Default::default()
                     });
                 }
             }
@@ -515,6 +534,7 @@ pub(super) async fn check_and_fix_safe_zones(
                     ),
                     time_sec: Some(cap.start_sec),
                     auto_fixed: false,
+                    ..Default::default()
                 });
             }
 
@@ -564,6 +584,7 @@ pub(super) async fn check_and_fix_safe_zones(
                         },
                         time_sec: Some(cap.start_sec),
                         auto_fixed: fixed,
+                        ..Default::default()
                     });
                 } else {
                     checks.push(QaCheckItem {
@@ -576,6 +597,7 @@ pub(super) async fn check_and_fix_safe_zones(
                         ),
                         time_sec: Some(cap.start_sec),
                         auto_fixed: false,
+                        ..Default::default()
                     });
                 }
             }
@@ -631,6 +653,7 @@ pub(super) async fn check_and_fix_safe_zones(
                         },
                         time_sec: Some(gfx.start_sec),
                         auto_fixed: fixed,
+                        ..Default::default()
                     });
                 } else {
                     checks.push(QaCheckItem {
@@ -640,6 +663,7 @@ pub(super) async fn check_and_fix_safe_zones(
                         message: format!("GFX '{}' sits outside 80% social safe zone.", gfx.label),
                         time_sec: Some(gfx.start_sec),
                         auto_fixed: false,
+                        ..Default::default()
                     });
                 }
             }
@@ -730,6 +754,7 @@ pub(super) async fn check_and_fix_safe_zones(
                         },
                         time_sec: Some(gfx.start_sec),
                         auto_fixed: fixed,
+                        ..Default::default()
                     });
                 } else {
                     checks.push(QaCheckItem {
@@ -749,6 +774,7 @@ pub(super) async fn check_and_fix_safe_zones(
                         },
                         time_sec: Some(gfx.start_sec),
                         auto_fixed: false,
+                        ..Default::default()
                     });
                 }
             }
@@ -764,6 +790,7 @@ pub(super) async fn check_and_fix_safe_zones(
                 .to_string(),
             time_sec: None,
             auto_fixed: false,
+            ..Default::default()
         });
     }
 
@@ -807,6 +834,8 @@ pub(super) fn check_gfx_lint(
                     ),
                     time_sec: Some(clip.start_sec),
                     auto_fixed: false,
+                    clip_id: Some(clip.id.clone()),
+                    ..Default::default()
                 });
             } else if report.descendant_svg_trap {
                 error_count += 1;
@@ -820,6 +849,9 @@ pub(super) fn check_gfx_lint(
                     ),
                     time_sec: Some(clip.start_sec),
                     auto_fixed: false,
+                    code: Some("descendant_svg_trap".to_string()),
+                    clip_id: Some(clip.id.clone()),
+                    ..Default::default()
                 });
             }
         }
@@ -833,8 +865,200 @@ pub(super) fn check_gfx_lint(
             message: format!("All {gfx_count} GFX overlay(s) pass deterministic HTML/GSAP lint."),
             time_sec: None,
             auto_fixed: false,
+            ..Default::default()
         });
     }
+}
+
+async fn load_brand_fonts_for_audit(brand: Option<&BrandPlaybook>) -> Vec<BrandFontData> {
+    let Some(brand) = brand else {
+        return Vec::new();
+    };
+    let mut fonts = Vec::new();
+    for asset in brand
+        .reference_media
+        .iter()
+        .filter(|r| r.kind == BrandReferenceKind::Font)
+    {
+        let path = Path::new(&asset.path);
+        if let Ok(meta) = tokio::fs::metadata(path).await
+            && meta.is_file()
+            && meta.len() <= 8 * 1024 * 1024
+            && let Ok(bytes) = tokio::fs::read(path).await
+        {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mime = match ext.as_str() {
+                "woff2" => "font/woff2",
+                "woff" => "font/woff",
+                "otf" => "font/otf",
+                _ => "font/ttf",
+            };
+            let stem = Path::new(&asset.name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&asset.name)
+                .to_string();
+            fonts.push(BrandFontData {
+                family: stem,
+                mime: mime.to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            });
+        }
+    }
+    fonts
+}
+
+pub(super) async fn check_gfx_dom_and_contrast(
+    project: &Project,
+    brand: Option<&BrandPlaybook>,
+    assets: &[SavedCodeAsset],
+    only_clip_ids: Option<&HashSet<String>>,
+    checks: &mut Vec<QaCheckItem>,
+) -> Vec<VisionClipFix> {
+    let has_g1 = project
+        .tracks
+        .iter()
+        .find(|t| t.id == "g1" && !t.muted)
+        .is_some_and(|t| {
+            t.clips.iter().any(|c| {
+                matches!(c.payload, ClipKind::Gfx { .. })
+                    && c.duration_sec.is_finite()
+                    && c.duration_sec > 0.05
+                    && only_clip_ids.is_none_or(|ids| ids.contains(&c.id))
+            })
+        });
+    if !has_g1 {
+        return Vec::new();
+    }
+
+    let proj_clone = project.clone();
+    let brand_tokens = brand
+        .map(|b| b.tokens.clone())
+        .unwrap_or_else(|| BrandPlaybook::solaris_default().tokens);
+    let brand_fonts = load_brand_fonts_for_audit(brand).await;
+    let assets_clone = assets.to_vec();
+    let only_ids_clone = only_clip_ids.cloned();
+
+    let audit_res = tokio::task::spawn_blocking(move || {
+        let toolchain = MediaToolchain::from_env();
+        audit_project_gfx_via_chromium(
+            &toolchain,
+            &proj_clone,
+            &brand_tokens,
+            &assets_clone,
+            &brand_fonts,
+            only_ids_clone.as_ref(),
+        )
+    })
+    .await;
+
+    let audits = match audit_res {
+        Ok(Ok(list)) => list,
+        Ok(Err(MediaError::ToolchainUnavailable(_))) => {
+            if only_clip_ids.is_none() {
+                checks.push(QaCheckItem {
+                    id: "dom-audit-skipped".to_string(),
+                    category: "gfx".to_string(),
+                    severity: QaSeverity::Warning,
+                    message:
+                        "Skipped Chromium CDP DOM/contrast audit (headless Chromium unavailable)."
+                            .to_string(),
+                    time_sec: None,
+                    auto_fixed: false,
+                    ..Default::default()
+                });
+            }
+            return Vec::new();
+        }
+        Ok(Err(err)) => {
+            if only_clip_ids.is_none() {
+                checks.push(QaCheckItem {
+                    id: "dom-audit-error".to_string(),
+                    category: "gfx".to_string(),
+                    severity: QaSeverity::Warning,
+                    message: format!("Chromium CDP DOM/contrast audit skipped due to error: {err}"),
+                    time_sec: None,
+                    auto_fixed: false,
+                    ..Default::default()
+                });
+            }
+            return Vec::new();
+        }
+        Err(join_err) => {
+            if only_clip_ids.is_none() {
+                checks.push(QaCheckItem {
+                    id: "dom-audit-error".to_string(),
+                    category: "gfx".to_string(),
+                    severity: QaSeverity::Warning,
+                    message: format!("Chromium CDP DOM/contrast audit task panicked: {join_err}"),
+                    time_sec: None,
+                    auto_fixed: false,
+                    ..Default::default()
+                });
+            }
+            return Vec::new();
+        }
+    };
+
+    let mut clip_fixes = Vec::new();
+    let mut issue_or_warn_count = 0usize;
+
+    for audit in &audits {
+        for (idx, f) in audit.report.findings.iter().enumerate() {
+            if matches!(f.severity, QaSeverity::Issue | QaSeverity::Warning) {
+                issue_or_warn_count += 1;
+                clip_fixes.push(VisionClipFix {
+                    clip_id: audit.clip_id.clone(),
+                    severity: if f.severity == QaSeverity::Issue {
+                        "issue".to_string()
+                    } else {
+                        "warning".to_string()
+                    },
+                    defect: format!("[{}] {}", f.code, f.message),
+                    fix_instruction: f.fix_hint.clone(),
+                    selector: Some(f.selector.clone()),
+                    fix_hint: Some(f.fix_hint.clone()),
+                    suggested_color: f.suggested_color.clone(),
+                    measured_ratio: f.measured_ratio,
+                });
+            }
+            checks.push(QaCheckItem {
+                id: format!("dom-audit-{}-{}-{idx}", audit.clip_id, f.code),
+                category: "gfx".to_string(),
+                severity: f.severity,
+                message: format!("GFX '{}': {}", audit.clip_label, f.message),
+                time_sec: Some(audit.clip_start_sec + f.timestamp_sec),
+                auto_fixed: false,
+                code: Some(f.code.clone()),
+                clip_id: Some(audit.clip_id.clone()),
+                selector: Some(f.selector.clone()),
+                fix_hint: Some(f.fix_hint.clone()),
+                suggested_color: f.suggested_color.clone(),
+                measured_ratio: f.measured_ratio,
+            });
+        }
+    }
+
+    if only_clip_ids.is_none() && !audits.is_empty() && issue_or_warn_count == 0 {
+        checks.push(QaCheckItem {
+            id: "dom-audit-clean".to_string(),
+            category: "gfx".to_string(),
+            severity: QaSeverity::Pass,
+            message: format!(
+                "All {} GFX clip(s) passed deterministic Chromium CDP DOM, safe-zone, motion, and WCAG contrast audit.",
+                audits.len()
+            ),
+            time_sec: None,
+            auto_fixed: false,
+            ..Default::default()
+        });
+    }
+
+    clip_fixes
 }
 
 fn declaration_block_is_fixed_full_viewport(block: &str) -> bool {

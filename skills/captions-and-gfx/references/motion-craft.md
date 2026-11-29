@@ -66,9 +66,11 @@ Lock **ONE** archetype for `90%+` of a project; reserve the remaining `10%` for 
   - **Material Modifiers**: `Rigid` (`1.2x` duration, `0%` overshoot), `Paper` (`1.0x`, `3–5%`), `Glass` (`0.9x`, `0%`), `Elastic` (`0.8x`, `15–25%`), `Fluid` (`1.5x`, `5%`).
   - **Emotion → Path & Color Semantics**: Success transitions TO `#2BD67B`; Error flashes `#FF5A5F` + `±10–15px` horizontal shake with `0%` overshoot.
 - **Safety & Reading Discipline**:
-  - **NEVER** tween `filter: blur()` or `opacity` on `back` or `elastic` eases (negative overshoot freezes stale blur). Put `back.out` on transforms only; use `power2.out` / `expo.out` on `blur`/`opacity`.
-  - **NEVER** tween `letter-spacing`, `width`, `top`, or `left`. Exits are `40–50%` shorter (`0.22–0.38s` `power3.in`) with `immediateRender: false`.
-  - **Reading-Time Budget**: `0.5s + 0.3s × word_count`; hold end cards `2.0–3.5s`. Landed titles stay dead still.
+  - **NEVER** tween `filter: blur()` or `opacity` on `back` or `elastic` eases (negative overshoot freezes stale blur). Put `back.out` on transforms only; use `power2.out` / `expo.out` on `blur`/`opacity`. Cap peak blur at `10px` on text-scale subjects and `18–20px` on full-frame surfaces (blur the wrapper, never children).
+  - **NEVER** tween `letter-spacing`, `width`, `top`, or `left`. Standard exits are `~75%` of entry (`0.22–0.38s` `power3.in`) with `immediateRender: false` (Cut-the-Curve seams invert: entry `~127%` of exit).
+  - **Timing Intents & Dramatic Comma**: Keep single entries `<= 800ms`, total stagger `<= 500ms`, ban `bounce.out`/`elastic.out`, and schedule a **`0.30–0.75s` stillness pause** immediately before the climax payoff. Reading budget: `0.5s + 0.3s × word_count`; hold end cards `2.0–3.5s`.
+  - **Vector Law, Z-Sign & Film Current**: Across seams, match axis, signed direction (default Film Current `LEFT`; max `2–3` seam types), speed (`power4.in` exit → `power4.out` entry), and mid-motion phase over an opaque stage ground (`background: var(--brand-bg, #080404)`). On Z, preserve `d(scale)/dt` sign (`1→1.2` / `0.75→1` push vs `1→0.8` / `1.25→1` pull; no Z-mirror inside `cut + 0.5s`).
+  - **Causal Ignition & 5 Sustained-Motion Routes**: Trigger causal reactions ON the exact causing frame `t`, scaled to implied mass. Ban idle sine wobble on landed titles; sustain mid-scene motion via *Staged reveals*, *Camera with intent*, *Sequenced UI life*, *Animated sequences*, or *Cursor-led action*.
   - **Typography Floors**: Tracking `>= -0.025em`; readable body/SVG labels `>= 2.6%` of short side; **no em dashes (`—`) or en dashes (`–`)** in on-screen copy.
 
 ---
@@ -93,7 +95,7 @@ Vary entrances across scenes. All snippets assume `const tl = gsap.timeline({ pa
 | **`wipe`** | `tl.fromTo(el, { clipPath: "inset(-40% 100% -40% -10%)" }, { clipPath: "inset(-40% -10% -40% -10%)", duration: 0.45, ease: "power3.inOut" }, t)` | Labels, UI bars |
 | **`type`** | `chars.forEach((c, i) => tl.set(c, { opacity: 1 }, t + i / 28))` + finite caret toggle every `0.5s` | Prompts, terminal inputs |
 | **`slot`** | Stack option `<span>`s; `tl.set(s, { opacity: 0 }, 0)` + `tl.fromTo(s, { opacity: 1, yPercent: -60, filter: "blur(4px)" }, { opacity: 1, yPercent: 0, filter: "blur(0px)", duration: 0.09, ease: "power2.out", immediateRender: false }, t + i*0.1)` | Cycling pill options |
-| **`count`** | Hide until `t` (`tl.set(el, { opacity: 0 }, 0); tl.set(el, { opacity: 1 }, t)`), tween `{ v: from } -> { v: to }` with `power3.out` + `onUpdate`, then **stamp** (`scale: 1.12 -> 1`, `0.35s expo.out`) | Sourced KPIs, timers |
+| **`count`** | Hide via CSS `opacity: 0` or standalone `gsap.set(el, { opacity: 0 })`, reveal with `tl.fromTo(el, { opacity: 0 }, { opacity: 1, duration: 0.01 }, t)`, tween `{ v: from } -> { v: to }` with `power3.out` + `onUpdate`, then **stamp** (`scale: 1.12 -> 1`, `0.35s expo.out`) | Sourced KPIs, timers |
 
 **8 Exits** (always `immediateRender: false`): `zoom` (`scale: 1.7, blur: 14px, opacity: 0, 0.25s power3.in`), `blur` (`blur: 8px, opacity: 0, 0.18s power2.in`), `words` (stagger `0.035s`), `up` (`yPercent: -40, blur: 6px, opacity: 0, 0.28s power3.in`), `down` (`yPercent: 150` into `.mask`, `0.30s power3.in`), `wipe` (`inset(-40% -10% -40% 100%)`), `scale` (`scale: 1.08, blur: 10px, opacity: 0, 0.25s`), `cut` (`tl.set(el, { opacity: 0 }, t)`).
 
@@ -176,4 +178,47 @@ const twos = (d, ease = "power2.out") => { const e = gsap.parseEase(ease), n = M
 // Motion blur: <filter id="mb"><feGaussianBlur id="mb-std" stdDeviation="0 0"/></filter> -> set stdDeviation=`${vx} 0`
 // Zero-stray-cap wipe: stroke-linecap="round"; opacity 0 -> 1 at drawStart, 1 -> 0 at drawEnd
 // Running conic rim: @property --ang { syntax: "<angle>"; inherits: false; initial-value: 0deg; } + conic-gradient(from var(--ang), ...)
+```
+
+---
+
+## 5. Seam & In-Scene Transition Primitives (Pure Solaris GSAP)
+
+Keep full-canvas `.world` opaque (`background: var(--brand-bg, #080404)`) so summed opacity `< 1` never flashes white.
+
+```js
+// 1. Cut the Curve (default X/Y seam: ~12% partial travel = ±230px @ 1920, opacity overlap >= 0.35)
+tl.to(outEl, { x: -230, duration: 0.30, ease: "power4.in" }, cut - 0.30);
+tl.to(outEl, { opacity: 0, duration: 0.24, ease: "power2.in" }, cut - 0.26);
+tl.fromTo(inEl, { x: 230, opacity: 0.35 }, { x: 0, opacity: 1, duration: 0.38, ease: "power4.out", immediateRender: false }, cut);
+
+// 2. Waterfall Cut (word-by-word X seam along current)
+gsap.set(inWords, { x: 230, opacity: 0 });
+tl.to(outWords, { x: -230, duration: 0.34, stagger: 0.022, ease: "power4.in" }, cut - 0.36);
+tl.to(outWords, { opacity: 0, duration: 0.18, stagger: 0.022, ease: "none" }, cut - 0.22);
+tl.fromTo(inWords, { x: 230, opacity: 0.35 }, { x: 0, opacity: 1, duration: 0.30, stagger: 0.04, ease: "power4.out", immediateRender: false }, cut);
+
+// 3. Zoom-Through (forward Z push: 1->1.2 out, 0.75->1 in) & Inverse (pull: 1->0.8 out, 1.25->1 in)
+// Keep peak blur <= 10px for text, <= 18-20px for full-frame wrapper; keep incoming composed inside cut+0.5s on pull.
+tl.to(outWrap, { scale: 1.2, filter: "blur(18px)", duration: 0.20, ease: "power3.in" }, cut - 0.20);
+tl.to(outWrap, { opacity: 0.15, duration: 0.20, ease: "none" }, cut - 0.20);
+tl.set(outWrap, { opacity: 0 }, cut);
+tl.fromTo(inWrap, { scale: 0.75, filter: "blur(18px)", opacity: 0.15 }, { scale: 1, filter: "blur(0px)", opacity: 1, duration: 0.50, ease: "expo.out", immediateRender: false }, cut);
+
+// 4. Rack-Focus Blur-Cut (same-surface state swap, <= 1 per ~8s; outgoing stays opacity: 1)
+gsap.set(inCard, { opacity: 0 });
+tl.to(outCard, { scale: 1.06, filter: "blur(12px)", duration: 0.30, ease: "power2.in" }, cut - 0.30);
+tl.set(outCard, { opacity: 0 }, cut);
+tl.fromTo(inCard, { scale: 0.96, filter: "blur(12px)", opacity: 1 }, { scale: 1, filter: "blur(0px)", opacity: 1, duration: 0.35, ease: "power2.out", immediateRender: false }, cut);
+
+// 5. Waterfall Entry (in-scene arrival: binary opacity snap + weight-scaled Y travel, 1-2f overlap)
+// Weight travel: anchor 60-80px/0.16-0.20s, normal 40-50px/0.13-0.16s, light 30-48px/0.10-0.13s.
+gsap.set(el, { opacity: 0 });
+tl.set(el, { opacity: 1 }, t);
+tl.fromTo(el, { y: 46 }, { y: 0, duration: 0.15, ease: "power4.out", immediateRender: false }, t);
+
+// 6. Nudge Curve (3-phase slow-fast-slow group slide: 10% ramp-in / 65% burst / 25% tail >= 3x ramp)
+tl.to(grp, { x: -24, duration: 0.12, ease: "power3.in" }, t);
+tl.to(grp, { x: -180, duration: 0.11, ease: "none" }, t + 0.12);
+tl.to(grp, { x: -240, duration: 0.37, ease: "power4.out" }, t + 0.23);
 ```

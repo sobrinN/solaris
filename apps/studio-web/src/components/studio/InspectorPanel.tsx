@@ -8,16 +8,21 @@ import type {
   ColorGrade,
   MediaKind,
   SavedCodeAsset,
+  SpeedRampPreset,
   TimelineCommand,
   Transform2D,
+  TransitionKind,
+  TransitionSpec,
 } from "@solaris/engine-client";
 import { extractPropFields, lintGfxHtml } from "@solaris/gfx-runtime";
 import {
   applyColorLook,
   COLOR_LOOK_PRESETS,
   matchingColorLookId,
+  resolveEffectiveColorGrade,
   sliderTrackGradient,
 } from "../../lib/colorLooks";
+import { CAPTION_PRESETS, SLIDER_COMMIT_KEYS } from "../../lib/inspectorConstants";
 import type { SelectedClip } from "../../lib/timelineSelection";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
@@ -49,6 +54,17 @@ interface InspectorPanelProps {
     clipId: string,
     audio: AudioSettings,
   ) => void;
+  onUpdateClipTransition?: (
+    trackId: string,
+    clipId: string,
+    transitionIn: TransitionSpec | null,
+  ) => void;
+  onUpdateClipSpeed?: (
+    trackId: string,
+    clipId: string,
+    playbackRate: number | null,
+    speedRamp: SpeedRampPreset | null,
+  ) => void;
   onUpdateCaptionClip?: (
     trackId: string,
     clipId: string,
@@ -76,23 +92,22 @@ const CAPTION_FONTS = [
   "Bebas Neue",
 ] as const;
 
-const CAPTION_PRESETS: Array<{ id: CaptionPreset; label: string }> = [
-  { id: "neon_glow", label: "Neon Glow" },
-  { id: "mono_caps", label: "Mono Caps" },
-  { id: "karaoke", label: "Karaoke" },
-  { id: "minimal", label: "Minimal" },
+const TRANSITION_KINDS: Array<{ id: TransitionKind; label: string }> = [
+  { id: "crossfade", label: "Crossfade" },
+  { id: "wipe_left", label: "Wipe Left" },
+  { id: "wipe_right", label: "Wipe Right" },
+  { id: "dip_black", label: "Dip to Black" },
+  { id: "zoom_in", label: "Zoom In" },
 ];
 
-const SLIDER_COMMIT_KEYS = new Set([
-  "ArrowLeft",
-  "ArrowRight",
-  "ArrowUp",
-  "ArrowDown",
-  "Home",
-  "End",
-  "PageUp",
-  "PageDown",
-]);
+const SPEED_QUICK_RATES = [0.5, 1, 1.5, 2] as const;
+
+const SPEED_RAMPS: Array<{ id: SpeedRampPreset; label: string }> = [
+  { id: "uniform", label: "Uniform" },
+  { id: "ease_in", label: "Ease In" },
+  { id: "ease_out", label: "Ease Out" },
+  { id: "pulse", label: "Pulse" },
+];
 
 export function InspectorPanel({
   grade,
@@ -109,6 +124,8 @@ export function InspectorPanel({
   onUpdateGfxProps,
   onUpdateClipTransform,
   onUpdateClipAudio,
+  onUpdateClipTransition,
+  onUpdateClipSpeed,
   onUpdateCaptionClip,
   onUpdateCaptionPreset,
   onApplyStyleToAllCaptions,
@@ -129,12 +146,16 @@ export function InspectorPanel({
   const [captionColorDraft, setCaptionColorDraft] = useState("#F7B733");
   const [transformDraft, setTransformDraft] = useState<Transform2D | null>(null);
   const [audioDraft, setAudioDraft] = useState<AudioSettings | null>(null);
+  const [transitionDurDraft, setTransitionDurDraft] = useState<number | null>(null);
+  const [speedDraft, setSpeedDraft] = useState<number | null>(null);
   const propDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const captionColorDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPropsClipIdRef = useRef<string | null>(null);
   const editingPropsRef = useRef(false);
   const editingTransformRef = useRef(false);
   const editingAudioRef = useRef(false);
+  const editingTransDurRef = useRef(false);
+  const editingSpeedRef = useRef(false);
   const captionTextareaFocusedRef = useRef(false);
 
   const selectedGfx =
@@ -172,10 +193,14 @@ export function InspectorPanel({
       editingPropsRef.current = false;
       editingTransformRef.current = false;
       editingAudioRef.current = false;
+      editingTransDurRef.current = false;
+      editingSpeedRef.current = false;
       captionTextareaFocusedRef.current = false;
       setLocalProps(selectedGfx?.props ?? {});
       setTransformDraft(selectedClip?.clip.transform ?? null);
       setAudioDraft(selectedClip?.clip.audio ?? null);
+      setTransitionDurDraft(selectedClip?.clip.transition_in?.duration_sec ?? null);
+      setSpeedDraft(selectedClip?.clip.playback_rate ?? null);
       if (selectedCaption) {
         setCaptionTextDraft(
           selectedCaption.words.map((w) => w.text).join(" ") ||
@@ -202,6 +227,12 @@ export function InspectorPanel({
     if (!editingAudioRef.current && selectedClip) {
       setAudioDraft(selectedClip.clip.audio);
     }
+    if (!editingTransDurRef.current && selectedClip) {
+      setTransitionDurDraft(selectedClip.clip.transition_in?.duration_sec ?? null);
+    }
+    if (!editingSpeedRef.current && selectedClip) {
+      setSpeedDraft(selectedClip.clip.playback_rate ?? null);
+    }
     if (!captionTextareaFocusedRef.current && selectedCaption) {
       setCaptionTextDraft(
         selectedCaption.words.map((w) => w.text).join(" ") ||
@@ -221,6 +252,8 @@ export function InspectorPanel({
     selectedClip?.clip.label,
     selectedClip?.clip.transform,
     selectedClip?.clip.audio,
+    selectedClip?.clip.transition_in,
+    selectedClip?.clip.playback_rate,
     selectedGfx,
     selectedCaption,
     captionWordsSig,
@@ -345,12 +378,25 @@ export function InspectorPanel({
     selectedClip.clip.payload.kind === "media" &&
     selectedMediaKind !== "image";
 
+  const showTransitionControls =
+    selectedClip !== null &&
+    onUpdateClipTransition !== undefined &&
+    selectedClip.clip.payload.kind === "media";
+
+  const showSpeedControls =
+    selectedClip !== null &&
+    onUpdateClipSpeed !== undefined &&
+    selectedClip.clip.payload.kind === "media" &&
+    selectedMediaKind !== "image";
+
   const hasClipControls = Boolean(
     selectedClip &&
       (selectedGfx ||
         (selectedCaption && onUpdateCaptionClip) ||
         showTransformControls ||
-        showAudioControls),
+        showAudioControls ||
+        showTransitionControls ||
+        showSpeedControls),
   );
 
   const prevSelectedClipIdRef = useRef<string | null>(null);
@@ -365,6 +411,9 @@ export function InspectorPanel({
       }
     }
   }, [selectedClip?.clip.id, hasClipControls, inspectorTab]);
+
+  const effectiveGrade = useMemo(() => resolveEffectiveColorGrade(grade), [grade]);
+  const activeLookId = useMemo(() => matchingColorLookId(grade), [grade]);
 
   if (selectedClips && selectedClips.length > 1 && onApplyBatchCommand) {
     return (
@@ -384,6 +433,9 @@ export function InspectorPanel({
     Math.abs(grade.saturation - 1) > 0.005 ||
     Math.abs(grade.exposure) > 0.005 ||
     Math.abs(grade.brightness ?? 0) > 0.005 ||
+    Math.abs(grade.vignette ?? 0) > 0.005 ||
+    Math.abs(grade.grain ?? 0) > 0.005 ||
+    Boolean(grade.look_preset) ||
     Math.abs(grade.lift.r) > 0.005 ||
     Math.abs(grade.lift.g) > 0.005 ||
     Math.abs(grade.lift.b) > 0.005 ||
@@ -393,8 +445,6 @@ export function InspectorPanel({
     Math.abs(grade.gain.r) > 0.005 ||
     Math.abs(grade.gain.g) > 0.005 ||
     Math.abs(grade.gain.b) > 0.005;
-
-  const activeLookId = useMemo(() => matchingColorLookId(grade), [grade]);
 
   return (
     <aside className="solaris-panel flex h-full flex-col overflow-hidden rounded-xl text-xs">
@@ -714,6 +764,40 @@ export function InspectorPanel({
                 />
                 <span>Duck</span>
               </label>
+              <label
+                title="Carve 2.5–3.5 kHz presence band when A1 voice is active"
+                className="flex items-center gap-1 text-[10px] font-normal normal-case text-areia/80"
+              >
+                <input
+                  type="checkbox"
+                  checked={effectiveAudio.carve_against_voice ?? false}
+                  onChange={(e) =>
+                    commitAudio({
+                      ...effectiveAudio,
+                      carve_against_voice: e.target.checked,
+                    })
+                  }
+                  className="h-3 w-3 accent-laranja-criacao"
+                />
+                <span>Carve</span>
+              </label>
+              <label
+                title="Gentle broadcast voice compression"
+                className="flex items-center gap-1 text-[10px] font-normal normal-case text-areia/80"
+              >
+                <input
+                  type="checkbox"
+                  checked={effectiveAudio.compress ?? false}
+                  onChange={(e) =>
+                    commitAudio({
+                      ...effectiveAudio,
+                      compress: e.target.checked,
+                    })
+                  }
+                  className="h-3 w-3 accent-laranja-criacao"
+                />
+                <span>Comp</span>
+              </label>
             </div>
           </div>
           <div className="space-y-1.5 text-[10px]">
@@ -771,9 +855,361 @@ export function InspectorPanel({
                 </span>
               </label>
             ))}
+
+            {/* Highpass Rumble Cleanup (Hz) */}
+            <label className="flex items-center gap-2">
+              <span className="w-14 text-areia/60">HPF Hz</span>
+              <input
+                type="range"
+                min={0}
+                max={200}
+                step={5}
+                value={Math.max(0, Math.min(200, effectiveAudio.highpass_hz ?? 0))}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  if (!Number.isFinite(val)) return;
+                  editingAudioRef.current = true;
+                  setAudioDraft({
+                    ...effectiveAudio,
+                    highpass_hz: val <= 0 ? null : val,
+                  });
+                }}
+                onPointerUp={(e) => {
+                  const val = parseFloat(e.currentTarget.value);
+                  if (!Number.isFinite(val)) return;
+                  commitAudio({
+                    ...effectiveAudio,
+                    highpass_hz: val <= 0 ? null : val,
+                  });
+                }}
+                onKeyUp={(e) => {
+                  if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
+                  const val = parseFloat(e.currentTarget.value);
+                  if (!Number.isFinite(val)) return;
+                  commitAudio({
+                    ...effectiveAudio,
+                    highpass_hz: val <= 0 ? null : val,
+                  });
+                }}
+                onBlur={() => {
+                  if (editingAudioRef.current) {
+                    commitAudio(effectiveAudio);
+                  }
+                }}
+                className="solaris-slider solaris-slider--gold flex-1 cursor-pointer"
+              />
+              <span className="w-10 text-right tabular-nums text-areia/80">
+                {effectiveAudio.highpass_hz && effectiveAudio.highpass_hz > 0
+                  ? `${Math.round(effectiveAudio.highpass_hz)}`
+                  : "Off"}
+              </span>
+            </label>
+
+            {/* Vocal Presence Boost/Cut (~3 kHz, dB) */}
+            <label className="flex items-center gap-2">
+              <span className="w-14 text-areia/60">3kHz dB</span>
+              <input
+                type="range"
+                min={-6}
+                max={6}
+                step={0.5}
+                value={Math.max(-6, Math.min(6, effectiveAudio.presence_db ?? 0))}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  if (!Number.isFinite(val)) return;
+                  editingAudioRef.current = true;
+                  setAudioDraft({
+                    ...effectiveAudio,
+                    presence_db: Math.abs(val) < 0.05 ? null : val,
+                  });
+                }}
+                onPointerUp={(e) => {
+                  const val = parseFloat(e.currentTarget.value);
+                  if (!Number.isFinite(val)) return;
+                  commitAudio({
+                    ...effectiveAudio,
+                    presence_db: Math.abs(val) < 0.05 ? null : val,
+                  });
+                }}
+                onKeyUp={(e) => {
+                  if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
+                  const val = parseFloat(e.currentTarget.value);
+                  if (!Number.isFinite(val)) return;
+                  commitAudio({
+                    ...effectiveAudio,
+                    presence_db: Math.abs(val) < 0.05 ? null : val,
+                  });
+                }}
+                onBlur={() => {
+                  if (editingAudioRef.current) {
+                    commitAudio(effectiveAudio);
+                  }
+                }}
+                className="solaris-slider solaris-slider--gold flex-1 cursor-pointer"
+              />
+              <span className="w-10 text-right tabular-nums text-areia/80">
+                {(effectiveAudio.presence_db ?? 0).toFixed(1)}
+              </span>
+            </label>
           </div>
         </div>
       )}
+
+      {/* Contextual Transition In Controls */}
+      {showTransitionControls && selectedClip && onUpdateClipTransition && (() => {
+        const trans = selectedClip.clip.transition_in ?? null;
+        const defaultDur = Math.min(
+          0.5,
+          Math.max(0.05, Number((selectedClip.clip.duration_sec * 0.4).toFixed(2))),
+        );
+        const durVal = Math.max(
+          0.05,
+          Math.min(5.0, transitionDurDraft ?? trans?.duration_sec ?? defaultDur),
+        );
+        return (
+          <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
+            <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/65">
+              <span>Transition In</span>
+              {trans && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    editingTransDurRef.current = false;
+                    setTransitionDurDraft(null);
+                    onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, null);
+                  }}
+                  className="text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <label className="flex items-center justify-between gap-2 text-[10px]">
+              <span className="text-areia/60">Kind</span>
+              <select
+                aria-label="Clip transition in kind"
+                value={trans?.kind ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value as TransitionKind | "";
+                  if (!val) {
+                    editingTransDurRef.current = false;
+                    setTransitionDurDraft(null);
+                    onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, null);
+                    return;
+                  }
+                  const nextDur = Math.max(
+                    0.05,
+                    Math.min(5.0, trans?.duration_sec ?? defaultDur),
+                  );
+                  setTransitionDurDraft(nextDur);
+                  onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, {
+                    kind: val,
+                    duration_sec: nextDur,
+                  });
+                }}
+                className="h-6 rounded-lg border border-areia/12 bg-carbono px-2 text-[10px] text-areia outline-none focus:border-laranja-criacao"
+              >
+                <option value="">None</option>
+                {TRANSITION_KINDS.map((kind) => (
+                  <option key={kind.id} value={kind.id}>
+                    {kind.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {trans && (
+              <label className="flex items-center gap-2 text-[10px]">
+                <span className="w-14 text-areia/60">Duration</span>
+                <input
+                  type="range"
+                  aria-label="Transition duration seconds"
+                  min={0.05}
+                  max={5.0}
+                  step={0.05}
+                  value={durVal}
+                  style={
+                    {
+                      "--slider-track": sliderTrackGradient(durVal, 0.05, 5.0, 0.05),
+                    } as React.CSSProperties
+                  }
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!Number.isFinite(val)) return;
+                    editingTransDurRef.current = true;
+                    setTransitionDurDraft(val);
+                  }}
+                  onPointerUp={(e) => {
+                    const val = parseFloat(e.currentTarget.value);
+                    if (!Number.isFinite(val)) return;
+                    editingTransDurRef.current = false;
+                    setTransitionDurDraft(val);
+                    onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, {
+                      kind: trans.kind,
+                      duration_sec: val,
+                    });
+                  }}
+                  onKeyUp={(e) => {
+                    if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
+                    const val = parseFloat(e.currentTarget.value);
+                    if (!Number.isFinite(val)) return;
+                    editingTransDurRef.current = false;
+                    setTransitionDurDraft(val);
+                    onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, {
+                      kind: trans.kind,
+                      duration_sec: val,
+                    });
+                  }}
+                  onBlur={() => {
+                    if (editingTransDurRef.current && transitionDurDraft !== null) {
+                      editingTransDurRef.current = false;
+                      onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, {
+                        kind: trans.kind,
+                        duration_sec: transitionDurDraft,
+                      });
+                    }
+                  }}
+                  className="solaris-slider flex-1 cursor-pointer"
+                />
+                <span className="w-10 text-right tabular-nums text-areia/80">
+                  {durVal.toFixed(2)}s
+                </span>
+              </label>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Contextual Speed & Ramp Controls */}
+      {showSpeedControls && selectedClip && onUpdateClipSpeed && (() => {
+        const clipRate = selectedClip.clip.playback_rate ?? null;
+        const clipRamp = selectedClip.clip.speed_ramp ?? null;
+        const effectiveRate = Math.max(0.25, Math.min(4.0, speedDraft ?? clipRate ?? 1.0));
+        const activeRamp: SpeedRampPreset = clipRamp ?? "uniform";
+        const isSpeedModified =
+          (clipRate !== null && Math.abs(clipRate - 1.0) > 0.005) || clipRamp !== null;
+
+        return (
+          <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
+            <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/65">
+              <span>Speed &amp; Ramp</span>
+              {isSpeedModified && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    editingSpeedRef.current = false;
+                    setSpeedDraft(null);
+                    onUpdateClipSpeed(selectedClip.trackId, selectedClip.clip.id, null, null);
+                  }}
+                  className="text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+            <label className="flex items-center gap-2 text-[10px]">
+              <span className="w-10 text-areia/60">Rate</span>
+              <input
+                type="range"
+                aria-label="Clip playback rate"
+                min={0.25}
+                max={4.0}
+                step={0.05}
+                value={effectiveRate}
+                style={
+                  {
+                    "--slider-track": sliderTrackGradient(effectiveRate, 0.25, 4.0, 1.0),
+                  } as React.CSSProperties
+                }
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  if (!Number.isFinite(val)) return;
+                  editingSpeedRef.current = true;
+                  setSpeedDraft(val);
+                }}
+                onPointerUp={(e) => {
+                  const val = parseFloat(e.currentTarget.value);
+                  if (!Number.isFinite(val)) return;
+                  editingSpeedRef.current = false;
+                  setSpeedDraft(val);
+                  onUpdateClipSpeed(selectedClip.trackId, selectedClip.clip.id, val, clipRamp);
+                }}
+                onKeyUp={(e) => {
+                  if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
+                  const val = parseFloat(e.currentTarget.value);
+                  if (!Number.isFinite(val)) return;
+                  editingSpeedRef.current = false;
+                  setSpeedDraft(val);
+                  onUpdateClipSpeed(selectedClip.trackId, selectedClip.clip.id, val, clipRamp);
+                }}
+                onBlur={() => {
+                  if (editingSpeedRef.current && speedDraft !== null) {
+                    editingSpeedRef.current = false;
+                    onUpdateClipSpeed(
+                      selectedClip.trackId,
+                      selectedClip.clip.id,
+                      speedDraft,
+                      clipRamp,
+                    );
+                  }
+                }}
+                className="solaris-slider flex-1 cursor-pointer"
+              />
+              <span className="w-10 text-right tabular-nums text-areia/80">
+                {effectiveRate.toFixed(2)}×
+              </span>
+            </label>
+            <div className="grid grid-cols-4 gap-1">
+              {SPEED_QUICK_RATES.map((rate) => {
+                const active = Math.abs(effectiveRate - rate) < 0.01;
+                return (
+                  <button
+                    key={rate}
+                    type="button"
+                    onClick={() => {
+                      editingSpeedRef.current = false;
+                      setSpeedDraft(rate);
+                      onUpdateClipSpeed(selectedClip.trackId, selectedClip.clip.id, rate, clipRamp);
+                    }}
+                    className={`tabular-nums rounded-lg border px-1.5 py-1 text-[10px] transition-colors motion-reduce:transition-none ${
+                      active
+                        ? "border-amarelo-ideias/55 bg-accent text-areia"
+                        : "border-areia/12 bg-carbono text-areia/75 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
+                    }`}
+                  >
+                    {rate}×
+                  </button>
+                );
+              })}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {SPEED_RAMPS.map((ramp) => {
+                const active = activeRamp === ramp.id;
+                return (
+                  <button
+                    key={ramp.id}
+                    type="button"
+                    onClick={() =>
+                      onUpdateClipSpeed(
+                        selectedClip.trackId,
+                        selectedClip.clip.id,
+                        clipRate,
+                        ramp.id,
+                      )
+                    }
+                    className={`rounded-lg border px-2 py-1 text-left text-[10px] transition-colors motion-reduce:transition-none ${
+                      active
+                        ? "border-amarelo-ideias/55 bg-accent text-areia"
+                        : "border-areia/10 bg-carbono/80 text-areia/70 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
+                    }`}
+                  >
+                    {ramp.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
 
         </>
       )}
@@ -790,7 +1226,7 @@ export function InspectorPanel({
               <button
                 type="button"
                 onClick={() => {
-                  const resetGrade = {
+                  const resetGrade: ColorGrade = {
                     ...grade,
                     lift: { r: 0, g: 0, b: 0 },
                     gamma: { r: 0, g: 0, b: 0 },
@@ -801,6 +1237,9 @@ export function InspectorPanel({
                     saturation: 1,
                     exposure: 0,
                     brightness: 0,
+                    vignette: 0,
+                    grain: 0,
+                    look_preset: null,
                   };
                   onPreviewGrade(resetGrade);
                   onCommitGrade(resetGrade);
@@ -921,6 +1360,68 @@ export function InspectorPanel({
             );
           })}
 
+          {(
+            [
+              ["vignette", "Vignette"],
+              ["grain", "Grain"],
+            ] as const
+          ).map(([field, label]) => {
+            const rawVal = grade[field] ?? 0;
+            const val = rawVal > 0.001 ? rawVal : (effectiveGrade[field] ?? 0);
+            const isChanged = Math.abs(val) > 0.005;
+            const trackBg = sliderTrackGradient(val, 0, 1, 0);
+            return (
+              <label key={field} className="flex items-center gap-2 text-[11px]">
+                <span
+                  onDoubleClick={() => {
+                    const next = { ...grade, [field]: 0 };
+                    onPreviewGrade(next);
+                    onCommitGrade(next);
+                  }}
+                  title="Double-click label to reset"
+                  className="w-16 cursor-pointer select-none text-[10px] text-areia/65 hover:text-areia"
+                >
+                  {label}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={val}
+                  style={{ "--slider-track": trackBg } as React.CSSProperties}
+                  onChange={(e) =>
+                    onPreviewGrade({
+                      ...grade,
+                      [field]: parseFloat(e.target.value),
+                    })
+                  }
+                  onPointerUp={(e) =>
+                    onCommitGrade({
+                      ...grade,
+                      [field]: parseFloat(e.currentTarget.value),
+                    })
+                  }
+                  onKeyUp={(e) => {
+                    if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
+                    onCommitGrade({
+                      ...grade,
+                      [field]: parseFloat(e.currentTarget.value),
+                    });
+                  }}
+                  className="solaris-slider flex-1 cursor-pointer"
+                />
+                <span
+                  className={`w-9 text-right tabular-nums text-[10px] ${
+                    isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
+                  }`}
+                >
+                  {val.toFixed(2)}
+                </span>
+              </label>
+            );
+          })}
+
           {hasBrandLut && (
             <label className="flex items-center gap-2 text-[11px]">
               <span className="w-16 text-[10px] text-amarelo-ideias/85">LUT Mix</span>
@@ -973,7 +1474,21 @@ export function InspectorPanel({
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-[9px] font-semibold uppercase tracking-[0.14em] text-areia/55">
             <span>Look Presets</span>
-            <span className="text-areia/40">1-click grade</span>
+            {grade.look_preset ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = { ...grade, look_preset: null };
+                  onPreviewGrade(next);
+                  onCommitGrade(next);
+                }}
+                className="text-[10px] font-medium normal-case tracking-normal text-amarelo-ideias/85 hover:underline"
+              >
+                Clear look
+              </button>
+            ) : (
+              <span className="text-areia/40">1-click grade</span>
+            )}
           </div>
           <div className="grid grid-cols-2 gap-1.5">
             {COLOR_LOOK_PRESETS.map((preset) => {

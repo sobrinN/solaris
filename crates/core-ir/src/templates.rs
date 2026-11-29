@@ -141,6 +141,7 @@ fn build_talking_head_commands(assets: &[SavedCodeAsset]) -> Vec<TimelineCommand
                 asset_id: Some("chapter-title-solar".to_string()),
                 props: json!({ "eyebrow": "THE HOOK", "headline": "3 KEY SHIFTS" }),
                 inline_html: find_asset_html(assets, "chapter-title-solar"),
+                motion_assertions: Vec::new(),
             },
         },
         TimelineCommand::PlaceGfx {
@@ -153,6 +154,7 @@ fn build_talking_head_commands(assets: &[SavedCodeAsset]) -> Vec<TimelineCommand
                 asset_id: Some("stat-card-solar".to_string()),
                 props: json!({ "value": "10X", "label": "FASTER WORKFLOW" }),
                 inline_html: find_asset_html(assets, "stat-card-solar"),
+                motion_assertions: Vec::new(),
             },
         },
         TimelineCommand::PlaceGfx {
@@ -165,6 +167,7 @@ fn build_talking_head_commands(assets: &[SavedCodeAsset]) -> Vec<TimelineCommand
                 asset_id: Some("comment-bubble-solar".to_string()),
                 props: json!({ "author": "@solaris", "comment": "Save this for your next edit" }),
                 inline_html: find_asset_html(assets, "comment-bubble-solar"),
+                motion_assertions: Vec::new(),
             },
         },
     ]
@@ -192,6 +195,7 @@ fn build_faceless_explainer_commands(assets: &[SavedCodeAsset]) -> Vec<TimelineC
                 asset_id: Some("chapter-title-solar".to_string()),
                 props: json!({ "eyebrow": "CHAPTER 01", "headline": "THE PROBLEM" }),
                 inline_html: find_asset_html(assets, "chapter-title-solar"),
+                motion_assertions: Vec::new(),
             },
         },
         TimelineCommand::PlaceGfx {
@@ -204,6 +208,7 @@ fn build_faceless_explainer_commands(assets: &[SavedCodeAsset]) -> Vec<TimelineC
                 asset_id: Some("lower-third-solar".to_string()),
                 props: json!({ "title": "Core Architecture", "subtitle": "Local-First Pipeline" }),
                 inline_html: find_asset_html(assets, "lower-third-solar"),
+                motion_assertions: Vec::new(),
             },
         },
         TimelineCommand::PlaceGfx {
@@ -216,6 +221,7 @@ fn build_faceless_explainer_commands(assets: &[SavedCodeAsset]) -> Vec<TimelineC
                 asset_id: Some("stat-card-solar".to_string()),
                 props: json!({ "value": "-14 LUFS", "label": "BROADCAST LOUDNESS" }),
                 inline_html: find_asset_html(assets, "stat-card-solar"),
+                motion_assertions: Vec::new(),
             },
         },
         TimelineCommand::PlaceGfx {
@@ -228,6 +234,7 @@ fn build_faceless_explainer_commands(assets: &[SavedCodeAsset]) -> Vec<TimelineC
                 asset_id: Some("comment-bubble-solar".to_string()),
                 props: json!({ "author": "Next Step", "comment": "Drop your footage to begin" }),
                 inline_html: find_asset_html(assets, "comment-bubble-solar"),
+                motion_assertions: Vec::new(),
             },
         },
     ]

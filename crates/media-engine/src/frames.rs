@@ -2,14 +2,26 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use solaris_core_ir::{ColorGrade, Transform2D};
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use serde::{Deserialize, Serialize};
+use solaris_core_ir::{ColorGrade, Project, Transform2D};
 
 use crate::error::MediaError;
 use crate::export::{
-    append_color_grade_filters, build_color_grade_core_filters, escape_ffmpeg_filter_path,
-    validate_local_media_path,
+    append_color_grade_filters, build_color_grade_core_filters_from_effective,
+    escape_ffmpeg_filter_path, resolve_effective_color_grade, validate_local_media_path,
 };
 use crate::ffmpeg::MediaToolchain;
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CompositeFrameOptions<'a> {
@@ -50,12 +62,13 @@ pub fn build_grade_preview_vf(
     }
 
     if let Some(g) = grade {
-        let (cb, eq) = build_color_grade_core_filters(g, None);
+        let eff = resolve_effective_color_grade(g);
+        let (cb, eq) = build_color_grade_core_filters_from_effective(&eff, None);
         filters.push(cb);
         filters.push(eq);
 
-        let lut_intensity = if g.lut_intensity.is_finite() {
-            g.lut_intensity.clamp(0.0, 1.0)
+        let lut_intensity = if eff.lut_intensity.is_finite() {
+            eff.lut_intensity.clamp(0.0, 1.0)
         } else {
             0.85
         };
@@ -63,7 +76,22 @@ pub fn build_grade_preview_vf(
             && lut_intensity > 0.001
         {
             let escaped = escape_ffmpeg_filter_path(&lut_path.to_string_lossy());
-            filters.push(format!("lut3d=file={escaped}"));
+            if lut_intensity >= 0.999 {
+                filters.push(format!("lut3d=file={escaped}"));
+            } else {
+                let inv = 1.0 - lut_intensity;
+                filters.push(format!(
+                    "split=2[vf_lut_orig][vf_lut_in];[vf_lut_in]lut3d=file={escaped}[vf_lut_out];[vf_lut_orig][vf_lut_out]blend=all_expr='A*{inv:.3}+B*{lut_intensity:.3}'"
+                ));
+            }
+        }
+        if eff.vignette.is_finite() && eff.vignette > 0.001 {
+            let angle = 0.2 + eff.vignette.clamp(0.0, 1.0) * 0.65;
+            filters.push(format!("vignette=angle={angle:.3}"));
+        }
+        if eff.grain.is_finite() && eff.grain > 0.001 {
+            let strength = (eff.grain.clamp(0.0, 1.0) * 24.0).clamp(1.0, 24.0);
+            filters.push(format!("noise=alls={strength:.0}:allf=t+u"));
         }
     }
 
@@ -72,6 +100,185 @@ pub fn build_grade_preview_vf(
     } else {
         Some(filters.join(","))
     }
+}
+
+fn resolve_look_comparison_clip(
+    project: &Project,
+    time_sec: f64,
+) -> Result<Option<(&solaris_core_ir::MediaAsset, f64)>, MediaError> {
+    let media_map: std::collections::HashMap<&str, &solaris_core_ir::MediaAsset> = project
+        .media_pool
+        .iter()
+        .map(|m| (m.id.as_str(), m))
+        .collect();
+    let any_visual_solo = project.tracks.iter().any(|t| {
+        matches!(
+            t.kind,
+            solaris_core_ir::TrackKind::ARoll | solaris_core_ir::TrackKind::BRoll
+        ) && t.solo
+    });
+    for kind in [
+        solaris_core_ir::TrackKind::BRoll,
+        solaris_core_ir::TrackKind::ARoll,
+    ] {
+        if let Some(track) = project
+            .tracks
+            .iter()
+            .find(|t| t.kind == kind && !t.muted && (!any_visual_solo || t.solo))
+        {
+            for clip in &track.clips {
+                if clip.start_sec.is_finite()
+                    && clip.duration_sec.is_finite()
+                    && clip.duration_sec > 0.0
+                    && time_sec >= clip.start_sec
+                    && time_sec <= clip.start_sec + clip.duration_sec
+                    && let solaris_core_ir::ClipKind::Media { media_id, .. } = &clip.payload
+                    && let Some(asset) = media_map.get(media_id.as_str())
+                    && matches!(
+                        asset.kind,
+                        solaris_core_ir::MediaKind::Video | solaris_core_ir::MediaKind::Image
+                    )
+                {
+                    validate_local_media_path(&asset.path)?;
+                    let local_t = if asset.kind == solaris_core_ir::MediaKind::Image {
+                        0.0
+                    } else {
+                        let rate = clip
+                            .playback_rate
+                            .filter(|r| r.is_finite())
+                            .unwrap_or(1.0)
+                            .clamp(0.25, 4.0);
+                        let src_in = if clip.source_in_sec.is_finite() {
+                            clip.source_in_sec.max(0.0)
+                        } else {
+                            0.0
+                        };
+                        src_in + (time_sec - clip.start_sec).max(0.0) * rate
+                    };
+                    return Ok(Some((asset, local_t)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Render a horizontal contact-sheet PNG comparing candidate look presets at `time_sec`.
+/// Degrades cleanly with `MediaError::ToolchainUnavailable` if FFmpeg is absent.
+pub fn render_look_comparison_sheet(
+    toolchain: &MediaToolchain,
+    project: &Project,
+    time_sec: f64,
+    presets: &[String],
+    output_png: &Path,
+    tile_width: u32,
+) -> Result<PathBuf, MediaError> {
+    let ffmpeg = toolchain
+        .ffmpeg_path
+        .as_ref()
+        .ok_or_else(|| MediaError::ToolchainUnavailable("ffmpeg not found".to_string()))?;
+
+    if !time_sec.is_finite() || time_sec < 0.0 {
+        return Err(MediaError::ParseError(
+            "time_sec must be finite and >= 0".to_string(),
+        ));
+    }
+
+    if presets.is_empty() {
+        return Err(MediaError::ParseError(
+            "render_look_comparison_sheet requires at least one preset".to_string(),
+        ));
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("solaris_looks_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+    let base_png = tmp_dir.join("base.png");
+
+    // Locate an active visual clip at `time_sec` on V2 or V1 (falling back to any visual clip)
+    let selected = resolve_look_comparison_clip(project, time_sec)?;
+
+    let tw = tile_width.max(160);
+    if let Some((asset, local_t)) = selected {
+        capture_frame_png(
+            toolchain,
+            Path::new(&asset.path),
+            local_t,
+            &base_png,
+            Some(tw),
+        )?;
+    } else {
+        // Generate a neutral SMPTE/color gradient fallback frame if no clip is at time_sec
+        let out = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=s={tw}x{}", ensure_even((tw * 9) / 16)),
+                "-frames:v",
+                "1",
+                base_png.to_string_lossy().as_ref(),
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(MediaError::ProcessFailed(format!(
+                "ffmpeg fallback base frame failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+    }
+
+    let mut tiles = Vec::with_capacity(presets.len());
+    for (idx, preset_id) in presets.iter().enumerate() {
+        let tile_png = tmp_dir.join(format!("tile_{idx}.png"));
+        let mut g = project.active_grade.clone();
+        g.look_preset = Some(preset_id.clone());
+        let vf =
+            build_grade_preview_vf(Some(&g), None, Some(tw)).unwrap_or_else(|| "null".to_string());
+        let out = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-i",
+                base_png.to_string_lossy().as_ref(),
+                "-vf",
+                &vf,
+                "-frames:v",
+                "1",
+                tile_png.to_string_lossy().as_ref(),
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(MediaError::ProcessFailed(format!(
+                "ffmpeg look tile render failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let png_bytes = std::fs::read(&tile_png)?;
+        tiles.push(ReviewSheetTile {
+            label: preset_id.clone(),
+            time_sec,
+            png_bytes: Some(png_bytes),
+        });
+    }
+
+    let mut config = ReviewSheetConfig::for_mode(
+        ReviewSheetMode::CutSeams,
+        presets.len(),
+        project.canvas.width,
+        project.canvas.height,
+    );
+    config.columns = presets.len().clamp(1, 5);
+    config.tile_width = tw;
+    config.tile_height = 0;
+    let (sheet_bytes, _, _) = compose_review_sheet_png(&tiles, &config)?;
+    if let Some(parent) = output_png.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(output_png, sheet_bytes)?;
+    Ok(output_png.to_path_buf())
 }
 
 pub fn capture_graded_frame_png(
@@ -490,8 +697,7 @@ fn read_png_dimensions(path: &Path) -> Result<(u32, u32), MediaError> {
             path.display()
         ))
     })?;
-    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-    if header[..8] != PNG_SIG || &header[12..16] != b"IHDR" {
+    if header[..8] != PNG_SIGNATURE || &header[12..16] != b"IHDR" {
         return Err(MediaError::ParseError(format!(
             "'{}' is not a valid PNG file",
             path.display()
@@ -548,6 +754,1098 @@ pub fn extract_keyframes_png(
         }));
     }
     Ok(results)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust PNG RGBA8 Codec & Multi-Mode Visual Review Contact Sheets (F4/F5)
+// ---------------------------------------------------------------------------
+
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const MAX_PNG_DIM: u32 = 16_384;
+const SHEET_LABEL_HEIGHT: u32 = 26;
+const SHEET_PADDING: u32 = 4;
+const SHEET_BG_RGBA: [u8; 4] = [26, 26, 26, 255];
+
+pub const REVIEW_SEAM_OFFSETS: [f64; 5] = [-0.2, -0.1, 0.0, 0.1, 0.2];
+pub const REVIEW_SHEET_BEAT_WIDTH: u32 = 480;
+pub const REVIEW_SHEET_SEAM_WIDTH: u32 = 384;
+pub const REVIEW_SHEET_PHONE_WIDTH: u32 = 360;
+pub const REVIEW_SHEET_PAGE_SIZE: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSheetMode {
+    CutSeams,
+    Beats,
+    Phone360,
+}
+
+impl ReviewSheetMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CutSeams => "cut_seams",
+            Self::Beats => "beats",
+            Self::Phone360 => "phone_360",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewSheetTile {
+    pub label: String,
+    pub time_sec: f64,
+    pub png_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewSheetConfig {
+    pub mode: ReviewSheetMode,
+    pub columns: usize,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub padding: u32,
+    pub bg_rgba: [u8; 4],
+}
+
+impl ReviewSheetConfig {
+    pub fn for_mode(
+        mode: ReviewSheetMode,
+        tile_count: usize,
+        canvas_width: u32,
+        canvas_height: u32,
+    ) -> Self {
+        let cw = canvas_width.max(2) as f64;
+        let ch = canvas_height.max(2) as f64;
+        let tile_width = match mode {
+            ReviewSheetMode::CutSeams => REVIEW_SHEET_SEAM_WIDTH,
+            ReviewSheetMode::Beats => REVIEW_SHEET_BEAT_WIDTH,
+            ReviewSheetMode::Phone360 => REVIEW_SHEET_PHONE_WIDTH,
+        };
+        let tile_height = ((ch * (tile_width as f64 / cw)).round() as u32).max(2);
+        let columns = match mode {
+            ReviewSheetMode::CutSeams => tile_count.clamp(1, 5),
+            ReviewSheetMode::Beats => match tile_count {
+                0..=3 => tile_count.max(1),
+                4..=9 => 3,
+                _ => 4,
+            },
+            ReviewSheetMode::Phone360 => tile_count.clamp(1, 4),
+        };
+        Self {
+            mode,
+            columns,
+            tile_width,
+            tile_height,
+            padding: SHEET_PADDING,
+            bg_rgba: SHEET_BG_RGBA,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedSeamStrip {
+    pub seam_time_sec: f64,
+    pub label: String,
+    pub tiles: Vec<(f64, String)>,
+}
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a_i = i32::from(a);
+    let b_i = i32::from(b);
+    let c_i = i32::from(c);
+    let p = a_i + b_i - c_i;
+    let pa = (p - a_i).abs();
+    let pb = (p - b_i).abs();
+    let pc = (p - c_i).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    let len = data.len() as u32;
+    out.extend_from_slice(&len.to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Decodes an 8-bit non-interlaced PNG byte buffer into tightly packed RGBA8 pixels.
+pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), MediaError> {
+    if png_bytes.len() < 33 || png_bytes[..8] != PNG_SIGNATURE {
+        return Err(MediaError::ParseError(
+            "invalid PNG signature or truncated header".to_string(),
+        ));
+    }
+
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut color_type = 0u8;
+    let mut got_ihdr = false;
+    let mut palette: Vec<[u8; 4]> = Vec::new();
+    let mut idat = Vec::new();
+
+    while pos + 12 <= png_bytes.len() {
+        let chunk_len = u32::from_be_bytes([
+            png_bytes[pos],
+            png_bytes[pos + 1],
+            png_bytes[pos + 2],
+            png_bytes[pos + 3],
+        ]) as usize;
+        let chunk_type = &png_bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(chunk_len) else {
+            return Err(MediaError::ParseError(
+                "PNG chunk length overflow".to_string(),
+            ));
+        };
+        let Some(next_pos) = data_end.checked_add(4) else {
+            return Err(MediaError::ParseError("PNG chunk CRC overflow".to_string()));
+        };
+        if next_pos > png_bytes.len() {
+            return Err(MediaError::ParseError("truncated PNG chunk".to_string()));
+        }
+        let data = &png_bytes[data_start..data_end];
+
+        match chunk_type {
+            b"IHDR" => {
+                if data.len() != 13 {
+                    return Err(MediaError::ParseError(
+                        "invalid PNG IHDR length".to_string(),
+                    ));
+                }
+                width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                let bit_depth = data[8];
+                color_type = data[9];
+                let compression = data[10];
+                let filter = data[11];
+                let interlace = data[12];
+                if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
+                    return Err(MediaError::ParseError(format!(
+                        "unsupported PNG dimensions {width}x{height}"
+                    )));
+                }
+                if bit_depth != 8 || compression != 0 || filter != 0 || interlace != 0 {
+                    return Err(MediaError::ParseError(format!(
+                        "unsupported PNG format (depth={bit_depth}, comp={compression}, filter={filter}, interlace={interlace})"
+                    )));
+                }
+                if !matches!(color_type, 0 | 2 | 3 | 4 | 6) {
+                    return Err(MediaError::ParseError(format!(
+                        "unsupported PNG color type {color_type}"
+                    )));
+                }
+                got_ihdr = true;
+            }
+            b"PLTE" => {
+                if !data.len().is_multiple_of(3) {
+                    return Err(MediaError::ParseError(
+                        "invalid PNG PLTE length".to_string(),
+                    ));
+                }
+                palette = data
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|c| [c[0], c[1], c[2], 255])
+                    .collect();
+            }
+            b"tRNS" => {
+                if color_type == 3 {
+                    for (idx, &alpha) in data.iter().enumerate() {
+                        if let Some(entry) = palette.get_mut(idx) {
+                            entry[3] = alpha;
+                        }
+                    }
+                }
+            }
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = next_pos;
+    }
+
+    if !got_ihdr || idat.is_empty() {
+        return Err(MediaError::ParseError(
+            "PNG missing IHDR or IDAT chunks".to_string(),
+        ));
+    }
+
+    let bpp: usize = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => unreachable!(),
+    };
+    let stride = (width as usize) * bpp;
+    let expected_raw = (height as usize)
+        .checked_mul(stride + 1)
+        .ok_or_else(|| MediaError::ParseError("PNG image buffer size overflow".to_string()))?;
+
+    let mut raw = Vec::with_capacity(expected_raw);
+    ZlibDecoder::new(idat.as_slice())
+        .read_to_end(&mut raw)
+        .map_err(|e| MediaError::ParseError(format!("PNG zlib inflate failed: {e}")))?;
+    if raw.len() < expected_raw {
+        return Err(MediaError::ParseError(format!(
+            "PNG decompressed data truncated: expected {expected_raw}, got {}",
+            raw.len()
+        )));
+    }
+
+    let mut prev_scanline = vec![0u8; stride];
+    let mut cur_scanline = vec![0u8; stride];
+    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+
+    for row in 0..(height as usize) {
+        let row_start = row * (stride + 1);
+        let filter_type = raw[row_start];
+        let src = &raw[row_start + 1..row_start + 1 + stride];
+
+        match filter_type {
+            0 => cur_scanline.copy_from_slice(src),
+            1 => {
+                for i in 0..stride {
+                    let a = if i >= bpp { cur_scanline[i - bpp] } else { 0 };
+                    cur_scanline[i] = src[i].wrapping_add(a);
+                }
+            }
+            2 => {
+                for i in 0..stride {
+                    cur_scanline[i] = src[i].wrapping_add(prev_scanline[i]);
+                }
+            }
+            3 => {
+                for i in 0..stride {
+                    let a = if i >= bpp {
+                        u16::from(cur_scanline[i - bpp])
+                    } else {
+                        0
+                    };
+                    let b = u16::from(prev_scanline[i]);
+                    cur_scanline[i] = src[i].wrapping_add(((a + b) / 2) as u8);
+                }
+            }
+            4 => {
+                for i in 0..stride {
+                    let a = if i >= bpp { cur_scanline[i - bpp] } else { 0 };
+                    let b = prev_scanline[i];
+                    let c = if i >= bpp { prev_scanline[i - bpp] } else { 0 };
+                    cur_scanline[i] = src[i].wrapping_add(paeth_predictor(a, b, c));
+                }
+            }
+            other => {
+                return Err(MediaError::ParseError(format!(
+                    "unsupported PNG scanline filter {other}"
+                )));
+            }
+        }
+
+        match color_type {
+            0 => {
+                for &g in &cur_scanline {
+                    rgba.extend_from_slice(&[g, g, g, 255]);
+                }
+            }
+            2 => {
+                for px in cur_scanline.as_chunks::<3>().0 {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            3 => {
+                for &idx in &cur_scanline {
+                    let col = palette
+                        .get(usize::from(idx))
+                        .copied()
+                        .unwrap_or([0, 0, 0, 255]);
+                    rgba.extend_from_slice(&col);
+                }
+            }
+            4 => {
+                for px in cur_scanline.as_chunks::<2>().0 {
+                    rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                }
+            }
+            6 => rgba.extend_from_slice(&cur_scanline),
+            _ => unreachable!(),
+        }
+
+        std::mem::swap(&mut prev_scanline, &mut cur_scanline);
+    }
+
+    Ok((width, height, rgba))
+}
+
+/// Encodes tightly packed RGBA8 pixels (`width * height * 4` bytes) into a PNG byte buffer.
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, MediaError> {
+    if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
+        return Err(MediaError::ParseError(format!(
+            "invalid PNG encode dimensions {width}x{height}"
+        )));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| MediaError::ParseError("PNG RGBA buffer size overflow".to_string()))?;
+    if rgba.len() != expected {
+        return Err(MediaError::ParseError(format!(
+            "RGBA buffer length mismatch: expected {expected}, got {}",
+            rgba.len()
+        )));
+    }
+
+    let stride = (width as usize) * 4;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let mut filtered_row = vec![0u8; stride + 1];
+    filtered_row[0] = 1; // Sub filter
+
+    for row in 0..(height as usize) {
+        let src = &rgba[row * stride..(row + 1) * stride];
+        for i in 0..stride {
+            let left = if i >= 4 { src[i - 4] } else { 0 };
+            filtered_row[i + 1] = src[i].wrapping_sub(left);
+        }
+        std::io::Write::write_all(&mut encoder, &filtered_row)
+            .map_err(|e| MediaError::ProcessFailed(format!("PNG zlib encode failed: {e}")))?;
+    }
+    let compressed = encoder
+        .finish()
+        .map_err(|e| MediaError::ProcessFailed(format!("PNG zlib finalize failed: {e}")))?;
+
+    let mut out = Vec::with_capacity(64 + compressed.len());
+    out.extend_from_slice(&PNG_SIGNATURE);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    push_png_chunk(&mut out, b"IDAT", &compressed);
+    push_png_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
+/// Resizes an RGBA8 pixel buffer using area-averaging when downscaling and bilinear
+/// interpolation when upscaling. Returns an empty `Vec` if any dimension is zero, `src` is
+/// truncated, or the output buffer size overflows or cannot be allocated.
+pub fn resize_rgba_area_bilinear(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let Some(required) = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|p| p.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let Some(dst_required) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|p| p.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() < required {
+        return Vec::new();
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return src[..required].to_vec();
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = Vec::new();
+    if out.try_reserve_exact(dst_required).is_err() {
+        return Vec::new();
+    }
+    out.resize(dst_required, 0);
+
+    if dw <= sw && dh <= sh {
+        // Box/area average downscaler for sharp text & thumbnails
+        let scale_x = sw as f64 / dw as f64;
+        let scale_y = sh as f64 / dh as f64;
+        for dy in 0..dh {
+            let sy0 = (dy as f64 * scale_y).floor() as usize;
+            let sy1 = (((dy + 1) as f64 * scale_y).ceil() as usize).clamp(sy0 + 1, sh);
+            for dx in 0..dw {
+                let sx0 = (dx as f64 * scale_x).floor() as usize;
+                let sx1 = (((dx + 1) as f64 * scale_x).ceil() as usize).clamp(sx0 + 1, sw);
+                let mut r_sum = 0u64;
+                let mut g_sum = 0u64;
+                let mut b_sum = 0u64;
+                let mut a_sum = 0u64;
+                let count = ((sx1 - sx0) * (sy1 - sy0)) as u64;
+                for sy in sy0..sy1 {
+                    let row_off = sy * sw * 4;
+                    for sx in sx0..sx1 {
+                        let idx = row_off + sx * 4;
+                        r_sum += u64::from(src[idx]);
+                        g_sum += u64::from(src[idx + 1]);
+                        b_sum += u64::from(src[idx + 2]);
+                        a_sum += u64::from(src[idx + 3]);
+                    }
+                }
+                let dst_idx = (dy * dw + dx) * 4;
+                out[dst_idx] = (r_sum / count) as u8;
+                out[dst_idx + 1] = (g_sum / count) as u8;
+                out[dst_idx + 2] = (b_sum / count) as u8;
+                out[dst_idx + 3] = (a_sum / count) as u8;
+            }
+        }
+        return out;
+    }
+
+    // Bilinear fallback when upscaling either dimension
+    for dy in 0..dh {
+        let fy = if dh > 1 {
+            (dy as f64) * ((sh - 1) as f64) / ((dh - 1) as f64)
+        } else {
+            0.0
+        };
+        let y0 = (fy.floor() as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f64;
+        for dx in 0..dw {
+            let fx = if dw > 1 {
+                (dx as f64) * ((sw - 1) as f64) / ((dw - 1) as f64)
+            } else {
+                0.0
+            };
+            let x0 = (fx.floor() as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f64;
+
+            let i00 = (y0 * sw + x0) * 4;
+            let i10 = (y0 * sw + x1) * 4;
+            let i01 = (y1 * sw + x0) * 4;
+            let i11 = (y1 * sw + x1) * 4;
+            let dst_idx = (dy * dw + dx) * 4;
+            for c in 0..4 {
+                let top = f64::from(src[i00 + c]) * (1.0 - wx) + f64::from(src[i10 + c]) * wx;
+                let bot = f64::from(src[i01 + c]) * (1.0 - wx) + f64::from(src[i11 + c]) * wx;
+                out[dst_idx + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Compact 5x7 ASCII bitmap glyphs for printable ASCII (`0x20..=0x7E`), 7 rows per glyph, MSB-left 5 bits.
+const FONT_5X7: [[u8; 7]; 95] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // ' '
+    [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04], // '!'
+    [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00], // '"'
+    [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00], // '#'
+    [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04], // '$'
+    [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03], // '%'
+    [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D], // '&'
+    [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00], // '\''
+    [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02], // '('
+    [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08], // ')'
+    [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00], // '*'
+    [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00], // '+'
+    [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08], // ','
+    [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00], // '-'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C], // '.'
+    [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10], // '/'
+    [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E], // '0'
+    [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E], // '1'
+    [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F], // '2'
+    [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E], // '3'
+    [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02], // '4'
+    [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E], // '5'
+    [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E], // '6'
+    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08], // '7'
+    [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E], // '8'
+    [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C], // '9'
+    [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00], // ':'
+    [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x04, 0x08], // ';'
+    [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02], // '<'
+    [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00], // '='
+    [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08], // '>'
+    [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04], // '?'
+    [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E], // '@'
+    [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11], // 'A'
+    [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E], // 'B'
+    [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E], // 'C'
+    [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E], // 'D'
+    [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F], // 'E'
+    [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10], // 'F'
+    [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F], // 'G'
+    [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11], // 'H'
+    [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E], // 'I'
+    [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C], // 'J'
+    [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11], // 'K'
+    [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F], // 'L'
+    [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11], // 'M'
+    [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11], // 'N'
+    [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E], // 'O'
+    [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10], // 'P'
+    [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D], // 'Q'
+    [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11], // 'R'
+    [0x0E, 0x11, 0x10, 0x0E, 0x01, 0x11, 0x0E], // 'S'
+    [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04], // 'T'
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E], // 'U'
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04], // 'V'
+    [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11], // 'W'
+    [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11], // 'X'
+    [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04], // 'Y'
+    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F], // 'Z'
+    [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E], // '['
+    [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01], // '\'
+    [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E], // ']'
+    [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00], // '^'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F], // '_'
+    [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00], // '`'
+    [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F], // 'a'
+    [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E], // 'b'
+    [0x00, 0x00, 0x0E, 0x11, 0x10, 0x11, 0x0E], // 'c'
+    [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F], // 'd'
+    [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E], // 'e'
+    [0x06, 0x09, 0x08, 0x1E, 0x08, 0x08, 0x08], // 'f'
+    [0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E], // 'g'
+    [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11], // 'h'
+    [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E], // 'i'
+    [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C], // 'j'
+    [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12], // 'k'
+    [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E], // 'l'
+    [0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11], // 'm'
+    [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11], // 'n'
+    [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E], // 'o'
+    [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10], // 'p'
+    [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01], // 'q'
+    [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10], // 'r'
+    [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E], // 's'
+    [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06], // 't'
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D], // 'u'
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04], // 'v'
+    [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A], // 'w'
+    [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11], // 'x'
+    [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E], // 'y'
+    [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F], // 'z'
+    [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02], // '{'
+    [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04], // '|'
+    [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08], // '}'
+    [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00], // '~'
+];
+
+struct RgbaCanvas<'a> {
+    buf: &'a mut [u8],
+    w: u32,
+    h: u32,
+}
+
+impl RgbaCanvas<'_> {
+    fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 4]) {
+        let x1 = x.saturating_add(w).min(self.w);
+        let y1 = y.saturating_add(h).min(self.h);
+        for py in y..y1 {
+            let row_off = (py as usize) * (self.w as usize) * 4;
+            for px in x..x1 {
+                let idx = row_off + (px as usize) * 4;
+                self.buf[idx..idx + 4].copy_from_slice(&color);
+            }
+        }
+    }
+
+    fn draw_ascii_text_2x(
+        &mut self,
+        start_x: u32,
+        start_y: u32,
+        max_width: u32,
+        text: &str,
+        color: [u8; 4],
+    ) {
+        let scale = 2u32;
+        let char_advance = 6 * scale; // 10px glyph + 2px spacing
+        let max_chars = ((max_width / char_advance) as usize).min(60);
+        if max_chars == 0 {
+            return;
+        }
+        let clean: String = text
+            .chars()
+            .map(|c| {
+                if c.is_ascii() && (0x20..=0x7E).contains(&(c as u32)) {
+                    c
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        let display = if clean.len() > max_chars && max_chars > 3 {
+            format!("{}...", &clean[..max_chars - 3])
+        } else {
+            clean.chars().take(max_chars).collect()
+        };
+
+        for (ci, ch) in display.bytes().enumerate() {
+            let glyph_idx = usize::from(ch.saturating_sub(0x20)).min(FONT_5X7.len() - 1);
+            let glyph = FONT_5X7[glyph_idx];
+            let gx = start_x + (ci as u32) * char_advance;
+            for (row_i, &bits) in glyph.iter().enumerate() {
+                for col_i in 0..5u32 {
+                    if (bits & (0x10 >> col_i)) != 0 {
+                        self.fill_rect(
+                            gx + col_i * scale,
+                            start_y + (row_i as u32) * scale,
+                            scale,
+                            scale,
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn blit(&mut self, dst_x: u32, dst_y: u32, src: &[u8], src_w: u32, src_h: u32) {
+        let copy_w = src_w.min(self.w.saturating_sub(dst_x)) as usize;
+        let copy_h = src_h.min(self.h.saturating_sub(dst_y)) as usize;
+        for row in 0..copy_h {
+            let dst_off = ((dst_y as usize + row) * (self.w as usize) + (dst_x as usize)) * 4;
+            let src_off = row * (src_w as usize) * 4;
+            for col in 0..copy_w {
+                let s = src_off + col * 4;
+                let d = dst_off + col * 4;
+                let alpha = src[s + 3];
+                if alpha == 255 {
+                    self.buf[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                } else if alpha > 0 {
+                    let a = u16::from(alpha);
+                    let inv = 255 - a;
+                    for c in 0..3 {
+                        self.buf[d + c] = ((u16::from(src[s + c]) * a
+                            + u16::from(self.buf[d + c]) * inv)
+                            / 255) as u8;
+                    }
+                    self.buf[d + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+/// Composes labeled PNG contact sheets across `CutSeams`, `Beats`, and `Phone360` modes
+/// purely in Rust without requiring FFmpeg or external image/font crates.
+pub fn compose_review_sheet_png(
+    tiles: &[ReviewSheetTile],
+    config: &ReviewSheetConfig,
+) -> Result<(Vec<u8>, u32, u32), MediaError> {
+    if tiles.is_empty() {
+        return Err(MediaError::ParseError(
+            "cannot compose review contact sheet with 0 tiles".to_string(),
+        ));
+    }
+    let cols = config.columns.max(1).min(tiles.len());
+    let rows = tiles.len().div_ceil(cols);
+    let tile_w = config.tile_width.max(64);
+    let mut tile_h = config.tile_height;
+    if tile_h == 0 {
+        for tile in tiles {
+            if let Some(bytes) = tile.png_bytes.as_deref()
+                && let Ok((sw, sh, _)) = decode_png_rgba(bytes)
+            {
+                tile_h =
+                    ((f64::from(sh) * (f64::from(tile_w) / f64::from(sw))).round() as u32).max(2);
+                break;
+            }
+        }
+        if tile_h == 0 {
+            tile_h = ((tile_w * 16) / 9).max(2);
+        }
+    }
+
+    let pad = config.padding;
+    let sheet_w = (cols as u32) * tile_w + (cols as u32 + 1) * pad;
+    let sheet_h = (rows as u32) * (tile_h + SHEET_LABEL_HEIGHT) + (rows as u32 + 1) * pad;
+
+    let mut raw_canvas = vec![0u8; (sheet_w as usize) * (sheet_h as usize) * 4];
+    for px in raw_canvas.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&config.bg_rgba);
+    }
+    let mut canvas = RgbaCanvas {
+        buf: &mut raw_canvas,
+        w: sheet_w,
+        h: sheet_h,
+    };
+
+    for (idx, tile) in tiles.iter().enumerate() {
+        let col = (idx % cols) as u32;
+        let row = (idx / cols) as u32;
+        let x = pad + col * (tile_w + pad);
+        let y = pad + row * (tile_h + SHEET_LABEL_HEIGHT + pad);
+
+        // Header bar
+        canvas.fill_rect(x, y, tile_w, SHEET_LABEL_HEIGHT, [26, 26, 26, 255]);
+        let header_label = format!("{}. {}", idx + 1, tile.label.trim());
+        canvas.draw_ascii_text_2x(
+            x + 8,
+            y + 6,
+            tile_w.saturating_sub(16),
+            &header_label,
+            [247, 245, 239, 255],
+        );
+
+        let img_y = y + SHEET_LABEL_HEIGHT;
+        // Dark canvas well behind frame so transparent G1 frames composite onto Void #080404
+        canvas.fill_rect(x, img_y, tile_w, tile_h, [8, 4, 4, 255]);
+
+        let decoded = tile
+            .png_bytes
+            .as_deref()
+            .and_then(|bytes| decode_png_rgba(bytes).ok());
+        if let Some((sw, sh, rgba)) = decoded {
+            let resized = resize_rgba_area_bilinear(&rgba, sw, sh, tile_w, tile_h);
+            canvas.blit(x, img_y, &resized, tile_w, tile_h);
+        } else {
+            // Missing/gap tile placeholder
+            canvas.fill_rect(x, img_y, tile_w, tile_h, [36, 24, 24, 255]);
+            canvas.fill_rect(x, img_y, tile_w, 2, [90, 46, 46, 255]);
+            if tile_h >= 16 {
+                canvas.draw_ascii_text_2x(
+                    x + 12,
+                    img_y + (tile_h / 2).saturating_sub(7),
+                    tile_w.saturating_sub(24),
+                    &format!("MISSING {:.2}s", tile.time_sec),
+                    [247, 183, 51, 255],
+                );
+            }
+        }
+    }
+
+    let encoded = encode_png_rgba(sheet_w, sheet_h, &raw_canvas)?;
+    Ok((encoded, sheet_w, sheet_h))
+}
+
+fn primary_visual_scenes(project: &Project) -> Vec<(String, f64, f64)> {
+    let has_v = project
+        .tracks
+        .iter()
+        .filter(|t| (t.id == "v1" || t.id == "v2") && !t.muted)
+        .any(|t| t.clips.iter().any(|c| c.duration_sec > 0.05));
+    let track_ids: &[&str] = if has_v { &["v1", "v2"] } else { &["g1"] };
+    let mut scenes: Vec<(String, f64, f64)> = project
+        .tracks
+        .iter()
+        .filter(|t| !t.muted && track_ids.contains(&t.id.as_str()))
+        .flat_map(|t| t.clips.iter())
+        .filter(|c| c.start_sec.is_finite() && c.duration_sec.is_finite() && c.duration_sec > 0.05)
+        .map(|c| {
+            let name = if c.label.trim().is_empty() {
+                c.id.clone()
+            } else {
+                c.label.clone()
+            };
+            (name, c.start_sec.max(0.0), c.duration_sec)
+        })
+        .collect();
+    scenes.sort_by(|a, b| a.1.total_cmp(&b.1));
+    scenes
+}
+
+/// Plans `[-0.2, -0.1, 0.0, +0.1, +0.2]`s cut-seam inspection strips around clip boundaries
+/// (and optionally `t=0.0` hook seam), clamped to `[0.0, project.duration_sec()]`.
+pub fn collect_cut_seam_strips(
+    project: &Project,
+    max_seams: usize,
+    include_hook: bool,
+) -> Vec<PlannedSeamStrip> {
+    let dur = project.duration_sec();
+    if !dur.is_finite() || dur <= 0.05 {
+        return Vec::new();
+    }
+    let scenes = primary_visual_scenes(project);
+    let max_t = (dur - 0.02).max(0.0);
+    let mut boundaries: Vec<(f64, String)> = Vec::new();
+    if include_hook {
+        let hook_name = scenes.first().map(|(n, _, _)| n.as_str()).unwrap_or("hook");
+        boundaries.push((0.0, format!("0.00s hook -> {hook_name}")));
+    }
+
+    for (idx, (name, start, clip_dur)) in scenes.iter().enumerate() {
+        let s = *start;
+        let e = s + *clip_dur;
+        if s > 0.05 && s < dur - 0.05 {
+            let prev_name = idx
+                .checked_sub(1)
+                .and_then(|pi| scenes.get(pi))
+                .map(|(n, _, _)| n.as_str())
+                .unwrap_or("gap");
+            boundaries.push((s, format!("{s:.2}s cut {prev_name} -> {name}")));
+        }
+        let next_starts_at_e = scenes.iter().any(|(_, os, _)| (*os - e).abs() <= 0.05);
+        if e > 0.05 && e < dur - 0.05 && !next_starts_at_e {
+            boundaries.push((e, format!("{e:.2}s out {name}")));
+        }
+    }
+
+    boundaries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut deduped: Vec<(f64, String)> = Vec::new();
+    for (t, lbl) in boundaries {
+        if deduped.last().is_none_or(|(pt, _)| (t - *pt).abs() > 0.05) {
+            deduped.push((t, lbl));
+        }
+    }
+    if max_seams > 0 {
+        deduped.truncate(max_seams);
+    }
+
+    const OFFSET_TAGS: [&str; 5] = ["-0.2", "-0.1", "cut", "+0.1", "+0.2"];
+    deduped
+        .into_iter()
+        .map(|(seam_t, seam_label)| {
+            let tiles = REVIEW_SEAM_OFFSETS
+                .iter()
+                .zip(OFFSET_TAGS.iter())
+                .map(|(&off, &tag)| {
+                    let ts = (seam_t + off).clamp(0.0, max_t);
+                    let lbl = if off == 0.0 {
+                        seam_label.clone()
+                    } else {
+                        format!("{ts:.2}s {tag}")
+                    };
+                    (ts, lbl)
+                })
+                .collect();
+            PlannedSeamStrip {
+                seam_time_sec: seam_t,
+                label: seam_label,
+                tiles,
+            }
+        })
+        .collect()
+}
+
+pub fn collect_cut_seam_timestamps(project: &Project, max_seams: usize) -> Vec<(f64, String)> {
+    collect_cut_seam_strips(project, max_seams, true)
+        .into_iter()
+        .flat_map(|s| s.tiles)
+        .collect()
+}
+
+pub fn collect_beat_timestamps(project: &Project, max_frames: usize) -> Vec<(f64, String)> {
+    let dur = project.duration_sec();
+    if !dur.is_finite() || dur <= 0.05 {
+        return Vec::new();
+    }
+    let cap = max_frames.clamp(1, REVIEW_SHEET_PAGE_SIZE);
+    let scenes = primary_visual_scenes(project);
+    let max_t = (dur - 0.02).max(0.0);
+
+    let mut beats: Vec<(f64, String)> = Vec::new();
+    if scenes.len() >= 2 {
+        for (name, start, clip_dur) in &scenes {
+            let end = start + clip_dur;
+            let settled = (start + 0.3_f64.min(clip_dur * 0.5)).clamp(0.0, max_t);
+            beats.push((settled, format!("{settled:.2}s {name}")));
+            let mid = ((start + end) * 0.5).clamp(0.0, max_t);
+            if mid - settled >= 0.5 {
+                beats.push((mid, format!("{mid:.2}s {name} mid")));
+            }
+        }
+        beats.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut deduped: Vec<(f64, String)> = Vec::new();
+        for item in beats {
+            if deduped
+                .last()
+                .is_none_or(|(pt, _)| (item.0 - *pt).abs() > 0.05)
+            {
+                deduped.push(item);
+            }
+        }
+        deduped.truncate(cap);
+        deduped
+    } else {
+        let count = cap.min(5);
+        (0..count)
+            .map(|i| {
+                let t = (((i as f64) + 0.5) / (count as f64) * dur).clamp(0.0, max_t);
+                (t, format!("beat {} ({t:.2}s)", i + 1))
+            })
+            .collect()
+    }
+}
+
+pub fn collect_phone_360_timestamps(project: &Project, max_frames: usize) -> Vec<(f64, String)> {
+    let dur = project.duration_sec();
+    if !dur.is_finite() || dur <= 0.05 {
+        return Vec::new();
+    }
+    let cap = max_frames.clamp(1, REVIEW_SHEET_PAGE_SIZE);
+    let scenes = primary_visual_scenes(project);
+    let max_t = (dur - 0.02).max(0.0);
+    if scenes.is_empty() {
+        return collect_beat_timestamps(project, cap);
+    }
+    let mut out: Vec<(f64, String)> = Vec::new();
+    for (name, start, clip_dur) in scenes {
+        let settled_off = if clip_dur >= 1.8 {
+            (clip_dur * 0.68).clamp(1.2, clip_dur - 0.45)
+        } else {
+            clip_dur * 0.60
+        };
+        let t = (start + settled_off).clamp(0.0, max_t);
+        if out.last().is_none_or(|(pt, _)| (t - *pt).abs() > 0.05) {
+            out.push((t, format!("{t:.2}s {name}")));
+        }
+        if out.len() >= cap {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FrameDiffMetrics {
+    pub ssim: f64,
+    pub psnr_db: f64,
+    pub mean_abs_diff: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Pure-Rust RGBA frame comparison returning SSIM (luminance), PSNR (dB), and normalized mean abs diff.
+pub fn compare_rgba_frames(a: &[u8], b: &[u8], w: u32, h: u32) -> FrameDiffMetrics {
+    let pixel_count = (w as usize).saturating_mul(h as usize);
+    let required_bytes = pixel_count.saturating_mul(4);
+    if w == 0 || h == 0 || a.len() < required_bytes || b.len() < required_bytes {
+        return FrameDiffMetrics {
+            ssim: 0.0,
+            psnr_db: 0.0,
+            mean_abs_diff: 1.0,
+            width: w,
+            height: h,
+        };
+    }
+
+    let mut sum_abs_diff = 0.0_f64;
+    let mut sum_sq_err = 0.0_f64;
+    let mut luma_a = Vec::with_capacity(pixel_count);
+    let mut luma_b = Vec::with_capacity(pixel_count);
+
+    for i in 0..pixel_count {
+        let off = i * 4;
+        let ar = f64::from(a[off]);
+        let ag = f64::from(a[off + 1]);
+        let ab = f64::from(a[off + 2]);
+        let br = f64::from(b[off]);
+        let bg = f64::from(b[off + 1]);
+        let bb = f64::from(b[off + 2]);
+
+        let dr = ar - br;
+        let dg = ag - bg;
+        let db = ab - bb;
+        sum_abs_diff += dr.abs() + dg.abs() + db.abs();
+        sum_sq_err += dr * dr + dg * dg + db * db;
+
+        luma_a.push(0.299 * ar + 0.587 * ag + 0.114 * ab);
+        luma_b.push(0.299 * br + 0.587 * bg + 0.114 * bb);
+    }
+
+    let channel_count = (pixel_count * 3) as f64;
+    let mean_abs_diff = (sum_abs_diff / (channel_count * 255.0)).clamp(0.0, 1.0);
+    let mse = sum_sq_err / channel_count;
+    let psnr_db = if mse <= 1e-12 {
+        100.0
+    } else {
+        (20.0 * (255.0 / mse.sqrt()).log10()).clamp(0.0, 100.0)
+    };
+
+    const C1: f64 = 6.5025; // (0.01 * 255)^2
+    const C2: f64 = 58.5225; // (0.03 * 255)^2
+    let win = 8usize;
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut ssim_sum = 0.0_f64;
+    let mut ssim_blocks = 0usize;
+
+    let step_y = if hu >= win { win } else { hu };
+    let step_x = if wu >= win { win } else { wu };
+    let mut y0 = 0usize;
+    while y0 < hu {
+        let y1 = (y0 + step_y).min(hu);
+        let mut x0 = 0usize;
+        while x0 < wu {
+            let x1 = (x0 + step_x).min(wu);
+            let mut n = 0.0_f64;
+            let mut sum_x = 0.0_f64;
+            let mut sum_y = 0.0_f64;
+            for y in y0..y1 {
+                let row = y * wu;
+                for x in x0..x1 {
+                    sum_x += luma_a[row + x];
+                    sum_y += luma_b[row + x];
+                    n += 1.0;
+                }
+            }
+            let mu_x = sum_x / n;
+            let mu_y = sum_y / n;
+            let mut var_x = 0.0_f64;
+            let mut var_y = 0.0_f64;
+            let mut cov_xy = 0.0_f64;
+            for y in y0..y1 {
+                let row = y * wu;
+                for x in x0..x1 {
+                    let dx = luma_a[row + x] - mu_x;
+                    let dy = luma_b[row + x] - mu_y;
+                    var_x += dx * dx;
+                    var_y += dy * dy;
+                    cov_xy += dx * dy;
+                }
+            }
+            let denom_n = if n > 1.0 { n - 1.0 } else { 1.0 };
+            var_x /= denom_n;
+            var_y /= denom_n;
+            cov_xy /= denom_n;
+
+            let num = (2.0 * mu_x * mu_y + C1) * (2.0 * cov_xy + C2);
+            let den = (mu_x * mu_x + mu_y * mu_y + C1) * (var_x + var_y + C2);
+            ssim_sum += if den > 0.0 { num / den } else { 1.0 };
+            ssim_blocks += 1;
+            x0 += step_x;
+        }
+        y0 += step_y;
+    }
+
+    let ssim = if ssim_blocks > 0 {
+        (ssim_sum / (ssim_blocks as f64)).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+
+    FrameDiffMetrics {
+        ssim,
+        psnr_db,
+        mean_abs_diff,
+        width: w,
+        height: h,
+    }
 }
 
 #[cfg(test)]
@@ -698,5 +1996,454 @@ mod tests {
         assert_eq!((w, h), (540, 960));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_rgba_encode_decode_round_trip_and_invalid_rejected() {
+        let mut rgba = vec![0u8; 6 * 4 * 4];
+        for y in 0..4u32 {
+            for x in 0..6u32 {
+                let idx = ((y * 6 + x) * 4) as usize;
+                rgba[idx] = (x * 40) as u8;
+                rgba[idx + 1] = (y * 60) as u8;
+                rgba[idx + 2] = 180;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let png = encode_png_rgba(6, 4, &rgba).expect("encode PNG");
+        let (w, h, decoded) = decode_png_rgba(&png).expect("decode PNG");
+        assert_eq!((w, h), (6, 4));
+        assert_eq!(decoded, rgba);
+
+        assert!(decode_png_rgba(b"not-a-png").is_err());
+        assert!(encode_png_rgba(0, 4, &[]).is_err());
+        assert!(encode_png_rgba(2, 2, &[0u8; 8]).is_err());
+    }
+
+    #[test]
+    fn compose_review_sheets_renders_cut_seams_beats_and_phone360_with_missing_tiles() {
+        let solid = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let mut px = vec![0u8; 108 * 192 * 4];
+            for c in px.as_chunks_mut::<4>().0 {
+                c.copy_from_slice(&[r, g, b, 255]);
+            }
+            encode_png_rgba(108, 192, &px).unwrap()
+        };
+
+        let tiles = vec![
+            ReviewSheetTile {
+                label: "cut -0.2".into(),
+                time_sec: 1.8,
+                png_bytes: Some(solid(200, 40, 40)),
+            },
+            ReviewSheetTile {
+                label: "-0.1".into(),
+                time_sec: 1.9,
+                png_bytes: Some(solid(40, 200, 40)),
+            },
+            ReviewSheetTile {
+                label: "2.00s cut S1 -> S2".into(),
+                time_sec: 2.0,
+                png_bytes: None, // missing/gap placeholder
+            },
+            ReviewSheetTile {
+                label: "+0.1".into(),
+                time_sec: 2.1,
+                png_bytes: Some(solid(40, 40, 200)),
+            },
+            ReviewSheetTile {
+                label: "+0.2".into(),
+                time_sec: 2.2,
+                png_bytes: Some(solid(240, 180, 40)),
+            },
+        ];
+
+        let cfg_seams =
+            ReviewSheetConfig::for_mode(ReviewSheetMode::CutSeams, tiles.len(), 1080, 1920);
+        assert_eq!(cfg_seams.columns, 5);
+        assert_eq!(cfg_seams.tile_width, 384);
+        let (seam_png, sw, sh) = compose_review_sheet_png(&tiles, &cfg_seams).unwrap();
+        let (dw, dh, seam_rgba) = decode_png_rgba(&seam_png).unwrap();
+        assert_eq!((dw, dh), (sw, sh));
+        assert_eq!(sw, 5 * 384 + 6 * 4);
+        assert_eq!(sh, cfg_seams.tile_height + 26 + 2 * 4);
+        // First tile pixel center should reflect red input
+        let tx = 4 + 384 / 2;
+        let ty = 4 + 26 + cfg_seams.tile_height / 2;
+        let idx = ((ty * sw + tx) * 4) as usize;
+        assert!(seam_rgba[idx] > 180 && seam_rgba[idx + 1] < 60);
+
+        let cfg_phone = ReviewSheetConfig::for_mode(ReviewSheetMode::Phone360, 4, 1080, 1920);
+        assert_eq!(cfg_phone.tile_width, 360);
+        assert_eq!(cfg_phone.columns, 4);
+        let (phone_png, pw, ph) = compose_review_sheet_png(&tiles[..4], &cfg_phone).unwrap();
+        let (pdw, pdh, _) = decode_png_rgba(&phone_png).unwrap();
+        assert_eq!((pdw, pdh), (pw, ph));
+        assert_eq!(pw, 4 * 360 + 5 * 4);
+
+        let cfg_beats = ReviewSheetConfig::for_mode(ReviewSheetMode::Beats, 4, 1920, 1080);
+        assert_eq!(cfg_beats.tile_width, 480);
+        assert_eq!(cfg_beats.columns, 3);
+        let (beats_png, bw, bh) = compose_review_sheet_png(&tiles[..4], &cfg_beats).unwrap();
+        let (bdw, bdh, _) = decode_png_rgba(&beats_png).unwrap();
+        assert_eq!((bdw, bdh), (bw, bh));
+    }
+
+    #[test]
+    fn cut_seam_and_beat_planners_produce_clamped_offsets_around_boundaries() {
+        use solaris_core_ir::{AspectPreset, AudioSettings, Clip, ClipKind, GfxInstance};
+        let mut proj = Project::new_default("planner_test", AspectPreset::Vertical9x16);
+        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        for (id, start, dur) in [("s1", 0.0, 2.5), ("s2", 2.5, 3.0), ("s3", 5.5, 2.5)] {
+            g1.clips.push(Clip {
+                id: id.into(),
+                label: id.into(),
+                start_sec: start,
+                duration_sec: dur,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Gfx {
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: serde_json::json!({}),
+                        inline_html: Some("<div/>".into()),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        }
+
+        let strips = collect_cut_seam_strips(&proj, 4, true);
+        assert_eq!(strips.len(), 3); // 0.0 hook, 2.5 cut, 5.5 cut
+        assert_eq!(strips[1].tiles.len(), 5);
+        let mid_times: Vec<f64> = strips[1].tiles.iter().map(|(t, _)| *t).collect();
+        assert!((mid_times[0] - 2.3).abs() < 1e-6);
+        assert!((mid_times[1] - 2.4).abs() < 1e-6);
+        assert!((mid_times[2] - 2.5).abs() < 1e-6);
+        assert!((mid_times[3] - 2.6).abs() < 1e-6);
+        assert!((mid_times[4] - 2.7).abs() < 1e-6);
+        assert!(strips[0].tiles.iter().all(|(t, _)| *t >= 0.0));
+
+        let beats = collect_beat_timestamps(&proj, 16);
+        assert!(beats.len() >= 3);
+        let phone = collect_phone_360_timestamps(&proj, 16);
+        assert_eq!(phone.len(), 3);
+    }
+
+    #[test]
+    fn compare_rgba_frames_identical_and_inverted() {
+        let w = 16u32;
+        let h = 16u32;
+        let mut a = Vec::with_capacity((w * h * 4) as usize);
+        let mut b_inv = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 16) % 256) as u8;
+                let g = ((y * 16) % 256) as u8;
+                let b = (((x + y) * 8) % 256) as u8;
+                a.extend_from_slice(&[r, g, b, 255]);
+                b_inv.extend_from_slice(&[255 - r, 255 - g, 255 - b, 255]);
+            }
+        }
+
+        let same = compare_rgba_frames(&a, &a, w, h);
+        assert!((same.ssim - 1.0).abs() < 1e-9);
+        assert!(same.psnr_db >= 99.9);
+        assert!(same.mean_abs_diff.abs() < 1e-12);
+        assert_eq!(same.width, w);
+        assert_eq!(same.height, h);
+
+        let inv = compare_rgba_frames(&a, &b_inv, w, h);
+        assert!(
+            inv.ssim < 0.1,
+            "expected low SSIM for inverted, got {}",
+            inv.ssim
+        );
+        assert!(
+            inv.psnr_db < 15.0,
+            "expected low PSNR for inverted, got {}",
+            inv.psnr_db
+        );
+        assert!(inv.mean_abs_diff > 0.3);
+    }
+
+    #[test]
+    fn temp_dir_guard_removes_directory_on_drop_and_early_error() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("solaris_guard_test_{}", uuid::Uuid::new_v4()));
+        let nested = tmp_dir.join("sub").join("file.txt");
+        let run = || -> Result<(), ()> {
+            std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+            let _guard = TempDirGuard(tmp_dir.clone());
+            std::fs::write(&nested, b"temp").unwrap();
+            assert!(tmp_dir.exists());
+            Err(())
+        };
+        assert!(run().is_err());
+        assert!(
+            !tmp_dir.exists(),
+            "TempDirGuard must remove directory on early error return"
+        );
+    }
+
+    #[test]
+    fn look_comparison_clip_resolution_accounts_for_playback_rate_solo_and_validates_path() {
+        use chrono::Utc;
+        use solaris_core_ir::{
+            AspectPreset, AudioSettings, Clip, ClipKind, MediaAsset, MediaIntelligenceManifest,
+            MediaKind,
+        };
+
+        let mut p = Project::new_default("look_clip", AspectPreset::Landscape16x9);
+        p.media_pool.push(MediaAsset {
+            id: "m_v1".into(),
+            name: "v1.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: "/tmp/v1.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        p.media_pool.push(MediaAsset {
+            id: "m_v2".into(),
+            name: "v2.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "b_roll".into(),
+            path: "/tmp/v2.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        p.media_pool.push(MediaAsset {
+            id: "m_img".into(),
+            name: "img.png".into(),
+            kind: MediaKind::Image,
+            role_hint: "b_roll".into(),
+            path: "/tmp/img.png".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+
+        // V1 clip: start=1.0, dur=4.0, src_in=3.0, rate=2.0 -> at t=2.5, local_t = 3.0 + 1.5*2.0 = 6.0
+        p.tracks[3].clips.push(Clip {
+            id: "c_v1".into(),
+            label: "V1".into(),
+            start_sec: 1.0,
+            duration_sec: 4.0,
+            source_in_sec: 3.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m_v1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: Some(2.0),
+            speed_ramp: None,
+        });
+        let (_, t_fast) = resolve_look_comparison_clip(&p, 2.5).unwrap().unwrap();
+        assert!((t_fast - 6.0).abs() < 1e-9);
+
+        p.tracks[3].clips[0].playback_rate = Some(0.5);
+        let (_, t_slow) = resolve_look_comparison_clip(&p, 2.5).unwrap().unwrap();
+        assert!((t_slow - 3.75).abs() < 1e-9);
+
+        p.tracks[3].clips[0].playback_rate = Some(f64::NAN);
+        let (_, t_nan) = resolve_look_comparison_clip(&p, 2.5).unwrap().unwrap();
+        assert!((t_nan - 4.5).abs() < 1e-9);
+
+        // V2 image clip takes precedence unless V1 is soloed
+        p.tracks[2].clips.push(Clip {
+            id: "c_img".into(),
+            label: "Img".into(),
+            start_sec: 0.0,
+            duration_sec: 5.0,
+            source_in_sec: 2.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m_img".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: Some(2.0),
+            speed_ramp: None,
+        });
+        let (img_asset, t_img) = resolve_look_comparison_clip(&p, 2.5).unwrap().unwrap();
+        assert_eq!(img_asset.id, "m_img");
+        assert_eq!(t_img, 0.0);
+
+        // Solo V1 -> ignores V2
+        p.tracks[3].solo = true;
+        let (v1_asset, _) = resolve_look_comparison_clip(&p, 2.5).unwrap().unwrap();
+        assert_eq!(v1_asset.id, "m_v1");
+
+        // Reject unsafe local media paths
+        for bad in ["lavfi:testsrc", "-i", "http://example.com/a.mp4"] {
+            p.media_pool[0].path = bad.into();
+            assert!(
+                matches!(
+                    resolve_look_comparison_clip(&p, 2.5),
+                    Err(MediaError::StorageError(_))
+                ),
+                "expected StorageError for {bad}"
+            );
+        }
+
+        // Verify render_look_comparison_sheet validation and zero leaked temp dirs on error
+        let before_count = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("solaris_looks_")
+            })
+            .count();
+        let fake_tc = MediaToolchain::with_paths(Some(PathBuf::from("/nonexistent/ffmpeg")), None);
+        let err = render_look_comparison_sheet(
+            &fake_tc,
+            &p,
+            2.5,
+            &["solar-warm".into()],
+            Path::new("sheet.png"),
+            320,
+        );
+        assert!(err.is_err());
+        let bad_t = render_look_comparison_sheet(
+            &fake_tc,
+            &p,
+            -1.0,
+            &["solar-warm".into()],
+            Path::new("sheet.png"),
+            320,
+        );
+        assert!(matches!(bad_t, Err(MediaError::ParseError(_))));
+        let after_count = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("solaris_looks_")
+            })
+            .count();
+        assert_eq!(before_count, after_count);
+    }
+
+    #[test]
+    fn build_grade_preview_vf_matches_export_preset_once_and_blends_lut_intensity() {
+        let grade = ColorGrade {
+            look_preset: Some("solar-warm".into()),
+            vignette: 0.4,
+            grain: 0.25,
+            ..ColorGrade::default()
+        };
+        let vf = build_grade_preview_vf(Some(&grade), None, None).unwrap();
+        let mut exp_filters = Vec::new();
+        append_color_grade_filters(
+            &mut exp_filters,
+            "[in]",
+            "[out]",
+            "p",
+            &grade,
+            None,
+            false,
+            None,
+        );
+        let exp = exp_filters.join(";");
+        // Strip [in] and [out] from export filter chain to verify 1:1 parity
+        let exp_body = exp
+            .strip_prefix("[in]")
+            .unwrap()
+            .strip_suffix("[out]")
+            .unwrap();
+        assert_eq!(vf, exp_body);
+
+        // Fractional LUT intensity emits split + lut3d + blend
+        let mut g_half = ColorGrade {
+            lut_intensity: 0.5,
+            ..ColorGrade::default()
+        };
+        let vf_half =
+            build_grade_preview_vf(Some(&g_half), Some(Path::new("/tmp/warm.cube")), None).unwrap();
+        assert!(vf_half.contains(
+            "split=2[vf_lut_orig][vf_lut_in];[vf_lut_in]lut3d=file=/tmp/warm.cube[vf_lut_out];[vf_lut_orig][vf_lut_out]blend=all_expr='A*0.500+B*0.500'"
+        ));
+
+        // Full LUT intensity emits direct lut3d without blend
+        g_half.lut_intensity = 1.0;
+        let vf_full =
+            build_grade_preview_vf(Some(&g_half), Some(Path::new("/tmp/warm.cube")), None).unwrap();
+        assert!(vf_full.contains("lut3d=file=/tmp/warm.cube"));
+        assert!(!vf_full.contains("blend=all_expr="));
+
+        // Zero LUT intensity emits no lut3d
+        g_half.lut_intensity = 0.0;
+        let vf_zero =
+            build_grade_preview_vf(Some(&g_half), Some(Path::new("/tmp/warm.cube")), None).unwrap();
+        assert!(!vf_zero.contains("lut3d="));
+    }
+
+    #[test]
+    fn resize_rgba_area_bilinear_downscales_upscales_and_guards_empty_or_truncated_inputs() {
+        let img_2x2 = vec![
+            10, 20, 30, 255, 30, 40, 50, 255, // row 0
+            50, 60, 70, 255, 70, 80, 90, 255, // row 1
+        ];
+        // Identity
+        assert_eq!(resize_rgba_area_bilinear(&img_2x2, 2, 2, 2, 2), img_2x2);
+        assert_eq!(
+            crate::resize_rgba_area_bilinear(&img_2x2, 2, 2, 2, 2),
+            img_2x2
+        );
+
+        // Downscale 4x4 -> 2x2 averages quadrants accurately
+        let mut img_4x4 = vec![0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let idx = (y * 4 + x) * 4;
+                let v = if x < 2 && y < 2 {
+                    40
+                } else if x >= 2 && y < 2 {
+                    80
+                } else if x < 2 && y >= 2 {
+                    120
+                } else {
+                    200
+                };
+                img_4x4[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let down = resize_rgba_area_bilinear(&img_4x4, 4, 4, 2, 2);
+        assert_eq!(
+            down,
+            vec![
+                40, 40, 40, 255, 80, 80, 80, 255, //
+                120, 120, 120, 255, 200, 200, 200, 255
+            ]
+        );
+
+        // Upscale 2x2 -> 4x4
+        let up = resize_rgba_area_bilinear(&img_2x2, 2, 2, 4, 4);
+        assert_eq!(up.len(), 4 * 4 * 4);
+        assert_eq!(&up[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&up[up.len() - 4..], &[70, 80, 90, 255]);
+
+        // Zero-dimension and truncated-slice guards
+        assert!(resize_rgba_area_bilinear(&img_2x2, 0, 2, 4, 4).is_empty());
+        assert!(resize_rgba_area_bilinear(&img_2x2, 2, 0, 4, 4).is_empty());
+        assert!(resize_rgba_area_bilinear(&img_2x2, 2, 2, 0, 4).is_empty());
+        assert!(resize_rgba_area_bilinear(&img_2x2, 2, 2, 4, 0).is_empty());
+        assert!(resize_rgba_area_bilinear(&img_2x2, 0, 0, 0, 0).is_empty());
+        assert!(resize_rgba_area_bilinear(&img_2x2[..8], 2, 2, 4, 4).is_empty());
+        assert!(resize_rgba_area_bilinear(&img_2x2[..8], 2, 2, 2, 2).is_empty());
+
+        // Overflow and huge-allocation guards must return empty Vec without panicking
+        assert!(resize_rgba_area_bilinear(&[0u8; 16], 2, 2, u32::MAX, u32::MAX).is_empty());
+        assert!(resize_rgba_area_bilinear(&[0u8; 16], u32::MAX, u32::MAX, 2, 2).is_empty());
     }
 }

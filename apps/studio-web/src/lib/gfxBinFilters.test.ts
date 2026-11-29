@@ -8,13 +8,23 @@ import {
   resolveGfxCategory,
 } from "./gfxBinFilters.ts";
 
-function asset(id: string, name: string, category: string, tags: string[]): SavedCodeAsset {
+function asset(
+  id: string,
+  name: string,
+  category: string,
+  tags: string[],
+  propKeys: string[] = [],
+): SavedCodeAsset {
+  const properties: Record<string, { type: string }> = {};
+  for (const key of propKeys) {
+    properties[key] = { type: "string" };
+  }
   return {
     id,
     name,
     category,
     tags,
-    props_schema: {},
+    props_schema: propKeys.length > 0 ? { type: "object", properties } : {},
     default_props: {},
     html_source: '<div class="clip"></div>',
     default_duration_sec: 2.5,
@@ -23,9 +33,9 @@ function asset(id: string, name: string, category: string, tags: string[]): Save
 }
 
 const LIBRARY = [
-  asset("chapter-title-solar", "Chapter Title", "titles", ["title", "hook", "chapter"]),
-  asset("stat-card-solar", "Stat Card", "cards", ["stat", "metric", "callout"]),
-  asset("custom-171", "Lower Third Blue", "titles", ["brand"]),
+  asset("chapter-title-solar", "Chapter Title", "titles", ["title", "hook", "chapter"], ["eyebrow", "headline"]),
+  asset("stat-card-solar", "Stat Card", "cards", ["stat", "metric", "callout"], ["value", "label"]),
+  asset("custom-171", "Lower Third Blue", "titles", ["brand"], ["speaker"]),
 ];
 
 function idsFor(query: string, category = ALL_GFX_CATEGORIES): string[] {
@@ -71,6 +81,65 @@ describe("filterGfxAssets", () => {
   it("combines the category filter with the search", () => {
     assert.deepEqual(idsFor("card", "titles"), []);
     assert.deepEqual(idsFor("card", "cards"), ["stat-card-solar"]);
+  });
+
+  it("matches category name and props_schema property keys", () => {
+    assert.deepEqual(idsFor("cards"), ["stat-card-solar"]);
+    assert.deepEqual(idsFor("eyebrow"), ["chapter-title-solar"]);
+    assert.deepEqual(idsFor("speaker"), ["custom-171"]);
+  });
+
+  it("ranks exact and prefix matches before substring matches", () => {
+    const items = [
+      asset("my-card-extra", "My Card Extra", "cards", []),
+      asset("card-hero", "Card Hero", "cards", []),
+      asset("card", "Card", "cards", []),
+    ];
+    assert.deepEqual(
+      filterGfxAssets(items, { query: "card", category: ALL_GFX_CATEGORIES }).map((a) => a.id),
+      ["card", "card-hero", "my-card-extra"],
+    );
+  });
+
+  it("expands SYNONYM_GROUPS matching asset_search.rs and ranks direct hits above synonym hits", () => {
+    const catalog = [
+      asset("stat-card-solar", "Stat Card", "cards", ["stat", "callout"]),
+      asset("kpi-dual-grid", "KPI Dual Grid", "cards", ["kpi", "metric"]),
+      asset("donut-progress-ring", "Donut Progress Ring", "charts", ["donut", "progress"]),
+      asset("code-diff-card", "Code Diff Card", "code", ["code", "diff"]),
+      asset("cta-subscribe-badge", "Subscribe Badge", "social", ["subscribe"]),
+      asset("subtle-grid-backdrop", "Subtle Grid Backdrop", "textures", ["grid", "backdrop"]),
+    ];
+
+    const kpiHits = filterGfxAssets(catalog, { query: "kpi", category: ALL_GFX_CATEGORIES }).map(
+      (a) => a.id,
+    );
+    assert.deepEqual(kpiHits, ["kpi-dual-grid", "stat-card-solar"]);
+
+    assert.deepEqual(
+      filterGfxAssets(catalog, { query: "metric", category: ALL_GFX_CATEGORIES }).map((a) => a.id),
+      ["kpi-dual-grid", "stat-card-solar"],
+    );
+
+    assert.deepEqual(
+      filterGfxAssets(catalog, { query: "graph", category: ALL_GFX_CATEGORIES }).map((a) => a.id),
+      ["donut-progress-ring"],
+    );
+
+    assert.deepEqual(
+      filterGfxAssets(catalog, { query: "terminal", category: ALL_GFX_CATEGORIES }).map((a) => a.id),
+      ["code-diff-card"],
+    );
+
+    assert.deepEqual(
+      filterGfxAssets(catalog, { query: "cta", category: ALL_GFX_CATEGORIES }).map((a) => a.id),
+      ["cta-subscribe-badge"],
+    );
+
+    const bgHits = filterGfxAssets(catalog, { query: "bg", category: ALL_GFX_CATEGORIES }).map(
+      (a) => a.id,
+    );
+    assert.ok(bgHits.includes("subtle-grid-backdrop"));
   });
 });
 

@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
+use base64::Engine;
 use serde_json::{Value, json};
 use solaris_core_ir::{
     AspectPreset, AudioSettings, CaptionBlock, CaptionPreset, CaptionWord, Clip, ClipKind,
     ColorGrade, CommandMeta, ExportFormat, ExportQuality, ExportRequest, GfxInstance, MediaAsset,
-    MediaKind, Project, RgbTriplet, SavedCodeAsset, TimelineCommand, TrackKind, TranscriptWord,
-    Transform2D, validate_single_asset,
+    MediaKind, MotionAssertion, Project, RgbTriplet, SavedCodeAsset, TimelineCommand, TrackKind,
+    TranscriptWord, Transform2D, validate_single_asset,
 };
 
 use crate::backend::SolarisBackend;
@@ -441,6 +442,9 @@ fn build_caption_clips_from_bursts(
                     highlight_color: highlight_color.to_string(),
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         });
     }
     clips
@@ -803,6 +807,9 @@ pub async fn execute_tool(
                     media_id,
                     ken_burns,
                 },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
             };
             let (res, _) = backend
                 .apply_op(pid, TimelineCommand::PlaceClip { track_id, clip }, meta)
@@ -927,6 +934,241 @@ pub async fn execute_tool(
                 images_png_base64: Vec::new(),
             })
         }
+        "timeline.set_transition" => {
+            let pid = req_str(&args, "project_id")?;
+            let track_id = req_str(&args, "track_id")?.to_string();
+            let clip_id = req_str(&args, "clip_id")?.to_string();
+            let transition_in = match args.get("kind").and_then(|v| v.as_str()) {
+                None => None,
+                Some(raw_kind) => {
+                    let kind: solaris_core_ir::TransitionKind =
+                        serde_json::from_value(serde_json::Value::String(raw_kind.to_string()))
+                            .map_err(|_| {
+                                AgentError::ToolError(format!(
+                                    "unknown transition kind '{raw_kind}'"
+                                ))
+                            })?;
+                    let duration_sec = args
+                        .get("duration_sec")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.4);
+                    Some(solaris_core_ir::TransitionSpec { kind, duration_sec })
+                }
+            };
+            let (res, _) = backend
+                .apply_op(
+                    pid,
+                    TimelineCommand::SetClipTransition {
+                        track_id,
+                        clip_id,
+                        transition_in,
+                    },
+                    meta,
+                )
+                .await?;
+            Ok(ToolOutput {
+                text: res.summary.clone(),
+                structured: serde_json::to_value(&res).unwrap_or_default(),
+                image_png_base64: None,
+                images_png_base64: Vec::new(),
+            })
+        }
+        "timeline.set_speed" => {
+            let pid = req_str(&args, "project_id")?;
+            let track_id = req_str(&args, "track_id")?.to_string();
+            let clip_id = req_str(&args, "clip_id")?.to_string();
+            let playback_rate = args.get("playback_rate").and_then(|v| v.as_f64());
+            let speed_ramp = match args.get("speed_ramp").and_then(|v| v.as_str()) {
+                None => None,
+                Some(raw_ramp) => {
+                    let ramp: solaris_core_ir::SpeedRampPreset =
+                        serde_json::from_value(serde_json::Value::String(raw_ramp.to_string()))
+                            .map_err(|_| {
+                                AgentError::ToolError(format!("unknown speed_ramp '{raw_ramp}'"))
+                            })?;
+                    Some(ramp)
+                }
+            };
+            let (res, _) = backend
+                .apply_op(
+                    pid,
+                    TimelineCommand::SetClipSpeed {
+                        track_id,
+                        clip_id,
+                        playback_rate,
+                        speed_ramp,
+                    },
+                    meta,
+                )
+                .await?;
+            Ok(ToolOutput {
+                text: res.summary.clone(),
+                structured: serde_json::to_value(&res).unwrap_or_default(),
+                image_png_base64: None,
+                images_png_base64: Vec::new(),
+            })
+        }
+        "timeline.batch" => {
+            let pid = req_str(&args, "project_id")?;
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Batch timeline edit")
+                .to_string();
+            let raw_cmds = args
+                .get("commands")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| AgentError::ToolError("missing 'commands' array".to_string()))?;
+            let command_count = raw_cmds.len();
+
+            if dry_run {
+                let proj = backend.get_project(pid).await?;
+                let mut sim_engine = solaris_core_ir::ProjectEngine::new(proj);
+                let mut errors: Vec<String> = Vec::new();
+                if raw_cmds.is_empty() {
+                    errors.push("batch commands array cannot be empty".to_string());
+                }
+                for (idx, raw_cmd) in raw_cmds.iter().enumerate() {
+                    match serde_json::from_value::<TimelineCommand>(raw_cmd.clone()) {
+                        Err(e) => {
+                            errors.push(format!("command[{idx}]: invalid TimelineCommand: {e}"));
+                        }
+                        Ok(TimelineCommand::Batch { .. }) => {
+                            errors.push(format!("command[{idx}]: nested Batch is not allowed"));
+                        }
+                        Ok(cmd) => {
+                            if let Err(e) = sim_engine.apply(cmd, meta.clone()) {
+                                errors.push(format!("command[{idx}]: {e}"));
+                            }
+                        }
+                    }
+                }
+                let valid = errors.is_empty();
+                let preview_duration_sec = sim_engine.project().duration_sec();
+                return Ok(ToolOutput {
+                    text: if valid {
+                        format!(
+                            "Dry-run valid: {command_count} command(s), preview_duration_sec={preview_duration_sec:.2}s"
+                        )
+                    } else {
+                        format!(
+                            "Dry-run failed: {} error(s) across {command_count} command(s)",
+                            errors.len()
+                        )
+                    },
+                    structured: json!({
+                        "dry_run": true,
+                        "valid": valid,
+                        "command_count": command_count,
+                        "preview_duration_sec": preview_duration_sec,
+                        "errors": errors,
+                    }),
+                    image_png_base64: None,
+                    images_png_base64: Vec::new(),
+                });
+            }
+
+            let mut commands: Vec<TimelineCommand> = Vec::with_capacity(command_count);
+            for (idx, raw_cmd) in raw_cmds.iter().enumerate() {
+                let cmd: TimelineCommand =
+                    serde_json::from_value(raw_cmd.clone()).map_err(|e| {
+                        AgentError::ToolError(format!(
+                            "command[{idx}]: invalid TimelineCommand: {e}"
+                        ))
+                    })?;
+                commands.push(cmd);
+            }
+            let (res, _) = backend
+                .apply_op(
+                    pid,
+                    TimelineCommand::Batch {
+                        commands,
+                        summary: Some(summary),
+                    },
+                    meta,
+                )
+                .await?;
+            Ok(ToolOutput {
+                text: res.summary.clone(),
+                structured: serde_json::to_value(&res).unwrap_or_default(),
+                image_png_base64: None,
+                images_png_base64: Vec::new(),
+            })
+        }
+        "timeline.inspect_clip" => {
+            let pid = req_str(&args, "project_id")?;
+            let track_id = req_str(&args, "track_id")?;
+            let clip_id = req_str(&args, "clip_id")?;
+            let proj = backend.get_project(pid).await?;
+            let track = proj
+                .tracks
+                .iter()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| AgentError::ToolError(format!("track '{track_id}' not found")))?;
+            let clip = track
+                .clips
+                .iter()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| {
+                    AgentError::ToolError(format!(
+                        "clip '{clip_id}' not found on track '{track_id}'"
+                    ))
+                })?;
+
+            let track_locked = track.locked;
+            let mut reasons_disabled: Vec<String> = Vec::new();
+            if track_locked {
+                reasons_disabled.push("track is locked".to_string());
+            }
+            let can_edit = reasons_disabled.is_empty();
+
+            let clip_end = clip.start_sec + clip.duration_sec;
+            let overlaps: Vec<Value> = track
+                .clips
+                .iter()
+                .filter(|other| {
+                    other.id != clip.id
+                        && other.start_sec < clip_end - 1e-6
+                        && (other.start_sec + other.duration_sec) > clip.start_sec + 1e-6
+                })
+                .map(|other| {
+                    json!({
+                        "clip_id": other.id,
+                        "start_sec": other.start_sec,
+                        "duration_sec": other.duration_sec,
+                    })
+                })
+                .collect();
+
+            Ok(ToolOutput {
+                text: format!(
+                    "Clip '{}' on '{}' (can_edit={}, locked={}, overlaps={})",
+                    clip.id,
+                    track.id,
+                    can_edit,
+                    track_locked,
+                    overlaps.len()
+                ),
+                structured: json!({
+                    "clip_id": clip.id,
+                    "track_id": track.id,
+                    "can_edit": can_edit,
+                    "reasons_disabled": reasons_disabled,
+                    "track_locked": track_locked,
+                    "overlaps": overlaps,
+                    "duration_sec": clip.duration_sec,
+                    "start_sec": clip.start_sec,
+                    "playback_rate": clip.playback_rate,
+                    "has_transition_in": clip.transition_in.is_some(),
+                }),
+                image_png_base64: None,
+                images_png_base64: Vec::new(),
+            })
+        }
         "color.set_grade" => {
             let pid = req_str(&args, "project_id")?;
             let proj = backend.get_project(pid).await?;
@@ -985,6 +1227,19 @@ pub async fn execute_tool(
             if let Some(v) = args.get("lut_intensity").and_then(|v| v.as_f64()) {
                 grade.lut_intensity = v;
             }
+            if let Some(v) = args.get("vignette").and_then(|v| v.as_f64()) {
+                grade.vignette = v;
+            }
+            if let Some(v) = args.get("grain").and_then(|v| v.as_f64()) {
+                grade.grain = v;
+            }
+            if let Some(preset_val) = args.get("look_preset") {
+                if preset_val.is_null() {
+                    grade.look_preset = None;
+                } else if let Some(s) = preset_val.as_str() {
+                    grade.look_preset = (!s.trim().is_empty()).then(|| s.trim().to_string());
+                }
+            }
             let (res, _) = backend
                 .apply_op(
                     pid,
@@ -1002,6 +1257,96 @@ pub async fn execute_tool(
                 image_png_base64: None,
                 images_png_base64: Vec::new(),
             })
+        }
+        "color.compare_looks" => {
+            let pid = req_str(&args, "project_id")?;
+            let proj = backend.get_project(pid).await?;
+            let time_sec = args
+                .get("time_sec")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.5);
+            let presets: Vec<String> = args
+                .get("presets")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec![
+                        "solar-warm".to_string(),
+                        "teal-orange".to_string(),
+                        "noir-contrast".to_string(),
+                        "clean-editorial".to_string(),
+                        "vintage-film".to_string(),
+                    ]
+                });
+            let tile_width = args
+                .get("tile_width")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as u32).clamp(120, 640))
+                .unwrap_or(320);
+
+            let tmp_png = std::env::temp_dir().join(format!(
+                "solaris_compare_looks_{}.png",
+                uuid::Uuid::new_v4()
+            ));
+            let toolchain = solaris_media_engine::MediaToolchain::from_env();
+            let presets_clone = presets.clone();
+            let tmp_png_clone = tmp_png.clone();
+            let render_res = tokio::task::spawn_blocking(move || {
+                solaris_media_engine::render_look_comparison_sheet(
+                    &toolchain,
+                    &proj,
+                    time_sec,
+                    &presets_clone,
+                    &tmp_png_clone,
+                    tile_width,
+                )
+            })
+            .await
+            .map_err(|e| AgentError::ToolError(format!("compare_looks task failed: {e}")))?;
+
+            match render_res {
+                Ok(out_path) => {
+                    let bytes = std::fs::read(&out_path).map_err(|e| {
+                        AgentError::ToolError(format!("failed to read look sheet: {e}"))
+                    })?;
+                    let _ = std::fs::remove_file(&out_path);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    Ok(ToolOutput {
+                        text: format!(
+                            "Rendered look comparison sheet at {time_sec:.2}s for presets: {}",
+                            presets.join(", ")
+                        ),
+                        structured: json!({
+                            "time_sec": time_sec,
+                            "presets": presets,
+                            "tile_width": tile_width,
+                        }),
+                        image_png_base64: Some(b64),
+                        images_png_base64: Vec::new(),
+                    })
+                }
+                Err(solaris_media_engine::MediaError::ToolchainUnavailable(msg)) => {
+                    Ok(ToolOutput {
+                        text: format!("Look comparison unavailable: {msg}"),
+                        structured: json!({
+                            "available": false,
+                            "reason": msg,
+                            "presets": presets,
+                        }),
+                        image_png_base64: None,
+                        images_png_base64: Vec::new(),
+                    })
+                }
+                Err(e) => Err(AgentError::ToolError(format!(
+                    "failed to render look comparison sheet: {e}"
+                ))),
+            }
         }
         "color.place_grade_clip" => {
             let pid = req_str(&args, "project_id")?;
@@ -1048,6 +1393,19 @@ pub async fn execute_tool(
             if let Some(v) = args.get("lut_intensity").and_then(|v| v.as_f64()) {
                 grade.lut_intensity = v;
             }
+            if let Some(v) = args.get("vignette").and_then(|v| v.as_f64()) {
+                grade.vignette = v;
+            }
+            if let Some(v) = args.get("grain").and_then(|v| v.as_f64()) {
+                grade.grain = v;
+            }
+            if let Some(preset_val) = args.get("look_preset") {
+                if preset_val.is_null() {
+                    grade.look_preset = None;
+                } else if let Some(s) = preset_val.as_str() {
+                    grade.look_preset = (!s.trim().is_empty()).then(|| s.trim().to_string());
+                }
+            }
             let clip = Clip {
                 id: clip_id,
                 label,
@@ -1057,6 +1415,9 @@ pub async fn execute_tool(
                 transform: Transform2D::default(),
                 audio: AudioSettings::default(),
                 payload: ClipKind::Grade { grade },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
             };
             let (res, _) = backend
                 .apply_op(
@@ -1520,29 +1881,10 @@ pub async fn execute_tool(
             })
         }
         "assets.search" => {
-            let query = args
-                .get("query")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let category = args
-                .get("category")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_lowercase());
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let category = args.get("category").and_then(|v| v.as_str());
             let all = backend.list_assets().await?;
-            let filtered: Vec<SavedCodeAsset> = all
-                .into_iter()
-                .filter(|a| {
-                    let cat_ok = category
-                        .as_ref()
-                        .is_none_or(|c| a.category.to_lowercase() == *c);
-                    let q_ok = query.is_empty()
-                        || a.id.to_lowercase().contains(&query)
-                        || a.name.to_lowercase().contains(&query)
-                        || a.tags.iter().any(|t| t.to_lowercase().contains(&query));
-                    cat_ok && q_ok
-                })
-                .collect();
+            let filtered = crate::tools::asset_search::search_assets(all, query, category);
             Ok(ToolOutput {
                 text: format!("Found {} matching GFX asset(s)", filtered.len()),
                 structured: json!({ "assets": filtered }),
@@ -1677,6 +2019,9 @@ pub async fn execute_tool(
                     ));
                 }
             }
+            if let Some(ma) = parse_motion_assertions(&args)? {
+                next_gfx.motion_assertions = ma;
+            }
             // Replace in place under the SAME clip_id as one atomic, single-undo op.
             let (res, _) = backend
                 .apply_op(
@@ -1801,6 +2146,7 @@ pub async fn execute_tool(
                 ));
             };
             let lint_advisory_warnings = validate_gfx_html_for_tool(html)?;
+            let motion_assertions = parse_motion_assertions(&args)?.unwrap_or_default();
 
             let (res, _) = backend
                 .apply_op(
@@ -1815,6 +2161,7 @@ pub async fn execute_tool(
                             asset_id,
                             props,
                             inline_html,
+                            motion_assertions,
                         },
                     },
                     meta,
@@ -1860,6 +2207,24 @@ pub async fn execute_tool(
                     .get("fade_out_sec")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(existing.fade_out_sec),
+                carve_against_voice: args
+                    .get("carve_against_voice")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(existing.carve_against_voice),
+                highpass_hz: match args.get("highpass_hz") {
+                    Some(v) if v.is_null() => None,
+                    Some(v) => v.as_f64(),
+                    None => existing.highpass_hz,
+                },
+                presence_db: match args.get("presence_db") {
+                    Some(v) if v.is_null() => None,
+                    Some(v) => v.as_f64(),
+                    None => existing.presence_db,
+                },
+                compress: args
+                    .get("compress")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(existing.compress),
             };
             if !audio.gain_db.is_finite()
                 || !audio.duck_target_db.is_finite()
@@ -2042,6 +2407,296 @@ pub async fn execute_tool(
                 images_png_base64: Vec::new(),
             })
         }
+        "preview.capture_review_sheets" => {
+            let pid = req_str(&args, "project_id")?;
+            let proj = backend.get_project(pid).await?;
+            let modes: Vec<String> = args
+                .get("modes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec![
+                        "cut_seams".to_string(),
+                        "beats".to_string(),
+                        "phone_360".to_string(),
+                    ]
+                });
+            let max_seams = args
+                .get("max_seams")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as usize).clamp(1, 12))
+                .unwrap_or(6);
+            let max_beats = args
+                .get("max_beats")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as usize).clamp(1, 16))
+                .unwrap_or(8);
+            let include_hook = args
+                .get("include_hook")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let mut images_b64: Vec<String> = Vec::new();
+            let mut sheets_meta: Vec<Value> = Vec::new();
+
+            for mode_str in &modes {
+                let (mode, mut timestamps): (
+                    solaris_media_engine::ReviewSheetMode,
+                    Vec<(f64, String)>,
+                ) = match mode_str.as_str() {
+                    "cut_seams" => {
+                        let ts =
+                            solaris_media_engine::collect_cut_seam_timestamps(&proj, max_seams);
+                        (solaris_media_engine::ReviewSheetMode::CutSeams, ts)
+                    }
+                    "beats" => {
+                        let ts = solaris_media_engine::collect_beat_timestamps(&proj, max_beats);
+                        (solaris_media_engine::ReviewSheetMode::Beats, ts)
+                    }
+                    "phone_360" => {
+                        let ts =
+                            solaris_media_engine::collect_phone_360_timestamps(&proj, max_beats);
+                        (solaris_media_engine::ReviewSheetMode::Phone360, ts)
+                    }
+                    other => {
+                        return Err(AgentError::ToolError(format!(
+                            "unknown review sheet mode '{other}'"
+                        )));
+                    }
+                };
+                if include_hook
+                    && matches!(
+                        mode,
+                        solaris_media_engine::ReviewSheetMode::Beats
+                            | solaris_media_engine::ReviewSheetMode::Phone360
+                    )
+                {
+                    let dur = proj.duration_sec();
+                    if dur.is_finite() && dur > 0.05 {
+                        let hook_t = 0.5_f64.min((dur - 0.02).max(0.0));
+                        let already_present =
+                            timestamps.iter().any(|(t, _)| (*t - hook_t).abs() <= 0.15);
+                        if !already_present {
+                            timestamps.insert(0, (hook_t, format!("hook ({hook_t:.2}s)")));
+                            timestamps.truncate(solaris_media_engine::REVIEW_SHEET_PAGE_SIZE);
+                        }
+                    }
+                }
+                let mut tiles: Vec<solaris_media_engine::ReviewSheetTile> = Vec::new();
+                for (t, label) in timestamps {
+                    let captured = backend.capture_preview_frame(pid, t).await?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(&captured.png_base64)
+                        .ok();
+                    tiles.push(solaris_media_engine::ReviewSheetTile {
+                        label,
+                        time_sec: t,
+                        png_bytes: bytes,
+                    });
+                }
+                if !tiles.is_empty() {
+                    let tile_count = tiles.len();
+                    let cfg = solaris_media_engine::ReviewSheetConfig::for_mode(
+                        mode,
+                        tile_count,
+                        proj.canvas.width,
+                        proj.canvas.height,
+                    );
+                    let (b64, w, h) = tokio::task::spawn_blocking(move || {
+                        let (png_bytes, w, h) = solaris_media_engine::compose_review_sheet_png(
+                            &tiles, &cfg,
+                        )
+                        .map_err(|e| {
+                            AgentError::ToolError(format!("review sheet compose failed: {e}"))
+                        })?;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+                        Ok::<_, AgentError>((b64, w, h))
+                    })
+                    .await
+                    .map_err(|e| {
+                        AgentError::ToolError(format!("review sheet compose task failed: {e}"))
+                    })??;
+                    images_b64.push(b64);
+                    sheets_meta.push(json!({
+                        "mode": mode_str,
+                        "tile_count": tile_count,
+                        "width": w,
+                        "height": h,
+                    }));
+                }
+            }
+
+            Ok(ToolOutput {
+                text: format!("Generated {} review sheet(s)", sheets_meta.len()),
+                structured: json!({ "sheets": sheets_meta }),
+                image_png_base64: images_b64.first().cloned(),
+                images_png_base64: images_b64,
+            })
+        }
+        "preview.compare_reference" => {
+            let pid = req_str(&args, "project_id")?;
+            let time_sec = req_f64(&args, "time_sec")?.max(0.0);
+            let raw_ref = req_str(&args, "reference_path")?;
+            let ref_time_sec = args
+                .get("reference_time_sec")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(time_sec);
+
+            let proj = backend.get_project(pid).await?;
+            let canonical_ref = std::fs::canonicalize(raw_ref).map_err(|e| {
+                AgentError::ToolError(format!("reference_path '{raw_ref}' not accessible: {e}"))
+            })?;
+
+            // Confinement: must be in project media pool, brand reference_media, or workspace media/exports dirs
+            let in_media_pool = proj.media_pool.iter().any(|m| {
+                std::fs::canonicalize(&m.path)
+                    .map(|p| p == canonical_ref)
+                    .unwrap_or(false)
+            });
+            let in_brand_refs = if in_media_pool {
+                false
+            } else {
+                backend
+                    .get_brand(&proj.brand_playbook_id)
+                    .await
+                    .ok()
+                    .is_some_and(|brand| {
+                        brand.reference_media.iter().any(|r| {
+                            std::fs::canonicalize(&r.path)
+                                .map(|p| p == canonical_ref)
+                                .unwrap_or(false)
+                        })
+                    })
+            };
+            let in_allowed_dirs = if in_media_pool || in_brand_refs {
+                false
+            } else {
+                backend.allowed_reference_dirs().iter().any(|dir| {
+                    std::fs::canonicalize(dir)
+                        .map(|canon_dir| canonical_ref.starts_with(&canon_dir))
+                        .unwrap_or(false)
+                })
+            };
+            if !in_media_pool && !in_brand_refs && !in_allowed_dirs {
+                return Err(AgentError::ToolError(
+                    "reference_path must be in the project media pool, brand reference media, or workspace media/exports directories"
+                        .to_string(),
+                ));
+            }
+
+            let captured = backend.capture_preview_frame(pid, time_sec).await?;
+            let proj_png_bytes = base64::engine::general_purpose::STANDARD
+                .decode(&captured.png_base64)
+                .map_err(|e| {
+                    AgentError::ToolError(format!("failed to decode captured frame: {e}"))
+                })?;
+            let (proj_w, proj_h, proj_rgba) =
+                solaris_media_engine::decode_png_rgba(&proj_png_bytes).map_err(|e| {
+                    AgentError::ToolError(format!("failed to decode captured PNG: {e}"))
+                })?;
+
+            let is_png = canonical_ref
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+
+            let (ref_w, ref_h, ref_rgba) = if is_png {
+                let bytes = std::fs::read(&canonical_ref).map_err(|e| {
+                    AgentError::ToolError(format!("failed to read reference PNG: {e}"))
+                })?;
+                solaris_media_engine::decode_png_rgba(&bytes).map_err(|e| {
+                    AgentError::ToolError(format!("failed to decode reference PNG: {e}"))
+                })?
+            } else {
+                let toolchain = solaris_media_engine::MediaToolchain::from_env();
+                let tmp_png = std::env::temp_dir()
+                    .join(format!("solaris_ref_frame_{}.png", uuid::Uuid::new_v4()));
+                let ref_clone = canonical_ref.clone();
+                let tmp_clone = tmp_png.clone();
+                let cap_res = tokio::task::spawn_blocking(move || {
+                    solaris_media_engine::capture_frame_png(
+                        &toolchain,
+                        &ref_clone,
+                        ref_time_sec,
+                        &tmp_clone,
+                        Some(proj_w),
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    AgentError::ToolError(format!("reference capture task failed: {e}"))
+                })?;
+                match cap_res {
+                    Ok(out_path) => {
+                        let bytes = std::fs::read(&out_path).map_err(|e| {
+                            AgentError::ToolError(format!("failed to read reference frame: {e}"))
+                        })?;
+                        let _ = std::fs::remove_file(&out_path);
+                        solaris_media_engine::decode_png_rgba(&bytes).map_err(|e| {
+                            AgentError::ToolError(format!(
+                                "failed to decode reference frame PNG: {e}"
+                            ))
+                        })?
+                    }
+                    Err(solaris_media_engine::MediaError::ToolchainUnavailable(msg)) => {
+                        return Ok(ToolOutput {
+                            text: format!("Reference comparison unavailable: {msg}"),
+                            structured: json!({
+                                "available": false,
+                                "reason": msg,
+                                "time_sec": time_sec,
+                                "reference_time_sec": ref_time_sec,
+                                "reference_path": raw_ref,
+                            }),
+                            image_png_base64: Some(captured.png_base64),
+                            images_png_base64: Vec::new(),
+                        });
+                    }
+                    Err(e) => {
+                        return Err(AgentError::ToolError(format!(
+                            "failed to capture reference frame: {e}"
+                        )));
+                    }
+                }
+            };
+
+            let resized_ref;
+            let ref_slice = if ref_w == proj_w && ref_h == proj_h {
+                &ref_rgba
+            } else {
+                resized_ref = solaris_media_engine::frames::resize_rgba_area_bilinear(
+                    &ref_rgba, ref_w, ref_h, proj_w, proj_h,
+                );
+                &resized_ref
+            };
+            let metrics =
+                solaris_media_engine::compare_rgba_frames(&proj_rgba, ref_slice, proj_w, proj_h);
+            Ok(ToolOutput {
+                text: format!(
+                    "Reference diff at {time_sec:.2}s: SSIM={:.4}, PSNR={:.2} dB, MAD={:.4}",
+                    metrics.ssim, metrics.psnr_db, metrics.mean_abs_diff
+                ),
+                structured: json!({
+                    "available": true,
+                    "time_sec": time_sec,
+                    "reference_time_sec": ref_time_sec,
+                    "reference_path": raw_ref,
+                    "ssim": metrics.ssim,
+                    "psnr_db": metrics.psnr_db,
+                    "mean_abs_diff": metrics.mean_abs_diff,
+                    "width": metrics.width,
+                    "height": metrics.height,
+                }),
+                image_png_base64: Some(captured.png_base64),
+                images_png_base64: Vec::new(),
+            })
+        }
         "render.export" => {
             let pid = req_str(&args, "project_id")?;
             let format: ExportFormat =
@@ -2108,6 +2763,20 @@ fn format_gfx_tool_summary(summary: &str, warnings: &[String]) -> String {
         summary.to_string()
     } else {
         format!("{summary} (lint warnings: {})", warnings.join("; "))
+    }
+}
+
+fn parse_motion_assertions(args: &Value) -> Result<Option<Vec<MotionAssertion>>, AgentError> {
+    match args.get("motion_assertions") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v @ Value::Array(_)) => serde_json::from_value::<Vec<MotionAssertion>>(v.clone())
+            .map(Some)
+            .map_err(|e| {
+                AgentError::ToolError(format!("invalid argument 'motion_assertions': {e}"))
+            }),
+        Some(_) => Err(AgentError::ToolError(
+            "invalid argument 'motion_assertions': expected JSON array".to_string(),
+        )),
     }
 }
 
@@ -2212,9 +2881,19 @@ mod tests {
         fn capture_preview_frame(
             &self,
             _pid: &str,
-            _ts: f64,
+            ts: f64,
         ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
+            Box::pin(async move {
+                let png = solaris_media_engine::encode_png_rgba(1, 1, &[42, 128, 200, 255])
+                    .map_err(|e| AgentError::Backend(e.to_string()))?;
+                Ok(CapturedFrame {
+                    time_sec: ts,
+                    width: 1,
+                    height: 1,
+                    png_base64: base64::engine::general_purpose::STANDARD.encode(&png),
+                    note: "mock".to_string(),
+                })
+            })
         }
         fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
             Box::pin(async { Ok(vec![BrandPlaybook::solaris_default()]) })
@@ -2387,6 +3066,9 @@ mod tests {
                                 media_id: mid.into(),
                                 ken_burns: false,
                             },
+                            transition_in: None,
+                            playback_rate: None,
+                            speed_ramp: None,
                         },
                     },
                     meta.clone(),
@@ -2801,6 +3483,9 @@ mod tests {
                     highlight_color: "#F7B733".to_string(),
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         }
     }
 
@@ -2880,6 +3565,7 @@ mod tests {
                         asset_id: None,
                         props: json!({ "title": "Old", "theme": { "bg": "#080404", "ink": "#F7F5EF" } }),
                         inline_html: Some(original_html.into()),
+                        motion_assertions: Vec::new(),
                     },
                 },
                 meta.clone(),
@@ -3012,6 +3698,9 @@ mod tests {
                     highlight_color: "#F7B733".into(),
                 },
             },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
         };
         engine
             .apply(
@@ -3124,6 +3813,7 @@ mod tests {
                                 inline_html: Some(
                                     "<div data-start='0' data-duration='2'>Ok</div>".into(),
                                 ),
+                                motion_assertions: Vec::new(),
                             },
                         },
                         TimelineCommand::DeleteClip {
@@ -3189,5 +3879,416 @@ mod tests {
         )
         .await;
         assert!(ok.is_ok());
+    }
+
+    #[tokio::test]
+    async fn timeline_batch_dry_run_validates_without_mutating_live_project() {
+        let project = Project::new_default("batch_dry_run_test", AspectPreset::Vertical9x16);
+        let pid = project.id.clone();
+        let backend = ExecMockBackend {
+            engine: RwLock::new(ProjectEngine::new(project)),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        };
+        let rev_before = backend.get_project(&pid).await.unwrap().revision;
+
+        // Valid dry-run
+        let valid_out = execute_tool(
+            &backend,
+            "timeline.batch",
+            json!({
+                "project_id": pid,
+                "dry_run": true,
+                "commands": [
+                    {
+                        "type": "place_gfx",
+                        "track_id": "g1",
+                        "clip_id": "g1-sim",
+                        "label": "Sim",
+                        "start_sec": 0.0,
+                        "duration_sec": 3.5,
+                        "gfx": {
+                            "asset_id": null,
+                            "props": {},
+                            "inline_html": "<div data-start='0' data-duration='3.5'>Sim</div>"
+                        }
+                    }
+                ]
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(valid_out.structured["dry_run"], true);
+        assert_eq!(valid_out.structured["valid"], true);
+        assert_eq!(valid_out.structured["command_count"], 1);
+        assert!(
+            (valid_out.structured["preview_duration_sec"]
+                .as_f64()
+                .unwrap()
+                - 3.5)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            valid_out.structured["errors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Live project must be untouched
+        let after_valid = backend.get_project(&pid).await.unwrap();
+        assert_eq!(after_valid.revision, rev_before);
+        assert!(
+            after_valid
+                .tracks
+                .iter()
+                .find(|t| t.id == "g1")
+                .unwrap()
+                .clips
+                .is_empty()
+        );
+
+        // Invalid dry-run reports error without mutating
+        let invalid_out = execute_tool(
+            &backend,
+            "timeline.batch",
+            json!({
+                "project_id": pid,
+                "dry_run": true,
+                "commands": [
+                    {
+                        "type": "delete_clip",
+                        "track_id": "g1",
+                        "clip_id": "does-not-exist"
+                    }
+                ]
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(invalid_out.structured["dry_run"], true);
+        assert_eq!(invalid_out.structured["valid"], false);
+        assert_eq!(
+            invalid_out.structured["errors"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn timeline_inspect_clip_reports_lock_and_overlaps() {
+        let mut project = Project::new_default("inspect_clip_test", AspectPreset::Vertical9x16);
+        let pid = project.id.clone();
+        let g1 = project.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        g1.locked = true;
+        g1.clips.push(Clip {
+            id: "c1".into(),
+            label: "Clip 1".into(),
+            start_sec: 1.0,
+            duration_sec: 3.0,
+            source_in_sec: 0.0,
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: json!({}),
+                    inline_html: Some("<div>1</div>".into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            transition_in: Some(solaris_core_ir::TransitionSpec {
+                kind: solaris_core_ir::TransitionKind::Crossfade,
+                duration_sec: 0.5,
+            }),
+            playback_rate: Some(1.25),
+            speed_ramp: None,
+        });
+        g1.clips.push(Clip {
+            id: "c2".into(),
+            label: "Clip 2".into(),
+            start_sec: 2.5,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: json!({}),
+                    inline_html: Some("<div>2</div>".into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            transition_in: None,
+            playback_rate: Some(1.0),
+            speed_ramp: None,
+        });
+
+        let backend = ExecMockBackend {
+            engine: RwLock::new(ProjectEngine::new(project)),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        };
+
+        let out = execute_tool(
+            &backend,
+            "timeline.inspect_clip",
+            json!({
+                "project_id": pid,
+                "track_id": "g1",
+                "clip_id": "c1"
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.structured["clip_id"], "c1");
+        assert_eq!(out.structured["track_id"], "g1");
+        assert_eq!(out.structured["can_edit"], false);
+        assert_eq!(out.structured["track_locked"], true);
+        assert_eq!(out.structured["has_transition_in"], true);
+        assert_eq!(out.structured["playback_rate"], 1.25);
+        assert_eq!(out.structured["overlaps"].as_array().unwrap().len(), 1);
+        assert_eq!(out.structured["overlaps"][0]["clip_id"], "c2");
+    }
+
+    #[tokio::test]
+    async fn preview_compare_reference_computes_metrics_for_png_and_enforces_confinement() {
+        let mut project = Project::new_default("compare_ref_test", AspectPreset::Vertical9x16);
+        let pid = project.id.clone();
+
+        // Create two 1x1 PNGs in temp dir: one registered in project media_pool, one unregistered.
+        let ref_path =
+            std::env::temp_dir().join(format!("solaris_ref_test_{}.png", uuid::Uuid::new_v4()));
+        let outside_path =
+            std::env::temp_dir().join(format!("solaris_ref_outside_{}.png", uuid::Uuid::new_v4()));
+
+        project.media_pool.push(MediaAsset {
+            id: "m_ref".to_string(),
+            name: "ref.png".to_string(),
+            path: ref_path.to_string_lossy().to_string(),
+            kind: MediaKind::Image,
+            role_hint: String::new(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+
+        let backend = ExecMockBackend {
+            engine: RwLock::new(ProjectEngine::new(project)),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        };
+
+        let captured = backend.capture_preview_frame(&pid, 0.5).await.unwrap();
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&captured.png_base64)
+            .unwrap();
+        std::fs::write(&ref_path, &png_bytes).unwrap();
+        std::fs::write(&outside_path, &png_bytes).unwrap();
+
+        let out = execute_tool(
+            &backend,
+            "preview.compare_reference",
+            json!({
+                "project_id": pid,
+                "time_sec": 0.5,
+                "reference_path": ref_path.to_string_lossy(),
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.structured["available"], true);
+        assert!((out.structured["ssim"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!(out.structured["psnr_db"].as_f64().unwrap() >= 99.9);
+        assert!(out.structured["mean_abs_diff"].as_f64().unwrap().abs() < 1e-12);
+
+        // Unregistered temp_dir file must be rejected by path confinement.
+        let rejected = execute_tool(
+            &backend,
+            "preview.compare_reference",
+            json!({
+                "project_id": pid,
+                "time_sec": 0.5,
+                "reference_path": outside_path.to_string_lossy(),
+            }),
+            CommandMeta::default(),
+        )
+        .await;
+        let _ = std::fs::remove_file(&ref_path);
+        let _ = std::fs::remove_file(&outside_path);
+
+        assert!(
+            rejected.is_err(),
+            "unregistered temp_dir file must be rejected by preview.compare_reference"
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_and_exec_parity_for_m1_tools() {
+        let specs = crate::tools::schemas::all_tools();
+        let find_props = |name: &str| {
+            specs
+                .iter()
+                .find(|s| s.mcp_name == name)
+                .expect("tool spec present")
+                .input_schema["properties"]
+                .as_object()
+                .expect("properties object")
+                .clone()
+        };
+
+        // 1. audio.set_mix exposes M4 audio FX fields
+        let audio_props = find_props("audio.set_mix");
+        for key in [
+            "carve_against_voice",
+            "highpass_hz",
+            "presence_db",
+            "compress",
+        ] {
+            assert!(
+                audio_props.contains_key(key),
+                "audio.set_mix schema missing '{key}'"
+            );
+        }
+
+        // 2. gfx.place & gfx.update_clip expose motion_assertions
+        for tool in ["gfx.place", "gfx.update_clip"] {
+            let props = find_props(tool);
+            assert!(
+                props.contains_key("motion_assertions"),
+                "{tool} schema missing 'motion_assertions'"
+            );
+        }
+
+        // 3. color.place_grade_clip exposes vignette, grain, look_preset
+        let grade_props = find_props("color.place_grade_clip");
+        for key in ["vignette", "grain", "look_preset"] {
+            assert!(
+                grade_props.contains_key(key),
+                "color.place_grade_clip schema missing '{key}'"
+            );
+        }
+
+        // Exercise execution paths end-to-end
+        let project = Project::new_default("parity_test", AspectPreset::Vertical9x16);
+        let pid = project.id.clone();
+        let backend = ExecMockBackend {
+            engine: RwLock::new(ProjectEngine::new(project)),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        };
+
+        // color.place_grade_clip persists vignette, grain, look_preset
+        execute_tool(
+            &backend,
+            "color.place_grade_clip",
+            json!({
+                "project_id": pid,
+                "clip_id": "fx1",
+                "start_sec": 0.0,
+                "duration_sec": 3.0,
+                "vignette": 0.35,
+                "grain": 0.15,
+                "look_preset": "solar-warm"
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+        {
+            let proj = backend.get_project(&pid).await.unwrap();
+            let fx = proj.tracks.iter().find(|t| t.id == "fx").unwrap();
+            let ClipKind::Grade { grade } = &fx.clips[0].payload else {
+                panic!("expected Grade clip");
+            };
+            assert!((grade.vignette - 0.35).abs() < 1e-9);
+            assert!((grade.grain - 0.15).abs() < 1e-9);
+            assert_eq!(grade.look_preset.as_deref(), Some("solar-warm"));
+        }
+
+        // gfx.place & gfx.update_clip persist motion_assertions
+        let html = r#"<div class="clip" data-start="0" data-duration="2"><div class="headline">Hi</div></div>"#;
+        execute_tool(
+            &backend,
+            "gfx.place",
+            json!({
+                "project_id": pid,
+                "clip_id": "g_ma",
+                "label": "Assertion Card",
+                "start_sec": 0.0,
+                "duration_sec": 2.0,
+                "inline_html": html,
+                "motion_assertions": [{
+                    "selector": ".headline",
+                    "min_opacity": 0.9,
+                    "visible_at_sec": 0.5,
+                    "no_overflow": true
+                }]
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+        {
+            let proj = backend.get_project(&pid).await.unwrap();
+            let g1 = proj.tracks.iter().find(|t| t.id == "g1").unwrap();
+            let ClipKind::Gfx { gfx } = &g1.clips[0].payload else {
+                panic!("expected Gfx clip");
+            };
+            assert_eq!(gfx.motion_assertions.len(), 1);
+            assert_eq!(gfx.motion_assertions[0].selector, ".headline");
+            assert!(gfx.motion_assertions[0].no_overflow);
+        }
+
+        execute_tool(
+            &backend,
+            "gfx.update_clip",
+            json!({
+                "project_id": pid,
+                "clip_id": "g_ma",
+                "motion_assertions": [{
+                    "selector": ".clip",
+                    "min_opacity": 1.0,
+                    "visible_at_sec": 1.0,
+                    "no_overflow": false
+                }]
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+        {
+            let proj = backend.get_project(&pid).await.unwrap();
+            let g1 = proj.tracks.iter().find(|t| t.id == "g1").unwrap();
+            let ClipKind::Gfx { gfx } = &g1.clips[0].payload else {
+                panic!("expected Gfx clip");
+            };
+            assert_eq!(gfx.motion_assertions.len(), 1);
+            assert_eq!(gfx.motion_assertions[0].selector, ".clip");
+            assert_eq!(gfx.motion_assertions[0].visible_at_sec, Some(1.0));
+        }
+
+        // preview.capture_review_sheets with include_hook offloads PNG composition cleanly
+        let review_out = execute_tool(
+            &backend,
+            "preview.capture_review_sheets",
+            json!({
+                "project_id": pid,
+                "modes": ["beats"],
+                "max_beats": 4,
+                "include_hook": true
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(review_out.images_png_base64.len(), 1);
+        assert_eq!(review_out.structured["sheets"][0]["mode"], "beats");
     }
 }

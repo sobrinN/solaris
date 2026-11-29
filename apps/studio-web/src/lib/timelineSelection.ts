@@ -215,7 +215,7 @@ function roundSec(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-function countOf(count: number, noun: string): string {
+export function countOf(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
