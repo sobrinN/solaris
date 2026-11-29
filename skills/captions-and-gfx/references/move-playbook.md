@@ -97,7 +97,7 @@ Best for: proving 2–4 real sourced metrics on the drop or payoff beat.
     .amb{position:absolute;inset:-20%;pointer-events:none}
     .amb i{position:absolute;border-radius:50%;filter:blur(90px);opacity:.38;background:radial-gradient(circle,var(--brand-accent,#F05A00) 0%,transparent 68%)}
     /* Use height: 56vh; padding: 6vh 5vw when T1 captions are active */
-    .stage{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 9vh;box-sizing:border-box;perspective:1600px}
+    .stage{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box;perspective:1600px}
     .eyebrow{font-size:clamp(12px,2.4vmin,18px);font-weight:700;letter-spacing:.18em;text-transform:uppercase;color:var(--brand-accent-secondary,#F7B733)}
     .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:2.4vmin;transform-style:preserve-3d}
     .tile{position:relative;padding:2.6vmin;border-radius:22px;overflow:hidden;
@@ -164,7 +164,7 @@ Best for: `0.0–3.0s` opening hook with instant frame-0 ink, bold accent word, 
   <style>
     .bg{position:absolute;inset:0;background:radial-gradient(80% 55% at 50% 28%,color-mix(in srgb,var(--brand-accent,#F05A00) 28%,transparent),transparent 72%)}
     /* Use height: 56vh; padding: 6vh 5vw when T1 captions are active */
-    .wrap{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 9vh;box-sizing:border-box}
+    .wrap{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box}
     .pill{display:inline-flex;align-items:center;gap:1.4vmin;justify-self:start;padding:1.2vmin 2.4vmin;border-radius:999px;
       background:rgba(255,255,255,.08);box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset 0 0 0 1px rgba(255,255,255,.12);
       font-size:clamp(13px,2.6vmin,20px);font-weight:700;font-variant-numeric:tabular-nums}
@@ -236,7 +236,7 @@ Best for: comparing options by one number where a clear leader overtakes and sta
   <style>
     .amb{position:absolute;inset:-20%;pointer-events:none;background:radial-gradient(55% 45% at 72% 35%,color-mix(in srgb,var(--brand-accent,#F05A00) 22%,transparent),transparent 70%)}
     /* Use height: 56vh; padding: 6vh 5vw when T1 captions are active */
-    .stage{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 9vh;box-sizing:border-box}
+    .stage{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box}
     .hdr{font-family:var(--brand-font-display,Sora),sans-serif;font-size:clamp(22px,5vmin,40px);font-weight:800;letter-spacing:-0.02em}
     .rows{display:flex;flex-direction:column;gap:2.2vh;border-left:2px solid rgba(255,255,255,.22);padding-left:2.2vw;box-shadow:-12px 0 28px -18px var(--brand-accent,#F05A00)}
     .row{display:grid;grid-template-columns:1fr auto;align-items:center;gap:1.6vw}
@@ -293,7 +293,7 @@ Best for: showing an AI agent running a deterministic command, verifying steps, 
 <div class="clip" data-start="0" data-duration="4.0" style="position:fixed;inset:0;width:100vw;height:100vh;overflow:hidden;background:var(--brand-bg,#080404);color:var(--brand-ink,#F7F5EF);font-family:var(--brand-font-body,Sora),sans-serif;">
   <style>
     /* Use height: 56vh; padding: 6vh 5vw when T1 captions are active */
-    .stage{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 9vh;box-sizing:border-box}
+    .stage{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box}
     .hdr{font-family:var(--brand-font-display,Sora),sans-serif;font-size:clamp(20px,4.6vmin,36px);font-weight:800;letter-spacing:-0.02em}
     .term{padding:2.6vmin;border-radius:20px;background:rgba(255,255,255,.06);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);
       box-shadow:inset 0 1px 0 rgba(255,255,255,.28),inset 0 0 0 1px rgba(255,255,255,.12),0 24px 55px -20px rgba(0,0,0,.7);display:flex;flex-direction:column;gap:1.8vh}
@@ -354,7 +354,7 @@ Best for: editorial/newsprint quote or headline proof with organic 12fps boil an
   <style>
     .grain{position:absolute;inset:0;width:100%;height:100%;opacity:.18;pointer-events:none}
     /* Use height: 56vh; padding: 6vh 5vw when T1 captions are active */
-    .cam{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 9vh;box-sizing:border-box}
+    .cam{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box}
     .kicker{font-size:clamp(12px,2.2vmin,16px);font-weight:700;letter-spacing:.18em;color:#F5EFE2;opacity:.72}
     .paper{position:relative;padding:4vmin 3.8vmin;border-radius:8px;background:#F5EFE2;color:#141210;box-shadow:0 28px 65px -20px rgba(0,0,0,.85);
       translate:var(--bx,0px) var(--by,0px);rotate:var(--br,0deg)}
@@ -453,7 +453,7 @@ Best for: isolating one critical UI module by dimming surroundings with a feathe
 <div class="clip" data-start="0" data-duration="4.0" style="position:fixed;inset:0;width:100vw;height:100vh;overflow:hidden;background:var(--brand-bg,#080404);color:var(--brand-ink,#F7F5EF);font-family:var(--brand-font-body,Sora),sans-serif;">
   <style>
     /* Use height: 56vh; padding: 6vh 5vw when T1 captions are active */
-    .stage{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 9vh;box-sizing:border-box;perspective:1400px}
+    .stage{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box;perspective:1400px}
     .hdr{font-family:var(--brand-font-display,Sora),sans-serif;font-size:clamp(22px,5vmin,38px);font-weight:800;letter-spacing:-0.02em;z-index:3}
     .board{position:relative;display:grid;grid-template-columns:repeat(2,1fr);gap:2vmin;transform-style:preserve-3d}
     .mod{padding:2.6vmin;border-radius:18px;background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 1px rgba(255,255,255,.12);font-size:clamp(14px,2.5vmin,19px);font-weight:700}

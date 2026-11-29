@@ -459,6 +459,7 @@ fn finalize_report(
 ) -> QaReport {
     let mut score: i32 = 100;
     let mut issue_count = 0usize;
+    let mut warning_penalty: i32 = 0;
     let cancelled = checks.iter().any(|c| c.id == "qa-cancelled");
     for item in &checks {
         match item.severity {
@@ -471,11 +472,12 @@ fn finalize_report(
                 };
             }
             QaSeverity::Warning => {
-                score -= 5;
+                warning_penalty = (warning_penalty + 5).min(25);
             }
             QaSeverity::Pass | QaSeverity::Fixed => {}
         }
     }
+    score -= warning_penalty;
     if issue_count > 0 {
         score = score.min(65);
     }
@@ -1608,5 +1610,27 @@ mod tests {
                     .any(|c| c.id == "dom-audit-skipped" && c.severity == QaSeverity::Warning)
             );
         }
+    }
+
+    #[test]
+    fn qa_warning_penalty_is_capped_for_issue_free_renders() {
+        let warnings: Vec<QaCheckItem> = (0..13)
+            .map(|i| QaCheckItem {
+                id: format!("warn-{i}"),
+                category: "gfx".into(),
+                severity: QaSeverity::Warning,
+                message: format!("Polish warning {i}"),
+                ..Default::default()
+            })
+            .collect();
+        let report = finalize_report(warnings, 6, 0, Some("Release-leaning".into()));
+        assert!(
+            report.passed,
+            "issue-free render with polish warnings must pass"
+        );
+        assert_eq!(
+            report.score, 75,
+            "warning deductions should cap at 25 points"
+        );
     }
 }

@@ -492,6 +492,7 @@ pub(crate) fn infer_target_duration_from_prompt(prompt: &str, media_fallback_sec
     let lower = prompt.to_ascii_lowercase();
     let tokens: Vec<&str> = lower
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+        .map(|s| s.trim_matches('.'))
         .filter(|s| !s.is_empty())
         .collect();
 
@@ -2735,6 +2736,22 @@ mod tests {
             15.0
         );
         assert_eq!(infer_target_duration_sec("1 minuto tutorial", &proj), 60.0);
+        // Trailing sentence punctuation right after duration units must still parse
+        assert_eq!(
+            infer_target_duration_sec(
+                "Faça um video explicando como fritar um ovo de 30 segundos. Bem detalhado.",
+                &proj
+            ),
+            30.0
+        );
+        assert_eq!(
+            infer_target_duration_sec("Explainer de 45s. Com motion.", &proj),
+            45.0
+        );
+        assert_eq!(
+            infer_target_duration_sec("Tutorial de 1.5 minutos.", &proj),
+            90.0
+        );
         // Decade style descriptors and 4-digit year decades must NOT be mistaken for durations
         assert_eq!(
             infer_target_duration_sec("80s retro style neon montage", &proj),

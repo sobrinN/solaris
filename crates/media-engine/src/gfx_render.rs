@@ -2762,6 +2762,14 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
     const contrast_candidates = [];
     const textItems = [];
     const visiblePaintedRects = [];
+    const safeZoneFlagged = new Set();
+    const captionZoneFlagged = new Set();
+    function hasFlaggedAncestor(node, set) {
+      for (let p = node.parentElement; p; p = p.parentElement) {
+        if (set.has(p)) return true;
+      }
+      return false;
+    }
 
     let painted = false;
     let inkArea = 0;
@@ -2793,11 +2801,11 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
           const cw = Math.max(0, Math.min(rootW, uTextRect.right) - Math.max(0, uTextRect.left));
           const ch = Math.max(0, Math.min(rootH, uTextRect.bottom) - Math.max(0, uTextRect.top));
           inkArea += cw * ch;
-        } else if ((el.tagName === 'IMG' || el.tagName === 'SVG' || el.tagName === 'CANVAS' || el.tagName === 'VIDEO') &&
+        } else if (['IMG', 'SVG', 'CANVAS', 'VIDEO'].includes(el.tagName.toUpperCase()) &&
                    rect.width >= 4 && rect.height >= 4 &&
                    rect.right > 0 && rect.left < rootW && rect.bottom > 0 && rect.top < rootH) {
           // For full-bleed SVG grids/backdrops, require at least one painted shape/path/circle
-          if (el.tagName === 'SVG') {
+          if (el.tagName.toUpperCase() === 'SVG') {
             if (el.querySelector('path,circle,rect,line,polygon,polyline,ellipse,text')) {
               painted = true;
               if (!isFullWrapper) inkArea += Math.min(rootArea, rect.width * rect.height);
@@ -2943,13 +2951,14 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
           ((parseCssColor(cs.backgroundColor) || [0,0,0,0])[3] > 30 && rect.width < rootW * 0.90 && rect.height < rootH * 0.90);
         if (isForeground) {
           const checkRect = uTextRect || rect;
-          if (!el.closest('[data-layout-allow-safe-zone]')) {
+          if (!el.closest('[data-layout-allow-safe-zone]') && !hasFlaggedAncestor(el, safeZoneFlagged)) {
             const badEdges = [];
             if (checkRect.left < safeLeft - 1) badEdges.push('left');
             if (checkRect.right > safeRight + 1) badEdges.push('right');
             if (checkRect.top < safeTop - 1) badEdges.push('top');
             if (checkRect.bottom > safeBot + 1) badEdges.push('bottom');
             if (badEdges.length > 0) {
+              safeZoneFlagged.add(el);
               instant_findings.push({
                 code: 'outside_safe_zone',
                 severity: 'warning',
@@ -2959,10 +2968,11 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
               });
             }
           }
-          if (ctx.captionBandFrac && !el.closest('[data-layout-allow-caption-zone]')) {
+          if (ctx.captionBandFrac && !el.closest('[data-layout-allow-caption-zone]') && !hasFlaggedAncestor(el, captionZoneFlagged)) {
             const zy0 = ctx.captionBandFrac[0] * rootH;
             const zy1 = ctx.captionBandFrac[1] * rootH;
             if (checkRect.bottom > zy0 + 2 && checkRect.top < zy1 - 2 && checkRect.height < rootH * 0.85) {
+              captionZoneFlagged.add(el);
               instant_findings.push({
                 code: 'caption_zone_collision',
                 severity: 'issue',
@@ -3962,10 +3972,38 @@ fn aggregate_clip_samples(
                 });
         }
     }
+    let mut safe_zone_by_edge: HashMap<String, (f64, Vec<String>, String)> = HashMap::new();
     for ((code, _), agg) in grouped {
         let held_sec = agg.last_t - agg.first_t;
+        if code == "outside_safe_zone" {
+            let edge_key = agg
+                .finding
+                .message
+                .rsplit_once('(')
+                .map(|(_, tail)| tail.trim_end_matches('.').to_string())
+                .unwrap_or_else(|| "edge)".to_string());
+            safe_zone_by_edge
+                .entry(edge_key)
+                .and_modify(|(first_t, sels, _)| {
+                    *first_t = first_t.min(agg.first_t);
+                    if !sels.contains(&agg.finding.selector) {
+                        sels.push(agg.finding.selector.clone());
+                    }
+                })
+                .or_insert_with(|| {
+                    (
+                        agg.first_t,
+                        vec![agg.finding.selector.clone()],
+                        agg.finding.fix_hint.clone(),
+                    )
+                });
+            continue;
+        }
         let severity = match code.as_str() {
             "dom_overlap" => {
+                if is_dynamic && samples.len() >= 2 && agg.count < 2 && held_sec < 0.45 {
+                    continue;
+                }
                 if !is_dynamic || (agg.count >= 2 && held_sec >= 0.45) {
                     QaSeverity::Issue
                 } else {
@@ -3978,7 +4016,6 @@ fn aggregate_clip_samples(
                 }
                 QaSeverity::Warning
             }
-            "outside_safe_zone" => QaSeverity::Warning,
             _ => {
                 if agg.finding.severity.eq_ignore_ascii_case("issue") {
                     QaSeverity::Issue
@@ -3994,6 +4031,27 @@ fn aggregate_clip_samples(
             selector: agg.finding.selector,
             message: agg.finding.message,
             fix_hint: agg.finding.fix_hint,
+            suggested_color: None,
+            measured_ratio: None,
+        });
+    }
+    for (edge_key, (first_t, mut sels, fix_hint)) in safe_zone_by_edge {
+        sels.sort();
+        let primary = sels.first().cloned().unwrap_or_else(|| ".clip".to_string());
+        let suffix = if sels.len() > 1 {
+            format!(" (+{} more)", sels.len() - 1)
+        } else {
+            String::new()
+        };
+        findings.push(GfxDomAuditFinding {
+            code: "outside_safe_zone".to_string(),
+            severity: QaSeverity::Warning,
+            timestamp_sec: first_t,
+            selector: primary.clone(),
+            message: format!(
+                "Foreground element {primary}{suffix} crosses safe margin ({edge_key}."
+            ),
+            fix_hint,
             suggested_color: None,
             measured_ratio: None,
         });
@@ -5192,5 +5250,91 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                 "animated frames during 0..0.5s must not be collapsed into a single hold frame"
             );
         }
+    }
+
+    #[test]
+    fn aggregate_collapses_same_edge_safe_zone_and_skips_transient_dom_overlap() {
+        let mk_sample = |sig: &str, instant: Vec<JsInstantFinding>| JsAuditSample {
+            inner_w: 540.0,
+            inner_h: 960.0,
+            painted: true,
+            ink_ratio: 0.25,
+            quantized_sig: sig.to_string(),
+            raw_sig: sig.to_string(),
+            anim_pending: true,
+            instant_findings: instant,
+            readable_blocks: vec![],
+            rotating_boxes: vec![],
+            svg_pointers: vec![],
+            svg_hubs: vec![],
+            contrast_candidates: vec![],
+        };
+
+        let samples = vec![
+            (
+                0.0,
+                mk_sample(
+                    "a",
+                    vec![
+                        JsInstantFinding {
+                            code: "dom_overlap".into(),
+                            severity: "issue".into(),
+                            selector: "#eyebrow || #title".into(),
+                            message: "Transient entrance overlap".into(),
+                            fix_hint: "Adjust spacing".into(),
+                        },
+                        JsInstantFinding {
+                            code: "outside_safe_zone".into(),
+                            severity: "warning".into(),
+                            selector: "footer > span:nth-of-type(1)".into(),
+                            message: "Foreground element footer > span:nth-of-type(1) crosses safe margin (bottom edge).".into(),
+                            fix_hint: "Move inside 6vh..88vh.".into(),
+                        },
+                        JsInstantFinding {
+                            code: "outside_safe_zone".into(),
+                            severity: "warning".into(),
+                            selector: "footer > span:nth-of-type(2)".into(),
+                            message: "Foreground element footer > span:nth-of-type(2) crosses safe margin (bottom edge).".into(),
+                            fix_hint: "Move inside 6vh..88vh.".into(),
+                        },
+                    ],
+                ),
+            ),
+            (
+                1.5,
+                mk_sample(
+                    "b",
+                    vec![JsInstantFinding {
+                        code: "outside_safe_zone".into(),
+                        severity: "warning".into(),
+                        selector: "footer > span:nth-of-type(3)".into(),
+                        message: "Foreground element footer > span:nth-of-type(3) crosses safe margin (bottom edge).".into(),
+                        fix_hint: "Move inside 6vh..88vh.".into(),
+                    }],
+                ),
+            ),
+        ];
+
+        let report = aggregate_clip_samples(4.0, true, true, vec![0.0, 1.5], &samples, vec![]);
+        assert!(
+            !report.findings.iter().any(|f| f.code == "dom_overlap"),
+            "single-sample transient dom_overlap on dynamic clip should be skipped: {:?}",
+            report.findings
+        );
+        let safe_zone: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.code == "outside_safe_zone")
+            .collect();
+        assert_eq!(
+            safe_zone.len(),
+            1,
+            "sibling safe-zone warnings on same edge must collapse"
+        );
+        assert!(
+            safe_zone[0].message.contains("(+2 more)"),
+            "expected collapsed count in message, got: {}",
+            safe_zone[0].message
+        );
     }
 }
