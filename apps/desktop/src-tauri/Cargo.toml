@@ -4,6 +4,15 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
+[profile.dev]
+opt-level = "s"
+debug = 0
+incremental = false
+strip = "debuginfo"
+
+[profile.release]
+strip = "symbols"
+
 [lib]
 name = "solaris_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]

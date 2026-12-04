@@ -11,6 +11,15 @@ exclude = [
 ]
 resolver = "2"
 
+[profile.dev]
+opt-level = "s"
+debug = 0
+incremental = false
+strip = "debuginfo"
+
+[profile.release]
+strip = "symbols"
+
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
