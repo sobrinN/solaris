@@ -1585,6 +1585,7 @@ export function StudioWorkspace({
 
   const handleStartSwarm = async (options: StartSwarmOptions) => {
     onClearSwarmError?.();
+    onQaReportChange(null);
     const run = await client.startSwarmRun(project.id, {
       prompt: options.prompt,
       mode: options.mode,
@@ -1679,12 +1680,14 @@ export function StudioWorkspace({
       activeSwarmRun.state === "executing_specialists" ||
       activeSwarmRun.state === "running_qa");
 
+  const isDirectorBusy = isSwarmActive || qaRunning;
+
   useEffect(() => {
-    if (isSwarmActive && !wasSwarmActiveRef.current) {
+    if (isDirectorBusy && !wasSwarmActiveRef.current) {
       setSwarmCursorsEnabled(true);
     }
-    wasSwarmActiveRef.current = isSwarmActive;
-  }, [isSwarmActive]);
+    wasSwarmActiveRef.current = isDirectorBusy;
+  }, [isDirectorBusy]);
 
   const handleRunQa = async () => {
     if (qaRunning) return;

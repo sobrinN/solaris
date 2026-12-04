@@ -176,4 +176,13 @@ pub trait SolarisBackend: Send + Sync {
     fn allowed_reference_dirs(&self) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
+
+    /// Fast single-clip Chromium CDP preflight audit used for live inspection while Gfx agents build.
+    fn audit_gfx_clip_via_chromium(
+        &self,
+        _project_id: &str,
+        _clip: &solaris_core_ir::Clip,
+    ) -> BoxFuture<'_, Result<Option<solaris_media_engine::ClipGfxDomAudit>, AgentError>> {
+        Box::pin(async { Ok(None) })
+    }
 }

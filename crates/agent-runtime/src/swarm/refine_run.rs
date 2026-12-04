@@ -8,9 +8,10 @@ use solaris_core_ir::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::inspector::{InspectorLoopOptions, run_inspector_qa_loop_tracked};
 use super::llm::{emit_swarm_log, run_llm_worker_loop};
 use super::progress::{SwarmProgressTracker, lerp_progress};
-use super::qa::{QaPassOptions, run_qa_pass_with_options};
+use super::qa::QA_PASS_SCORE;
 use super::refine::{
     RefineFocus, RefinementPlan, RefinementTarget, build_refine_snapshot, no_change_summary,
     refinement_agent_id, refinement_tracks,
@@ -326,34 +327,40 @@ pub(super) async fn run_refinement(
         tracker.update(|s| {
             s.state = SwarmRunState::RunningQa;
             s.progress = QA_START;
-            s.phase_label =
-                "Director running Stage-3 playback QA (frames, -14 LUFS & safe zones)".to_string();
-            s.active_roles = vec![AgentRole::Director];
+            s.phase_label = format!(
+                "Inspector verifying refinement against >= {QA_PASS_SCORE}/100 QA contract"
+            );
+            s.active_roles = vec![AgentRole::Inspector];
         });
 
         let vision = Some((
             models.director.as_str(),
             models.director_fallbacks.as_slice(),
         ));
-        let qa_cb = |frac: f32, label: String| {
-            tracker.advance(
-                QA_START + (QA_END - QA_START) * frac.clamp(0.0, 1.0),
-                Some(label),
-            );
-        };
-        let qa = run_qa_pass_with_options(
-            backend.as_ref(),
-            Some(openrouter),
-            vision,
-            &project.id,
-            true,
-            cancel,
-            Some(ops_counter.as_ref()),
-            QaPassOptions {
-                specialist_errors: &errors,
+        let worker_cfg = Some((
+            models.worker.as_str(),
+            models.worker_fallbacks.as_slice(),
+            models.worker_low_reasoning,
+        ));
+        let qa = run_inspector_qa_loop_tracked(
+            InspectorLoopOptions {
+                backend,
+                openrouter: Some(openrouter),
+                vision_model: vision,
                 director_supports_reasoning: models.director_low_reasoning,
-                on_progress: Some(&qa_cb),
+                worker_model: worker_cfg,
+                project_id: &project.id,
+                run_id: Some(run_id),
+                prompt: &req.prompt,
+                brand,
+                assets,
+                specialist_errors: &errors,
+                auto_fix: true,
+                cancel,
+                ops_counter: Some(ops_counter.as_ref()),
+                progress_range: (QA_START, QA_END),
             },
+            Some(tracker),
         )
         .await;
         tracker.update(|s| {

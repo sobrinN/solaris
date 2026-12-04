@@ -101,6 +101,23 @@ html, body {
 }
 </style>
 <script>${SAFE_GSAP_SOURCE}</script>
+<script>
+(function() {
+  window.__solarisAutoTimelines = [];
+  window.__solarisScriptErrors = [];
+  window.addEventListener("error", function(ev) {
+    if (ev && ev.message) window.__solarisScriptErrors.push(String(ev.message));
+  });
+  if (window.gsap && typeof window.gsap.timeline === "function") {
+    const origTl = window.gsap.timeline.bind(window.gsap);
+    window.gsap.timeline = function() {
+      const tl = origTl.apply(this, arguments);
+      window.__solarisAutoTimelines.push(tl);
+      return tl;
+    };
+  }
+})();
+</script>
 </head>
 <body>
 ${bodyContent}
@@ -132,13 +149,18 @@ ${bodyContent}
         window.gsap.globalTimeline.pause(mappedT, false);
       } catch (_) {}
     }
+    const seenTls = new Set();
+    const scrubTl = function(tl) {
+      if (!tl || seenTls.has(tl) || typeof tl.pause !== "function" || typeof tl.seek !== "function") return;
+      seenTls.add(tl);
+      tl.pause();
+      tl.seek(mappedT, false);
+    };
     if (window.__timelines && typeof window.__timelines === "object") {
-      for (const tl of Object.values(window.__timelines)) {
-        if (tl && typeof tl.pause === "function" && typeof tl.seek === "function") {
-          tl.pause();
-          tl.seek(mappedT, false);
-        }
-      }
+      for (const tl of Object.values(window.__timelines)) scrubTl(tl);
+    }
+    if (Array.isArray(window.__solarisAutoTimelines)) {
+      for (const tl of window.__solarisAutoTimelines) scrubTl(tl);
     }
     if (typeof window.__solarisOnSeek === "function") {
       window.__solarisOnSeek(mappedT, AUTHORED_DURATION);

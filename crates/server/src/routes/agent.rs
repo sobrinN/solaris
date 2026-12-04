@@ -6,10 +6,9 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use solaris_agent_runtime::{
-    CreativePlan, CreativePlanInput, ModelRecommendation, ModelRoleKind, QaPassOptions, SkillDoc,
-    SolarisBackend, SwarmRunRequest, build_local_creative_plan, format_qa_diagnostics,
-    generate_creative_plan, list_skills, prepare_swarm_request, run_qa_pass_with_options,
-    run_swarm,
+    CreativePlan, CreativePlanInput, InspectorLoopOptions, ModelRecommendation, ModelRoleKind,
+    SkillDoc, SolarisBackend, SwarmRunRequest, build_local_creative_plan, format_qa_diagnostics,
+    generate_creative_plan, list_skills, prepare_swarm_request, run_inspector_qa_loop, run_swarm,
 };
 use solaris_core_ir::{
     AspectPreset, BrandPlaybook, EngineEvent, LogEntry, LogLevel, MediaAsset, QaReport,
@@ -619,47 +618,86 @@ pub async fn run_project_qa(
     body: Option<Json<QaRequest>>,
 ) -> Result<Json<QaReport>, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    {
+    let (project_prompt, brand_id) = {
         let guard = state.inner.projects.read().await;
-        if !guard.contains_key(&id) {
+        let Some(engine) = guard.get(&id) else {
             return Err((StatusCode::NOT_FOUND, format!("project '{id}' not found")));
-        }
-    }
+        };
+        let p = engine.project();
+        (p.prompt.clone(), p.brand_playbook_id.clone())
+    };
+    let brand = state
+        .get_brand(&brand_id)
+        .await
+        .unwrap_or_else(|_| BrandPlaybook::solaris_default());
+    let assets = state.list_assets().await.unwrap_or_default();
     let auto_fix = body.map(|b| b.0.auto_fix).unwrap_or(true);
     let cancel = CancellationToken::new();
-    let (openrouter, vision_rec, director_supports_reasoning) =
-        if state.inner.openrouter.is_configured() {
-            let rec = state
-                .inner
-                .model_advisor
-                .recommend(ModelRoleKind::DirectorMultimodal)
-                .await;
-            let supports_reasoning = state
-                .inner
-                .model_advisor
-                .model_supports_parameter(&rec.primary, "reasoning")
-                .await;
-            (Some(&state.inner.openrouter), Some(rec), supports_reasoning)
-        } else {
-            (None, None, false)
-        };
+    let (
+        openrouter,
+        vision_rec,
+        director_supports_reasoning,
+        worker_rec,
+        worker_supports_reasoning,
+    ) = if state.inner.openrouter.is_configured() {
+        let rec = state
+            .inner
+            .model_advisor
+            .recommend(ModelRoleKind::DirectorMultimodal)
+            .await;
+        let dir_reasoning = state
+            .inner
+            .model_advisor
+            .model_supports_parameter(&rec.primary, "reasoning")
+            .await;
+        let wrk = state
+            .inner
+            .model_advisor
+            .recommend(ModelRoleKind::SpecialistToolWorker)
+            .await;
+        let wrk_reasoning = state
+            .inner
+            .model_advisor
+            .model_supports_parameter(&wrk.primary, "reasoning")
+            .await;
+        (
+            Some(&state.inner.openrouter),
+            Some(rec),
+            dir_reasoning,
+            Some(wrk),
+            wrk_reasoning,
+        )
+    } else {
+        (None, None, false, None, false)
+    };
     let vision_ref = vision_rec
         .as_ref()
         .map(|r| (r.primary.as_str(), r.fallbacks.as_slice()));
-    let report = run_qa_pass_with_options(
-        &state,
+    let worker_ref = worker_rec.as_ref().map(|r| {
+        (
+            r.primary.as_str(),
+            r.fallbacks.as_slice(),
+            worker_supports_reasoning,
+        )
+    });
+    let backend: Arc<dyn SolarisBackend> = Arc::new(state.clone());
+    let report = run_inspector_qa_loop(InspectorLoopOptions {
+        backend: &backend,
         openrouter,
-        vision_ref,
-        &id,
+        vision_model: vision_ref,
+        director_supports_reasoning,
+        worker_model: worker_ref,
+        project_id: &id,
+        run_id: None,
+        prompt: &project_prompt,
+        brand: &brand,
+        assets: &assets,
+        specialist_errors: &[],
         auto_fix,
-        &cancel,
-        None,
-        QaPassOptions {
-            specialist_errors: &[],
-            director_supports_reasoning,
-            on_progress: None,
-        },
-    )
+        cancel: &cancel,
+        ops_counter: None,
+        progress_range: (0.0, 1.0),
+    })
     .await;
     let message = if let Some(diag) = format_qa_diagnostics(&report) {
         format!(
@@ -684,7 +722,7 @@ pub async fn run_project_qa(
         source: "qa".to_string(),
         project_id: Some(id),
         run_id: None,
-        agent_id: Some("director-qa".to_string()),
+        agent_id: Some("inspector-01".to_string()),
         message,
         details: report.multimodal_summary.clone(),
     });

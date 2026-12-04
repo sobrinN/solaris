@@ -1024,6 +1024,7 @@ pub(super) async fn check_gfx_dom_and_contrast(
                     fix_hint: Some(f.fix_hint.clone()),
                     suggested_color: f.suggested_color.clone(),
                     measured_ratio: f.measured_ratio,
+                    from_dom_audit: true,
                 });
             }
             checks.push(QaCheckItem {

@@ -349,3 +349,82 @@ test("buildSandboxedGfxDoc exposes __solarisDuration and scales seek time propor
   ]);
 });
 
+test("buildSandboxedGfxDoc auto-tracks gsap.timeline in __solarisAutoTimelines and deduplicates seeks", async () => {
+  const vm = await import("node:vm");
+  const doc = buildSandboxedGfxDoc({
+    htmlSource:
+      '<div class="clip" data-start="0" data-duration="4">' +
+      '<script>const tl = gsap.timeline({ paused: true });</script></div>',
+    props: {},
+    brandTokens: {
+      bg: "#080404",
+      surface: "#1A0E0E",
+      ink: "#F7F5EF",
+      accent: "#F05A00",
+      accent_secondary: "#F7B733",
+      font_display: "Sora",
+      font_body: "Sora",
+    },
+    durationSec: 4.0,
+    initialTimeSec: 0,
+  });
+
+  const scripts = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  // Find auto-tracker wrapper and final seek runtime blocks around the clip script
+  const autoTrackerScript = scripts.find((s) => s.includes("__solarisAutoTimelines = []"));
+  const runtimeScript = scripts[scripts.length - 1];
+  assert.ok(autoTrackerScript && runtimeScript);
+
+  const events = [];
+  const createdTls = [];
+  const win = {
+    parent: null,
+    gsap: {
+      timeline: () => {
+        const tl = {
+          pause() {
+            events.push("pause");
+          },
+          seek(t) {
+            events.push(`seek:${t}`);
+          },
+        };
+        createdTls.push(tl);
+        return tl;
+      },
+      globalTimeline: { pause: () => {} },
+    },
+    addEventListener: () => {},
+  };
+  win.parent = win;
+  const docMock = {
+    querySelector: () => ({ getAttribute: (attr) => (attr === "data-duration" ? "4" : null) }),
+    getAnimations: () => [],
+    addEventListener: () => {},
+  };
+  const ctx = {
+    window: win,
+    document: docMock,
+    Number,
+    Math,
+    Object,
+    Array,
+    Set,
+    String,
+  };
+  vm.runInNewContext(autoTrackerScript, ctx);
+  // Clip creates a paused gsap.timeline without registering window.__timelines, plus registers a duplicate in __timelines.
+  const autoOnly = win.gsap.timeline({ paused: true });
+  const sharedTl = win.gsap.timeline({ paused: true });
+  win.__timelines = { shared: sharedTl };
+  assert.equal(win.__solarisAutoTimelines.length, 2);
+
+  vm.runInNewContext(runtimeScript, ctx);
+  events.length = 0;
+  win.__solarisSeek(2.0);
+  assert.equal(createdTls.length, 2);
+  // 2 unique timelines scrubbed once each (sharedTl is NOT double-seeked despite appearing in both lists)
+  assert.deepEqual(events, ["pause", "seek:2", "pause", "seek:2"]);
+  assert.ok(autoOnly);
+});
+

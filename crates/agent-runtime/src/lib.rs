@@ -29,8 +29,9 @@ pub use skills::{
 };
 pub use stt::transcribe_audio_openrouter;
 pub use swarm::{
-    QaPassOptions, SwarmRunRequest, format_qa_diagnostics, prepare_swarm_request, run_qa_pass,
-    run_qa_pass_with_options, run_swarm,
+    InspectorLoopOptions, MAX_INSPECTOR_ROUNDS, QA_PASS_SCORE, QaPassOptions, SwarmRunRequest,
+    format_qa_diagnostics, prepare_swarm_request, qa_meets_contract, run_inspector_qa_loop,
+    run_qa_pass, run_qa_pass_with_options, run_swarm,
 };
 pub use tools::{
     ToolAnnotations, ToolOutput, ToolSpec, all_tools, execute_tool, is_mutating_tool,

@@ -18,13 +18,23 @@ use checks::{
     check_gfx_dom_and_contrast, check_gfx_lint, check_timeline_pacing,
 };
 use repair::repair_gfx_clips_from_vision;
-use vision::inspect_playback_frames;
+use vision::{VisionClipFix, inspect_playback_frames};
+
+pub const QA_PASS_SCORE: u8 = 80;
+
+pub fn qa_meets_contract(report: &QaReport) -> bool {
+    report.passed && report.score >= QA_PASS_SCORE
+}
+
+pub type QaProgressCallback<'a> = &'a (dyn Fn(f32, String) + Send + Sync);
+pub type QaRoundReportCallback<'a> = &'a (dyn Fn(&QaReport, usize) + Send + Sync);
 
 #[derive(Default)]
 pub struct QaPassOptions<'a> {
     pub specialist_errors: &'a [String],
     pub director_supports_reasoning: bool,
-    pub on_progress: Option<&'a (dyn Fn(f32, String) + Send + Sync)>,
+    pub on_progress: Option<QaProgressCallback<'a>>,
+    pub on_round_report: Option<QaRoundReportCallback<'a>>,
 }
 
 impl std::fmt::Debug for QaPassOptions<'_> {
@@ -36,6 +46,7 @@ impl std::fmt::Debug for QaPassOptions<'_> {
                 &self.director_supports_reasoning,
             )
             .field("has_on_progress", &self.on_progress.is_some())
+            .field("has_on_round_report", &self.on_round_report.is_some())
             .finish()
     }
 }
@@ -76,10 +87,10 @@ pub async fn run_qa_pass_with_options(
     let _ = backend
         .emit_cursor_pulse(
             project_id,
-            "director-qa",
-            AgentRole::Director,
+            "inspector-01",
+            AgentRole::Inspector,
             "program.stage",
-            "running multimodal QA pass",
+            "inspecting timeline & audio",
         )
         .await;
 
@@ -126,7 +137,7 @@ pub async fn run_qa_pass_with_options(
     };
     report_progress(
         0.05,
-        "Director running Stage-3 playback QA (checks & -14 LUFS)",
+        "Inspector verifying timeline pacing, color & -14 LUFS",
     );
 
     // 1. Timeline completeness, gaps & Log-to-Rec.709 recovery
@@ -208,7 +219,7 @@ pub async fn run_qa_pass_with_options(
     if !cancel.is_cancelled() {
         report_progress(
             0.25,
-            "Director capturing playback frames & running Vision QA",
+            "Inspector capturing playback frames & running Vision QA",
         );
     }
     let mut vision_res = inspect_playback_frames(
@@ -238,41 +249,71 @@ pub async fn run_qa_pass_with_options(
         }
     }
     let mut total_frames_inspected = vision_res.frames_inspected;
+    let mut current_report = finalize_report(
+        checks.clone(),
+        total_frames_inspected,
+        auto_fixes_applied,
+        vision_res.multimodal_summary.clone(),
+    );
     if !cancel.is_cancelled() {
-        report_progress(0.60, "Director reviewing Vision QA findings");
+        if let Some(cb) = options.on_round_report {
+            cb(&current_report, 0);
+        }
+        report_progress(
+            0.55,
+            &format!(
+                "Inspector baseline QA {}/100 (target >= {QA_PASS_SCORE}/100)",
+                current_report.score
+            ),
+        );
     }
 
-    // 6. Closed-loop visual auto-repair: when Repair/auto_fix is enabled and Vision QA
-    // identified fixable G1 clips, patch their HTML in place and re-verify ONLY the repaired
-    // clips (up to 2 rounds: round 1 fixes all reported defects; round 2 retries ONLY remaining
-    // critical "issue" clips with an escalated structural-fix prompt).
-    const MAX_VISUAL_REPAIR_ROUNDS: usize = 2;
+    // 6. Closed-loop visual auto-repair: when Repair/auto_fix is enabled and QA has not yet
+    // cleared >= 80/100 with 0 issues, patch failing G1 HTML (both issues AND warnings) in place
+    // and re-verify ONLY the repaired clips (up to 3 rounds, with regression rollback).
+    const MAX_VISUAL_REPAIR_ROUNDS: usize = 3;
     let mut repaired_clip_ids: HashSet<String> = HashSet::new();
     if auto_fix
         && !cancel.is_cancelled()
+        && !qa_meets_contract(&current_report)
         && let (Some(client), Some(vmodel)) = (openrouter, vision_model)
         && client.is_configured()
     {
+        let mut zero_gain_streak = 0u8;
         for repair_round in 1..=MAX_VISUAL_REPAIR_ROUNDS {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || qa_meets_contract(&current_report) {
                 break;
             }
-            let active_fixes = if repair_round == 1 {
-                vision_res.clip_fixes.clone()
-            } else {
-                repair::filter_remaining_issue_fixes(&vision_res.clip_fixes)
-            };
+            let active_fixes = vision_res.clip_fixes.clone();
             if active_fixes.is_empty() {
                 break;
             }
 
-            let (repair_frac, repair_label) = if repair_round == 1 {
-                (0.65, "Director QA repairing visual defects (round 1)")
-            } else {
-                (0.86, "Director QA repairing remaining issues (round 2)")
+            let repair_frac = match repair_round {
+                1 => 0.62,
+                2 => 0.78,
+                _ => 0.90,
             };
-            report_progress(repair_frac, repair_label);
+            report_progress(
+                repair_frac,
+                &format!(
+                    "Inspector QA {}/100 -> repairing {} defect(s) (pass {repair_round}/{MAX_VISUAL_REPAIR_ROUNDS})",
+                    current_report.score,
+                    active_fixes.len()
+                ),
+            );
 
+            let pre_checks = checks.clone();
+            let pre_fixes = vision_res.clip_fixes.clone();
+            let pre_auto_fixes = auto_fixes_applied;
+            let pre_score = current_report.score;
+            let pre_issues = current_report
+                .checks
+                .iter()
+                .filter(|c| c.severity == QaSeverity::Issue)
+                .count();
+
+            let round_repair_ops = AtomicU32::new(0);
             let round_repaired_ids = repair_gfx_clips_from_vision(
                 backend,
                 client,
@@ -284,7 +325,7 @@ pub async fn run_qa_pass_with_options(
                 &vision_res.captured_by_clip,
                 repair_round,
                 cancel,
-                ops_counter,
+                Some(&round_repair_ops),
                 &mut repaired_clip_ids,
                 &mut auto_fixes_applied,
                 &mut checks,
@@ -292,6 +333,12 @@ pub async fn run_qa_pass_with_options(
             .await;
 
             if round_repaired_ids.is_empty() || cancel.is_cancelled() {
+                let committed = round_repair_ops.load(Ordering::Relaxed);
+                if committed > 0
+                    && let Some(counter) = ops_counter
+                {
+                    counter.fetch_add(committed, Ordering::Relaxed);
+                }
                 break;
             }
             let Ok(updated) = backend.get_project(project_id).await else {
@@ -299,12 +346,14 @@ pub async fn run_qa_pass_with_options(
             };
             project = updated;
 
-            let (verify_frac, verify_label) = if repair_round == 1 {
-                (0.80, "Director QA re-verifying repaired scenes (round 1)")
-            } else {
-                (0.94, "Director QA re-verifying repaired scenes (round 2)")
-            };
-            report_progress(verify_frac, verify_label);
+            let verify_frac = (repair_frac + 0.08).min(0.97);
+            report_progress(
+                verify_frac,
+                &format!(
+                    "Inspector re-verifying {} repaired scene(s) (pass {repair_round})",
+                    round_repaired_ids.len()
+                ),
+            );
 
             let round_set: HashSet<String> = round_repaired_ids.into_iter().collect();
             let mut verify_checks = Vec::new();
@@ -333,60 +382,77 @@ pub async fn run_qa_pass_with_options(
                 vision_res.captured_by_clip.insert(cid, frame);
             }
 
-            let mut untouched_fixes = Vec::new();
-            let mut seen_untouched: HashSet<(String, String)> = HashSet::new();
-            for fix in vision_res.clip_fixes {
-                let cid = fix.clip_id.trim().to_string();
-                if !round_set.contains(&cid)
-                    && seen_untouched.insert((cid, fix.defect.trim().to_string()))
-                {
-                    untouched_fixes.push(fix);
-                }
-            }
-
-            checks.retain(|c| {
-                !c.id.starts_with("vision-issue-")
-                    && !c.id.starts_with("vision-warn-")
-                    && !c.id.starts_with("vision-unresolved-")
-                    && !(c.id.starts_with("dom-audit-")
-                        && c.clip_id
-                            .as_deref()
-                            .is_some_and(|cid| round_set.contains(cid)))
-            });
-            for (idx, f) in untouched_fixes.iter().enumerate() {
-                checks.push(QaCheckItem {
-                    id: format!("vision-unresolved-{idx}"),
-                    category: "visual".to_string(),
-                    severity: if f.severity.eq_ignore_ascii_case("issue") {
-                        QaSeverity::Issue
-                    } else {
-                        QaSeverity::Warning
-                    },
-                    message: format!("Clip '{}': {}", f.clip_id, f.defect),
-                    time_sec: None,
-                    auto_fixed: false,
-                    clip_id: (!f.clip_id.trim().is_empty()).then(|| f.clip_id.clone()),
-                    selector: f.selector.clone(),
-                    fix_hint: f.fix_hint.clone(),
-                    suggested_color: f.suggested_color.clone(),
-                    measured_ratio: f.measured_ratio,
-                    ..Default::default()
-                });
-            }
-            checks.extend(verify_checks);
-
-            for dom_fix in verified_dom_fixes {
-                if seen_untouched.insert((
-                    dom_fix.clip_id.trim().to_string(),
-                    dom_fix.defect.trim().to_string(),
-                )) {
-                    untouched_fixes.push(dom_fix);
-                }
-            }
-            untouched_fixes.extend(verified.clip_fixes);
+            let untouched_fixes = merge_post_repair_checks(
+                &mut checks,
+                vision_res.clip_fixes,
+                &round_set,
+                verify_checks,
+                verified_dom_fixes,
+                verified.clip_fixes,
+            );
             vision_res.clip_fixes = untouched_fixes;
             if verified.multimodal_summary.is_some() {
                 vision_res.multimodal_summary = verified.multimodal_summary;
+            }
+
+            let candidate_report = finalize_report(
+                checks.clone(),
+                total_frames_inspected,
+                auto_fixes_applied,
+                vision_res.multimodal_summary.clone(),
+            );
+            let cand_issues = candidate_report
+                .checks
+                .iter()
+                .filter(|c| c.severity == QaSeverity::Issue)
+                .count();
+            let regressed = cand_issues > pre_issues
+                || (cand_issues == pre_issues && candidate_report.score < pre_score);
+            if regressed {
+                let rollback_ops = round_repair_ops.load(Ordering::Relaxed);
+                for _ in 0..rollback_ops {
+                    let _ = backend.undo(project_id).await;
+                }
+                backend.emit_log(solaris_core_ir::LogEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    level: solaris_core_ir::LogLevel::Warn,
+                    source: "qa".to_string(),
+                    project_id: Some(project_id.to_string()),
+                    run_id: None,
+                    agent_id: Some("inspector-01".to_string()),
+                    message: format!(
+                        "Inspector rolled back regressive GFX repair pass {repair_round} ({pre_score}/100 -> {}/100)",
+                        candidate_report.score
+                    ),
+                    details: None,
+                });
+                checks = pre_checks;
+                vision_res.clip_fixes = pre_fixes;
+                auto_fixes_applied = pre_auto_fixes;
+                break;
+            }
+            let committed = round_repair_ops.load(Ordering::Relaxed);
+            if committed > 0
+                && let Some(counter) = ops_counter
+            {
+                counter.fetch_add(committed, Ordering::Relaxed);
+            }
+
+            if cand_issues == pre_issues
+                && candidate_report.score == pre_score
+                && vision_res.clip_fixes.len() >= pre_fixes.len()
+            {
+                zero_gain_streak += 1;
+            } else {
+                zero_gain_streak = 0;
+            }
+            current_report = candidate_report;
+            if let Some(cb) = options.on_round_report {
+                cb(&current_report, repair_round);
+            }
+            if zero_gain_streak >= 2 {
+                break;
             }
         }
     }
@@ -402,7 +468,7 @@ pub async fn run_qa_pass_with_options(
             ..Default::default()
         });
     } else {
-        report_progress(1.0, "Director finalizing Stage-3 QA report");
+        report_progress(1.0, "Inspector finalizing Stage-3 QA report");
     }
 
     finalize_report(
@@ -425,8 +491,8 @@ pub(super) async fn apply_locked_op(
         backend,
         project_id,
         &[track_id],
-        "director-qa",
-        AgentRole::Director,
+        "inspector-01",
+        AgentRole::Inspector,
     )
     .await
     else {
@@ -445,10 +511,82 @@ pub(super) async fn apply_locked_op(
 
 fn qa_meta(reason: &str) -> CommandMeta {
     CommandMeta {
-        agent_id: "director-qa".to_string(),
-        role: AgentRole::Director,
+        agent_id: "inspector-01".to_string(),
+        role: AgentRole::Inspector,
         reason: Some(reason.to_string()),
     }
+}
+
+fn merge_post_repair_checks(
+    checks: &mut Vec<QaCheckItem>,
+    prior_fixes: Vec<VisionClipFix>,
+    round_set: &HashSet<String>,
+    verify_checks: Vec<QaCheckItem>,
+    verified_dom_fixes: Vec<VisionClipFix>,
+    verified_clip_fixes: Vec<VisionClipFix>,
+) -> Vec<VisionClipFix> {
+    let mut untouched_fixes = Vec::new();
+    let mut seen_untouched: HashSet<(String, String)> = HashSet::new();
+    for fix in prior_fixes {
+        let cid = fix.clip_id.trim().to_string();
+        if !round_set.contains(&cid) && seen_untouched.insert((cid, fix.defect.trim().to_string()))
+        {
+            untouched_fixes.push(fix);
+        }
+    }
+
+    checks.retain(|c| {
+        !c.id.starts_with("vision-issue-")
+            && !c.id.starts_with("vision-warn-")
+            && !c.id.starts_with("vision-unresolved-")
+            && !(c.id.starts_with("dom-audit-")
+                && c.clip_id
+                    .as_deref()
+                    .is_some_and(|cid| round_set.contains(cid)))
+    });
+    // Only emit vision-unresolved-* for Vision-QA fixes; untouched DOM audit findings are
+    // already preserved in `checks` under `dom-audit-*` so they are never double-counted.
+    let mut unresolved_idx = 0usize;
+    for f in &untouched_fixes {
+        if f.from_dom_audit {
+            continue;
+        }
+        checks.push(QaCheckItem {
+            id: format!("vision-unresolved-{unresolved_idx}"),
+            category: "visual".to_string(),
+            severity: if f.severity.eq_ignore_ascii_case("issue") {
+                QaSeverity::Issue
+            } else {
+                QaSeverity::Warning
+            },
+            message: format!("Clip '{}': {}", f.clip_id, f.defect),
+            time_sec: None,
+            auto_fixed: false,
+            clip_id: (!f.clip_id.trim().is_empty()).then(|| f.clip_id.clone()),
+            selector: f.selector.clone(),
+            fix_hint: f.fix_hint.clone(),
+            suggested_color: f.suggested_color.clone(),
+            measured_ratio: f.measured_ratio,
+            ..Default::default()
+        });
+        unresolved_idx += 1;
+    }
+    checks.extend(verify_checks);
+
+    for dom_fix in verified_dom_fixes {
+        if seen_untouched.insert((
+            dom_fix.clip_id.trim().to_string(),
+            dom_fix.defect.trim().to_string(),
+        )) {
+            untouched_fixes.push(dom_fix);
+        }
+    }
+    for vf in verified_clip_fixes {
+        if seen_untouched.insert((vf.clip_id.trim().to_string(), vf.defect.trim().to_string())) {
+            untouched_fixes.push(vf);
+        }
+    }
+    untouched_fixes
 }
 
 fn finalize_report(
@@ -483,7 +621,7 @@ fn finalize_report(
     }
     let clamped = score.clamp(0, 100) as u8;
     QaReport {
-        passed: !cancelled && issue_count == 0 && clamped >= 70,
+        passed: !cancelled && issue_count == 0 && clamped >= QA_PASS_SCORE,
         score: clamped,
         frames_inspected,
         auto_fixes_applied,
@@ -1094,6 +1232,7 @@ mod tests {
                 specialist_errors: &errs,
                 director_supports_reasoning: false,
                 on_progress: None,
+                on_round_report: None,
             },
         )
         .await;
@@ -1613,7 +1752,56 @@ mod tests {
     }
 
     #[test]
-    fn qa_warning_penalty_is_capped_for_issue_free_renders() {
+    fn untouched_dom_audit_fixes_do_not_emit_duplicate_vision_unresolved_checks() {
+        let mut checks = vec![QaCheckItem {
+            id: "dom-audit-gfx-2-0".into(),
+            category: "gfx".into(),
+            severity: QaSeverity::Warning,
+            message: "GFX 'Unmodified': static scene".into(),
+            clip_id: Some("gfx-2".into()),
+            ..Default::default()
+        }];
+        let prior_fixes = vec![
+            VisionClipFix {
+                clip_id: "gfx-2".into(),
+                severity: "warning".into(),
+                defect: "[sweep_static] static scene".into(),
+                from_dom_audit: true,
+                ..Default::default()
+            },
+            VisionClipFix {
+                clip_id: "gfx-3".into(),
+                severity: "warning".into(),
+                defect: "Empty lower stage".into(),
+                from_dom_audit: false,
+                ..Default::default()
+            },
+        ];
+        let mut round_set = HashSet::new();
+        round_set.insert("gfx-1".to_string());
+
+        let merged = merge_post_repair_checks(
+            &mut checks,
+            prior_fixes,
+            &round_set,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(checks.len(), 2);
+        assert!(checks.iter().any(|c| c.id == "dom-audit-gfx-2-0"));
+        assert!(
+            checks
+                .iter()
+                .filter(|c| c.id.starts_with("vision-unresolved-"))
+                .all(|c| c.clip_id.as_deref() == Some("gfx-3")),
+            "DOM audit findings must remain under dom-audit-* without duplicate vision-unresolved-*"
+        );
+    }
+
+    #[test]
+    fn qa_enforces_80_score_contract_while_capping_warning_deductions() {
         let warnings: Vec<QaCheckItem> = (0..13)
             .map(|i| QaCheckItem {
                 id: format!("warn-{i}"),
@@ -1623,14 +1811,27 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let report = finalize_report(warnings, 6, 0, Some("Release-leaning".into()));
+        let report_75 = finalize_report(warnings, 6, 0, Some("Polish needed".into()));
         assert!(
-            report.passed,
-            "issue-free render with polish warnings must pass"
+            !report_75.passed,
+            "score 75 (< 80) must NOT pass the >= 80 QA contract"
         );
         assert_eq!(
-            report.score, 75,
+            report_75.score, 75,
             "warning deductions should cap at 25 points"
         );
+
+        let four_warnings: Vec<QaCheckItem> = (0..4)
+            .map(|i| QaCheckItem {
+                id: format!("warn-ok-{i}"),
+                category: "gfx".into(),
+                severity: QaSeverity::Warning,
+                message: format!("Minor warning {i}"),
+                ..Default::default()
+            })
+            .collect();
+        let report_80 = finalize_report(four_warnings, 6, 0, Some("Release ready".into()));
+        assert!(report_80.passed, "score 80 with 0 issues must pass");
+        assert_eq!(report_80.score, 80);
     }
 }

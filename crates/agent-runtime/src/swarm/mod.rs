@@ -1,4 +1,5 @@
 mod deterministic;
+mod inspector;
 mod llm;
 mod progress;
 mod qa;
@@ -10,7 +11,10 @@ mod speech;
 #[cfg(test)]
 mod test_support;
 
-pub use qa::{QaPassOptions, run_qa_pass, run_qa_pass_with_options};
+pub use inspector::{InspectorLoopOptions, MAX_INSPECTOR_ROUNDS, run_inspector_qa_loop};
+pub use qa::{
+    QA_PASS_SCORE, QaPassOptions, qa_meets_contract, run_qa_pass, run_qa_pass_with_options,
+};
 pub use request::{SwarmChatRole, SwarmChatTurn, SwarmRunMode, prepare_swarm_request};
 
 use std::sync::Arc;
@@ -1605,9 +1609,11 @@ where
         tracker.update(|s| {
             s.state = SwarmRunState::RunningQa;
             s.progress = QA_START;
-            s.phase_label =
-                "Director running Stage-3 playback QA (frames, -14 LUFS & safe zones)".to_string();
-            s.active_roles = vec![AgentRole::Director];
+            s.phase_label = format!(
+                "Inspector auditing timeline, frames & -14 LUFS (target >= {}/100)",
+                qa::QA_PASS_SCORE
+            );
+            s.active_roles = vec![AgentRole::Inspector];
         });
 
         let qa_client = if openrouter.is_configured() && !openrouter_unrecoverable {
@@ -1616,25 +1622,30 @@ where
             None
         };
         let vision = Some((director_model.as_str(), director_fallbacks.as_slice()));
-        let qa_cb = |frac: f32, label: String| {
-            tracker.advance(
-                QA_START + (QA_END - QA_START) * frac.clamp(0.0, 1.0),
-                Some(label),
-            );
-        };
-        let qa = qa::run_qa_pass_with_options(
-            backend.as_ref(),
-            qa_client,
-            vision,
-            &project_id,
-            true,
-            &cancel,
-            Some(&ops_counter),
-            qa::QaPassOptions {
-                specialist_errors: &specialist_errors,
+        let worker_cfg = use_llm_workers.then_some((
+            worker_model.as_str(),
+            worker_fallbacks.as_slice(),
+            worker_supports_reasoning,
+        ));
+        let qa = inspector::run_inspector_qa_loop_tracked(
+            inspector::InspectorLoopOptions {
+                backend: &backend,
+                openrouter: qa_client,
+                vision_model: vision,
                 director_supports_reasoning,
-                on_progress: Some(&qa_cb),
+                worker_model: worker_cfg,
+                project_id: &project_id,
+                run_id: Some(&run_id),
+                prompt: &req.prompt,
+                brand: &brand,
+                assets: &assets,
+                specialist_errors: &specialist_errors,
+                auto_fix: true,
+                cancel: &cancel,
+                ops_counter: Some(&ops_counter),
+                progress_range: (QA_START, QA_END),
             },
+            Some(&tracker),
         )
         .await;
         if let Some(diag) = format_qa_diagnostics(&qa) {
@@ -1648,7 +1659,7 @@ where
                 "qa",
                 &project_id,
                 &run_id,
-                Some("director-qa"),
+                Some("inspector-01"),
                 format!(
                     "QA {}/100 ({}): {diag}",
                     qa.score,

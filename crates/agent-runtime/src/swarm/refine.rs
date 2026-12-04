@@ -246,6 +246,7 @@ pub(crate) fn refinement_tracks(role: AgentRole) -> &'static [&'static str] {
         AgentRole::Caps => &["t1"],
         AgentRole::Gfx => &["g1"],
         AgentRole::Mix => &["a2"],
+        AgentRole::Inspector => &[],
         AgentRole::User | AgentRole::Director | AgentRole::McpExternal => &[],
     }
 }
@@ -258,6 +259,7 @@ pub(crate) fn refinement_agent_id(role: AgentRole) -> &'static str {
         AgentRole::Caps => "caps-01",
         AgentRole::Gfx => "gfx-01",
         AgentRole::Mix => "mix-01",
+        AgentRole::Inspector => "inspector-01",
         AgentRole::User | AgentRole::Director | AgentRole::McpExternal => "refine-01",
     }
 }

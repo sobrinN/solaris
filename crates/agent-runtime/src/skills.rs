@@ -172,6 +172,7 @@ pub fn skills_for_role(role: AgentRole) -> Vec<SkillDoc> {
         AgentRole::Caps => &["captions-and-gfx"],
         AgentRole::Gfx => &["captions-and-gfx"],
         AgentRole::Mix => &["audio-and-mix"],
+        AgentRole::Inspector => &["director-core"],
         AgentRole::User | AgentRole::McpExternal => &["director-core"],
     };
     names.iter().filter_map(|n| get_skill(n)).collect()
@@ -184,6 +185,11 @@ pub fn skill_references_for_role(role: AgentRole) -> Vec<SkillResourceDoc> {
         AgentRole::Director => &[
             "skill://director-core/references/direction-and-pacing.md",
             "skill://captions-and-gfx/references/visual-worlds.md",
+        ],
+        AgentRole::Inspector => &[
+            "skill://director-core/references/critique-and-qa.md",
+            "skill://captions-and-gfx/references/gfx-contract.md",
+            "skill://captions-and-gfx/references/motion-craft.md",
         ],
         AgentRole::Gfx => &[
             "skill://captions-and-gfx/references/gfx-contract.md",

@@ -71,6 +71,7 @@ interface SwarmActivityPanelProps {
 const ROLE_DOT_COLORS: Record<AgentRole, string> = {
   user: "bg-areia",
   director: "bg-amarelo-ideias",
+  inspector: "bg-track-a1",
   razor: "bg-track-v1",
   b_roll: "bg-track-v2",
   grade: "bg-track-fx",
@@ -86,6 +87,54 @@ function getSessionStorage(): Storage | null {
   } catch {
     return null;
   }
+}
+
+function QaScoreBadge({ passed, score }: { passed: boolean; score: number }) {
+  const meetsContract = passed && score >= 80;
+  return (
+    <span
+      className={`tabular-nums rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
+        meetsContract
+          ? "bg-amarelo-ideias/20 text-amarelo-ideias"
+          : "bg-laranja-criacao/25 text-areia"
+      }`}
+    >
+      {meetsContract ? "80+ pass" : "80+ target"}
+    </span>
+  );
+}
+
+function QaMeterBar({
+  score,
+  passed,
+  hasIssues,
+  className = "",
+}: {
+  score: number;
+  passed: boolean;
+  hasIssues: boolean;
+  className?: string;
+}) {
+  const meetsContract = passed && score >= 80;
+  return (
+    <div className={`relative h-1.5 w-full overflow-hidden rounded-full bg-areia/10 ${className}`}>
+      <div
+        className={`h-full w-full origin-left rounded-full transition-transform duration-300 ease-out motion-reduce:transition-none ${
+          meetsContract
+            ? "bg-amarelo-ideias"
+            : hasIssues
+              ? "bg-vermelho-foco"
+              : "bg-laranja-criacao"
+        }`}
+        style={{ transform: `scaleX(${Math.max(0, Math.min(1, score / 100))})` }}
+      />
+      <span
+        aria-hidden="true"
+        title="80/100 release threshold"
+        className="pointer-events-none absolute top-0 bottom-0 left-[80%] w-0.5 bg-areia/75"
+      />
+    </div>
+  );
 }
 
 export function SwarmActivityPanel({
@@ -316,7 +365,7 @@ export function SwarmActivityPanel({
                   style={{ transform: `scaleX(${swarmProgress.ratio})` }}
                 />
               </div>
-              {activeSwarmRun.active_roles.slice(0, 4).map((role) => (
+              {activeSwarmRun.active_roles.slice(0, 6).map((role) => (
                 <span
                   key={role}
                   className="inline-flex items-center gap-1 rounded bg-grafite px-1.5 py-0.5 text-[8px] font-semibold uppercase tracking-wider text-areia/80"
@@ -362,31 +411,41 @@ export function SwarmActivityPanel({
             <button
               type="button"
               onClick={() => setActiveTab("activity")}
-              className="flex shrink-0 items-center justify-between gap-2 rounded-lg border border-areia/10 bg-void/65 px-2.5 py-1.5 text-left text-[10px] transition-colors hover:border-amarelo-ideias/40 hover:bg-accent motion-reduce:transition-none"
+              className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-areia/10 bg-void/65 px-2.5 py-1.5 text-left text-[10px] transition-colors hover:border-amarelo-ideias/40 hover:bg-accent motion-reduce:transition-none"
             >
-              <div className="flex items-center gap-1.5">
-                <span className="font-semibold text-areia/85">QA</span>
-                <span
-                  className={`tabular-nums font-semibold ${
-                    latestQaReport.passed ? "text-amarelo-ideias" : "text-laranja-criacao"
-                  }`}
-                >
-                  {latestQaReport.score}/100
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-areia/85">QA</span>
+                  <span
+                    className={`tabular-nums font-semibold ${
+                      latestQaReport.passed && latestQaReport.score >= 80
+                        ? "text-amarelo-ideias"
+                        : "text-laranja-criacao"
+                    }`}
+                  >
+                    {latestQaReport.score}/100
+                  </span>
+                  <QaScoreBadge passed={latestQaReport.passed} score={latestQaReport.score} />
+                  {qaCounts.issues > 0 && (
+                    <span className="tabular-nums rounded bg-vermelho-foco px-1.5 py-0.5 text-[9px] font-semibold uppercase text-areia">
+                      {qaCounts.issues} {qaCounts.issues === 1 ? "issue" : "issues"}
+                    </span>
+                  )}
+                  {qaCounts.warnings > 0 && (
+                    <span className="tabular-nums rounded bg-laranja-criacao/25 px-1.5 py-0.5 text-[9px] font-medium text-areia/90">
+                      {qaCounts.warnings} warn
+                    </span>
+                  )}
+                </div>
+                <span className="tabular-nums text-areia/50">
+                  {latestQaReport.frames_inspected}f · {latestQaReport.auto_fixes_applied} fixed
                 </span>
-                {qaCounts.issues > 0 && (
-                  <span className="tabular-nums rounded bg-vermelho-foco px-1.5 py-0.5 text-[9px] font-semibold uppercase text-areia">
-                    {qaCounts.issues} {qaCounts.issues === 1 ? "issue" : "issues"}
-                  </span>
-                )}
-                {qaCounts.warnings > 0 && (
-                  <span className="tabular-nums rounded bg-laranja-criacao/25 px-1.5 py-0.5 text-[9px] font-medium text-areia/90">
-                    {qaCounts.warnings} warn
-                  </span>
-                )}
               </div>
-              <span className="tabular-nums text-areia/50">
-                {latestQaReport.frames_inspected}f · {latestQaReport.auto_fixes_applied} fixed
-              </span>
+              <QaMeterBar
+                score={latestQaReport.score}
+                passed={latestQaReport.passed}
+                hasIssues={qaCounts.issues > 0}
+              />
             </button>
           )}
 
@@ -579,16 +638,31 @@ export function SwarmActivityPanel({
           {latestQaReport && (
             <div className="rounded-lg border border-areia/12 bg-void/75 px-2.5 py-2 text-[10px]">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-areia">
-                  QA Score{" "}
-                  <span className="tabular-nums text-amarelo-ideias">
-                    {latestQaReport.score}/100
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-areia">
+                    QA Score{" "}
+                    <span
+                      className={`tabular-nums ${
+                        latestQaReport.passed && latestQaReport.score >= 80
+                          ? "text-amarelo-ideias"
+                          : "text-laranja-criacao"
+                      }`}
+                    >
+                      {latestQaReport.score}/100
+                    </span>
                   </span>
-                </span>
+                  <QaScoreBadge passed={latestQaReport.passed} score={latestQaReport.score} />
+                </div>
                 <span className="tabular-nums text-areia/60">
                   {latestQaReport.frames_inspected}f · {latestQaReport.auto_fixes_applied} fixed
                 </span>
               </div>
+              <QaMeterBar
+                className="mt-1.5"
+                score={latestQaReport.score}
+                passed={latestQaReport.passed}
+                hasIssues={(qaCounts?.issues ?? 0) > 0}
+              />
               {latestQaReport.multimodal_summary && (
                 <p className="mt-1 break-words leading-snug text-[10px] text-areia/75">
                   {latestQaReport.multimodal_summary}

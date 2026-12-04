@@ -1290,6 +1290,23 @@ html, body {{
 }}
 </style>
 <script>{gsap_js}</script>
+<script>
+(function() {{
+  window.__solarisAutoTimelines = [];
+  window.__solarisScriptErrors = [];
+  window.addEventListener("error", function(ev) {{
+    if (ev && ev.message) window.__solarisScriptErrors.push(String(ev.message));
+  }});
+  if (window.gsap && typeof window.gsap.timeline === "function") {{
+    const origTl = window.gsap.timeline.bind(window.gsap);
+    window.gsap.timeline = function() {{
+      const tl = origTl.apply(this, arguments);
+      window.__solarisAutoTimelines.push(tl);
+      return tl;
+    }};
+  }}
+}})();
+</script>
 </head>
 <body>
 {body_html}
@@ -1314,13 +1331,18 @@ html, body {{
     if (window.gsap && window.gsap.globalTimeline && typeof window.gsap.globalTimeline.pause === "function") {{
       try {{ window.gsap.globalTimeline.pause(t, false); }} catch (_) {{}}
     }}
+    const seenTls = new Set();
+    const scrubTl = function(tl) {{
+      if (!tl || seenTls.has(tl) || typeof tl.pause !== "function" || typeof tl.seek !== "function") return;
+      seenTls.add(tl);
+      tl.pause();
+      tl.seek(t, false);
+    }};
     if (window.__timelines && typeof window.__timelines === "object") {{
-      for (const tl of Object.values(window.__timelines)) {{
-        if (tl && typeof tl.pause === "function" && typeof tl.seek === "function") {{
-          tl.pause();
-          tl.seek(t, false);
-        }}
-      }}
+      for (const tl of Object.values(window.__timelines)) scrubTl(tl);
+    }}
+    if (Array.isArray(window.__solarisAutoTimelines)) {{
+      for (const tl of window.__solarisAutoTimelines) scrubTl(tl);
     }}
     if (typeof window.__solarisOnSeek === "function") {{
       window.__solarisOnSeek(t, AUTHORED_DURATION);
@@ -2451,6 +2473,8 @@ struct JsRotatingBox {
 
 #[derive(Debug, Clone, Deserialize)]
 struct JsSvgPointer {
+    #[serde(default)]
+    svg_key: String,
     selector: String,
     ax: f64,
     ay: f64,
@@ -2462,6 +2486,8 @@ struct JsSvgPointer {
 
 #[derive(Debug, Clone, Deserialize)]
 struct JsSvgHub {
+    #[serde(default)]
+    svg_key: String,
     hx: f64,
     hy: f64,
 }
@@ -2755,6 +2781,15 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
 
     const allEls = Array.from(document.body.querySelectorAll('*'));
     const instant_findings = [];
+    if (Array.isArray(window.__solarisScriptErrors) && window.__solarisScriptErrors.length > 0) {
+      instant_findings.push({
+        code: 'script_runtime_error',
+        severity: 'issue',
+        selector: 'script',
+        message: `Inline GFX script threw a runtime error: ${String(window.__solarisScriptErrors[0]).slice(0, 120)}`,
+        fix_hint: 'Fix the JavaScript syntax/runtime error inside <script> so animations execute cleanly.'
+      });
+    }
     const readable_blocks = [];
     const rotating_boxes = [];
     const svg_pointers = [];
@@ -2831,8 +2866,11 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
         const qw = Math.round(rect.width / 2) * 2;
         const qh = Math.round(rect.height / 2) * 2;
         const qop = Math.round(op * 12) / 12;
-        quantParts.push(sel + ':' + qx + ',' + qy + ',' + qw + ',' + qh + '@' + qop + ':' + cs.color + ':' + cs.backgroundColor + ':' + (cs.strokeDashoffset || ''));
-        rawParts.push(sel + ':' + rect.left.toFixed(1) + ',' + rect.top.toFixed(1) + ',' + rect.width.toFixed(1) + ',' + rect.height.toFixed(1) + '@' + op.toFixed(2) + ':' + cs.transform + ':' + (cs.strokeDashoffset || ''));
+        const svgTf = el instanceof SVGElement ? (el.getAttribute('transform') || '') : '';
+        const svgDash = el instanceof SVGElement ? (el.getAttribute('stroke-dashoffset') || '') : '';
+        const extra = (cs.clipPath || '') + ':' + (cs.filter || '') + ':' + (cs.fill || '') + ':' + svgTf + ':' + svgDash;
+        quantParts.push(sel + ':' + qx + ',' + qy + ',' + qw + ',' + qh + '@' + qop + ':' + cs.color + ':' + cs.backgroundColor + ':' + (cs.strokeDashoffset || '') + ':' + extra);
+        rawParts.push(sel + ':' + rect.left.toFixed(1) + ',' + rect.top.toFixed(1) + ',' + rect.width.toFixed(1) + ',' + rect.height.toFixed(1) + '@' + op.toFixed(2) + ':' + cs.transform + ':' + (cs.strokeDashoffset || '') + ':' + extra);
       }
 
       // 1. Clipped text inside overflow box
@@ -3001,8 +3039,10 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
         }
         if (el instanceof SVGElement) {
           const tag = el.tagName.toLowerCase();
+          const svgRoot = el.ownerSVGElement || el;
+          const svgKey = uniqueSelectorFor(svgRoot);
           if (tag === 'circle') {
-            svg_hubs.push({ hx: rect.left + rect.width * 0.5, hy: rect.top + rect.height * 0.5 });
+            svg_hubs.push({ svg_key: svgKey, hx: rect.left + rect.width * 0.5, hy: rect.top + rect.height * 0.5 });
           } else if (['path', 'polygon', 'line', 'rect', 'polyline', 'g'].includes(tag) &&
                      shortElem > 0.5 && longSide / shortElem >= 2.5 && longSide >= 40 / dpr) {
             try {
@@ -3017,6 +3057,7 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
                 const len = Math.hypot(dx, dy);
                 if (len >= 20 / dpr) {
                   svg_pointers.push({
+                    svg_key: svgKey,
                     selector: sel,
                     ax: pA.x, ay: pA.y,
                     bx: pB.x, by: pB.y,
@@ -3351,13 +3392,13 @@ fn kasa_circle_fit(points: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
     Some((cx, cy, r, rms))
 }
 
-fn unwrap_angle_spread_deg(angles: &[f64]) -> f64 {
-    if angles.len() < 2 {
-        return 0.0;
+fn unwrap_angles_deg(angles: &[f64]) -> Vec<f64> {
+    if angles.is_empty() {
+        return Vec::new();
     }
-    let mut min_a = angles[0];
-    let mut max_a = angles[0];
+    let mut unwrapped = Vec::with_capacity(angles.len());
     let mut cur = angles[0];
+    unwrapped.push(cur);
     for &raw in &angles[1..] {
         let mut diff = raw - (cur % 360.0);
         while diff > 180.0 {
@@ -3367,10 +3408,40 @@ fn unwrap_angle_spread_deg(angles: &[f64]) -> f64 {
             diff += 360.0;
         }
         cur += diff;
-        min_a = min_a.min(cur);
-        max_a = max_a.max(cur);
+        unwrapped.push(cur);
     }
+    unwrapped
+}
+
+fn unwrap_angle_spread_deg(angles: &[f64]) -> f64 {
+    if angles.len() < 2 {
+        return 0.0;
+    }
+    let unwrapped = unwrap_angles_deg(angles);
+    let min_a = unwrapped.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_a = unwrapped.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     max_a - min_a
+}
+
+fn count_angle_reversals(angles: &[f64]) -> usize {
+    if angles.len() < 3 {
+        return 0;
+    }
+    let unwrapped = unwrap_angles_deg(angles);
+    let mut prev_sign = 0i8;
+    let mut reversals = 0usize;
+    for w in unwrapped.windows(2) {
+        let d = w[1] - w[0];
+        if d.abs() < 2.0 {
+            continue;
+        }
+        let sign = if d > 0.0 { 1 } else { -1 };
+        if prev_sign != 0 && sign != prev_sign {
+            reversals += 1;
+        }
+        prev_sign = sign;
+    }
+    reversals
 }
 
 fn settled_audit_offset(dur: f64) -> f64 {
@@ -3428,7 +3499,11 @@ fn clip_html_is_full_canvas(body_html: &str) -> bool {
     false
 }
 
-fn build_clip_audit_timestamps(duration_sec: f64, is_dynamic: bool) -> (Vec<f64>, HashSet<usize>) {
+fn build_clip_audit_timestamps(
+    duration_sec: f64,
+    is_dynamic: bool,
+    fast_preflight: bool,
+) -> (Vec<f64>, HashSet<usize>) {
     let dur = duration_sec.max(0.0);
     let max_t = (dur - 0.03).max(0.0);
     let primary_raw: Vec<f64> = if is_dynamic && dur > 0.15 {
@@ -3446,7 +3521,7 @@ fn build_clip_audit_timestamps(duration_sec: f64, is_dynamic: bool) -> (Vec<f64>
     };
 
     let mut all_times: Vec<(f64, bool)> = primary_raw.into_iter().map(|t| (t, true)).collect();
-    if is_dynamic && dur >= 0.4 {
+    if is_dynamic && dur >= 0.4 && !fast_preflight {
         let steps = ((dur / 0.25).ceil() as usize).clamp(4, 24);
         for i in 0..=steps {
             let t = (max_t * (i as f64) / (steps as f64)).clamp(0.0, max_t);
@@ -3566,6 +3641,261 @@ fn evaluate_wcag_for_sample(
     findings
 }
 
+struct ClipAuditContext<'a> {
+    brand_tokens: &'a BrandTokens,
+    saved_assets: &'a [SavedCodeAsset],
+    brand_fonts: &'a [BrandFontData],
+    brand_bg_rgb: [u8; 3],
+    v_clips: &'a [&'a Clip],
+    t1_clips: &'a [&'a Clip],
+    aspect_str: &'a str,
+    is_portrait: bool,
+    fast_preflight: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_clip_with_session(
+    session: &mut ChromiumCdpSession,
+    profile_root: &Path,
+    clip_idx: usize,
+    clip: &Clip,
+    ctx: &ClipAuditContext<'_>,
+) -> Result<Option<ClipGfxDomAudit>, MediaError> {
+    let Some(body_html) = resolve_gfx_body_html(clip, ctx.saved_assets) else {
+        return Ok(None);
+    };
+    let is_dynamic = has_dynamic_gfx_animation(&body_html);
+    let is_full_canvas = clip_html_is_full_canvas(&body_html);
+    let clip_end = clip.start_sec + clip.duration_sec;
+
+    let has_video_backdrop = ctx
+        .v_clips
+        .iter()
+        .any(|v| clip.start_sec < v.start_sec + v.duration_sec && v.start_sec < clip_end);
+
+    // Compute active overlapping T1 caption vertical band fraction (64vh..76vh in 9:16 default)
+    let caption_band_frac: Option<[f64; 2]> = ctx
+        .t1_clips
+        .iter()
+        .find(|cap| clip.start_sec < cap.start_sec + cap.duration_sec && cap.start_sec < clip_end)
+        .map(|cap| {
+            let raw_y = if cap.transform.y.is_finite() {
+                cap.transform.y
+            } else {
+                0.0
+            };
+            let max_y = if ctx.is_portrait { 0.32 } else { 0.42 };
+            let clamped_y = raw_y.clamp(-0.35, max_y);
+            let max_top = if ctx.is_portrait { 76.0 } else { 84.0 };
+            let top_pct = (50.0 + clamped_y * 78.0).clamp(12.0, max_top) / 100.0;
+            [(top_pct - 0.055).max(0.0), (top_pct + 0.065).min(1.0)]
+        });
+
+    let doc = build_overlay_html(
+        &body_html,
+        ctx.brand_tokens,
+        ctx.brand_fonts,
+        clip.duration_sec,
+        0.0,
+    );
+    session.navigate_html_in_memory(&doc, profile_root, clip_idx)?;
+    session.evaluate_js(GFX_AUDIT_PROBE_JS)?;
+
+    let (sample_times, contrast_indices) =
+        build_clip_audit_timestamps(clip.duration_sec, is_dynamic, ctx.fast_preflight);
+    let mut samples: Vec<(f64, JsAuditSample)> = Vec::with_capacity(sample_times.len());
+    let mut raw_contrast_findings: Vec<GfxDomAuditFinding> = Vec::new();
+
+    for (idx, &local_t) in sample_times.iter().enumerate() {
+        let collect_contrast = contrast_indices.contains(&idx);
+        session.evaluate_js(&format!(
+            "window.__solarisSeek({local_t:.6}); void document.body.offsetHeight;"
+        ))?;
+        let ctx_json = json!({
+            "aspect": ctx.aspect_str,
+            "captionBandFrac": caption_band_frac,
+            "collectContrast": collect_contrast,
+        });
+        let eval_res = session.evaluate_js(&format!("window.__solarisAuditSample({ctx_json})"))?;
+        let val = eval_res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .cloned()
+            .ok_or_else(|| {
+                MediaError::ParseError("CDP __solarisAuditSample returned no value".to_string())
+            })?;
+        let sample: JsAuditSample = serde_json::from_value(val).map_err(|e| {
+            MediaError::ParseError(format!("failed to parse __solarisAuditSample: {e}"))
+        })?;
+
+        if collect_contrast && !sample.contrast_candidates.is_empty() {
+            let need_screenshot = sample
+                .contrast_candidates
+                .iter()
+                .any(|c| c.css_bg_rgb.is_none());
+            let decoded_png = if need_screenshot {
+                let hide_selectors: Vec<&str> = sample
+                    .contrast_candidates
+                    .iter()
+                    .filter(|c| c.css_bg_rgb.is_none())
+                    .map(|c| c.selector.as_str())
+                    .collect();
+                let sel_json =
+                    serde_json::to_string(&hide_selectors).unwrap_or_else(|_| "[]".into());
+                session.evaluate_js(&format!("window.__solarisContrastPrepare({sel_json})"))?;
+                let png_res = session.capture_png_bytes();
+                // ALWAYS restore glyph paint before handling screenshot errors
+                let _ = session.evaluate_js(
+                    "window.__solarisContrastRestore && window.__solarisContrastRestore();",
+                );
+                let png_bytes = png_res?;
+                decode_png_rgba(&png_bytes).ok()
+            } else {
+                None
+            };
+
+            let wcag_ctx = WcagEvalContext {
+                css_w: sample.inner_w,
+                css_h: sample.inner_h,
+                brand_bg_rgb: ctx.brand_bg_rgb,
+                has_video_backdrop,
+                timestamp_sec: local_t,
+            };
+            let c_findings = evaluate_wcag_for_sample(
+                &sample.contrast_candidates,
+                decoded_png.as_ref(),
+                &wcag_ctx,
+            );
+            raw_contrast_findings.extend(c_findings);
+        }
+
+        samples.push((local_t, sample));
+    }
+
+    let mut report = aggregate_clip_samples(
+        clip.duration_sec,
+        is_dynamic,
+        is_full_canvas,
+        sample_times,
+        &samples,
+        raw_contrast_findings,
+    );
+    if let ClipKind::Gfx { gfx } = &clip.payload
+        && !gfx.motion_assertions.is_empty()
+    {
+        let assertion_findings =
+            evaluate_motion_assertions(session, clip.duration_sec, &gfx.motion_assertions)?;
+        report.findings.extend(assertion_findings);
+    }
+    Ok(Some(ClipGfxDomAudit {
+        clip_id: clip.id.clone(),
+        clip_label: clip.label.clone(),
+        clip_start_sec: clip.start_sec,
+        report,
+    }))
+}
+
+struct PreparedCdpAuditEnv<'a> {
+    profile_root: PathBuf,
+    _profile_guard: TempDirGuard,
+    session: ChromiumCdpSession,
+    aspect_str: String,
+    is_portrait: bool,
+    brand_bg_rgb: [u8; 3],
+    v_clips: Vec<&'a Clip>,
+    t1_clips: Vec<&'a Clip>,
+}
+
+fn prepare_cdp_audit_env<'a>(
+    toolchain: &MediaToolchain,
+    project: &'a Project,
+    brand_tokens: &BrandTokens,
+) -> Result<PreparedCdpAuditEnv<'a>, MediaError> {
+    let chrome = toolchain.chromium_path.as_ref().ok_or_else(|| {
+        MediaError::ToolchainUnavailable(
+            "headless Chromium not found; skipping deterministic DOM/contrast audit".to_string(),
+        )
+    })?;
+
+    let w = project.canvas.width.max(2);
+    let h = project.canvas.height.max(2);
+    let (gfx_w, gfx_h, gfx_dpr) = gfx_design_viewport(w, h);
+    let aspect_str = if h > w {
+        "9:16"
+    } else if w > h {
+        "16:9"
+    } else {
+        "1:1"
+    }
+    .to_string();
+    let is_portrait = h > w;
+
+    let profile_root = std::env::temp_dir().join(format!("solaris-cdp-audit-{}", Uuid::new_v4()));
+    fs::create_dir_all(&profile_root)?;
+    let profile_guard = TempDirGuard(profile_root.clone());
+
+    let mut session = ChromiumCdpSession::launch(chrome, gfx_w, gfx_h, &profile_root)?;
+    session.set_viewport(gfx_w, gfx_h, gfx_dpr)?;
+
+    let brand_bg_rgb = parse_hex_rgb_or_default(&brand_tokens.bg, [8, 4, 4]);
+    let v_clips: Vec<&Clip> = project
+        .tracks
+        .iter()
+        .filter(|t| (t.id == "v1" || t.id == "v2") && !t.muted)
+        .flat_map(|t| t.clips.iter())
+        .filter(|c| c.duration_sec > 0.0)
+        .collect();
+    let t1_clips: Vec<&Clip> = project
+        .tracks
+        .iter()
+        .find(|t| t.id == "t1" && !t.muted)
+        .map(|t| t.clips.iter().filter(|c| c.duration_sec > 0.0).collect())
+        .unwrap_or_default();
+
+    Ok(PreparedCdpAuditEnv {
+        profile_root,
+        _profile_guard: profile_guard,
+        session,
+        aspect_str,
+        is_portrait,
+        brand_bg_rgb,
+        v_clips,
+        t1_clips,
+    })
+}
+
+/// Runs a fast single-clip Chromium CDP preflight audit on an unsaved or newly placed `G1` clip.
+pub fn audit_single_gfx_clip_via_chromium(
+    toolchain: &MediaToolchain,
+    project: &Project,
+    brand_tokens: &BrandTokens,
+    saved_assets: &[SavedCodeAsset],
+    brand_fonts: &[BrandFontData],
+    clip: &Clip,
+    fast_preflight: bool,
+) -> Result<Option<ClipGfxDomAudit>, MediaError> {
+    if !matches!(clip.payload, ClipKind::Gfx { .. })
+        || !clip.duration_sec.is_finite()
+        || clip.duration_sec <= 0.05
+    {
+        return Ok(None);
+    }
+    let mut env = prepare_cdp_audit_env(toolchain, project, brand_tokens)?;
+
+    let ctx = ClipAuditContext {
+        brand_tokens,
+        saved_assets,
+        brand_fonts,
+        brand_bg_rgb: env.brand_bg_rgb,
+        v_clips: &env.v_clips,
+        t1_clips: &env.t1_clips,
+        aspect_str: &env.aspect_str,
+        is_portrait: env.is_portrait,
+        fast_preflight,
+    };
+    audit_clip_with_session(&mut env.session, &env.profile_root, 0, clip, &ctx)
+}
+
 /// Runs the deterministic Chromium CDP DOM, Safe-Zone, Craft, Motion & Pixel-Sampled WCAG AA
 /// Contrast Audit (F3 + F4) across active `G1` clips without writing HTML/PNG audit artifacts to disk.
 pub fn audit_project_gfx_via_chromium(
@@ -3593,185 +3923,27 @@ pub fn audit_project_gfx_via_chromium(
         return Ok(Vec::new());
     }
 
-    let chrome = toolchain.chromium_path.as_ref().ok_or_else(|| {
-        MediaError::ToolchainUnavailable(
-            "headless Chromium not found; skipping deterministic DOM/contrast audit".to_string(),
-        )
-    })?;
+    let mut env = prepare_cdp_audit_env(toolchain, project, brand_tokens)?;
 
-    let w = project.canvas.width.max(2);
-    let h = project.canvas.height.max(2);
-    let (gfx_w, gfx_h, gfx_dpr) = gfx_design_viewport(w, h);
-    let aspect_str = if h > w {
-        "9:16"
-    } else if w > h {
-        "16:9"
-    } else {
-        "1:1"
+    let ctx = ClipAuditContext {
+        brand_tokens,
+        saved_assets,
+        brand_fonts,
+        brand_bg_rgb: env.brand_bg_rgb,
+        v_clips: &env.v_clips,
+        t1_clips: &env.t1_clips,
+        aspect_str: &env.aspect_str,
+        is_portrait: env.is_portrait,
+        fast_preflight: false,
     };
-    let is_portrait = h > w;
-
-    let profile_root = std::env::temp_dir().join(format!("solaris-cdp-audit-{}", Uuid::new_v4()));
-    fs::create_dir_all(&profile_root)?;
-    let _profile_guard = TempDirGuard(profile_root.clone());
-
-    let mut session = ChromiumCdpSession::launch(chrome, gfx_w, gfx_h, &profile_root)?;
-    session.set_viewport(gfx_w, gfx_h, gfx_dpr)?;
-
-    let brand_bg_rgb = parse_hex_rgb_or_default(&brand_tokens.bg, [8, 4, 4]);
-    let v_clips: Vec<&Clip> = project
-        .tracks
-        .iter()
-        .filter(|t| (t.id == "v1" || t.id == "v2") && !t.muted)
-        .flat_map(|t| t.clips.iter())
-        .filter(|c| c.duration_sec > 0.0)
-        .collect();
-    let t1_clips: Vec<&Clip> = project
-        .tracks
-        .iter()
-        .find(|t| t.id == "t1" && !t.muted)
-        .map(|t| t.clips.iter().filter(|c| c.duration_sec > 0.0).collect())
-        .unwrap_or_default();
 
     let mut audits = Vec::with_capacity(target_clips.len());
-
     for (clip_idx, clip) in target_clips.into_iter().enumerate() {
-        let Some(body_html) = resolve_gfx_body_html(clip, saved_assets) else {
-            continue;
-        };
-        let is_dynamic = has_dynamic_gfx_animation(&body_html);
-        let is_full_canvas = clip_html_is_full_canvas(&body_html);
-        let clip_end = clip.start_sec + clip.duration_sec;
-
-        let has_video_backdrop = v_clips
-            .iter()
-            .any(|v| clip.start_sec < v.start_sec + v.duration_sec && v.start_sec < clip_end);
-
-        // Compute active overlapping T1 caption vertical band fraction (64vh..76vh in 9:16 default)
-        let caption_band_frac: Option<[f64; 2]> = t1_clips
-            .iter()
-            .find(|cap| {
-                clip.start_sec < cap.start_sec + cap.duration_sec && cap.start_sec < clip_end
-            })
-            .map(|cap| {
-                let raw_y = if cap.transform.y.is_finite() {
-                    cap.transform.y
-                } else {
-                    0.0
-                };
-                let max_y = if is_portrait { 0.32 } else { 0.42 };
-                let clamped_y = raw_y.clamp(-0.35, max_y);
-                let max_top = if is_portrait { 76.0 } else { 84.0 };
-                let top_pct = (50.0 + clamped_y * 78.0).clamp(12.0, max_top) / 100.0;
-                [(top_pct - 0.055).max(0.0), (top_pct + 0.065).min(1.0)]
-            });
-
-        let doc = build_overlay_html(
-            &body_html,
-            brand_tokens,
-            brand_fonts,
-            clip.duration_sec,
-            0.0,
-        );
-        session.navigate_html_in_memory(&doc, &profile_root, clip_idx)?;
-        session.evaluate_js(GFX_AUDIT_PROBE_JS)?;
-
-        let (sample_times, contrast_indices) =
-            build_clip_audit_timestamps(clip.duration_sec, is_dynamic);
-        let mut samples: Vec<(f64, JsAuditSample)> = Vec::with_capacity(sample_times.len());
-        let mut raw_contrast_findings: Vec<GfxDomAuditFinding> = Vec::new();
-
-        for (idx, &local_t) in sample_times.iter().enumerate() {
-            let collect_contrast = contrast_indices.contains(&idx);
-            session.evaluate_js(&format!(
-                "window.__solarisSeek({local_t:.6}); void document.body.offsetHeight;"
-            ))?;
-            let ctx_json = json!({
-                "aspect": aspect_str,
-                "captionBandFrac": caption_band_frac,
-                "collectContrast": collect_contrast,
-            });
-            let eval_res =
-                session.evaluate_js(&format!("window.__solarisAuditSample({ctx_json})"))?;
-            let val = eval_res
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .cloned()
-                .ok_or_else(|| {
-                    MediaError::ParseError("CDP __solarisAuditSample returned no value".to_string())
-                })?;
-            let sample: JsAuditSample = serde_json::from_value(val).map_err(|e| {
-                MediaError::ParseError(format!("failed to parse __solarisAuditSample: {e}"))
-            })?;
-
-            if collect_contrast && !sample.contrast_candidates.is_empty() {
-                let need_screenshot = sample
-                    .contrast_candidates
-                    .iter()
-                    .any(|c| c.css_bg_rgb.is_none());
-                let decoded_png = if need_screenshot {
-                    let hide_selectors: Vec<&str> = sample
-                        .contrast_candidates
-                        .iter()
-                        .filter(|c| c.css_bg_rgb.is_none())
-                        .map(|c| c.selector.as_str())
-                        .collect();
-                    let sel_json =
-                        serde_json::to_string(&hide_selectors).unwrap_or_else(|_| "[]".into());
-                    session.evaluate_js(&format!("window.__solarisContrastPrepare({sel_json})"))?;
-                    let png_res = session.capture_png_bytes();
-                    // ALWAYS restore glyph paint before handling screenshot errors
-                    let _ = session.evaluate_js(
-                        "window.__solarisContrastRestore && window.__solarisContrastRestore();",
-                    );
-                    let png_bytes = png_res?;
-                    decode_png_rgba(&png_bytes).ok()
-                } else {
-                    None
-                };
-
-                let wcag_ctx = WcagEvalContext {
-                    css_w: sample.inner_w,
-                    css_h: sample.inner_h,
-                    brand_bg_rgb,
-                    has_video_backdrop,
-                    timestamp_sec: local_t,
-                };
-                let c_findings = evaluate_wcag_for_sample(
-                    &sample.contrast_candidates,
-                    decoded_png.as_ref(),
-                    &wcag_ctx,
-                );
-                raw_contrast_findings.extend(c_findings);
-            }
-
-            samples.push((local_t, sample));
-        }
-
-        let mut report = aggregate_clip_samples(
-            clip.duration_sec,
-            is_dynamic,
-            is_full_canvas,
-            sample_times,
-            &samples,
-            raw_contrast_findings,
-        );
-        if let ClipKind::Gfx { gfx } = &clip.payload
-            && !gfx.motion_assertions.is_empty()
+        if let Some(audit) =
+            audit_clip_with_session(&mut env.session, &env.profile_root, clip_idx, clip, &ctx)?
         {
-            let assertion_findings = evaluate_motion_assertions(
-                &mut session,
-                clip.duration_sec,
-                &gfx.motion_assertions,
-            )?;
-            report.findings.extend(assertion_findings);
+            audits.push(audit);
         }
-        audits.push(ClipGfxDomAudit {
-            clip_id: clip.id.clone(),
-            clip_label: clip.label.clone(),
-            clip_start_sec: clip.start_sec,
-            report,
-        });
     }
 
     Ok(audits)
@@ -4191,7 +4363,26 @@ fn aggregate_clip_samples(
                 continue;
             }
             let angles: Vec<f64> = pts.iter().map(|p| p.2).collect();
-            if unwrap_angle_spread_deg(&angles) <= 20.0 {
+            let angle_spread = unwrap_angle_spread_deg(&angles);
+            if angle_spread <= 25.0 {
+                continue;
+            }
+            // Oscillating gait/sway (`reversals >= 2`) or straight-line linear translation with modest tilt
+            // is intentional walking/bobbing rather than off-origin orbital rotation drift.
+            let reversals = count_angle_reversals(&angles);
+            let (fx, fy, _, _) = pts[0];
+            let (lx, ly, _, _) = pts[pts.len() - 1];
+            let chord = (lx - fx).hypot(ly - fy);
+            let max_perp = if chord > 1e-3 {
+                pts.iter()
+                    .map(|&(px, py, _, _)| {
+                        ((ly - fy) * px - (lx - fx) * py + lx * fy - ly * fx).abs() / chord
+                    })
+                    .fold(0.0_f64, f64::max)
+            } else {
+                0.0
+            };
+            if reversals >= 2 || (angle_spread < 50.0 && chord > 80.0 && max_perp <= 0.03 * chord) {
                 continue;
             }
             let mut max_drift = 0.0_f64;
@@ -4224,61 +4415,82 @@ fn aggregate_clip_samples(
 
     if is_dynamic && samples.len() >= 5 {
         type SvgPointerPoint = (f64, f64, f64, f64, f64, f64);
-        let mut ptr_tracks: HashMap<String, Vec<SvgPointerPoint>> = HashMap::new();
-        let mut hubs: Vec<(f64, f64)> = Vec::new();
+        let mut ptr_tracks: HashMap<(String, String), Vec<SvgPointerPoint>> = HashMap::new();
+        let mut hubs_by_svg: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
         for (_, sample) in samples {
             for h in &sample.svg_hubs {
-                hubs.push((h.hx, h.hy));
+                let key = if h.svg_key.is_empty() {
+                    "svg".to_string()
+                } else {
+                    h.svg_key.clone()
+                };
+                hubs_by_svg.entry(key).or_default().push((h.hx, h.hy));
             }
             for sp in &sample.svg_pointers {
-                ptr_tracks.entry(sp.selector.clone()).or_default().push((
-                    sp.ax,
-                    sp.ay,
-                    sp.bx,
-                    sp.by,
-                    sp.angle_deg,
-                    sp.len,
-                ));
+                let svg_key = if sp.svg_key.is_empty() {
+                    "svg".to_string()
+                } else {
+                    sp.svg_key.clone()
+                };
+                ptr_tracks
+                    .entry((svg_key, sp.selector.clone()))
+                    .or_default()
+                    .push((sp.ax, sp.ay, sp.bx, sp.by, sp.angle_deg, sp.len));
             }
         }
-        if !hubs.is_empty() {
-            let hx = hubs.iter().map(|h| h.0).sum::<f64>() / (hubs.len() as f64);
-            let hy = hubs.iter().map(|h| h.1).sum::<f64>() / (hubs.len() as f64);
-            for (sel, pts) in ptr_tracks {
-                if pts.len() < 5 {
-                    continue;
+        let concentric_hubs: HashMap<String, (f64, f64)> = hubs_by_svg
+            .into_iter()
+            .filter_map(|(svg_key, hubs)| {
+                if hubs.is_empty() {
+                    return None;
                 }
-                let angles: Vec<f64> = pts.iter().map(|p| p.4).collect();
-                if unwrap_angle_spread_deg(&angles) <= 20.0 {
-                    continue;
-                }
-                let a_pts: Vec<(f64, f64)> = pts.iter().map(|p| (p.0, p.1)).collect();
-                let b_pts: Vec<(f64, f64)> = pts.iter().map(|p| (p.2, p.3)).collect();
-                let mut lens: Vec<f64> = pts.iter().map(|p| p.5).collect();
-                lens.sort_by(f64::total_cmp);
-                let median_len = lens[lens.len() / 2];
+                let hx = hubs.iter().map(|h| h.0).sum::<f64>() / (hubs.len() as f64);
+                let hy = hubs.iter().map(|h| h.1).sum::<f64>() / (hubs.len() as f64);
+                let max_spread = hubs
+                    .iter()
+                    .map(|&(x, y)| (x - hx).hypot(y - hy))
+                    .fold(0.0_f64, f64::max);
+                // Scattered circles (e.g. walker heads / graph nodes) do not form a dial hub.
+                (max_spread <= 16.0).then_some((svg_key, (hx, hy)))
+            })
+            .collect();
+        for ((svg_key, sel), pts) in ptr_tracks {
+            let Some(&(hx, hy)) = concentric_hubs.get(&svg_key) else {
+                continue;
+            };
+            if pts.len() < 5 {
+                continue;
+            }
+            let angles: Vec<f64> = pts.iter().map(|p| p.4).collect();
+            if unwrap_angle_spread_deg(&angles) <= 20.0 {
+                continue;
+            }
+            let a_pts: Vec<(f64, f64)> = pts.iter().map(|p| (p.0, p.1)).collect();
+            let b_pts: Vec<(f64, f64)> = pts.iter().map(|p| (p.2, p.3)).collect();
+            let mut lens: Vec<f64> = pts.iter().map(|p| p.5).collect();
+            lens.sort_by(f64::total_cmp);
+            let median_len = lens[lens.len() / 2];
 
-                let fit = kasa_circle_fit(&b_pts).or_else(|| kasa_circle_fit(&a_pts));
-                if let Some((px, py, r, rms)) = fit
-                    && rms <= 0.08 * r
-                {
-                    let hub_dist = (px - hx).hypot(py - hy);
-                    if hub_dist > 0.35 * median_len {
-                        findings.push(GfxDomAuditFinding {
-                            code: "off_pivot_rotation".to_string(),
-                            severity: QaSeverity::Warning,
-                            timestamp_sec: samples[0].0,
-                            selector: sel.clone(),
-                            message: format!(
-                                "Rotating SVG element {sel} pivots {hub_dist:.1}px away from dial hub."
-                            ),
-                            fix_hint: format!(
-                                "Set explicit svgOrigin matching the dial hub on {sel} so it rotates cleanly around center."
-                            ),
-                            suggested_color: None,
-                            measured_ratio: None,
-                        });
-                    }
+            let fit = kasa_circle_fit(&b_pts).or_else(|| kasa_circle_fit(&a_pts));
+            if let Some((px, py, r, rms)) = fit
+                && rms <= 0.08 * r
+            {
+                let hub_dist = (px - hx).hypot(py - hy);
+                if hub_dist > 0.35 * median_len {
+                    findings.push(GfxDomAuditFinding {
+                        code: "off_pivot_rotation".to_string(),
+                        severity: QaSeverity::Warning,
+                        timestamp_sec: samples[0].0,
+                        selector: sel.clone(),
+                        message: format!(
+                            "Rotating SVG element {sel} pivots {hub_dist:.1}px away from dial hub."
+                        ),
+                        fix_hint: format!(
+                            "Set explicit svgOrigin matching the dial hub on {sel} so it rotates cleanly around center."
+                        ),
+                        suggested_color: None,
+                        measured_ratio: None,
+                    });
                 }
             }
         }
@@ -5335,6 +5547,145 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             safe_zone[0].message.contains("(+2 more)"),
             "expected collapsed count in message, got: {}",
             safe_zone[0].message
+        );
+    }
+
+    #[test]
+    fn walkers_translation_and_scattered_heads_do_not_trigger_rotation_false_positives() {
+        // 5 samples of a marching character group (#walkers > g) swaying ±14° while walking linearly
+        // across X, plus 2 scattered walker head <circle>s in the same SVG and swinging legs.
+        let sample_points: [(f64, f64, f64, f64); 5] = [
+            (0.0, 100.0, -14.0, 20.0),
+            (1.0, 170.0, 14.0, -12.0),
+            (2.0, 240.0, -14.0, 20.0),
+            (3.0, 310.0, 14.0, -12.0),
+            (4.0, 380.0, -14.0, 20.0),
+        ];
+        let samples: Vec<(f64, JsAuditSample)> = sample_points
+            .into_iter()
+            .enumerate()
+            .map(|(i, (t, cx, walker_angle, leg_angle))| {
+                let rad = leg_angle.to_radians();
+                let lx = cx + 40.0 * rad.sin();
+                let ly = 540.0 + 40.0 * rad.cos();
+                (
+                    t,
+                    JsAuditSample {
+                        inner_w: 540.0,
+                        inner_h: 960.0,
+                        painted: true,
+                        ink_ratio: 0.25,
+                        quantized_sig: format!("sig-{i}"),
+                        raw_sig: format!("raw-{i}"),
+                        anim_pending: true,
+                        instant_findings: vec![],
+                        readable_blocks: vec![],
+                        rotating_boxes: vec![JsRotatingBox {
+                            selector: "#walkers > g:nth-of-type(1)".into(),
+                            cx,
+                            cy: 500.0,
+                            angle_deg: walker_angle,
+                            long_side: 120.0,
+                        }],
+                        svg_pointers: vec![JsSvgPointer {
+                            svg_key: "#walkers".into(),
+                            selector: "#walkers > g:nth-of-type(1) > path:nth-of-type(3)".into(),
+                            ax: cx,
+                            ay: 500.0,
+                            bx: lx,
+                            by: ly,
+                            angle_deg: leg_angle,
+                            len: 40.0,
+                        }],
+                        svg_hubs: vec![
+                            JsSvgHub {
+                                svg_key: "#walkers".into(),
+                                hx: 120.0,
+                                hy: 440.0,
+                            },
+                            JsSvgHub {
+                                svg_key: "#walkers".into(),
+                                hx: 420.0,
+                                hy: 440.0,
+                            },
+                        ],
+                        contrast_candidates: vec![],
+                    },
+                )
+            })
+            .collect();
+
+        let report = aggregate_clip_samples(
+            4.5,
+            true,
+            true,
+            sample_points.iter().map(|s| s.0).collect(),
+            &samples,
+            vec![],
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.code == "rotation_pivot_drift" || f.code == "off_pivot_rotation"),
+            "marching walkers with scattered heads must not trigger false-positive rotation findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn paused_gsap_timeline_without_window_timelines_auto_seeks_in_chromium() {
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let mut proj = Project::new_default("auto_tl_seek", AspectPreset::Vertical9x16);
+        let clip = Clip {
+            id: "g-auto-tl".into(),
+            label: "Doubt Gets Silenced".into(),
+            start_sec: 0.0,
+            duration_sec: 4.5,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: serde_json::json!({}),
+                    // Intentionally omits `window.__timelines = { main: tl };`
+                    inline_html: Some(
+                        r##"
+                        <div class="clip" data-start="0" data-duration="4.5" style="position:fixed;inset:0;width:100vw;height:100vh;padding:8vh 7vw;background:#080404;">
+                          <h1 id="headline" style="font-size:32px;color:#F7F5EF;">DOUBT GETS SILENCED</h1>
+                        </div>
+                        <script>
+                          const tl = gsap.timeline({ paused: true });
+                          tl.fromTo('#headline', { y: 12 }, { y: 48, duration: 4.2, ease: 'none' }, 0);
+                        </script>"##
+                            .into(),
+                    ),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        };
+        proj.tracks[1].clips.push(clip.clone());
+
+        let audit =
+            audit_single_gfx_clip_via_chromium(&toolchain, &proj, &tokens, &[], &[], &clip, true)
+                .expect("single-clip preflight should succeed")
+                .expect("audit expected");
+        assert!(
+            !audit
+                .report
+                .findings
+                .iter()
+                .any(|f| f.code == "sweep_static" || f.code == "dead_stretch"),
+            "auto-tracked paused GSAP timeline should seek cleanly without sweep_static: {:?}",
+            audit.report.findings
         );
     }
 }

@@ -17,6 +17,7 @@ pub enum AgentRole {
     Caps,
     Gfx,
     Mix,
+    Inspector,
     McpExternal,
 }
 

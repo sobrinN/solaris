@@ -6,7 +6,7 @@
 2. [Multi-Timestamp Visual Sampling Strategy](#2-multi-timestamp-visual-sampling-strategy)
 3. [6-Axis Director Critique Rubric (1–10)](#3-6-axis-director-critique-rubric-110)
 4. [Repeated Review Notes → Exact Mechanism Diagnosis](#4-repeated-review-notes--exact-mechanism-diagnosis)
-5. [Scoped Fix-Line Contract & Max-3-Round Loop](#5-scoped-fix-line-contract--max-3-round-loop)
+5. [Scoped Fix-Line Contract & Bounded `80+` Inspector Loop](#5-scoped-fix-line-contract--bounded-80-inspector-loop)
 
 ---
 
@@ -24,7 +24,7 @@
 | **GFX Safe Zone (`G1`)** | `y ∈ [-0.35, 0.35]`; `x ∈ [-0.20, 0.20]` (9:16) or `[-0.35, 0.35]` (16:9/1:1); `scale ∈ [0.50, 1.50]` | Clamps out-of-bounds `x`, `y`, and `scale`. |
 | **T1 / G1 Collision** | Overlapping floating `G1` & `T1` clips must satisfy `|gfx.y - cap.y| >= 0.08` (**full-canvas programmatic `G1` scenes are exempt** and stay at `(0,0)`) | Auto-offsets colliding floating `G1` clip to a collision-free vertical band (`±0.22`, `0.0`, `±0.30`), or warns if no free band exists. |
 | **GFX Sandbox Lint** | Every `G1` clip passes `gfx.lint_html` (`class="clip"`, `data-start`, `data-duration`, no forbidden APIs/URLs) | Flags hard `issue` (must fix HTML and replace clip). |
-| **Chromium CDP DOM / Contrast / Craft Audit** | When Chromium is available, `audit_project_gfx_via_chromium` verifies WCAG AA text contrast (`>= 4.5:1` normal / `>= 3.0:1` large), zero viewport/text overflow, brand font loading, and motion-craft stability across sampled timestamps | Surfaces exact `code`, `clip_id`, `selector`, `fix_hint`, `measured_ratio`, and `suggested_color` directly into the Repair loop. |
+| **Chromium CDP DOM / Contrast / Craft Audit** | When Chromium is available, `audit_project_gfx_via_chromium` (and live single-clip preflight inside `gfx.place`/`gfx.update_clip`) verifies WCAG AA text contrast (`>= 4.5:1` normal / `>= 3.0:1` large), zero viewport/text overflow, brand font loading, runtime script errors, and motion-craft stability across sampled timestamps (with auto-tracked `gsap.timeline` scrubbing) | Surfaces exact `code`, `clip_id`, `selector`, `fix_hint`, `measured_ratio`, and `suggested_color` directly to the scene worker (Turn-2 self-heal) and the Inspector QA Repair loop. |
 | **Motion Assertions (`G1`)** | Any `motion_assertions` attached via `gfx.place`/`gfx.update_clip` (`selector`, `min_opacity`, `visible_at_sec`, `no_overflow`) evaluate true in Chromium CDP | Flags hard `issue` naming the failing `clip_id` and `selector`. |
 | **Voice Loudness (`V1`/`A1`)** | Effective loudness (`integrated_lufs + gain_db`) within `±2.5 LUFS` of `-14.0` (skips muted tracks & clips `<= -90 dB`; gain clamped to `[-12, +12]` dB) | Applies gain delta toward `-14.0 LUFS` within `±12 dB` clamp. |
 | **Music Ducking (`A2`)** | When speech exists: `ducking_enabled: true`, `duck_target_db <= -12.0`, AND `gain_db <= -8.0` | Enables ducking (`-18.0 dB`) and lowers excessive `gain_db` to `-12.0 dB`. |
@@ -111,7 +111,7 @@ When one of these real-world defects appears on a captured frame, stop tweaking 
 
 ---
 
-## 5. Scoped Fix-Line Contract & Max-3-Round Loop
+## 5. Scoped Fix-Line Contract & Bounded `80+` Inspector Loop
 
 1. After inspecting QA JSON and captured PNG frames, list every axis scoring `< 8` with an explicit fix line:
    ```text
@@ -124,6 +124,6 @@ When one of these real-world defects appears on a captured frame, stop tweaking 
    - *"titles move"* → freeze landed titles dead still and change nothing else.
 3. Re-run `project.run_qa` and re-capture only the affected timestamps to confirm the fix resolved the issue without regressions.
 4. **Growing BANNED List (Round-2 Escalation)**: Whenever a defect is caught in Round 1, add that specific pattern to an explicit BANNED list for Round 2 so the repair cannot jump to a cousin default (e.g., swapping a fake progress bar for a `01 / 05` step counter).
-5. If a capture looks worse than before, revert immediately via `project.undo`.
-6. **Hard round caps**: Internal automated Visual QA is capped at **max 2 repair rounds** (`MAX_VISUAL_REPAIR_ROUNDS = 2` in `qa/mod.rs`); interactive external MCP critique sessions are capped at **up to 3 rounds**. After the final round, deliver the best revision and report transparently any axis still `< 8` plus the exact reason.
+5. **Best-Revision Rollback & Plateau Guard**: If a repair round drops the QA score or introduces new hard issues, revert immediately via `project.undo` to restore the higher-scoring revision; stop early on two consecutive zero-gain plateau rounds so agents never spin indefinitely.
+6. **Hard Release Gate (`>= 80/100`) & Bounded Round Caps**: Every full swarm run, refinement run, and manual `Repair` (`POST /api/v1/projects/{id}/qa`) targets **`score >= 80 && issue_count == 0`** (`QA_PASS_SCORE = 80`), with `inspector-01` (`AgentRole::Inspector`) coordinating up to **`MAX_INSPECTOR_ROUNDS = 4`** cross-track rounds (`razor`, `b_roll`, `grade`, `caps`, `mix` + up to **`MAX_VISUAL_REPAIR_ROUNDS = 3`** `G1` repair rounds per QA pass). Interactive external MCP critique sessions remain capped at **up to 3 rounds**. If the safety cap or plateau guard stops below `80/100`, deliver the best non-regressed revision and report transparently every remaining defect and exact blocker.
 7. **Audio disclosure**: Always note in the final summary that audio loudness (`LUFS`) and ducking were verified via numeric telemetry/mix settings, not listened to by ear.

@@ -740,6 +740,7 @@ fn default_anchor_for_role(role: AgentRole, allowed_tracks: &[&str]) -> String {
         AgentRole::Mix => "timeline.track.a2".to_string(),
         AgentRole::BRoll => "timeline.track.v2".to_string(),
         AgentRole::Razor => "timeline.track.v1".to_string(),
+        AgentRole::Inspector => "program.stage".to_string(),
         _ => allowed_tracks
             .first()
             .map(|t| format!("timeline.track.{t}"))
@@ -1436,7 +1437,7 @@ pub(crate) async fn run_programmatic_scene_worker(
          - GSAP 3 (`window.gsap`) IS ALREADY INJECTED GLOBALLY OFFLINE — NEVER write `<script src=...>` or `<link>` tags! Write ONLY an inline `<script>...</script>` (`window.__timelines = window.__timelines || {{}}; const tl = gsap.timeline({{paused:true}}); ... window.__timelines['main'] = tl;`). Complete the primary headline entrance by `t <= 0.35s` (immediately readable hook!), and overlap staggers so **ALL core hero, output, and footer/takeaway elements finish entering by `<= 45%` of `duration_sec` (max `~1.8s`)** — NEVER delay key elements to `2.1s..2.8s` on a `4.0s` clip, so viewers get comfortable reading hold time and settled frames never show `opacity: 0` voids. ALWAYS add continuous subtle deterministic GSAP mid-scene motion through `data-duration` on every scene `> 3.0s` (e.g., centered `svgOrigin` orbital rotation, animated `stroke-dashoffset` data packets along graph edges, pulsing alert rings, or gentle `scale: 1.0 -> 1.03` push on compact diagrams — NEVER leave a scene frozen motionless for 3–6 seconds!) while keeping landed headlines dead still and core elements at full opacity through the end of the clip (do NOT fade the scene out to black before exit).\n\
          - Strict sandbox rules: root `<div class=\"clip\" data-start=\"0\" data-duration=\"<scene.duration_sec>\">`, ZERO `<script src=...>`, ZERO external URLs/CDNs, ZERO `Math.random`, `Date.now`, `new Date`, `setInterval`, `setTimeout`, `requestAnimationFrame`, `fetch`, `XMLHttpRequest`, `WebSocket`, `import()`.\n\
          - Keep `inline_html` crisp and focused (~2.5–6 KB) so it renders fast and cleanly.\n\
-         - Follow `scene.save_instruction` from the user JSON. Once placed, stop and reply concisely — Director runs Vision QA automatically.\n\n{craft_refs}",
+         - Follow `scene.save_instruction` from the user JSON. `gfx_place` / `gfx_update_clip` runs a live Inspector Chromium preflight automatically — if `preflight_passed` is false, fix those exact selectors immediately with `gfx_update_clip`. Once clean, stop and reply concisely — Inspector verifies full QA >= 80/100 automatically.\n\n{craft_refs}",
         project.canvas.width, project.canvas.height, project.canvas.width, project.canvas.height,
     );
 
@@ -1469,12 +1470,18 @@ pub(crate) async fn run_programmatic_scene_worker(
     let allowed_scene_tools: &[&str] = if save_reusable_asset {
         &[
             "gfx.place",
+            "gfx.update_clip",
             "gfx.lint_html",
             "brand.get_playbook",
             "assets.save",
         ]
     } else {
-        &["gfx.place", "gfx.lint_html", "brand.get_playbook"]
+        &[
+            "gfx.place",
+            "gfx.update_clip",
+            "gfx.lint_html",
+            "brand.get_playbook",
+        ]
     };
     let tools: Vec<_> = tools_for_role(AgentRole::Gfx)
         .into_iter()
@@ -1498,10 +1505,12 @@ pub(crate) async fn run_programmatic_scene_worker(
     let mut active_model_idx: usize = 0;
     let mut placed_scene = false;
     let mut saved_asset = !save_reusable_asset;
+    let mut preflight_needs_fix = false;
+    let mut preflight_fixes_attempted = 0u8;
     let mut mutating_ops_succeeded = 0u32;
     let mut tool_errors = 0u32;
     let mut stream_recoveries = 0u8;
-    let max_turns = 4usize;
+    let max_turns = 5usize;
 
     for turn in 0..max_turns {
         if cancel.is_cancelled() {
@@ -1659,6 +1668,13 @@ pub(crate) async fn run_programmatic_scene_worker(
                 )));
                 continue;
             }
+            if preflight_needs_fix && preflight_fixes_attempted == 0 && turn + 1 < max_turns {
+                preflight_fixes_attempted += 1;
+                messages.push(ChatMessage::user_text(format!(
+                    "Inspector preflight reported Chromium DOM/motion defects on `{clip_id}`. Call `gfx_update_clip` now to fix those exact selectors before finishing."
+                )));
+                continue;
+            }
             break;
         }
 
@@ -1690,7 +1706,7 @@ pub(crate) async fn run_programmatic_scene_worker(
                         })
                         .to_string()
                     } else {
-                        if norm_name == "gfx.place" {
+                        if norm_name == "gfx.place" || norm_name == "gfx.update_clip" {
                             normalize_programmatic_gfx_place_args(&mut args, &clip_id, scene);
                         }
 
@@ -1719,18 +1735,38 @@ pub(crate) async fn run_programmatic_scene_worker(
                                     if is_mutating_tool(&tc.function.name) {
                                         mutating_ops_succeeded += 1;
                                         ops_counter.fetch_add(1, Ordering::Relaxed);
-                                        if norm_name == "gfx.place" {
+                                        if norm_name == "gfx.place"
+                                            || norm_name == "gfx.update_clip"
+                                        {
                                             placed_scene = true;
+                                            let preflight_ok = out
+                                                .structured
+                                                .get("preflight_passed")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(true);
+                                            preflight_needs_fix = !preflight_ok;
+                                            if norm_name == "gfx.update_clip" {
+                                                preflight_fixes_attempted =
+                                                    preflight_fixes_attempted.saturating_add(1);
+                                            }
                                             let _ = backend
                                                 .emit_cursor_pulse(
                                                     &project.id,
                                                     agent_id,
                                                     AgentRole::Gfx,
                                                     &tool_anchor,
-                                                    &format!("placed S{}", scene.scene_index),
+                                                    &format!(
+                                                        "{} S{}",
+                                                        if norm_name == "gfx.update_clip" {
+                                                            "updated"
+                                                        } else {
+                                                            "placed"
+                                                        },
+                                                        scene.scene_index
+                                                    ),
                                                 )
                                                 .await;
-                                            if scene.scene_index == 1 {
+                                            if scene.scene_index == 1 && norm_name == "gfx.place" {
                                                 let preview_t = (scene.start_sec
                                                     + scene.duration_sec * 0.35)
                                                     .max(0.4);
@@ -1782,7 +1818,7 @@ pub(crate) async fn run_programmatic_scene_worker(
             messages.push(ChatMessage::tool_result(tc.id, reply_str));
         }
 
-        if placed_scene && saved_asset {
+        if placed_scene && saved_asset && (!preflight_needs_fix || preflight_fixes_attempted >= 1) {
             break;
         }
     }

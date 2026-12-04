@@ -39,6 +39,8 @@ pub(super) struct VisionClipFix {
     pub suggested_color: Option<String>,
     #[serde(default)]
     pub measured_ratio: Option<f64>,
+    #[serde(skip)]
+    pub from_dom_audit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -290,11 +292,28 @@ pub(super) async fn inspect_playback_frames(
         if cancel.is_cancelled() {
             break;
         }
+        let g1_meta = active_g1_clip_at(project, ts);
+        let inspect_anchor = g1_meta
+            .as_ref()
+            .map(|(cid, _, _, _)| format!("timeline.clip.{cid}"))
+            .unwrap_or_else(|| "program.stage".to_string());
+        let inspect_label = g1_meta
+            .as_ref()
+            .map(|(_, lbl, _, _)| format!("inspect {}", lbl.chars().take(16).collect::<String>()))
+            .unwrap_or_else(|| format!("inspect @ {ts:.1}s"));
         let _ = backend
-            .emit_playhead_seek(&project.id, ts, "director-qa", AgentRole::Director)
+            .emit_cursor_pulse(
+                &project.id,
+                "inspector-01",
+                AgentRole::Inspector,
+                &inspect_anchor,
+                &inspect_label,
+            )
+            .await;
+        let _ = backend
+            .emit_playhead_seek(&project.id, ts, "inspector-01", AgentRole::Inspector)
             .await;
         if let Ok(frame) = backend.capture_preview_frame(&project.id, ts).await {
-            let g1_meta = active_g1_clip_at(project, ts);
             let timeline_time_sec = (ts * 100.0).round() / 100.0;
             let (local_time_sec, clip_duration_sec) =
                 if let Some((ref cid, _, start_sec, duration_sec)) = g1_meta {
@@ -379,23 +398,23 @@ pub(super) async fn inspect_playback_frames(
             .unwrap_or(0);
 
         let is_programmatic_zero_asset = video_clips == 0 && gfx_clips > 0;
-        let clip_fixes_schema = "Also populate \"clip_fixes\": [{\"clip_id\": string (exact clip_id from frames), \"severity\": \"issue\" | \"warning\", \"defect\": string, \"fix_instruction\": string}] for EVERY G1 frame that has a visual defect, clipping/overlap, empty placeholder node rings, unsolicited scene/step counter (`01/06`, `ETAPA 02`, `STEP 2`), or useless bottom progress/loading bar so Solaris can auto-repair that clip's HTML.";
+        let clip_fixes_schema = "Also populate \"clip_fixes\": [{\"clip_id\": string (exact clip_id from frames), \"severity\": \"issue\" | \"warning\", \"defect\": string, \"fix_instruction\": string}] for EVERY G1 frame that has a visual defect, missing action named in its label, low-contrast non-text shape against backdrop, clipping/overlap, cropped bottom figures, empty lower void, repetitive identical cards, empty placeholder node rings, unsolicited scene/step counter (`01/06`, `ETAPA 02`, `STEP 2`), or useless bottom progress/loading bar so Solaris Inspector can auto-repair that clip's HTML.";
         let task_prompt = if is_programmatic_zero_asset {
             if caption_clips > 0 {
                 format!(
-                    "Review these Solaris programmatic motion-graphics playback frames (each listed with its `clip_id` in `frames`). \
+                    "Review these Solaris programmatic motion-graphics playback frames (each listed with its `clip_id` and `label` in `frames`). \
                      IMPORTANT: `programmatic_zero_asset` is TRUE — this project intentionally has 0 imported video_clips and is a pure HTML/CSS/SVG/GSAP motion-graphics video on G1 + captions on T1 (`caption_clips > 0`). \
                      Do NOT report '0 video clips' or 'no camera footage' as an issue, and do NOT penalize intentional vertical clearance in the `64vh..76vh` band reserved for T1 captions as long as the ambient backdrop extends across 100vh. \
-                     Evaluate as a harsh supervising motion director: put critical defects (blank/unrendered frame, unreadable/clipped text or labels, badge or dot overlapping text, labels colliding with SVG strokes/shield outlines, severe overlap where captions cover diagrams/headlines, broken layout, heavily blurred ghost cards, or unsolicited `01/06`/`ETAPA 02` counters / useless bottom loading/progress bars) in \"issues\", and minor polish notes (spacing, font sizing, empty hollow node rings without icons, copy redundancy, repetitive identical slide boxes) in \"warnings\". \
+                     Check EVERY frame against its `label` (verify all visual actions/transformations named in `label` actually appear), verify foreground shapes/illustrations have crisp contrast against the backdrop at 360px phone width, and evaluate as a harsh supervising motion director: put critical defects (blank/unrendered frame, unreadable/clipped text or labels, badge or dot overlapping text, labels colliding with SVG strokes/shield outlines, broken layout, cropped hero figures, heavily blurred ghost cards, or unsolicited `01/06`/`ETAPA 02` counters / useless bottom loading/progress bars) in \"issues\", and minor polish notes (spacing, font sizing, low-contrast non-text illustration shapes, unvisualized label beat, empty hollow node rings without icons, copy redundancy, repetitive identical slide boxes) in \"warnings\". \
                      {clip_fixes_schema} \
                      Reply ONLY with JSON: {{\"summary\": string, \"issues\": [string], \"warnings\": [string], \"clip_fixes\": [...]}}."
                 )
             } else {
                 format!(
-                    "Review these Solaris programmatic motion-graphics playback frames (each listed with its `clip_id` in `frames`). \
+                    "Review these Solaris programmatic motion-graphics playback frames (each listed with its `clip_id` and `label` in `frames`). \
                      IMPORTANT: `programmatic_zero_asset` is TRUE and `caption_clips` is 0 — this project intentionally has 0 imported video_clips and NO T1 captions, so G1 scenes should use the full balanced vertical stage (`8vh..84vh` in 9:16) with rich 100vh atmosphere. \
                      Do NOT report '0 video clips' or 'no camera footage' as an issue or defect! \
-                     Evaluate as a harsh supervising motion director: put critical defects (blank/unrendered frame, severe bottom-half empty black void, unreadable/clipped text or labels, badge or dot overlapping text, labels colliding with SVG strokes/shield outlines, broken layout, heavily blurred ghost cards, or unsolicited `01/06`/`ETAPA 02` counters / useless bottom loading/progress bars) in \"issues\", and minor polish notes (spacing, font sizing, empty hollow node rings without icons, icon consistency, copy redundancy, repetitive identical slide boxes) in \"warnings\". \
+                     Check EVERY frame against its `label` (verify all visual actions/transformations named in `label` actually appear), verify foreground shapes/illustrations have crisp contrast against the backdrop at 360px phone width, and evaluate as a harsh supervising motion director: put critical defects (blank/unrendered frame, severe bottom-half empty void, unreadable/clipped text or labels, badge or dot overlapping text, labels colliding with SVG strokes/shield outlines, broken layout, cropped hero figures, heavily blurred ghost cards, or unsolicited `01/06`/`ETAPA 02` counters / useless bottom loading/progress bars) in \"issues\", and minor polish notes (spacing, font sizing, low-contrast non-text illustration shapes, unvisualized label beat, empty hollow node rings without icons, icon consistency, copy redundancy, repetitive identical slide boxes) in \"warnings\". \
                      {clip_fixes_schema} \
                      Reply ONLY with JSON: {{\"summary\": string, \"issues\": [string], \"warnings\": [string], \"clip_fixes\": [...]}}."
                 )

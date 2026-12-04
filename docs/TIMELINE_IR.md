@@ -46,7 +46,7 @@ Every new `Project` initializes 7 ordered tracks matching professional short-for
 
 ## 3. Concurrency & Track-Level Locks
 
-To let parallel specialist agents (`caps`, `gfx`, `broll`, `grade`, `mix`) edit simultaneously without corrupting timeline indices:
+To let parallel specialist agents (`director`, `razor`, `b_roll`, `grade`, `caps`, `gfx`, `mix`, `inspector`, `mcp_external`) edit or inspect simultaneously without corrupting timeline indices:
 - `ProjectEngine` maintains `track_locks: HashMap<String, TrackLock>` (`holder_agent_id`, `role`, `acquired_at`, 300s TTL) exposed via `POST/DELETE /api/v1/projects/{id}/locks/{track_id}`.
 - When a track has `track.locked == true` in the IR, all clip/grade/audio mutations on that track are rejected (until unlocked via `SetTrackFlags`).
 - When a track is locked by agent `A` in `track_locks`, any `TimelineCommand` targeting that track from agent `B` (except `AgentRole::User` override or matching `holder_agent_id`) is cleanly rejected with `CoreError::TrackLocked`.
@@ -98,6 +98,6 @@ Every committed command broadcasts an `EngineEventEnvelope` over `/api/v1/ws`:
 - `TrackLockChanged`: `{ project_id, track_id, holder_agent_id, role }`
 - `CursorPulse`: `{ project_id, agent_id, role, ui_anchor, label }` (allows external MCP clients or swarm workers to show live inspection focus even before committing an op)
 - `ExportProgress`: `{ project_id, job }` (queued, rendering_gfx, compositing, completed, failed)
-- `SwarmProgress`: `{ project_id, run }` (live multi-agent Swarm status snapshots: stage transitions, active specialist roles, fallback flag, `refinement_summary`, and final QA report)
-- `PlayheadSeek`: `{ project_id, time_sec, agent_id, role }` (broadcast when an agent or MCP client runs `preview.seek` so Studio Web syncs the playhead in real time)
+- `SwarmProgress`: `{ project_id, run }` (live multi-agent Swarm status snapshots: stage transitions, active specialist roles including `inspector`, fallback flag, `refinement_summary`, and round-by-round `qa_report` updates toward the `>= 80/100` gate)
+- `PlayheadSeek`: `{ project_id, time_sec, agent_id, role }` (broadcast when an agent—such as `inspector-01` scrubbing frames during QA—or MCP client runs `preview.seek` so Studio Web syncs the playhead and animates the cursor in real time)
 - `AssetsChanged`: `{ action, asset_id }` (broadcast when saved GFX assets are saved, deleted, restored, or imported so Studio Web refreshes the GFX bin live)

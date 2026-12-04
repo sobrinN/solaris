@@ -3,10 +3,10 @@ use std::collections::HashSet;
 use base64::Engine;
 use serde_json::{Value, json};
 use solaris_core_ir::{
-    AspectPreset, AudioSettings, CaptionBlock, CaptionPreset, CaptionWord, Clip, ClipKind,
-    ColorGrade, CommandMeta, ExportFormat, ExportQuality, ExportRequest, GfxInstance, MediaAsset,
-    MediaKind, MotionAssertion, Project, RgbTriplet, SavedCodeAsset, TimelineCommand, TrackKind,
-    TranscriptWord, Transform2D, validate_single_asset,
+    AgentRole, AspectPreset, AudioSettings, CaptionBlock, CaptionPreset, CaptionWord, Clip,
+    ClipKind, ColorGrade, CommandMeta, ExportFormat, ExportQuality, ExportRequest, GfxInstance,
+    MediaAsset, MediaKind, MotionAssertion, Project, RgbTriplet, SavedCodeAsset, TimelineCommand,
+    TrackKind, TranscriptWord, Transform2D, validate_single_asset,
 };
 
 use crate::backend::SolarisBackend;
@@ -2023,7 +2023,7 @@ pub async fn execute_tool(
                 next_gfx.motion_assertions = ma;
             }
             // Replace in place under the SAME clip_id as one atomic, single-undo op.
-            let (res, _) = backend
+            let (res, updated_project) = backend
                 .apply_op(
                     pid,
                     TimelineCommand::Batch {
@@ -2042,21 +2042,25 @@ pub async fn execute_tool(
                             },
                             TimelineCommand::UpdateClipTransform {
                                 track_id: "g1".to_string(),
-                                clip_id,
+                                clip_id: clip_id.clone(),
                                 transform: existing.transform.clone(),
                             },
                         ],
                         summary: Some(format!("updated GFX '{label}'")),
                     },
-                    meta,
+                    meta.clone(),
                 )
                 .await?;
-            Ok(ToolOutput {
-                text: format_gfx_tool_summary(&res.summary, &lint_advisory_warnings),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(finalize_gfx_tool_with_preflight(
+                backend,
+                pid,
+                &updated_project,
+                &clip_id,
+                &meta,
+                res,
+                &lint_advisory_warnings,
+            )
+            .await)
         }
         "captions.update_clip" => {
             let pid = req_str(&args, "project_id")?;
@@ -2148,12 +2152,12 @@ pub async fn execute_tool(
             let lint_advisory_warnings = validate_gfx_html_for_tool(html)?;
             let motion_assertions = parse_motion_assertions(&args)?.unwrap_or_default();
 
-            let (res, _) = backend
+            let (res, updated_project) = backend
                 .apply_op(
                     pid,
                     TimelineCommand::PlaceGfx {
                         track_id: "g1".to_string(),
-                        clip_id,
+                        clip_id: clip_id.clone(),
                         label,
                         start_sec,
                         duration_sec,
@@ -2164,15 +2168,19 @@ pub async fn execute_tool(
                             motion_assertions,
                         },
                     },
-                    meta,
+                    meta.clone(),
                 )
                 .await?;
-            Ok(ToolOutput {
-                text: format_gfx_tool_summary(&res.summary, &lint_advisory_warnings),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(finalize_gfx_tool_with_preflight(
+                backend,
+                pid,
+                &updated_project,
+                &clip_id,
+                &meta,
+                res,
+                &lint_advisory_warnings,
+            )
+            .await)
         }
         "audio.set_mix" => {
             let pid = req_str(&args, "project_id")?;
@@ -2763,6 +2771,112 @@ fn format_gfx_tool_summary(summary: &str, warnings: &[String]) -> String {
         summary.to_string()
     } else {
         format!("{summary} (lint warnings: {})", warnings.join("; "))
+    }
+}
+
+async fn finalize_gfx_tool_with_preflight(
+    backend: &dyn SolarisBackend,
+    project_id: &str,
+    updated_project: &Project,
+    clip_id: &str,
+    meta: &CommandMeta,
+    res: solaris_core_ir::OpResult,
+    lint_advisory_warnings: &[String],
+) -> ToolOutput {
+    let mut text = format_gfx_tool_summary(&res.summary, lint_advisory_warnings);
+    let mut structured = serde_json::to_value(&res).unwrap_or_default();
+
+    if meta.role == AgentRole::Gfx
+        && let Some(clip) = updated_project
+            .tracks
+            .iter()
+            .find(|t| t.id == "g1")
+            .and_then(|t| t.clips.iter().find(|c| c.id == clip_id))
+    {
+        let anchor = format!("timeline.clip.{clip_id}");
+        let short_lbl: String = clip.label.chars().take(18).collect();
+        let _ = backend
+            .emit_cursor_pulse(
+                project_id,
+                "inspector-01",
+                AgentRole::Inspector,
+                &anchor,
+                &format!("watching {short_lbl}"),
+            )
+            .await;
+
+        if let Ok(Some(audit)) = backend.audit_gfx_clip_via_chromium(project_id, clip).await {
+            let defects: Vec<Value> = audit
+                .report
+                .findings
+                .iter()
+                .filter(|f| {
+                    matches!(
+                        f.severity,
+                        solaris_core_ir::QaSeverity::Issue | solaris_core_ir::QaSeverity::Warning
+                    )
+                })
+                .map(|f| {
+                    json!({
+                        "code": f.code,
+                        "severity": f.severity,
+                        "selector": f.selector,
+                        "message": f.message,
+                        "fix_hint": f.fix_hint,
+                        "suggested_color": f.suggested_color,
+                        "measured_ratio": f.measured_ratio,
+                    })
+                })
+                .collect();
+            let passed = defects.is_empty();
+            let pulse_label = if passed {
+                format!("{short_lbl} preflight ok")
+            } else {
+                format!("{short_lbl}: {} defect(s)", defects.len())
+            };
+            let _ = backend
+                .emit_cursor_pulse(
+                    project_id,
+                    "inspector-01",
+                    AgentRole::Inspector,
+                    &anchor,
+                    &pulse_label,
+                )
+                .await;
+
+            if !passed {
+                let preview_msgs: Vec<String> = audit
+                    .report
+                    .findings
+                    .iter()
+                    .filter(|f| {
+                        matches!(
+                            f.severity,
+                            solaris_core_ir::QaSeverity::Issue
+                                | solaris_core_ir::QaSeverity::Warning
+                        )
+                    })
+                    .take(5)
+                    .map(|f| format!("[{}] {} (Fix: {})", f.code, f.message, f.fix_hint))
+                    .collect();
+                text.push_str(&format!(
+                    " | Inspector CDP preflight detected {} defect(s): {}. Call gfx_update_clip to fix them before finishing.",
+                    defects.len(),
+                    preview_msgs.join("; ")
+                ));
+            }
+            if let Some(obj) = structured.as_object_mut() {
+                obj.insert("preflight_passed".to_string(), json!(passed));
+                obj.insert("preflight_findings".to_string(), Value::Array(defects));
+            }
+        }
+    }
+
+    ToolOutput {
+        text,
+        structured,
+        image_png_base64: None,
+        images_png_base64: Vec::new(),
     }
 }
 

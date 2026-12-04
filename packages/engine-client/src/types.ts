@@ -18,6 +18,7 @@ export type AgentRole =
   | "caps"
   | "gfx"
   | "mix"
+  | "inspector"
   | "mcp_external";
 
 export interface CanvasConfig {

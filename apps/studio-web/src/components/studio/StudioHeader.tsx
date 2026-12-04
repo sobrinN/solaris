@@ -48,9 +48,10 @@ interface StudioHeaderProps {
 
 const PRESENCE_DOTS: Array<{ role: AgentRole; colorClass: string; label: string }> = [
   { role: "director", colorClass: "bg-amarelo-ideias", label: "Director" },
+  { role: "inspector", colorClass: "bg-track-a1", label: "Inspector" },
   { role: "gfx", colorClass: "bg-track-g1", label: "GFX" },
   { role: "b_roll", colorClass: "bg-track-v2", label: "B-Roll" },
-  { role: "caps", colorClass: "bg-track-a1", label: "Audio/Caps" },
+  { role: "caps", colorClass: "bg-track-t1", label: "Audio/Caps" },
 ];
 
 export function StudioHeader({

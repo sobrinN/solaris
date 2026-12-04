@@ -1239,6 +1239,43 @@ impl SolarisBackend for AppState {
             self.inner.workspace_dir.join("exports"),
         ]
     }
+
+    fn audit_gfx_clip_via_chromium(
+        &self,
+        project_id: &str,
+        clip: &solaris_core_ir::Clip,
+    ) -> BoxFuture<'_, Result<Option<solaris_media_engine::ClipGfxDomAudit>, AgentError>> {
+        let pid = project_id.to_string();
+        let clip_clone = clip.clone();
+        Box::pin(async move {
+            if self.inner.toolchain.chromium_path.is_none() {
+                return Ok(None);
+            }
+            let project = self.get_project(&pid).await?;
+            let (brand_tokens, _, brand_fonts) = self
+                .load_brand_render_context(&project.brand_playbook_id)
+                .await;
+            let assets: Vec<SavedCodeAsset> =
+                self.inner.assets.read().await.values().cloned().collect();
+            let tc = self.inner.toolchain.clone();
+            match tokio::task::spawn_blocking(move || {
+                solaris_media_engine::audit_single_gfx_clip_via_chromium(
+                    &tc,
+                    &project,
+                    &brand_tokens,
+                    &assets,
+                    &brand_fonts,
+                    &clip_clone,
+                    true,
+                )
+            })
+            .await
+            {
+                Ok(Ok(audit)) => Ok(audit),
+                Ok(Err(_)) | Err(_) => Ok(None),
+            }
+        })
+    }
 }
 
 fn extract_document_text(path: &std::path::Path, max_chars: usize) -> Option<String> {

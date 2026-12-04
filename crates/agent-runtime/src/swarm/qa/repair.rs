@@ -39,6 +39,7 @@ struct ClipRepairPlan {
     captured_frame: Option<CapturedClipFrame>,
 }
 
+#[cfg(test)]
 pub(super) fn filter_remaining_issue_fixes(clip_fixes: &[VisionClipFix]) -> Vec<VisionClipFix> {
     clip_fixes
         .iter()
@@ -219,7 +220,13 @@ async fn request_repaired_html(
          - SVG & DIAGRAM ANTI-COLLISION & CENTERING: NEVER leave a cyan/accent dot or circle sitting on top of text (like a central panel title). Move multi-word labels, risk cards, or callouts into clean HTML CSS Flex/Grid containers rather than cramped `<text x y>` over dense SVG paths. Keep short SVG labels cleanly outside node radii (`>= 16px` clearance), center hero diagrams symmetrically at `(W/2, H/2)`, and keep `>= 32px` inner padding inside enclosing shields/rings so labels never cross outlines. Whenever GSAP animates `rotation` or `scale` on an SVG element, ALWAYS specify explicit `svgOrigin: \"<cx> <cy>\"` matching the `viewBox` center so rotating globes/rings never swing off-center. Populate any empty placeholder node circle with a crisp linear icon or solid glowing core dot.\n\
          - REMOVE any unsolicited scene/step counter badges (`01 / 06`, `02/06`, `ETAPA 02`, `PASSO 1`, `STEP 2`, `Scene 1/6`) and REMOVE any useless bottom loading/progress bars unless the defect explicitly asks to keep them.\n\
          - Keep at least `16px` (`3vw`) padding inside cards/viewport so zero characters clip, keep secondary footers/disclaimers `>= 13px` at `>= 0.70` ink opacity, and never let absolute-positioned badges overlap captions or headlines.\n\
-         - DETERMINISTIC DOM & CONTRAST REPAIRS: When a defect includes `selector`, `fix_hint`, `suggested_color`, or `measured_ratio`, target that exact `selector` and use `suggested_color` (or darken/opaque the card backdrop) to pass WCAG 2.1 AA contrast (`4.5:1` normal / `3.0:1` large).\n\
+         - DETERMINISTIC DOM, MOTION & CONTRAST REPAIRS:
+           * When a defect includes `selector`, `fix_hint`, `suggested_color`, or `measured_ratio`, target that exact `selector` and use `suggested_color` (or darken/opaque the card backdrop) to pass WCAG 2.1 AA contrast (`4.5:1` normal / `3.0:1` large).
+           * `[text_below_floor]`: increase CSS `font-size` and avoid `scale < 1` transforms so `font-size * effectiveScale >= 14px` CSS on every readable text node.
+           * `[outside_safe_zone]`: reposition/resize the flagged element cleanly inside `5vw..95vw` horizontal and `6vh..88vh` vertical margins (or `6vh..62vh` if `T1` captions are active).
+           * `[dead_stretch]` / `[sweep_static]` / `[script_runtime_error]`: fix any JS errors, assign `window.__timelines = {{ main: tl }};`, and ensure continuous deterministic GSAP motion spans `0.8s..duration_sec` (e.g. `strokeDashoffset` pulse, subtle `scale: 1 -> 1.03` drift, or centered `svgOrigin` rotation) so no `> 3.0s` window freezes motionless.
+           * `[rotation_pivot_drift]` / `[off_pivot_rotation]`: set explicit `svgOrigin: \"<cx> <cy>\"` matching the SVG `viewBox` or dial hub center (or `transform-origin: center center`) on rotating elements.
+           * Non-text contrast, cropped figures, repetitive cards & missing label beats: darken/outline low-contrast shapes against light backgrounds, expand viewBox/bottom padding so hero figures aren't cropped, differentiate repeated grid cards with distinct icons/scales, and explicitly visualize every action named in `label`.\n\
          - {brand_palette_note}\n\
          - Keep strict Solaris sandbox rules: root `<div class=\"clip\" data-start=\"0\" data-duration=\"<duration_sec from user JSON>\">`, full-canvas `position:fixed;inset:0;width:100vw;height:100vh;overflow:hidden;`, inline GSAP (`window.gsap`) ONLY, ZERO `<script src=...>`, ZERO `<link>`, ZERO external URLs/CDNs, ZERO `Math.random`/`Date.now`/`setInterval`/`setTimeout`/`requestAnimationFrame`/`fetch`.\n\
          - Return ONLY a valid JSON object: {{\"inline_html\": \"<complete repaired HTML>\"}} (no markdown fences, no commentary)."
@@ -258,7 +265,7 @@ async fn request_repaired_html(
     {
         obj.insert(
             "escalation_note".to_string(),
-            json!("RETRY ROUND 2 (CRITICAL): A previous repair pass STILL left the defect(s) shown in the attached screenshot. Do NOT make tiny pixel nudges (such as shifting right:-14vw to right:-17vw). Apply a structural CSS/HTML/GSAP fix: pull any late GSAP entrance start times earlier so all core and footer elements are visible by <= 1.6s, remove height:100% / scale > 1 on overflowing cards, convert any colliding position:absolute badge/seal into normal CSS Flex/Grid flow, replace any descendant .container svg backdrop selector with .container > svg or an explicit class, and remove or fade decorative SVG dots that touch card/pill edges."),
+            json!(format!("RETRY ROUND {repair_round} (CRITICAL): A previous repair pass STILL left the defect(s) shown in the attached screenshot. Do NOT make tiny pixel nudges (such as shifting right:-14vw to right:-17vw). Apply a structural CSS/HTML/GSAP fix: pull late GSAP entrance start times earlier so core and footer elements finish by <= 1.6s, add continuous GSAP mid-scene motion + `window.__timelines = {{ main: tl }}` for dead_stretch/sweep_static, bump font-size >= 14px for text_below_floor, pull edge elements inside 5vw..95vw for outside_safe_zone, remove height:100% / scale > 1 on overflowing cards, convert colliding position:absolute badges into CSS Flex/Grid flow, replace descendant .container svg selectors with .container > svg, and strengthen low-contrast illustration shapes.")),
         );
     }
     let payload = payload_obj.to_string();
@@ -337,8 +344,8 @@ pub(super) async fn repair_gfx_clips_from_vision(
     let _ = backend
         .emit_cursor_pulse(
             &project.id,
-            "director-qa",
-            AgentRole::Director,
+            "inspector-01",
+            AgentRole::Inspector,
             "timeline.track.g1",
             &format!(
                 "repairing {} GFX scene(s) (pass {repair_round})",
@@ -380,9 +387,9 @@ pub(super) async fn repair_gfx_clips_from_vision(
                     source: "qa".to_string(),
                     project_id: Some(project.id.clone()),
                     run_id: None,
-                    agent_id: Some("director-qa".to_string()),
+                    agent_id: Some("inspector-01".to_string()),
                     message: format!(
-                        "Vision QA repair failed for '{}' ({})",
+                        "Inspector QA repair failed for '{}' ({})",
                         plan.clip.label, plan.clip.id
                     ),
                     details: Some(err_msg),
@@ -412,9 +419,9 @@ pub(super) async fn repair_gfx_clips_from_vision(
                 source: "qa".to_string(),
                 project_id: Some(project.id.clone()),
                 run_id: None,
-                agent_id: Some("director-qa".to_string()),
+                agent_id: Some("inspector-01".to_string()),
                 message: format!(
-                    "Skipped Vision QA repair for '{}' ({}): repaired HTML failed lint",
+                    "Skipped Inspector QA repair for '{}' ({}): repaired HTML failed lint",
                     plan.clip.label, plan.clip.id
                 ),
                 details: Some(reason_details),
@@ -510,9 +517,9 @@ pub(super) async fn repair_gfx_clips_from_vision(
             source: "qa".to_string(),
             project_id: Some(project.id.clone()),
             run_id: None,
-            agent_id: Some("director-qa".to_string()),
+            agent_id: Some("inspector-01".to_string()),
             message: format!(
-                "Vision QA auto-repaired GFX '{}' ({}){pass_suffix}",
+                "Inspector QA auto-repaired GFX '{}' ({}){pass_suffix}",
                 plan.clip.label, plan.clip.id
             ),
             details: Some(first_defect.to_string()),

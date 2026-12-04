@@ -985,6 +985,19 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
             "audio.normalize_lufs",
             "audio.enable_ducking",
         ],
+        AgentRole::Inspector => &[
+            "project.get",
+            "project.run_qa",
+            "media.get_manifest",
+            "media.extract_keyframes",
+            "brand.get_playbook",
+            "color.get_scope_stats",
+            "timeline.inspect_clip",
+            "preview.seek",
+            "preview.capture_frame",
+            "preview.capture_review_sheets",
+            "preview.compare_reference",
+        ],
         AgentRole::User | AgentRole::McpExternal => {
             return all_tools().into_iter().map(to_llm_def).collect();
         }

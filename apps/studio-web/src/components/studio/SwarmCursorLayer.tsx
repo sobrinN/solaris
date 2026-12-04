@@ -16,6 +16,7 @@ export interface ActiveCursorState {
 const ROLE_COLORS: Record<AgentRole, string> = {
   user: "#F7F5EF",
   director: "#F7B733",
+  inspector: "#34D399",
   razor: "#60A5FA",
   b_roll: "#38BDF8",
   grade: "#F05A00",
@@ -57,6 +58,7 @@ const CHOREOGRAPHY_ACTORS: Array<{
   { agentId: "caps-01", role: "caps", anchors: ["timeline.track.t1", "captions.inspector"], xBias: 0.36, label: "syncing captions" },
   { agentId: "grade-01", role: "grade", anchors: ["color.inspector", "scopes.panel"], xBias: 0.42, label: "balancing grade" },
   { agentId: "gfx-01", role: "gfx", anchors: ["timeline.track.g1", "effects.library"], xBias: 0.48, label: "crafting motion" },
+  { agentId: "inspector-01", role: "inspector", anchors: ["program.stage", "timeline.track.g1"], xBias: 0.56, label: "inspecting QA 80+" },
   { agentId: "broll-01", role: "b_roll", anchors: ["timeline.track.v2", "media.pool"], xBias: 0.62, label: "syncing insert" },
   { agentId: "mix-01", role: "mix", anchors: ["timeline.track.a2", "audio.mixer"], xBias: 0.72, label: "ducking -18 dB" },
 ];
@@ -190,6 +192,13 @@ export function SwarmCursorLayer({
       isCommit: boolean;
     }> = [];
 
+    let pendingSeekUpdate: {
+      agentId: string;
+      role: AgentRole;
+      anchor: string;
+      label: string;
+      isCommit: boolean;
+    } | null = null;
     for (let i = 0; i < newEvents.length; i++) {
       const ev = newEvents[i];
       const ts = Date.parse(ev.timestamp);
@@ -214,7 +223,18 @@ export function SwarmCursorLayer({
           label: p.label.slice(0, 26),
           isCommit: p.label.startsWith("placed "),
         });
+      } else if (p.event === "playhead_seek" && p.role !== "user") {
+        pendingSeekUpdate = {
+          agentId: p.agent_id,
+          role: p.role,
+          anchor: "program.stage",
+          label: `inspecting ${p.time_sec.toFixed(1)}s`,
+          isCommit: false,
+        };
       }
+    }
+    if (batchUpdates.length === 0 && pendingSeekUpdate) {
+      batchUpdates.push(pendingSeekUpdate);
     }
 
     if (batchUpdates.length === 0) return;
