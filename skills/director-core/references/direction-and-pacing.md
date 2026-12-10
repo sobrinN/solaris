@@ -72,7 +72,7 @@ Translate every vague creative word into exact Solaris parameters before touchin
 | **"Snappy / Fast-paced"** | Cut all silences `> 0.25s` leaving `0.12s` breath pads; B-roll cutaway every `3.0–4.5s` lasting `1.5–2.5s`; something new every beat (`0.5–0.6s`) in programmatic `G1`; never hold a static visual `> 3.5s`. |
 | **"Premium / Glass"** | Layered brand radial silk ground + frosted glass (`rgba(255,255,255,.16→.04)`, `1px` top rim `45%`, `backdrop-filter: blur(22px)`, `perspective: 1600px`, specular `--sheen` sweep on landing, `4.5%` SVG grain, `22%` vignette). |
 | **"Cinematic / Filmic"** | Log-to-Rec.709 base (`contrast: 1.16`, `saturation: 1.14`, slight negative shadow `lift`), brand `.cube` LUT at `lut_intensity: 0.72`, `temp: +0.05` warmth, zero blown highlights, DOF `blur(7–9px)` off-focus in `G1`. |
-| **"Clean social typography"** | `2–4` words per burst on `T1` (`y: 0.20`), brand accent `highlight_color`, tracking `>= -0.025em`, floating `G1` offset `y: -0.22` (`>= 0.08` clearance), zero em/en dashes. |
+| **"Clean social typography"** | `2–4` words per burst on `T1` (`y: 0.20`, using `editorial_serif` for `Instrument Serif` + `#E8C57B` or `minimal`/`karaoke`/`mono_caps`/`neon_glow`), kinetic editorial titles on `T2` (`gfx.place(..., track_id: "t2")`), tracking `>= -0.025em`, headroom/perimeter `G1` (`>= 0.08` from `T1`), zero em/en dashes. |
 | **"Broadcast audio mix"** | Voice normalized to `-14.0 LUFS`, music on `A2` at `-16 dB` base gain with `duck_target_db: -18.0`, `fade_in_sec: 0.15`, `fade_out_sec: 0.8`. |
 
 ---
@@ -119,7 +119,7 @@ Verify every full edit or programmatic film against these 10 criteria:
 6. **One signature moment on the drop**: Concentrate the boldest visual move on the climax instead of making every second shout at 10/10.
 7. **Light moves, landed titles hold still**: Run one specular `--sheen` sweep across a card as it lands; keep landed headlines dead still (no breathing/floating loops).
 8. **An instrument, not a sentence**: Show a counter stopping, a bar racing, a diff flipping, or a check stamping instead of a paragraph of text.
-9. **Clean zero-ghosting handoffs**: Outgoing overlays exit cleanly (`opacity: 0`) before the next beat arrives; programmatic scenes stay crisp and contiguous with `0.0s` black gaps.
+9. **Clean zero-ghosting, cut-aligned handoffs**: Floating `G1`/`T2` hooks, titles, and callout pills finish exiting (`opacity: 0`) **before** the next `V1`/`V2` cut or `media.intelligence.scene_cuts` timestamp (`start_sec + duration_sec <= next_cut_sec`), staying strictly clear of faces/eyes across every shot they span (`wide` vs `close-up` `subject_safe_regions`; only full-segment perimeter borders/corner bugs may span cuts). Programmatic scenes stay crisp and contiguous with `0.0s` black gaps.
 10. **The end card performs**: Mark/CTA lands with weight, sweeps once, and holds `2.0–3.5s`.
 
 ---
@@ -133,11 +133,12 @@ Name exact archetype IDs from `skill://captions-and-gfx/references/move-playbook
 | **Metrics / KPIs** | `kpi-tiles` | **Code / Diff** | `code-diff` |
 | **Rankings / Leaderboards** | `bar-race` | **Myth-Busting / Error** | `strike-correct` |
 | **Financial / Delta Bridge** | `waterfall-chart` | **Comparison / Judgment** | `verdict-card` |
-| **Feature Grid / Overview** | `bento-reveal` | **Editorial Quote / Pull** | `headline-highlight` |
+| **Feature Grid / Overview** | `bento-reveal` | **Editorial Title (`T2`) / Quote** | `editorial-headline-split` / `headline-highlight` |
 | **Product / UI Layers** | `exploded-ui` | **Numbered Step / Listicle** | `listicle-number` |
 | **Spotlight / Focus Callout** | `spotlight-dim` | **Section / Chapter Opener** | `chapter-tag` |
 | **AI Agent / Tool Pipeline** | `tool-call-trace` | **Alerts / Social Proof** | `notify-stack` |
 | **CLI / Build / Benchmark** | `terminal-run` | **Live Growth / Follower Counter** | `follower-ticker-chip` |
+| **Magazine Hairline Frame (`G1`)** | `magazine-frame-border` | **AI Prompt UI / Creator Pill** | `prompt-composer-card` / `editorial-profile-pill` |
 
 Write this compact numbers-only plan before making timeline mutations (and pause for user confirmation during interactive sessions):
 
@@ -147,7 +148,7 @@ Write this compact numbers-only plan before making timeline mutations (and pause
 - **Film Current & Seam Budget**: Current `<LEFT>` | Max `<=3` seam types (`Cut the Curve`, `Zoom-Through`, `Hard Cut`)
 - **Brand & Look**: <brand_id> | Log recovery: <yes/no> | LUT: <path @ intensity> | Grade: contrast <x>, sat <y>, temp <z>
 - **Audio Target**: Voice `-14.0 LUFS` (`A1`/`V1`) | Music `<media_id>` on `A2` at `-16 dB`, ducked to `-18 dB`
-- **Captions (`T1`)**: preset `<preset>` (or "None — no narration"), `<2-4>` words/burst, `y: 0.20`, highlight `<hex>`
+- **Captions (`T1`) & Titles (`T2`)**: preset `<editorial_serif | minimal | karaoke | mono_caps | neon_glow>` (or "None — no narration"), `<2-4>` words/burst, `y: 0.20`, highlight `<hex>`; `T2` titles clear in headroom (`y: -0.25`)
 
 | Time | Track(s) | Shot / Visual Move | Motion Route & Seam Vector | Overlay / Audio Cue |
 | --- | --- | --- | --- | --- |
@@ -173,7 +174,8 @@ Reject and fix any of these before delivering. **Growing BANNED List Discipline*
 - **Settled/from-rest seam dead beats or crossfading worlds**: Letting outgoing motion come to a dead stop before the cut, starting incoming scenes from `0px` rest, or soft-crossfading unrelated scenes instead of handing a concrete carrier across.
 - **Missing dramatic comma or delayed causal reaction**: Slamming straight into the climax without a `0.30–0.75s` pause, or triggering impact/recoil reactions frames after the causing action.
 - **Generic stock-icon slop or emoji**: Never use emoji or cheap clip-art where crisp inline SVG geometry or brand marks belong.
-- **Caption/GFX collisions or social chrome burial**: Placing floating `G1` at `y: 0.0` or `y: 0.20` over `T1`/face, or dropping copy into the bottom `22%` (`y > 0.35`) or right `15%` (`x > 0.20`) on `9:16`.
+- **Caption/GFX collisions, cut-overhang face collisions & dark-box spam**: Placing floating `G1`/`T2` at `y: 0.0` over eyes/faces/mics or `y: 0.20` over `T1`, letting floating `G1`/`T2` hooks or callout pills linger across a `V1`/`V2` or `scene_cuts` cut into a tight close-up face, dropping copy into the bottom `22%` (`y > 0.35`) or right `15%` (`x > 0.20`) on `9:16`, stamping dark translucent orange boxes on every beat instead of alternating palette-cohesive forms (`footage_palette`), awkwardly stacking yellow `T1` pills over raw `burned_in_subtitles`, or trusting Whisper STT proper-noun guesses over visible burned-in captions.
+- **Fake `V2` clones & placeholder braces**: Cloning muted `V1` A-roll onto `V2` when no genuine secondary B-roll/still media exists, or leaving literal `{{...}}` template braces in rendered GFX.
 - **Tracking tighter than `-0.025em` or clipped descenders/shadows**: Causes letter seams and box-sliced drop shadows.
 - **Em dashes (`—`) or en dashes (`–`) in on-screen copy**: Use commas, colons, or short sentences.
 - **100% LUT crush / raw Log gray / music drowning voice**: Shipping flat Log footage, slamming `lut_intensity: 1.0`, or leaving `A2` music un-ducked.

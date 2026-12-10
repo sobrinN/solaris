@@ -13,7 +13,7 @@ interface SourceMonitorProps {
 }
 
 /**
- * Raw clip preview with IN/OUT trim markers (the "Source" tab of the viewer).
+ * Raw clip preview with IN/OUT trim markers (opened when inspecting a clip from the Media tab).
  * Mount with `key={media.id}` so markers reset when the selected clip changes.
  */
 export function SourceMonitor({

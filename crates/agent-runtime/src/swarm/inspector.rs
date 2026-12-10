@@ -6,8 +6,8 @@ use chrono::Utc;
 use futures_util::future::join_all;
 use serde_json::json;
 use solaris_core_ir::{
-    AgentRole, BrandPlaybook, LogEntry, LogLevel, MediaKind, Project, QaCheckItem, QaReport,
-    QaSeverity, SavedCodeAsset, SwarmRunState,
+    AgentRole, BrandPlaybook, ClipKind, LogEntry, LogLevel, MediaKind, Project, QaCheckItem,
+    QaReport, QaSeverity, SavedCodeAsset, SwarmRunState,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -122,6 +122,35 @@ fn emit_inspector_log(
     }
 }
 
+fn role_for_clip_track(project: &Project, clip_id: &str) -> Option<AgentRole> {
+    let track_id = project
+        .tracks
+        .iter()
+        .find(|t| t.clips.iter().any(|c| c.id == clip_id))
+        .map(|t| t.id.as_str())?;
+    match track_id {
+        "t1" => Some(AgentRole::Caps),
+        "t2" | "g1" => Some(AgentRole::Gfx),
+        "v2" => Some(AgentRole::BRoll),
+        "v1" | "a1" => Some(AgentRole::Razor),
+        "fx" => Some(AgentRole::Grade),
+        "a2" => Some(AgentRole::Mix),
+        _ => None,
+    }
+}
+
+fn contains_any_keyword(haystack: &str, needles: &[&str]) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    needles.iter().any(|n| lower.contains(n))
+}
+
+fn combined_check_text(chk: &QaCheckItem) -> String {
+    match chk.fix_hint.as_deref() {
+        Some(hint) => format!("{} {hint}", chk.message),
+        None => chk.message.clone(),
+    }
+}
+
 fn map_check_to_role(project: &Project, chk: &QaCheckItem) -> Option<AgentRole> {
     if !matches!(chk.severity, QaSeverity::Issue | QaSeverity::Warning) {
         return None;
@@ -138,11 +167,34 @@ fn map_check_to_role(project: &Project, chk: &QaCheckItem) -> Option<AgentRole> 
         .iter()
         .filter(|t| (t.id == "v1" || t.id == "v2") && !t.muted)
         .any(|t| !t.clips.is_empty());
+    let has_gfx_clips = project
+        .tracks
+        .iter()
+        .filter(|t| (t.id == "g1" || t.id == "t2") && !t.muted)
+        .flat_map(|t| t.clips.iter())
+        .any(|c| matches!(c.payload, ClipKind::Gfx { .. }));
+
+    if let Some(code) = chk.code.as_deref() {
+        match code {
+            "vision_role_caps" => return Some(AgentRole::Caps),
+            "vision_role_grade" => return has_v_clips.then_some(AgentRole::Grade),
+            "vision_role_b_roll" => return has_v_clips.then_some(AgentRole::BRoll),
+            "vision_role_razor" => return has_v_clips.then_some(AgentRole::Razor),
+            "vision_role_gfx" => return Some(AgentRole::Gfx),
+            _ => {}
+        }
+    }
 
     match chk.category.as_str() {
         "audio" => Some(AgentRole::Mix),
+        "captions" => Some(AgentRole::Caps),
         "color" => has_v_clips.then_some(AgentRole::Grade),
         "safe_zone" => {
+            if let Some(cid) = chk.clip_id.as_deref()
+                && let Some(role) = role_for_clip_track(project, cid)
+            {
+                return Some(role);
+            }
             if chk.id.starts_with("safezone-gfx-") || chk.id.starts_with("overlap-") {
                 Some(AgentRole::Gfx)
             } else {
@@ -151,22 +203,77 @@ fn map_check_to_role(project: &Project, chk: &QaCheckItem) -> Option<AgentRole> 
         }
         "gfx" => Some(AgentRole::Gfx),
         "timeline" => {
+            if let Some(cid) = chk.clip_id.as_deref()
+                && let Some(role) = role_for_clip_track(project, cid)
+            {
+                return Some(role);
+            }
             if chk.id.starts_with("g1-") || (!has_visual_media && !has_v_clips) {
                 Some(AgentRole::Gfx)
-            } else if chk.id.starts_with("v2-") {
+            } else if chk.id.starts_with("v2-")
+                || (has_v_clips
+                    && contains_any_keyword(
+                        &combined_check_text(chk),
+                        &["b-roll", "broll", "cutaway"],
+                    ))
+            {
                 Some(AgentRole::BRoll)
             } else {
                 Some(AgentRole::Razor)
             }
         }
         "visual" => {
-            if chk.clip_id.is_some()
-                || project
-                    .tracks
-                    .iter()
-                    .find(|t| t.id == "g1" && !t.muted)
-                    .is_some_and(|t| !t.clips.is_empty())
+            if let Some(cid) = chk.clip_id.as_deref()
+                && let Some(role) = role_for_clip_track(project, cid)
             {
+                return Some(role);
+            }
+            let text = combined_check_text(chk);
+            if contains_any_keyword(
+                &text,
+                &["subtitle", "caption", "burned-in", "burned in", "legenda"],
+            ) {
+                return Some(AgentRole::Caps);
+            }
+            if has_v_clips
+                && contains_any_keyword(
+                    &text,
+                    &[
+                        "color",
+                        "grade",
+                        "contrast",
+                        "exposure",
+                        "lut",
+                        "saturation",
+                        "skin tone",
+                        "washed out",
+                        "log footage",
+                    ],
+                )
+            {
+                return Some(AgentRole::Grade);
+            }
+            if has_v_clips && contains_any_keyword(&text, &["b-roll", "broll", "cutaway"]) {
+                return Some(AgentRole::BRoll);
+            }
+            if has_v_clips
+                && contains_any_keyword(
+                    &text,
+                    &[
+                        "framing",
+                        "silence",
+                        "jump cut",
+                        "a-roll",
+                        "aroll",
+                        "black gap",
+                        "dead gap",
+                        "razor",
+                    ],
+                )
+            {
+                return Some(AgentRole::Razor);
+            }
+            if has_gfx_clips {
                 Some(AgentRole::Gfx)
             } else if has_v_clips {
                 Some(AgentRole::Grade)
@@ -473,6 +580,7 @@ pub(crate) async fn run_inspector_qa_loop_tracked(
                     &project_snap,
                     opts.brand,
                     opts.assets,
+                    None,
                     agent_id,
                     *role,
                     &tracks_vec,
@@ -604,26 +712,31 @@ mod tests {
     #[test]
     fn maps_remaining_qa_checks_to_owning_specialists_and_respects_locked_tracks() {
         let mut proj = Project::new_default("inspector_map", AspectPreset::Vertical9x16);
-        proj.tracks[1].clips.push(Clip {
-            id: "g-1".into(),
-            label: "Scene 1".into(),
-            start_sec: 0.0,
-            duration_sec: 4.0,
-            source_in_sec: 0.0,
-            transform: Transform2D::default(),
-            audio: AudioSettings::default(),
-            payload: ClipKind::Gfx {
-                gfx: GfxInstance {
-                    asset_id: None,
-                    props: json!({}),
-                    inline_html: Some("<div/>".into()),
-                    motion_assertions: Vec::new(),
+        proj.tracks
+            .iter_mut()
+            .find(|t| t.id == "g1")
+            .unwrap()
+            .clips
+            .push(Clip {
+                id: "g-1".into(),
+                label: "Scene 1".into(),
+                start_sec: 0.0,
+                duration_sec: 4.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Gfx {
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: json!({}),
+                        inline_html: Some("<div/>".into()),
+                        motion_assertions: Vec::new(),
+                    },
                 },
-            },
-            transition_in: None,
-            playback_rate: None,
-            speed_ramp: None,
-        });
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
         // Lock t1 so Caps is skipped while Gfx and Mix remain targetable
         proj.tracks
             .iter_mut()
@@ -782,5 +895,243 @@ mod tests {
         ];
 
         assert_eq!(count_net_undo_ops(&proj, 4), 2);
+    }
+
+    #[test]
+    fn map_check_to_role_routes_visual_and_safe_zone_checks_by_track_and_keywords() {
+        use solaris_core_ir::{CaptionBlock, CaptionPreset, ColorGrade};
+
+        let mut proj = Project::new_default("routing_test", AspectPreset::Vertical9x16);
+        proj.tracks
+            .iter_mut()
+            .find(|t| t.id == "v1")
+            .unwrap()
+            .clips
+            .push(Clip {
+                id: "v1-main".into(),
+                label: "Main".into(),
+                start_sec: 0.0,
+                duration_sec: 8.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Media {
+                    media_id: "m1".into(),
+                    ken_burns: false,
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        proj.tracks
+            .iter_mut()
+            .find(|t| t.id == "t1")
+            .unwrap()
+            .clips
+            .push(Clip {
+                id: "cap-t1".into(),
+                label: "Cap".into(),
+                start_sec: 0.0,
+                duration_sec: 2.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Caption {
+                    caption: CaptionBlock {
+                        words: vec![],
+                        preset: CaptionPreset::Minimal,
+                        font_family: "Sora".into(),
+                        highlight_color: "#F7B733".into(),
+                    },
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        proj.tracks
+            .iter_mut()
+            .find(|t| t.id == "fx")
+            .unwrap()
+            .clips
+            .push(Clip {
+                id: "fx-1".into(),
+                label: "Grade".into(),
+                start_sec: 0.0,
+                duration_sec: 8.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Grade {
+                    grade: ColorGrade::default(),
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+
+        // 1. Without G1/T2 GFX clips, a generic visual check on footage must NOT default to Gfx
+        let generic_visual = QaCheckItem {
+            id: "vision-warn-0".into(),
+            category: "visual".into(),
+            severity: QaSeverity::Warning,
+            message: "Needs slight polish".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            map_check_to_role(&proj, &generic_visual),
+            Some(AgentRole::Grade)
+        );
+
+        // 2. Now add G1 & T2 GFX clips and verify exact track + keyword routing
+        for (tid, cid) in [("g1", "gfx-g1"), ("t2", "title-t2")] {
+            proj.tracks
+                .iter_mut()
+                .find(|t| t.id == tid)
+                .unwrap()
+                .clips
+                .push(Clip {
+                    id: cid.into(),
+                    label: cid.into(),
+                    start_sec: 0.0,
+                    duration_sec: 2.0,
+                    source_in_sec: 0.0,
+                    transform: Transform2D::default(),
+                    audio: AudioSettings::default(),
+                    payload: ClipKind::Gfx {
+                        gfx: GfxInstance {
+                            asset_id: None,
+                            props: json!({}),
+                            inline_html: Some("<div/>".into()),
+                            motion_assertions: Vec::new(),
+                        },
+                    },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
+                });
+        }
+
+        // T1 clip_id on "visual" routes to Caps (not Gfx)
+        let t1_visual = QaCheckItem {
+            id: "vision-issue-0".into(),
+            category: "visual".into(),
+            severity: QaSeverity::Issue,
+            message: "Overlaps bottom band".into(),
+            clip_id: Some("cap-t1".into()),
+            ..Default::default()
+        };
+        assert_eq!(map_check_to_role(&proj, &t1_visual), Some(AgentRole::Caps));
+
+        // G1 and T2 clip_ids on "visual" and "safe_zone" route to Gfx
+        for cid in ["gfx-g1", "title-t2"] {
+            let chk = QaCheckItem {
+                id: "vision-issue-1".into(),
+                category: "visual".into(),
+                severity: QaSeverity::Issue,
+                message: "Clip defect".into(),
+                clip_id: Some(cid.into()),
+                ..Default::default()
+            };
+            assert_eq!(map_check_to_role(&proj, &chk), Some(AgentRole::Gfx));
+        }
+
+        // FX and V1 clip_ids route to Grade and Razor
+        assert_eq!(
+            map_check_to_role(
+                &proj,
+                &QaCheckItem {
+                    id: "v-fx".into(),
+                    category: "visual".into(),
+                    severity: QaSeverity::Warning,
+                    message: "Color shift".into(),
+                    clip_id: Some("fx-1".into()),
+                    ..Default::default()
+                }
+            ),
+            Some(AgentRole::Grade)
+        );
+        assert_eq!(
+            map_check_to_role(
+                &proj,
+                &QaCheckItem {
+                    id: "v-v1".into(),
+                    category: "visual".into(),
+                    severity: QaSeverity::Warning,
+                    message: "Black frame".into(),
+                    clip_id: Some("v1-main".into()),
+                    ..Default::default()
+                }
+            ),
+            Some(AgentRole::Razor)
+        );
+
+        // "captions" category routes to Caps
+        assert_eq!(
+            map_check_to_role(
+                &proj,
+                &QaCheckItem {
+                    id: "vision-issue-caps".into(),
+                    category: "captions".into(),
+                    severity: QaSeverity::Issue,
+                    message: "Captions collide".into(),
+                    ..Default::default()
+                }
+            ),
+            Some(AgentRole::Caps)
+        );
+
+        // Keyword routing when clip_id is None
+        assert_eq!(
+            map_check_to_role(
+                &proj,
+                &QaCheckItem {
+                    id: "kw-cap".into(),
+                    category: "visual".into(),
+                    severity: QaSeverity::Issue,
+                    message: "T1 pills stack right over burned-in subtitles".into(),
+                    ..Default::default()
+                }
+            ),
+            Some(AgentRole::Caps)
+        );
+        assert_eq!(
+            map_check_to_role(
+                &proj,
+                &QaCheckItem {
+                    id: "kw-grade".into(),
+                    category: "visual".into(),
+                    severity: QaSeverity::Warning,
+                    message: "Exposure and LUT look washed out".into(),
+                    ..Default::default()
+                }
+            ),
+            Some(AgentRole::Grade)
+        );
+        assert_eq!(
+            map_check_to_role(
+                &proj,
+                &QaCheckItem {
+                    id: "kw-broll".into(),
+                    category: "visual".into(),
+                    severity: QaSeverity::Warning,
+                    message: "B-roll cutaway jumps abruptly".into(),
+                    ..Default::default()
+                }
+            ),
+            Some(AgentRole::BRoll)
+        );
+        assert_eq!(
+            map_check_to_role(
+                &proj,
+                &QaCheckItem {
+                    id: "kw-razor".into(),
+                    category: "visual".into(),
+                    severity: QaSeverity::Issue,
+                    message: "Dead gap and framing jump cut on A-roll".into(),
+                    ..Default::default()
+                }
+            ),
+            Some(AgentRole::Razor)
+        );
     }
 }

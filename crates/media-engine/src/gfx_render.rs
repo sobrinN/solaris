@@ -29,6 +29,13 @@ const DEFAULT_MAX_ANIMATED_FRAMES: usize = 180;
 const MAX_WS_FRAME_BYTES: usize = 128 * 1024 * 1024;
 const GSAP_MIN_JS: &str = include_str!("../vendor/gsap.min.js");
 const SORA_WOFF2_BYTES: &[u8] = include_bytes!("../vendor/sora-latin-wght-normal.woff2");
+const INSTRUMENT_SERIF_REGULAR_WOFF2_BYTES: &[u8] =
+    include_bytes!("../vendor/instrument-serif-latin-400-normal.woff2");
+const INSTRUMENT_SERIF_ITALIC_WOFF2_BYTES: &[u8] =
+    include_bytes!("../vendor/instrument-serif-latin-400-italic.woff2");
+const INTER_WOFF2_BYTES: &[u8] = include_bytes!("../vendor/inter-latin-wght-normal.woff2");
+const JETBRAINS_MONO_WOFF2_BYTES: &[u8] =
+    include_bytes!("../vendor/jetbrains-mono-latin-wght-normal.woff2");
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrandFontData {
@@ -852,14 +859,68 @@ fn discover_page_ws_path(port: u16) -> Result<String, MediaError> {
     ))
 }
 
-fn bundled_sora_font_css() -> &'static str {
-    static CSS: OnceLock<String> = OnceLock::new();
-    CSS.get_or_init(|| {
-        let b64 = BASE64_STANDARD.encode(SORA_WOFF2_BYTES);
-        format!(
-            "@font-face {{\n  font-family: \"Sora\";\n  font-style: normal;\n  font-weight: 100 800;\n  font-display: block;\n  src: url(\"data:font/woff2;base64,{b64}\") format(\"woff2\");\n}}"
-        )
+struct BundledFontFaces {
+    sora: String,
+    instrument_serif: String,
+    inter: String,
+    jetbrains_mono: String,
+}
+
+fn bundled_font_faces() -> &'static BundledFontFaces {
+    static FACES: OnceLock<BundledFontFaces> = OnceLock::new();
+    FACES.get_or_init(|| {
+        let face = |family: &str, style: &str, weight: &str, bytes: &[u8]| {
+            let b64 = BASE64_STANDARD.encode(bytes);
+            format!(
+                "@font-face {{\n  font-family: \"{family}\";\n  font-style: {style};\n  font-weight: {weight};\n  font-display: block;\n  src: url(\"data:font/woff2;base64,{b64}\") format(\"woff2\");\n}}"
+            )
+        };
+        BundledFontFaces {
+            sora: face("Sora", "normal", "100 800", SORA_WOFF2_BYTES),
+            instrument_serif: format!(
+                "{}\n{}",
+                face(
+                    "Instrument Serif",
+                    "normal",
+                    "400",
+                    INSTRUMENT_SERIF_REGULAR_WOFF2_BYTES,
+                ),
+                face(
+                    "Instrument Serif",
+                    "italic",
+                    "400",
+                    INSTRUMENT_SERIF_ITALIC_WOFF2_BYTES,
+                ),
+            ),
+            inter: face("Inter", "normal", "100 900", INTER_WOFF2_BYTES),
+            jetbrains_mono: face(
+                "JetBrains Mono",
+                "normal",
+                "100 800",
+                JETBRAINS_MONO_WOFF2_BYTES,
+            ),
+        }
     })
+}
+
+fn bundled_fonts_css_for(body_html: &str, brand_tokens: &BrandTokens) -> String {
+    let faces = bundled_font_faces();
+    let haystack = format!(
+        "{body_html}\n{}\n{}",
+        brand_tokens.font_display, brand_tokens.font_body
+    )
+    .to_ascii_lowercase();
+    let mut blocks: Vec<&str> = vec![faces.sora.as_str()];
+    if haystack.contains("instrument serif") || haystack.contains("serif") {
+        blocks.push(faces.instrument_serif.as_str());
+    }
+    if haystack.contains("inter") {
+        blocks.push(faces.inter.as_str());
+    }
+    if haystack.contains("jetbrains") || haystack.contains("monospace") {
+        blocks.push(faces.jetbrains_mono.as_str());
+    }
+    blocks.join("\n")
 }
 
 fn safe_gsap_script() -> &'static str {
@@ -1201,6 +1262,10 @@ fn interpolate_props(html_source: &str, props: &serde_json::Value) -> String {
                 });
                 if let Some(s) = val {
                     out.push_str(&escape_html(&s));
+                } else {
+                    out.push_str("{{");
+                    out.push_str(&after[..end]);
+                    out.push_str("}}");
                 }
                 rest = &after[end + 2..];
             } else {
@@ -1252,7 +1317,7 @@ pub fn build_overlay_html(
     let accent2 = sanitize_css_val(&brand_tokens.accent_secondary);
     let font_display = sanitize_css_val(&brand_tokens.font_display).replace('"', "");
     let font_body = sanitize_css_val(&brand_tokens.font_body).replace('"', "");
-    let sora_css = bundled_sora_font_css();
+    let bundled_fonts = bundled_fonts_css_for(body_html, brand_tokens);
     let custom_fonts_css = build_brand_fonts_css(brand_fonts);
     let gsap_js = safe_gsap_script();
 
@@ -1264,7 +1329,7 @@ pub fn build_overlay_html(
 <meta name="color-scheme" content="dark" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:;" />
 <style>
-{sora_css}
+{bundled_fonts}
 {custom_fonts_css}
 :root {{
   color-scheme: dark;
@@ -1380,6 +1445,11 @@ fn caption_word_styles(preset: CaptionPreset, highlight: &str) -> (String, Strin
             "color:var(--brand-ink,#F7F5EF);opacity:0.92;".to_string(),
             "color:var(--brand-ink,#F7F5EF);opacity:0.92;".to_string(),
         ),
+        CaptionPreset::EditorialSerif => (
+            format!("color:{highlight};font-style:italic;"),
+            "color:#F4F1EA;opacity:0.96;".to_string(),
+            "color:rgba(244,241,234,0.72);".to_string(),
+        ),
     }
 }
 
@@ -1390,11 +1460,20 @@ pub fn build_caption_overlay_html(
     canvas_width: u32,
     canvas_height: u32,
 ) -> String {
-    let font_fam = sanitize_css_val(&caption.font_family).replace(['"', '\''], "");
-    let font_fam = if font_fam.is_empty() {
-        "Sora".to_string()
+    let sanitized_font = sanitize_css_val(&caption.font_family).replace(['"', '\''], "");
+    let font_stack = if caption.preset == CaptionPreset::EditorialSerif {
+        if sanitized_font.is_empty() || sanitized_font.eq_ignore_ascii_case("sora") {
+            "'Instrument Serif', Georgia, serif".to_string()
+        } else {
+            format!("'{sanitized_font}', 'Instrument Serif', Georgia, serif")
+        }
     } else {
-        font_fam
+        let font_fam = if sanitized_font.is_empty() {
+            "Sora".to_string()
+        } else {
+            sanitized_font
+        };
+        format!("'{font_fam}',var(--brand-font-display),'Sora',sans-serif")
     };
     let highlight = sanitize_css_val(&caption.highlight_color);
     let highlight = if highlight.is_empty() {
@@ -1454,19 +1533,28 @@ pub fn build_caption_overlay_html(
             "uppercase",
         ),
         CaptionPreset::Karaoke => (
-            "display:inline-flex;flex-wrap:wrap;justify-content:center;gap:0.3em;padding:16px 30px;border-radius:999px;background:rgba(26,14,14,0.88);border:1px solid rgba(247,183,51,0.35);box-shadow:0 10px 30px rgba(0,0,0,0.68);font-weight:800;letter-spacing:0.01em;".to_string(),
+            "display:inline-flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:0.26em;padding:12px 26px;border-radius:999px;background:rgba(26,14,14,0.88);border:1px solid rgba(247,183,51,0.35);box-shadow:0 10px 30px rgba(0,0,0,0.68);font-weight:800;letter-spacing:0.01em;line-height:1.18;".to_string(),
             "none",
         ),
         CaptionPreset::Minimal => (
-            "display:inline-flex;flex-wrap:wrap;justify-content:center;gap:0.26em;padding:10px 22px;border-radius:14px;background:rgba(8,4,4,0.62);font-weight:600;letter-spacing:0.01em;text-shadow:0 2px 12px rgba(0,0,0,0.85);".to_string(),
+            "display:inline-flex;flex-wrap:wrap;justify-content:center;gap:0.26em;padding:9px 20px;border-radius:14px;background:rgba(8,4,4,0.62);font-weight:600;letter-spacing:0.01em;line-height:1.18;text-shadow:0 2px 12px rgba(0,0,0,0.85);".to_string(),
+            "none",
+        ),
+        CaptionPreset::EditorialSerif => (
+            "display:inline-flex;flex-wrap:wrap;align-items:baseline;justify-content:center;gap:0.26em;padding:8px 18px;border-radius:14px;background:rgba(16,15,14,0.84);border:1px solid rgba(244,241,234,0.16);box-shadow:0 8px 24px rgba(0,0,0,0.45);font-weight:400;letter-spacing:-0.015em;line-height:1.15;".to_string(),
             "none",
         ),
     };
 
     let (active_css, spoken_css, idle_css) = caption_word_styles(caption.preset, &highlight);
     let words_html = if caption.words.is_empty() {
+        let empty_color = if caption.preset == CaptionPreset::EditorialSerif {
+            "#F4F1EA"
+        } else {
+            "var(--brand-ink,#F7F5EF)"
+        };
         format!(
-            "<span style=\"color:var(--brand-ink,#F7F5EF);\">{}</span>",
+            "<span style=\"color:{empty_color};\">{}</span>",
             escape_html(&clip.label)
         )
     } else {
@@ -1498,7 +1586,7 @@ pub fn build_caption_overlay_html(
     let idle_json = serde_json::to_string(&idle_css).unwrap_or_else(|_| "\"\"".to_string());
 
     format!(
-        "<div style=\"position:fixed;top:{top_pct:.2}%;left:{left_pct:.2}%;transform:translate(-50%,-50%) scale({scale:.3}) rotate({rotation_deg:.2}deg);opacity:{opacity:.3};width:86%;text-align:center;text-wrap:balance;font-family:'{font_fam}',var(--brand-font-display),'Sora',sans-serif;font-size:{base_font_px}px;line-height:1.15;text-transform:{word_transform};\"><div style=\"{container_style}\">{words_html}</div></div><script>(function(){{const A={active_json},S={spoken_json},I={idle_json};window.__solarisSetCaptionWord=function(idx){{const spans=document.querySelectorAll('[data-word-idx]');for(const el of spans){{const i=Number(el.getAttribute('data-word-idx'));el.setAttribute('style','display:inline-block;'+(i===idx?A:(idx!==null&&i<idx?S:I)));}}void document.body.offsetHeight;}};}})();</script>"
+        "<div style=\"position:fixed;top:{top_pct:.2}%;left:{left_pct:.2}%;transform:translate(-50%,-50%) scale({scale:.3}) rotate({rotation_deg:.2}deg);opacity:{opacity:.3};width:86%;text-align:center;text-wrap:balance;font-family:{font_stack};font-size:{base_font_px}px;line-height:1.15;text-transform:{word_transform};\"><div style=\"{container_style}\">{words_html}</div></div><script>(function(){{const A={active_json},S={spoken_json},I={idle_json};window.__solarisSetCaptionWord=function(idx){{const spans=document.querySelectorAll('[data-word-idx]');for(const el of spans){{const i=Number(el.getAttribute('data-word-idx'));el.setAttribute('style','display:inline-block;'+(i===idx?A:(idx!==null&&i<idx?S:I)));}}void document.body.offsetHeight;}};}})();</script>"
     )
 }
 
@@ -1643,9 +1731,10 @@ fn collect_overlay_clips(project: &Project) -> Vec<&Clip> {
         .iter()
         .any(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && t.solo);
     let mut out = Vec::new();
-    // Enforce explicit Z-order: G1 (GFX) first (underneath), T1 (TEXT) second (on top).
+    // Enforce explicit bottom-to-top Z-order: G1 (GFX) underneath, then T1, then T2 on top.
+    // `project.tracks` stores overlay tracks top-to-bottom (`t2`, `t1`, `g1`), so iterate in reverse.
     for target_kind in [TrackKind::Gfx, TrackKind::Text] {
-        for track in &project.tracks {
+        for track in project.tracks.iter().rev() {
             if track.kind != target_kind || track.muted {
                 continue;
             }
@@ -1665,9 +1754,10 @@ fn collect_overlay_clips(project: &Project) -> Vec<&Clip> {
     out
 }
 
-/// Renders unmuted G1 (`Gfx`) and T1 (`Text`) clips to transparent RGBA PNGs
+/// Renders unmuted `G1` (`Gfx`), `T1` (`Text`), and `T2` (`Text`) clips to transparent RGBA PNGs
 /// (or multi-frame RGBA sequences for animated GFX / word-synced captions) via Headless Chromium.
-/// Always renders G1 *under* T1 so captions stay cleanly legible on top of motion graphics.
+/// Enforces bottom-to-top `G1 -> T1 -> T2` Z-order so `T2` renders cleanly on top of `T1`, and
+/// both render on top of `G1`.
 pub fn render_project_overlays_via_chromium(
     toolchain: &MediaToolchain,
     project: &Project,
@@ -2098,7 +2188,7 @@ where
 
     let chrome = toolchain.chromium_path.as_ref().ok_or_else(|| {
         MediaError::ToolchainUnavailable(
-            "headless Chromium not found; cannot render G1/T1 overlays".to_string(),
+            "headless Chromium not found; cannot render G1/T1/T2 overlays".to_string(),
         )
     })?;
 
@@ -2298,7 +2388,7 @@ where
     Ok(specs)
 }
 
-/// Renders all unmuted active `G1` (first) and `T1` (on top) clips at `time_sec` into transparent
+/// Renders all unmuted active `G1 -> T1 -> T2` clips at `time_sec` into transparent
 /// RGBA PNGs using the same persistent CDP Chromium pipeline for `preview.capture_frame` & Vision QA.
 pub fn render_single_frame_overlays_via_chromium(
     toolchain: &MediaToolchain,
@@ -2873,6 +2963,20 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
         rawParts.push(sel + ':' + rect.left.toFixed(1) + ',' + rect.top.toFixed(1) + ',' + rect.width.toFixed(1) + ',' + rect.height.toFixed(1) + '@' + op.toFixed(2) + ':' + cs.transform + ':' + (cs.strokeDashoffset || '') + ':' + extra);
       }
 
+      // 0. Unreplaced {{placeholder}} literals in visible DOM text
+      if (op > 0.05 && !clipped && txt) {
+        const phMatch = txt.match(/\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/);
+        if (phMatch) {
+          instant_findings.push({
+            code: 'unreplaced_placeholder',
+            severity: 'issue',
+            selector: sel,
+            message: `Visible element still contains literal template token (${phMatch[0]}).`,
+            fix_hint: 'Provide matching props keys or replace {{placeholder}} with concrete text in inline_html.'
+          });
+        }
+      }
+
       // 1. Clipped text inside overflow box
       if (visible && txt && el !== document.body && clipsOverflow(cs)) {
         const ow = el.scrollWidth - el.clientWidth;
@@ -3006,18 +3110,25 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
               });
             }
           }
-          if (ctx.captionBandFrac && !el.closest('[data-layout-allow-caption-zone]') && !hasFlaggedAncestor(el, captionZoneFlagged)) {
-            const zy0 = ctx.captionBandFrac[0] * rootH;
-            const zy1 = ctx.captionBandFrac[1] * rootH;
-            if (checkRect.bottom > zy0 + 2 && checkRect.top < zy1 - 2 && checkRect.height < rootH * 0.85) {
-              captionZoneFlagged.add(el);
-              instant_findings.push({
-                code: 'caption_zone_collision',
-                severity: 'issue',
-                selector: sel,
-                message: `Foreground ${sel} enters active T1 caption band (${Math.round(ctx.captionBandFrac[0]*100)}vh..${Math.round(ctx.captionBandFrac[1]*100)}vh).`,
-                fix_hint: `Keep foreground above ${Math.round(ctx.captionBandFrac[0]*100)}vh or offset floating G1 via timeline.set_transform.`
-              });
+          const captionBands = Array.isArray(ctx.captionBandFracs) && ctx.captionBandFracs.length > 0
+            ? ctx.captionBandFracs
+            : (ctx.captionBandFrac ? [ctx.captionBandFrac] : []);
+          if (captionBands.length > 0 && !el.closest('[data-layout-allow-caption-zone]') && !hasFlaggedAncestor(el, captionZoneFlagged)) {
+            for (const band of captionBands) {
+              if (!Array.isArray(band) || band.length < 2) continue;
+              const zy0 = band[0] * rootH;
+              const zy1 = band[1] * rootH;
+              if (checkRect.bottom > zy0 + 2 && checkRect.top < zy1 - 2 && checkRect.height < rootH * 0.85) {
+                captionZoneFlagged.add(el);
+                instant_findings.push({
+                  code: 'caption_zone_collision',
+                  severity: 'issue',
+                  selector: sel,
+                  message: `Foreground ${sel} enters active caption band (${Math.round(band[0]*100)}vh..${Math.round(band[1]*100)}vh).`,
+                  fix_hint: `Keep foreground clear of ${Math.round(band[0]*100)}vh..${Math.round(band[1]*100)}vh or offset floating overlay via timeline.set_transform.`
+                });
+                break;
+              }
             }
           }
         }
@@ -3647,10 +3758,89 @@ struct ClipAuditContext<'a> {
     brand_fonts: &'a [BrandFontData],
     brand_bg_rgb: [u8; 3],
     v_clips: &'a [&'a Clip],
-    t1_clips: &'a [&'a Clip],
+    caption_clips: &'a [&'a Clip],
     aspect_str: &'a str,
     is_portrait: bool,
     fast_preflight: bool,
+}
+
+fn collect_audit_caption_clips(project: &Project) -> Vec<&Clip> {
+    let any_overlay_solo = project
+        .tracks
+        .iter()
+        .any(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && t.solo);
+    project
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Text && !t.muted && (!any_overlay_solo || t.solo))
+        .flat_map(|t| t.clips.iter())
+        .filter(|c| {
+            matches!(c.payload, ClipKind::Caption { .. })
+                && c.start_sec.is_finite()
+                && c.duration_sec.is_finite()
+                && c.duration_sec > 0.0
+        })
+        .collect()
+}
+
+fn collect_audit_target_gfx_clips<'a>(
+    project: &'a Project,
+    only_clip_ids: Option<&HashSet<String>>,
+) -> Vec<&'a Clip> {
+    let any_overlay_solo = project
+        .tracks
+        .iter()
+        .any(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && t.solo);
+    let mut out = Vec::new();
+    for target_kind in [TrackKind::Gfx, TrackKind::Text] {
+        for track in project.tracks.iter().rev() {
+            if track.kind != target_kind || track.muted {
+                continue;
+            }
+            if any_overlay_solo && !track.solo {
+                continue;
+            }
+            for clip in &track.clips {
+                if matches!(clip.payload, ClipKind::Gfx { .. })
+                    && clip.duration_sec.is_finite()
+                    && clip.duration_sec > 0.05
+                    && only_clip_ids.is_none_or(|ids| ids.contains(&clip.id))
+                {
+                    out.push(clip);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn compute_caption_band_fracs(
+    clip: &Clip,
+    caption_clips: &[&Clip],
+    is_portrait: bool,
+) -> Vec<[f64; 2]> {
+    let clip_end = clip.start_sec + clip.duration_sec;
+    caption_clips
+        .iter()
+        .filter(|cap| {
+            cap.id != clip.id
+                && matches!(cap.payload, ClipKind::Caption { .. })
+                && clip.start_sec < cap.start_sec + cap.duration_sec
+                && cap.start_sec < clip_end
+        })
+        .map(|cap| {
+            let raw_y = if cap.transform.y.is_finite() {
+                cap.transform.y
+            } else {
+                0.0
+            };
+            let max_y = if is_portrait { 0.32 } else { 0.42 };
+            let clamped_y = raw_y.clamp(-0.35, max_y);
+            let max_top = if is_portrait { 76.0 } else { 84.0 };
+            let top_pct = (50.0 + clamped_y * 78.0).clamp(12.0, max_top) / 100.0;
+            [(top_pct - 0.055).max(0.0), (top_pct + 0.065).min(1.0)]
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3673,23 +3863,8 @@ fn audit_clip_with_session(
         .iter()
         .any(|v| clip.start_sec < v.start_sec + v.duration_sec && v.start_sec < clip_end);
 
-    // Compute active overlapping T1 caption vertical band fraction (64vh..76vh in 9:16 default)
-    let caption_band_frac: Option<[f64; 2]> = ctx
-        .t1_clips
-        .iter()
-        .find(|cap| clip.start_sec < cap.start_sec + cap.duration_sec && cap.start_sec < clip_end)
-        .map(|cap| {
-            let raw_y = if cap.transform.y.is_finite() {
-                cap.transform.y
-            } else {
-                0.0
-            };
-            let max_y = if ctx.is_portrait { 0.32 } else { 0.42 };
-            let clamped_y = raw_y.clamp(-0.35, max_y);
-            let max_top = if ctx.is_portrait { 76.0 } else { 84.0 };
-            let top_pct = (50.0 + clamped_y * 78.0).clamp(12.0, max_top) / 100.0;
-            [(top_pct - 0.055).max(0.0), (top_pct + 0.065).min(1.0)]
-        });
+    // Compute active overlapping caption vertical band fractions across Text tracks (e.g. 64vh..76vh in 9:16 default)
+    let caption_band_fracs = compute_caption_band_fracs(clip, ctx.caption_clips, ctx.is_portrait);
 
     let doc = build_overlay_html(
         &body_html,
@@ -3713,7 +3888,8 @@ fn audit_clip_with_session(
         ))?;
         let ctx_json = json!({
             "aspect": ctx.aspect_str,
-            "captionBandFrac": caption_band_frac,
+            "captionBandFrac": caption_band_fracs.first().copied(),
+            "captionBandFracs": caption_band_fracs,
             "collectContrast": collect_contrast,
         });
         let eval_res = session.evaluate_js(&format!("window.__solarisAuditSample({ctx_json})"))?;
@@ -3776,6 +3952,7 @@ fn audit_clip_with_session(
         clip.duration_sec,
         is_dynamic,
         is_full_canvas,
+        has_video_backdrop,
         sample_times,
         &samples,
         raw_contrast_findings,
@@ -3803,7 +3980,7 @@ struct PreparedCdpAuditEnv<'a> {
     is_portrait: bool,
     brand_bg_rgb: [u8; 3],
     v_clips: Vec<&'a Clip>,
-    t1_clips: Vec<&'a Clip>,
+    caption_clips: Vec<&'a Clip>,
 }
 
 fn prepare_cdp_audit_env<'a>(
@@ -3845,12 +4022,7 @@ fn prepare_cdp_audit_env<'a>(
         .flat_map(|t| t.clips.iter())
         .filter(|c| c.duration_sec > 0.0)
         .collect();
-    let t1_clips: Vec<&Clip> = project
-        .tracks
-        .iter()
-        .find(|t| t.id == "t1" && !t.muted)
-        .map(|t| t.clips.iter().filter(|c| c.duration_sec > 0.0).collect())
-        .unwrap_or_default();
+    let caption_clips = collect_audit_caption_clips(project);
 
     Ok(PreparedCdpAuditEnv {
         profile_root,
@@ -3860,11 +4032,11 @@ fn prepare_cdp_audit_env<'a>(
         is_portrait,
         brand_bg_rgb,
         v_clips,
-        t1_clips,
+        caption_clips,
     })
 }
 
-/// Runs a fast single-clip Chromium CDP preflight audit on an unsaved or newly placed `G1` clip.
+/// Runs a fast single-clip Chromium CDP preflight audit on an unsaved or newly placed GFX clip.
 pub fn audit_single_gfx_clip_via_chromium(
     toolchain: &MediaToolchain,
     project: &Project,
@@ -3888,7 +4060,7 @@ pub fn audit_single_gfx_clip_via_chromium(
         brand_fonts,
         brand_bg_rgb: env.brand_bg_rgb,
         v_clips: &env.v_clips,
-        t1_clips: &env.t1_clips,
+        caption_clips: &env.caption_clips,
         aspect_str: &env.aspect_str,
         is_portrait: env.is_portrait,
         fast_preflight,
@@ -3897,7 +4069,8 @@ pub fn audit_single_gfx_clip_via_chromium(
 }
 
 /// Runs the deterministic Chromium CDP DOM, Safe-Zone, Craft, Motion & Pixel-Sampled WCAG AA
-/// Contrast Audit (F3 + F4) across active `G1` clips without writing HTML/PNG audit artifacts to disk.
+/// Contrast Audit (F3 + F4) across active `Gfx` clips on `G1` and `Text` tracks (e.g. `T2`)
+/// without writing HTML/PNG audit artifacts to disk.
 pub fn audit_project_gfx_via_chromium(
     toolchain: &MediaToolchain,
     project: &Project,
@@ -3906,19 +4079,7 @@ pub fn audit_project_gfx_via_chromium(
     brand_fonts: &[BrandFontData],
     only_clip_ids: Option<&HashSet<String>>,
 ) -> Result<Vec<ClipGfxDomAudit>, MediaError> {
-    let Some(g1) = project.tracks.iter().find(|t| t.id == "g1" && !t.muted) else {
-        return Ok(Vec::new());
-    };
-    let target_clips: Vec<&Clip> = g1
-        .clips
-        .iter()
-        .filter(|c| {
-            matches!(c.payload, ClipKind::Gfx { .. })
-                && c.duration_sec.is_finite()
-                && c.duration_sec > 0.05
-                && only_clip_ids.is_none_or(|ids| ids.contains(&c.id))
-        })
-        .collect();
+    let target_clips = collect_audit_target_gfx_clips(project, only_clip_ids);
     if target_clips.is_empty() {
         return Ok(Vec::new());
     }
@@ -3931,7 +4092,7 @@ pub fn audit_project_gfx_via_chromium(
         brand_fonts,
         brand_bg_rgb: env.brand_bg_rgb,
         v_clips: &env.v_clips,
-        t1_clips: &env.t1_clips,
+        caption_clips: &env.caption_clips,
         aspect_str: &env.aspect_str,
         is_portrait: env.is_portrait,
         fast_preflight: false,
@@ -4087,15 +4248,19 @@ fn aggregate_clip_samples(
     duration_sec: f64,
     is_dynamic: bool,
     is_full_canvas: bool,
+    has_video_backdrop: bool,
     sample_times_sec: Vec<f64>,
     samples: &[(f64, JsAuditSample)],
     raw_contrast_findings: Vec<GfxDomAuditFinding>,
 ) -> GfxDomAuditReport {
     let mut findings: Vec<GfxDomAuditFinding> = Vec::new();
     let first_frame_ink_ratio = samples.first().map(|(_, s)| s.ink_ratio).unwrap_or(0.0);
+    let is_floating_over_video = has_video_backdrop && !is_full_canvas;
 
-    // 1. First frame empty check at t = 0.0
-    if let Some((t0, s0)) = samples.first()
+    // 1. First frame empty check at t = 0.0 (skipped for floating overlays over video,
+    // which intentionally fade in from opacity: 0 instead of snapping harshly on frame 0).
+    if !is_floating_over_video
+        && let Some((t0, s0)) = samples.first()
         && *t0 <= 0.05
         && (!s0.painted || s0.ink_ratio < 0.0002)
     {
@@ -4172,6 +4337,7 @@ fn aggregate_clip_samples(
             continue;
         }
         let severity = match code.as_str() {
+            "unreplaced_placeholder" => QaSeverity::Issue,
             "dom_overlap" => {
                 if is_dynamic && samples.len() >= 2 && agg.count < 2 && held_sec < 0.45 {
                     continue;
@@ -4262,16 +4428,19 @@ fn aggregate_clip_samples(
                 prev_sig = sample.quantized_sig.as_str();
             }
         }
-        if max_static_span > 3.0 {
+        let dead_stretch_thresh = if is_floating_over_video { 4.5 } else { 3.0 };
+        if max_static_span > dead_stretch_thresh {
             findings.push(GfxDomAuditFinding {
                 code: "dead_stretch".to_string(),
                 severity: QaSeverity::Warning,
                 timestamp_sec: run_start,
                 selector: ".clip".to_string(),
                 message: format!(
-                    "Scene is visually static for {max_static_span:.1}s (> 3.0s dead stretch)."
+                    "Scene is visually static for {max_static_span:.1}s (> {dead_stretch_thresh:.1}s dead stretch)."
                 ),
-                fix_hint: "Add subtle continuous deterministic GSAP motion (ambient drift, stroke-dashoffset pulse, or scale push) so no span stays frozen > 3.0s.".to_string(),
+                fix_hint: format!(
+                    "Add subtle continuous deterministic GSAP motion (ambient drift, stroke-dashoffset pulse, or scale push) so no span stays frozen > {dead_stretch_thresh:.1}s."
+                ),
                 suggested_color: None,
                 measured_ratio: None,
             });
@@ -4508,7 +4677,17 @@ fn aggregate_clip_samples(
 mod tests {
     use super::*;
     use chrono::Utc;
-    use solaris_core_ir::{AspectPreset, AudioSettings, CaptionWord, GfxInstance, Transform2D};
+    use solaris_core_ir::{
+        AspectPreset, AudioSettings, CaptionWord, GfxInstance, Track, Transform2D,
+    };
+
+    fn track_mut<'a>(project: &'a mut Project, id: &str) -> &'a mut Track {
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap_or_else(|| panic!("missing track '{id}'"))
+    }
 
     #[test]
     fn canonicalizes_and_percent_encodes_relative_file_uri() {
@@ -4556,6 +4735,35 @@ mod tests {
         assert!(doc.contains("Content-Security-Policy"));
         assert!(doc.contains("default-src 'none'"));
         assert!(doc.contains("font-family: \"Sora\""));
+        assert!(
+            doc.contains("font-family: \"Sora\";\n  font-style: normal;\n  font-weight: 100 800;")
+        );
+        // Unreferenced optional offline fonts are omitted to keep per-overlay HTML lean
+        assert!(!doc.contains("font-family: \"Instrument Serif\""));
+        assert!(!doc.contains("font-family: \"Inter\""));
+        assert!(!doc.contains("font-family: \"JetBrains Mono\""));
+
+        let multi_font_doc = build_overlay_html(
+            "<div style=\"font-family:'Instrument Serif','Inter','JetBrains Mono',monospace\">Hi</div>",
+            &tokens,
+            &fonts,
+            2.0,
+            0.5,
+        );
+        assert!(multi_font_doc.contains(
+            "font-family: \"Instrument Serif\";\n  font-style: normal;\n  font-weight: 400;"
+        ));
+        assert!(multi_font_doc.contains(
+            "font-family: \"Instrument Serif\";\n  font-style: italic;\n  font-weight: 400;"
+        ));
+        assert!(
+            multi_font_doc.contains(
+                "font-family: \"Inter\";\n  font-style: normal;\n  font-weight: 100 900;"
+            )
+        );
+        assert!(multi_font_doc.contains(
+            "font-family: \"JetBrains Mono\";\n  font-style: normal;\n  font-weight: 100 800;"
+        ));
         assert!(doc.contains("font-family: \"CustomBrand\""));
         assert!(doc.contains("data:font/woff2;base64,AAAABBBB=="));
         assert!(!doc.contains("EvilB64"));
@@ -4714,7 +4922,7 @@ mod tests {
                 .is_empty()
         );
         // With an active overlay -> Err(ToolchainUnavailable)
-        proj.tracks[0].clips.push(clip);
+        track_mut(&mut proj, "t1").clips.push(clip);
         assert!(matches!(
             render_project_overlays_via_chromium(&no_chrome, &proj, &tokens, Path::new("/tmp")),
             Err(MediaError::ToolchainUnavailable(_))
@@ -4790,6 +4998,104 @@ mod tests {
         // Portrait remains safely clamped at y = 0.32 -> 74.96%
         let portrait_html = build_caption_overlay_html(&clip, &cap, Some(0), 1080, 1920);
         assert!(portrait_html.contains("top:74.96%"));
+    }
+
+    #[test]
+    fn editorial_serif_caption_renders_pill_italic_active_and_instrument_serif_fallback() {
+        let make_cap = |font_family: &str| CaptionBlock {
+            words: vec![
+                CaptionWord {
+                    text: "Slow".into(),
+                    start_sec: 0.0,
+                    end_sec: 0.4,
+                },
+                CaptionWord {
+                    text: "craft".into(),
+                    start_sec: 0.4,
+                    end_sec: 0.8,
+                },
+                CaptionWord {
+                    text: "wins".into(),
+                    start_sec: 0.8,
+                    end_sec: 1.2,
+                },
+            ],
+            preset: CaptionPreset::EditorialSerif,
+            font_family: font_family.into(),
+            highlight_color: "#F7B733".into(),
+        };
+        let make_clip = |caption: &CaptionBlock| Clip {
+            id: "t_ed".into(),
+            label: "Slow craft wins".into(),
+            start_sec: 0.0,
+            duration_sec: 1.2,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Caption {
+                caption: caption.clone(),
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        };
+
+        let sora_cap = make_cap("Sora");
+        let sora_html =
+            build_caption_overlay_html(&make_clip(&sora_cap), &sora_cap, Some(1), 1080, 1920);
+        assert!(sora_html.contains("font-family:'Instrument Serif', Georgia, serif;"));
+        assert!(sora_html.contains(
+            "padding:8px 18px;border-radius:14px;background:rgba(16,15,14,0.84);border:1px solid rgba(244,241,234,0.16);box-shadow:0 8px 24px rgba(0,0,0,0.45);font-weight:400;letter-spacing:-0.015em;line-height:1.15;"
+        ));
+        assert!(sora_html.contains("text-transform:none;"));
+        assert!(!sora_html.contains("text-transform:uppercase"));
+        assert!(!sora_html.contains("background:#F7B733"));
+        assert!(sora_html.contains(
+            "data-word-idx=\"0\" style=\"display:inline-block;color:#F4F1EA;opacity:0.96;\""
+        ));
+        assert!(sora_html.contains(
+            "data-word-idx=\"1\" style=\"display:inline-block;color:#F7B733;font-style:italic;\""
+        ));
+        assert!(sora_html.contains(
+            "data-word-idx=\"2\" style=\"display:inline-block;color:rgba(244,241,234,0.72);\""
+        ));
+
+        let empty_cap = make_cap("");
+        let empty_html =
+            build_caption_overlay_html(&make_clip(&empty_cap), &empty_cap, Some(0), 1080, 1920);
+        assert!(empty_html.contains("font-family:'Instrument Serif', Georgia, serif;"));
+
+        let lowercase_sora_cap = make_cap("sora");
+        let lowercase_sora_html = build_caption_overlay_html(
+            &make_clip(&lowercase_sora_cap),
+            &lowercase_sora_cap,
+            Some(0),
+            1080,
+            1920,
+        );
+        assert!(lowercase_sora_html.contains("font-family:'Instrument Serif', Georgia, serif;"));
+
+        let custom_cap = make_cap("Playfair Display");
+        let custom_html =
+            build_caption_overlay_html(&make_clip(&custom_cap), &custom_cap, Some(0), 1080, 1920);
+        assert!(
+            custom_html
+                .contains("font-family:'Playfair Display', 'Instrument Serif', Georgia, serif;")
+        );
+
+        let mut minimal_cap = make_cap("Sora");
+        minimal_cap.preset = CaptionPreset::Minimal;
+        let minimal_html =
+            build_caption_overlay_html(&make_clip(&minimal_cap), &minimal_cap, Some(0), 1080, 1920);
+        assert!(minimal_html.contains("gap:0.26em;"));
+        assert!(minimal_html.contains("line-height:1.18;"));
+
+        let mut karaoke_cap = make_cap("Sora");
+        karaoke_cap.preset = CaptionPreset::Karaoke;
+        let karaoke_html =
+            build_caption_overlay_html(&make_clip(&karaoke_cap), &karaoke_cap, Some(0), 1080, 1920);
+        assert!(karaoke_html.contains("gap:0.26em;"));
+        assert!(karaoke_html.contains("line-height:1.18;"));
     }
 
     #[test]
@@ -4907,7 +5213,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        proj.tracks[1].clips.push(Clip {
+        track_mut(&mut proj, "g1").clips.push(Clip {
             id: "g1-nc".into(),
             label: "NC".into(),
             start_sec: 0.0,
@@ -4967,7 +5273,7 @@ mod tests {
         //    caption_zone_collision, contrast_aa_failure, sweep_static, line_unread
         let mut proj = Project::new_default("cdp_defects", AspectPreset::Vertical9x16);
         // Active T1 caption at y=0.24 -> ~68.7vh band
-        proj.tracks[0].clips.push(Clip {
+        track_mut(&mut proj, "t1").clips.push(Clip {
             id: "t1-cap".into(),
             label: "CAP".into(),
             start_sec: 0.0,
@@ -5008,7 +5314,7 @@ mod tests {
           tl.to(".clip", { opacity: 1, duration: 0.4 }, 0.3);
           window.__timelines.main = tl;
         </script>"#;
-        proj.tracks[1]
+        track_mut(&mut proj, "g1")
             .clips
             .push(make_clip("g-defects", 5.0, defect_html));
 
@@ -5021,7 +5327,7 @@ mod tests {
           // Intentionally never registers timeline so __solarisSeek sees no movement
           const unused = gsap.timeline({paused: false});
         </script>"#;
-        proj.tracks[1]
+        track_mut(&mut proj, "g1")
             .clips
             .push(make_clip("g-static", 4.5, static_html));
 
@@ -5063,7 +5369,7 @@ mod tests {
           tl.fromTo('#headline', { y: 14 }, { y: -6, duration: 3.8, ease: 'none' }, 0);
           window.__timelines.main = tl;
         </script>"#;
-        clean_proj.tracks[1]
+        track_mut(&mut clean_proj, "g1")
             .clips
             .push(make_clip("g-clean", 4.0, clean_html));
         let clean_audits =
@@ -5109,7 +5415,7 @@ mod tests {
           tl.to('#flash-line', { opacity: 0, duration: 0.1 }, 1.3);
           window.__timelines.main = tl;
         </script>"##;
-        proj.tracks[1].clips.push(Clip {
+        track_mut(&mut proj, "g1").clips.push(Clip {
             id: "g-motion".into(),
             label: "Motion".into(),
             start_sec: 0.0,
@@ -5527,7 +5833,8 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             ),
         ];
 
-        let report = aggregate_clip_samples(4.0, true, true, vec![0.0, 1.5], &samples, vec![]);
+        let report =
+            aggregate_clip_samples(4.0, true, true, false, vec![0.0, 1.5], &samples, vec![]);
         assert!(
             !report.findings.iter().any(|f| f.code == "dom_overlap"),
             "single-sample transient dom_overlap on dynamic clip should be skipped: {:?}",
@@ -5619,6 +5926,7 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             4.5,
             true,
             true,
+            false,
             sample_points.iter().map(|s| s.0).collect(),
             &samples,
             vec![],
@@ -5672,7 +5980,7 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             playback_rate: None,
             speed_ramp: None,
         };
-        proj.tracks[1].clips.push(clip.clone());
+        track_mut(&mut proj, "g1").clips.push(clip.clone());
 
         let audit =
             audit_single_gfx_clip_via_chromium(&toolchain, &proj, &tokens, &[], &[], &clip, true)
@@ -5686,6 +5994,478 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                 .any(|f| f.code == "sweep_static" || f.code == "dead_stretch"),
             "auto-tracked paused GSAP timeline should seek cleanly without sweep_static: {:?}",
             audit.report.findings
+        );
+    }
+
+    fn make_gfx_clip(id: &str, start_sec: f64, duration_sec: f64, html: &str) -> Clip {
+        Clip {
+            id: id.into(),
+            label: id.into(),
+            start_sec,
+            duration_sec,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: serde_json::json!({}),
+                    inline_html: Some(html.into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        }
+    }
+
+    fn make_caption_clip(id: &str, start_sec: f64, duration_sec: f64, y: f64) -> Clip {
+        Clip {
+            id: id.into(),
+            label: id.into(),
+            start_sec,
+            duration_sec,
+            source_in_sec: 0.0,
+            transform: Transform2D {
+                y,
+                ..Transform2D::default()
+            },
+            audio: AudioSettings::default(),
+            payload: ClipKind::Caption {
+                caption: CaptionBlock {
+                    words: vec![],
+                    preset: CaptionPreset::Minimal,
+                    font_family: "Sora".into(),
+                    highlight_color: "#F7B733".into(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        }
+    }
+
+    #[test]
+    fn collect_overlay_clips_orders_g1_then_t1_then_t2() {
+        let mut proj = Project::new_default("z_order", AspectPreset::Vertical9x16);
+        let t2_idx = proj.tracks.iter().position(|t| t.id == "t2").unwrap();
+        let t1_idx = proj.tracks.iter().position(|t| t.id == "t1").unwrap();
+        let g1_idx = proj.tracks.iter().position(|t| t.id == "g1").unwrap();
+        assert!(t2_idx < t1_idx && t1_idx < g1_idx);
+
+        track_mut(&mut proj, "t2").clips.push(make_gfx_clip(
+            "t2-title",
+            0.0,
+            3.0,
+            "<div class=\"clip\">T2</div>",
+        ));
+        track_mut(&mut proj, "t1")
+            .clips
+            .push(make_caption_clip("t1-cap", 0.0, 3.0, 0.24));
+        track_mut(&mut proj, "g1").clips.push(make_gfx_clip(
+            "g1-card",
+            0.0,
+            3.0,
+            "<div class=\"clip\">G1</div>",
+        ));
+
+        let ids: Vec<&str> = collect_overlay_clips(&proj)
+            .into_iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["g1-card", "t1-cap", "t2-title"]);
+
+        // Muting T1 keeps G1 -> T2 order intact
+        track_mut(&mut proj, "t1").muted = true;
+        let unmuted_ids: Vec<&str> = collect_overlay_clips(&proj)
+            .into_iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(unmuted_ids, vec!["g1-card", "t2-title"]);
+
+        // Soloing T2 isolates only T2 overlays
+        track_mut(&mut proj, "t1").muted = false;
+        track_mut(&mut proj, "t2").solo = true;
+        let solo_ids: Vec<&str> = collect_overlay_clips(&proj)
+            .into_iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(solo_ids, vec!["t2-title"]);
+    }
+
+    #[test]
+    fn cdp_audit_collects_t2_gfx_and_all_text_caption_bands() {
+        let mut proj = Project::new_default("t2_cdp_bands", AspectPreset::Vertical9x16);
+
+        let t2_title = make_gfx_clip(
+            "t2-title",
+            0.0,
+            4.0,
+            r#"<div class="clip" data-start="0" data-duration="4" style="position:fixed;inset:0;width:100vw;height:100vh;">
+              <h1 id="t2-collide" style="position:absolute;top:68vh;left:10vw;font-size:28px;color:#F7F5EF;">T2 TITLE</h1>
+            </div>
+            <script>
+              window.__timelines = {};
+              const tl = gsap.timeline({paused:true});
+              tl.fromTo('#t2-collide', { y: 4 }, { y: -4, duration: 3.5, ease: 'none' }, 0);
+              window.__timelines.main = tl;
+            </script>"#,
+        );
+        let t2_cap = make_caption_clip("t2-cap", 0.0, 4.0, -0.35);
+        let t1_cap = make_caption_clip("t1-cap", 0.0, 4.0, 0.24);
+        let g1_gfx = make_gfx_clip(
+            "g1-hit-t2",
+            0.0,
+            4.0,
+            r#"<div class="clip" data-start="0" data-duration="4" style="position:fixed;inset:0;width:100vw;height:100vh;">
+              <div id="g1-collide-t2" style="position:absolute;top:21vh;left:10vw;font-size:24px;color:#F7F5EF;">Hits T2 Band</div>
+            </div>
+            <script>
+              window.__timelines = {};
+              const tl = gsap.timeline({paused:true});
+              tl.fromTo('#g1-collide-t2', { y: 4 }, { y: -4, duration: 3.5, ease: 'none' }, 0);
+              window.__timelines.main = tl;
+            </script>"#,
+        );
+
+        track_mut(&mut proj, "t2").clips.push(t2_title.clone());
+        track_mut(&mut proj, "t2").clips.push(t2_cap.clone());
+        track_mut(&mut proj, "t1").clips.push(t1_cap);
+        track_mut(&mut proj, "g1").clips.push(g1_gfx.clone());
+
+        let target_ids: Vec<&str> = collect_audit_target_gfx_clips(&proj, None)
+            .into_iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(target_ids, vec!["g1-hit-t2", "t2-title"]);
+
+        let cap_clips = collect_audit_caption_clips(&proj);
+        let cap_ids: Vec<&str> = cap_clips.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(cap_ids, vec!["t2-cap", "t1-cap"]);
+
+        let g1_bands = compute_caption_band_fracs(&g1_gfx, &cap_clips, true);
+        assert_eq!(g1_bands.len(), 2);
+        // T2 caption at y=-0.35 -> top_pct=0.227 -> [0.172, 0.292]; T1 at y=0.24 -> top_pct=0.6872 -> [0.6322, 0.7522]
+        assert!((g1_bands[0][0] - 0.172).abs() < 1e-3);
+        assert!((g1_bands[1][0] - 0.6322).abs() < 1e-3);
+
+        // Self caption id is skipped when computing bands
+        let t2_cap_bands = compute_caption_band_fracs(&t2_cap, &cap_clips, true);
+        assert_eq!(t2_cap_bands.len(), 1);
+        assert!((t2_cap_bands[0][0] - 0.6322).abs() < 1e-3);
+
+        // Soloing T1 excludes T2 captions and T2 GFX targets
+        track_mut(&mut proj, "t1").solo = true;
+        assert_eq!(
+            collect_audit_caption_clips(&proj)
+                .into_iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t1-cap"]
+        );
+        assert!(collect_audit_target_gfx_clips(&proj, None).is_empty());
+        track_mut(&mut proj, "t1").solo = false;
+
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let audits = audit_project_gfx_via_chromium(&toolchain, &proj, &tokens, &[], &[], None)
+            .expect("CDP audit with T2 GFX + multi-track captions must succeed");
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[0].clip_id, "g1-hit-t2");
+        assert_eq!(audits[1].clip_id, "t2-title");
+        assert!(
+            audits[0]
+                .report
+                .findings
+                .iter()
+                .any(|f| f.code == "caption_zone_collision"),
+            "g1-hit-t2 should collide with T2 caption band: {:?}",
+            audits[0].report.findings
+        );
+        assert!(
+            audits[1]
+                .report
+                .findings
+                .iter()
+                .any(|f| f.code == "caption_zone_collision"),
+            "t2-title should collide with T1 caption band: {:?}",
+            audits[1].report.findings
+        );
+    }
+
+    #[test]
+    fn floating_footage_overlay_skips_first_frame_empty_and_short_dead_stretch() {
+        let mk_sample = |painted: bool, ink_ratio: f64, sig: &str| JsAuditSample {
+            inner_w: 540.0,
+            inner_h: 960.0,
+            painted,
+            ink_ratio,
+            quantized_sig: sig.to_string(),
+            raw_sig: sig.to_string(),
+            anim_pending: true,
+            instant_findings: vec![],
+            readable_blocks: vec![],
+            rotating_boxes: vec![],
+            svg_pointers: vec![],
+            svg_hubs: vec![],
+            contrast_candidates: vec![],
+        };
+
+        let sample_times = vec![0.0, 0.35, 1.0, 2.0, 3.0, 3.85, 4.1];
+        let samples = vec![
+            (0.0, mk_sample(false, 0.0, "empty")),
+            (0.35, mk_sample(true, 0.12, "card-steady")),
+            (1.0, mk_sample(true, 0.12, "card-steady")),
+            (2.0, mk_sample(true, 0.12, "card-steady")),
+            (3.0, mk_sample(true, 0.12, "card-steady")),
+            (3.85, mk_sample(true, 0.12, "card-steady")),
+            (4.1, mk_sample(true, 0.05, "card-out")),
+        ];
+
+        // Floating overlay over video backdrop: skips first_frame_empty and allows 3.5s reading hold (<= 4.5s)
+        let floating_over_video = aggregate_clip_samples(
+            4.2,
+            true,
+            false,
+            true,
+            sample_times.clone(),
+            &samples,
+            vec![],
+        );
+        assert!(
+            !floating_over_video
+                .findings
+                .iter()
+                .any(|f| f.code == "first_frame_empty" || f.code == "dead_stretch"),
+            "floating overlay over video should skip first_frame_empty and 3.5s dead_stretch: {:?}",
+            floating_over_video.findings
+        );
+
+        // Without video backdrop (zero-asset mode), both checks stay strictly active
+        let zero_asset_report = aggregate_clip_samples(
+            4.2,
+            true,
+            false,
+            false,
+            sample_times.clone(),
+            &samples,
+            vec![],
+        );
+        assert!(
+            zero_asset_report
+                .findings
+                .iter()
+                .any(|f| f.code == "first_frame_empty"),
+            "zero-asset mode must still flag first_frame_empty"
+        );
+        assert!(
+            zero_asset_report
+                .findings
+                .iter()
+                .any(|f| f.code == "dead_stretch"),
+            "zero-asset mode must still flag 3.5s dead_stretch"
+        );
+
+        // Full-canvas scene over video still enforces first_frame_empty (Issue) and 3.0s dead_stretch
+        let full_canvas_report =
+            aggregate_clip_samples(4.2, true, true, true, sample_times, &samples, vec![]);
+        assert!(
+            full_canvas_report
+                .findings
+                .iter()
+                .any(|f| f.code == "first_frame_empty" && f.severity == QaSeverity::Issue),
+            "full-canvas scene must still flag first_frame_empty as Issue"
+        );
+        assert!(
+            full_canvas_report
+                .findings
+                .iter()
+                .any(|f| f.code == "dead_stretch"),
+            "full-canvas scene must still flag 3.5s dead_stretch"
+        );
+
+        // Floating overlay over video holding > 4.5s (e.g. 5.0s static span) still triggers dead_stretch
+        let long_times = vec![0.0, 0.35, 2.0, 4.0, 5.35, 5.7];
+        let long_samples = vec![
+            (0.0, mk_sample(false, 0.0, "empty")),
+            (0.35, mk_sample(true, 0.12, "card-steady")),
+            (2.0, mk_sample(true, 0.12, "card-steady")),
+            (4.0, mk_sample(true, 0.12, "card-steady")),
+            (5.35, mk_sample(true, 0.12, "card-steady")),
+            (5.7, mk_sample(true, 0.05, "card-out")),
+        ];
+        let long_floating_report =
+            aggregate_clip_samples(5.8, true, false, true, long_times, &long_samples, vec![]);
+        assert!(
+            long_floating_report
+                .findings
+                .iter()
+                .any(|f| f.code == "dead_stretch"),
+            "floating overlay static for 5.0s (> 4.5s) must still flag dead_stretch"
+        );
+
+        // Live Chromium CDP verification with v1 video clip + floating g1 card fading in from opacity: 0 and holding 3.5s
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let mut proj = Project::new_default("floating_video_overlay", AspectPreset::Vertical9x16);
+        track_mut(&mut proj, "v1").clips.push(Clip {
+            id: "v1-main".into(),
+            label: "Talking Head".into(),
+            start_sec: 0.0,
+            duration_sec: 10.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "aroll-1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        let floating_html = r#"
+        <div class="clip" data-start="0" data-duration="4.2" style="display:grid;place-items:center;font-family:var(--brand-font-display,Sora);color:var(--brand-ink,#F7F5EF);">
+          <div class="lt-card" style="padding:14px 22px;border-radius:16px;background:#1A0E0E;border-left:4px solid #F05A00;opacity:0;">
+            <div style="font-size:20px;font-weight:700;color:#F7F5EF;">KEY METRIC</div>
+            <div style="font-size:14px;color:#F7B733;margin-top:4px;">3.5s stable reading hold</div>
+          </div>
+        </div>
+        <script>
+          window.__timelines = {};
+          const tl = gsap.timeline({ paused: true });
+          tl.fromTo('.lt-card', { opacity: 0, y: 12 }, { opacity: 1, y: 0, duration: 0.35, ease: 'power2.out' }, 0)
+            .to('.lt-card', { opacity: 1, duration: 3.5 }, 0.35)
+            .to('.lt-card', { opacity: 0, y: -8, duration: 0.32, immediateRender: false }, 3.85);
+          window.__timelines.main = tl;
+        </script>"#;
+        track_mut(&mut proj, "g1")
+            .clips
+            .push(make_gfx_clip("g1-float", 0.0, 4.2, floating_html));
+
+        let audits = audit_project_gfx_via_chromium(&toolchain, &proj, &tokens, &[], &[], None)
+            .expect("floating overlay CDP audit must succeed");
+        assert_eq!(audits.len(), 1);
+        let findings = &audits[0].report.findings;
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.code == "first_frame_empty" || f.code == "dead_stretch"),
+            "live CDP floating overlay over v1 must not emit first_frame_empty or dead_stretch: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn unreplaced_template_placeholder_flagged_as_issue() {
+        // Pure-Rust preservation + severity aggregation check
+        let card_html = r#"<div class="clip" data-start="0" data-duration="3.0" style="display:grid;place-items:center;"><div id="quote-card" style="padding:18px 24px;border-radius:16px;background:#1A0E0E;color:#F7F5EF;font-size:20px;">"{{quote}}"</div></div>"#;
+        let unresolved_clip = make_gfx_clip("g1-placeholder", 0.0, 3.0, card_html);
+        let resolved_html = resolve_gfx_body_html(&unresolved_clip, &[]).unwrap();
+        assert!(
+            resolved_html.contains("{{quote}}"),
+            "missing props must leave literal {{quote}} visible for DOM audit: {resolved_html}"
+        );
+
+        let sample = JsAuditSample {
+            inner_w: 540.0,
+            inner_h: 960.0,
+            painted: true,
+            ink_ratio: 0.10,
+            quantized_sig: "s1".into(),
+            raw_sig: "s1".into(),
+            anim_pending: false,
+            instant_findings: vec![JsInstantFinding {
+                code: "unreplaced_placeholder".into(),
+                severity: "warning".into(), // aggregate_clip_samples must still enforce QaSeverity::Issue
+                selector: "#quote-card".into(),
+                message: "Visible element still contains literal template token ({{quote}}).".into(),
+                fix_hint: "Provide matching props keys or replace {{placeholder}} with concrete text in inline_html.".into(),
+            }],
+            readable_blocks: vec![],
+            rotating_boxes: vec![],
+            svg_pointers: vec![],
+            svg_hubs: vec![],
+            contrast_candidates: vec![],
+        };
+        let agg = aggregate_clip_samples(
+            3.0,
+            false,
+            false,
+            false,
+            vec![0.0],
+            &[(0.0, sample)],
+            vec![],
+        );
+        let ph = agg
+            .findings
+            .iter()
+            .find(|f| f.code == "unreplaced_placeholder")
+            .expect("unreplaced_placeholder must be emitted");
+        assert_eq!(ph.severity, QaSeverity::Issue);
+
+        // Live Chromium CDP verification
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let mut proj =
+            Project::new_default("unreplaced_placeholder_cdp", AspectPreset::Vertical9x16);
+        let card_with_hidden_html = r#"<div class="clip" data-start="0" data-duration="3.0" style="display:grid;place-items:center;"><div id="quote-card" style="padding:18px 24px;border-radius:16px;background:#1A0E0E;color:#F7F5EF;font-size:20px;">"{{quote}}"</div><div id="hidden-ph" style="display:none;">{{hidden_token}}</div></div>"#;
+        track_mut(&mut proj, "g1").clips.push(make_gfx_clip(
+            "g1-placeholder",
+            0.0,
+            3.0,
+            card_with_hidden_html,
+        ));
+
+        let mut resolved_clip = make_gfx_clip("g1-resolved", 4.0, 3.0, card_html);
+        if let ClipKind::Gfx { ref mut gfx } = resolved_clip.payload {
+            gfx.props = serde_json::json!({ "quote": "Simplicity works." });
+        }
+        track_mut(&mut proj, "g1").clips.push(resolved_clip);
+
+        let audits = audit_project_gfx_via_chromium(&toolchain, &proj, &tokens, &[], &[], None)
+            .expect("placeholder CDP audit must succeed");
+        assert_eq!(audits.len(), 2);
+        let placeholder_findings: Vec<_> = audits[0]
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.code == "unreplaced_placeholder")
+            .collect();
+        assert_eq!(
+            placeholder_findings.len(),
+            1,
+            "only visible placeholder must fire (display:none ignored): {placeholder_findings:?}"
+        );
+        let finding = placeholder_findings[0];
+        assert_eq!(finding.severity, QaSeverity::Issue);
+        assert!(
+            finding.message.contains("{{quote}}"),
+            "msg={}",
+            finding.message
+        );
+        assert!(
+            finding.fix_hint.contains("Provide matching props keys"),
+            "fix_hint={}",
+            finding.fix_hint
+        );
+        assert!(
+            !audits[1]
+                .report
+                .findings
+                .iter()
+                .any(|f| f.code == "unreplaced_placeholder"),
+            "matching props must clear unreplaced_placeholder: {:?}",
+            audits[1].report.findings
         );
     }
 }

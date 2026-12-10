@@ -1,6 +1,8 @@
 export interface StudioGridInput {
   width: number;
   height: number;
+  /** CSS viewport width used to stay aligned with Tailwind `lg:`/`xl:` breakpoints; defaults to `width`. */
+  viewportWidth?: number;
   canvasAspect: number;
   scopesOpen: boolean;
   viewerMode: "program" | "source";
@@ -22,19 +24,27 @@ export interface StudioGridLayout {
 export function computeStudioGridLayout(
   input: StudioGridInput,
 ): StudioGridLayout | null {
-  const { width, height, canvasAspect, scopesOpen, viewerMode } = input;
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1024 || height <= 0) {
+  const { width, height, viewportWidth, canvasAspect, scopesOpen, viewerMode } = input;
+  const bpWidth = viewportWidth ?? width;
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    !Number.isFinite(bpWidth) ||
+    width <= 0 ||
+    bpWidth < 1024 ||
+    height <= 0
+  ) {
     return null;
   }
 
-  const isXl = width >= 1280;
+  const isXl = bpWidth >= 1280;
   const showScopes = isXl && scopesOpen;
   const gapPx = 8;
   const gapsTotal = showScopes ? 24 : 16;
   const scopesPx = showScopes
-    ? width >= 1600
+    ? bpWidth >= 1600
       ? 216
-      : width >= 1400
+      : bpWidth >= 1400
         ? 204
         : 196
     : 0;

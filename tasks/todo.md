@@ -1,38 +1,49 @@
 # Solaris — Active Task Tracker
 
-> Tracks 1–16, the Studio UI Overhaul, Motion Skills Synthesis, and Real-Footage Editing / Whisper STT / Color Parity / Studio Media Bin work are complete and archived in git history.
-
----
-
-## Active
-
-(No active tasks)
+> Previous tracks (Tracks 1–16, Studio UI Overhaul, Motion Skills Synthesis, HyperFrames M1–M6, Inspector QA Contract, T2 Text Channel, Bundled Offline Fonts, and Editorial Starter Upgrades) are complete and archived in git history.
 
 ---
 
 ## Completed
 
-- [x] **Inspector Role & >= 80/100 QA Contract + Auditor/Repair Fixes**:
-  - **Core IR & UI Role Parity**: Added `AgentRole::Inspector` (`"inspector"`) across `core-ir`, `engine-client`, `agent-runtime` (`skills.rs`, `tools/schemas.rs`, `refine.rs`), and `apps/studio-web` (`StudioHeader`, `SwarmActivityPanel`, `SwarmCursorLayer`).
-  - **Deterministic GFX Seek & Rotation Fixes (`media-engine`, `gfx-runtime`)**: Auto-tracked `gsap.timeline(...)` in `window.__solarisAutoTimelines`, reported uncaught runtime script errors (`script_runtime_error`), expanded seek change signatures, scoped `svg_hubs` per concentric `<svg>` dial to eliminate `#walkers` false positives, excluded straight-line translation from `rotation_pivot_drift`, and added fast single-clip `audit_single_gfx_clip_via_chromium` for Layer A live preflight.
-  - **Live Preflight & QA Fixes (`agent-runtime`)**: Wired `SolarisBackend::audit_gfx_clip_html` into `gfx.place`/`gfx.update_clip` with immediate `inspector-01` cursor pulses + scene-worker Turn-2 self-heal; fixed `qa/mod.rs` duplicate `vision-unresolved` vs `dom-audit` emission; repaired warnings across all rounds; raised `QA_PASS_SCORE = 80`; upgraded `qa/vision.rs` & `qa/repair.rs` for motion/contrast/subtitle visual checks.
-  - **Bounded `Inspector` Gatekeeper Loop (`swarm/inspector.rs`, `swarm/mod.rs`, `swarm/refine_run.rs`, `routes/agent.rs`)**: Enforced `score >= 80 && issue_count == 0` across up to 4 bounded rounds (`MAX_INSPECTOR_ROUNDS = 4`) with live `SwarmProgress` `qa_report` streaming, cross-track specialist dispatch (`razor`/`broll`/`grade`/`caps`/`mix` + `G1`), best-revision `undo` rollback on regressions, and plateau breaking.
-  - **Entertaining Live UI & Docs**: Streamed `inspector-01` playhead seeks onto `program.stage`, added compositor-only `scaleX` `80+` quality meter bar with `80` marker + pass/target badge in `SwarmActivityPanel.tsx`, auto-enabled swarm cursors during manual `Repair`, and updated `skills/director-core/references/critique-and-qa.md`, `docs/TIMELINE_IR.md`, and `tasks/lessons.md`.
+### 1. Fix QA Black-Frame & "Opaque Backdrop" False Positives (`crates/media-engine`, `crates/server`, `crates/agent-runtime`)
+- [x] **Normalize `[0:v]` PTS in QA composited frame capture (`crates/media-engine/src/frames.rs`)**:
+  - Prepended `setpts=PTS-STARTPTS` on `[0:v]` and every overlay PNG input in `build_composite_frame_filter_complex`, bypassed `color=c=black[base]` for full-frame opaque transforms (`format=rgb24` directly), used `format=rgb24` + `:format=rgb` when `base` is needed, and validated non-empty PNG output in `capture_composited_frame_png` / `capture_overlay_only_frame_png`.
+- [x] **Fix image/rate/EOF seeking in preview frame capture (`crates/server/src/backend.rs`)**:
+  - Added `resolve_preview_frame_target` forcing `src_t = 0.0` for `MediaKind::Image`, scaling video seek offset by `playback_rate`, and clamping right-boundary seeks inside `duration_sec - 0.04`.
+- [x] **Reconcile Pass-0 vs Pass-1 frame-count reporting (`crates/agent-runtime/src/swarm/qa/mod.rs`, `qa/vision.rs`)**:
+  - Emitted `visual-frame-reverify` on targeted post-repair passes and merged cumulative counts into `visual-frame-capture` (`"Captured N timeline frame(s) in initial audit and re-verified M repaired clip frame(s)."`).
+- [x] **Add regression tests**:
+  - Added filtergraph unit tests, live FFmpeg mid-frame seek + EOF test in `frames.rs`, `resolve_preview_frame_target` test in `backend.rs`, and `merge_post_repair_checks` test in `qa/mod.rs`.
 
-- [x] **HyperFrames Strength Extraction & Solaris Production Upgrades (M1–M6)**:
-  - **M1**: Expanded static HTML/CSS/GSAP/SVG linter parity (`lint.rs` ↔ `gfx-runtime/src/lint.ts`, `lint_parity_cases.json`) with actionable `Fix:` hints and `motion-doctrine` / `seam-craft` skills updates.
-  - **M2**: Chromium CDP DOM/safe-zone/craft/motion audit (`gfx_render.rs` + `qa/{mod,checks,vision,repair}.rs`), pixel-sampled WCAG 2.1 AA contrast audit (`4.5:1` normal / `3.0:1` large in CSS design-space px) with `suggested_color`, and pure-Rust PNG multi-mode review contact sheets (`frames.rs` + `preview.capture_review_sheets`).
-  - **M3**: Curated 26-asset `--brand-*` starter GFX component pack (`core-ir/src/starter_assets.rs` + `GfxBinPanel.tsx` + `starter-assets.md`) and intent/synonym `assets.search` (`tools/asset_search.rs`).
-  - **M4**: Pure-Rust multi-band spectral-flux + DP beat/downbeat/BPM, energy sections & SFX anchors (`analyze.rs` + `MediaIntelligenceManifest`), and voiceover frequency carving / speech cleanup FX (`AudioSettings`, `export.rs`, `InspectorPanel.tsx`).
-  - **M5**: Native clip seam transitions (`xfade`/`acrossfade`), clip speed ramps (`setpts` + chained `atempo`), static-hold frame dedup (`gfx_render.rs`), and color look presets + vignette/grain + `color.compare_looks` (`export.rs`, `frames.rs`, `WebGLProgramStage.tsx`).
-  - **M6**: `timeline.batch` `dry_run` validation, `timeline.inspect_clip` preflight, declarative `MotionAssertion` checks, elastic `G1` `window.__solarisDuration` adaptation (`compile.ts` + `gfx_render.rs`), and pure-Rust SSIM/PSNR `preview.compare_reference` (`frames.rs`).
-- [x] **QA Scoring, DOM Safe-Zone & Duration Parser Fixes**:
-  - **Duration Parser (`crates/agent-runtime/src/swarm/mod.rs`)**: Trim leading/trailing `.` from tokens in `infer_target_duration_from_prompt` so sentence-ending durations like `"30 segundos."` or `"45s."` parse instead of falling back to `24.0s`.
-  - **Safe-Zone & Diacritics Alignment (`llm.rs`, `repair.rs`, `skills/captions-and-gfx/**`)**: Aligned 9:16 no-caption 3-zone CSS Grid scaffold from `padding: 7vh 5vw 9vh` (`7vh..91vh`) to `padding: 7vh 5vw 13vh` (`7vh..87vh`, strictly inside `6vh..88vh`), and added native-language diacritics & headline-count accuracy guidance.
-  - **Chromium DOM Auditor (`crates/media-engine/src/gfx_render.rs`)**: Fixed case-sensitive `el.tagName === 'SVG'` check (using `.toUpperCase()`) that caused `first_frame_empty` false positives on inline `<svg>` scenes; deduplicated ancestor/descendant `outside_safe_zone`/`caption_zone_collision` nodes; collapsed sibling `outside_safe_zone` warnings per violated edge per clip; and skipped single-sample transient `dom_overlap` during GSAP entrance tweens.
-  - **QA Scoring (`crates/agent-runtime/src/swarm/qa/mod.rs`)**: Capped total `QaSeverity::Warning` deductions at 25 points so issue-free renders with polish warnings pass at `>= 75/100` instead of failing on warning inflation.
-- [x] **Reconciliation, Quality Cleanup & Documentation Currency**:
-  - **Media Engine (`crates/media-engine`)**: Fixed `export.rs` `.expect` removal, safe transition duration clamping & `xfade`/`acrossfade` timing, normalized `SpeedRampPreset` duration & `Voice`/`Music` pre-trim `playback_rate` scaling, `BRoll` solo parity, `frames.rs` RAII `TempDirGuard` / path validation / `resize_rgba_area_bilinear` export, and `gfx_render.rs` dead-field/attribute cleanup.
-  - **Core IR, Agent Runtime & Server (`crates/{core-ir,agent-runtime,server,mcp-server}`)**: Added `brightness` & `motion_assertions` validation and `SplitClip` `playback_rate` scaling; synced `schemas.rs` ↔ `exec.rs` for `audio.set_mix` carving/FX, `motion_assertions`, and `color.place_grade_clip`; tightened `preview.compare_reference` confinement and offloaded review-sheet composition to `spawn_blocking`; propagated `vignette`/`grain`/`look_preset` in server FX stacking; removed unused Cargo deps and dead `set_stt_model`.
-  - **Frontend Parity (`apps/studio-web`)**: Unified 5 canonical hyphenated look presets across `colorLooks.ts` / `WebGLProgramStage.tsx` / `InspectorPanel.tsx`; added Inspector controls for look presets, vignette/grain, transitions, and speed ramps; wired `playback_rate` & `v2` solo in audio/preview; added `SYNONYM_GROUPS` parity in `gfxBinFilters.ts`.
-  - **E2E & Docs (`tests/e2e/`, `README.md`, `ARCHITECTURE.md`, `DESIGN.md`, `AGENTS.md`, `docs/`, `skills/`, `tasks/`)**: Reconciled `tests/e2e/run-e2e.mjs` & `tests/e2e/README.md` with the active 5-test smoke suite; updated all docs and skills to 44 MCP tools, 26 starter GFX assets, `Repair` naming, and M1–M6 capabilities; removed obsolete `tasks/back and forth.md` planning log with zero broken references.
+### 2. Fix `13.1px CSS` / `14px` Floor Contradictions Across Renderer, Starters, Repair & Skills
+- [x] **Align starter assets & templates with effective post-scale `>= 14px` CSS (`crates/core-ir/src/starter_assets.rs`, `crates/core-ir/src/templates.rs`)**:
+  - Raised all `< 14px` text across all 30 starter assets and templates to `>= 14px–15px` CSS (and bumped editorial/floating kickers & labels to `15px–16px`) with zero lint warnings.
+- [x] **Align `skills/` and Repair prompt rules (`skills/captions-and-gfx/**`, `crates/agent-runtime/src/swarm/qa/repair.rs`)**:
+  - Standardized `starter-assets.md` to `scale: 1.0` with the `authored_font_px * scale >= 14px` rule; updated `gfx-contract.md`, `move-playbook.md`, `visual-worlds.md`, and `repair.rs` from `11px–13px` to `>= 14px–15px` CSS.
+- [x] **Account for `clip.transform.scale` in live preflight & repair (`crates/agent-runtime/src/tools/exec.rs`, `crates/agent-runtime/src/swarm/qa/repair.rs`)**:
+  - Added `transform_scale` + `min_authored_font_px` to per-clip repair user JSON (keeping `system_prompt` static for prompt caching) and added `scale_font_floor_warning` in `timeline.set_transform` when scaling GFX clips below `0.99`.
+
+### 3. Fix Real Video Polish Issues Found in Original vs. Edited Comparison
+- [x] **Eliminate trailing black frame at export end (`crates/media-engine/src/export.rs`)**:
+  - Added `compute_export_duration_sec` ignoring muted-track overhangs, over-read seeked inputs by `+0.15s`, and ran `setpts=PTS-STARTPTS,tpad=stop_duration=0.100:stop_mode=clone` before `trim=duration=...` (verified with live FFmpeg trailing-frame test).
+- [x] **Snap floating `G1`/`T2` overlay out-points to shot cuts & protect faces across cuts (`crates/agent-runtime/src/swarm/qa/`, `crates/agent-runtime/src/swarm/llm.rs`, `skills/`)**:
+  - Added `collect_footage_shot_cuts`, deterministic `overlay-cut-overhang` warning in `qa/checks.rs`, cut-seam sampling in `qa/vision.rs`, and per-shot `subject_safe_regions` + cut-aligned out-points + burned-in proper-noun verification in `llm.rs` and `skills/`.
+
+### 4. Remove "Assets" Tab from Studio UI & Stop Auto-Saving GFX (`apps/studio-web`, `crates/agent-runtime`, docs)
+- [x] **Simplify Studio sidebar tabs to `Prompt | Activity | Media` & delete dead Assets UI (`apps/studio-web/`)**:
+  - Removed the `Assets` tab from `SwarmActivityPanel.tsx`, the `"Save"` button from `InspectorPanel.tsx`, `GFX_ASSET_DRAG_MIME` drop handling from `TimelinePanel.tsx`, `assets` state / `listAssets()` from `App.tsx`, and `"effects.library"` from `SwarmCursorLayer.tsx`.
+  - Deleted `GfxBinPanel.tsx`, `GfxAssetCard.tsx`, `GfxAssetMenu.tsx`, `useGfxAssetSync.ts`, `gfxBinFilters.{ts,test.ts}`, `gfxAssetActions.{ts,test.ts}`, `dragPayloads.ts`, and `defaultTrackForGfxAsset`.
+- [x] **Stop auto-saving generated GFX to Assets during swarm runs (`crates/agent-runtime/`)**:
+  - Removed `save_asset` / `save_reusable_asset` / `build_reusable_asset_id` from `swarm/mod.rs` and `swarm/llm.rs`, and removed `"assets.save"` from `AgentRole::Gfx` in `tools/schemas.rs` (keeping backend `starter_code_assets` / `assets.search` / `/api/v1/assets` intact).
+- [x] **Update documentation**:
+  - Synced `DESIGN.md`, `ARCHITECTURE.md`, `README.md`, `docs/TIMELINE_IR.md`, `docs/MCP_AND_SKILLS.md`, and `tasks/lessons.md`.
+
+### 5. Verification Gate
+- [x] `cargo fmt --all -- --check` — passed
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings)
+- [x] `cargo test --workspace` — passed (`agent-runtime` 156, `core-ir` 25, `media-engine` 89, `server` 30, `mcp-server` all green)
+- [x] `npm run typecheck` — passed
+- [x] `npm test` — passed (`@solaris/gfx-runtime` 11/11, `@solaris/studio-web` 96/96)
+- [x] `npm run build` — passed
+- [x] `node tests/e2e/run-e2e.mjs --smoke --build` — passed (5/5)

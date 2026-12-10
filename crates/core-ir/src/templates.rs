@@ -62,16 +62,16 @@ fn find_asset_html(assets: &[SavedCodeAsset], asset_id: &str) -> Option<String> 
     }
     let fallback = match asset_id {
         "chapter-title-solar" => {
-            r#"<div class="clip" data-start="0" data-duration="2.5" style="display:grid;place-items:center;font-family:var(--brand-font-display,Sora);color:var(--brand-ink,#F7F5EF);"><div style="padding:14px 24px;border-radius:16px;background:rgba(26,14,14,0.86);border:1px solid rgba(240,90,0,0.45);text-align:center;"><div style="font-size:11px;letter-spacing:0.2em;color:var(--brand-accent-secondary,#F7B733);">{{eyebrow}}</div><div style="font-size:28px;font-weight:600;margin-top:4px;">{{headline}}</div></div></div>"#
+            r#"<div class="clip" data-start="0" data-duration="2.5" style="display:grid;place-items:center;font-family:var(--brand-font-display,Sora);color:var(--brand-ink,#F7F5EF);"><div style="padding:14px 24px;border-radius:16px;background:rgba(26,14,14,0.86);border:1px solid rgba(240,90,0,0.45);text-align:center;"><div style="font-size:15px;letter-spacing:0.2em;color:var(--brand-accent-secondary,#F7B733);">{{eyebrow}}</div><div style="font-size:28px;font-weight:600;margin-top:4px;">{{headline}}</div></div></div>"#
         }
         "stat-card-solar" => {
-            r#"<div class="clip" data-start="0" data-duration="3.0" style="display:flex;align-items:center;gap:12px;padding:14px 20px;border-radius:16px;background:rgba(8,4,4,0.88);border:1px solid rgba(247,245,239,0.16);color:#F7F5EF;font-family:var(--brand-font-display,Sora);"><span style="font-size:26px;font-weight:700;color:var(--brand-accent,#F05A00);">{{value}}</span><span style="font-size:12px;letter-spacing:0.08em;opacity:0.85;">{{label}}</span></div>"#
+            r#"<div class="clip" data-start="0" data-duration="3.0" style="display:flex;align-items:center;gap:12px;padding:14px 20px;border-radius:16px;background:rgba(8,4,4,0.88);border:1px solid rgba(247,245,239,0.16);color:#F7F5EF;font-family:var(--brand-font-display,Sora);"><span style="font-size:26px;font-weight:700;color:var(--brand-accent,#F05A00);">{{value}}</span><span style="font-size:14px;letter-spacing:0.08em;opacity:0.85;">{{label}}</span></div>"#
         }
         "comment-bubble-solar" => {
-            r#"<div class="clip" data-start="0" data-duration="2.8" style="padding:12px 16px;border-radius:18px;background:rgba(26,14,14,0.92);border:1px solid rgba(247,183,51,0.35);color:#F7F5EF;font-family:var(--brand-font-body,Sora);"><div style="font-size:11px;color:#F7B733;font-weight:600;">{{author}}</div><div style="font-size:14px;margin-top:2px;">{{comment}}</div></div>"#
+            r#"<div class="clip" data-start="0" data-duration="2.8" style="padding:12px 16px;border-radius:18px;background:rgba(26,14,14,0.92);border:1px solid rgba(247,183,51,0.35);color:#F7F5EF;font-family:var(--brand-font-body,Sora);"><div style="font-size:14px;color:#F7B733;font-weight:600;">{{author}}</div><div style="font-size:15px;margin-top:2px;">{{comment}}</div></div>"#
         }
         "lower-third-solar" => {
-            r#"<div class="clip" data-start="0" data-duration="3.2" style="display:flex;align-items:center;gap:10px;padding:10px 16px;border-radius:14px;background:rgba(8,4,4,0.88);border-left:3px solid var(--brand-accent,#F05A00);color:var(--brand-ink,#F7F5EF);font-family:var(--brand-font-display,Sora);"><div><div style="font-size:15px;font-weight:600;">{{title}}</div><div style="font-size:11px;color:var(--brand-accent-secondary,#F7B733);">{{subtitle}}</div></div></div>"#
+            r#"<div class="clip" data-start="0" data-duration="3.2" style="display:flex;align-items:center;gap:10px;padding:10px 16px;border-radius:14px;background:rgba(8,4,4,0.88);border-left:3px solid var(--brand-accent,#F05A00);color:var(--brand-ink,#F7F5EF);font-family:var(--brand-font-display,Sora);"><div><div style="font-size:16px;font-weight:600;">{{title}}</div><div style="font-size:15px;color:var(--brand-accent-secondary,#F7B733);">{{subtitle}}</div></div></div>"#
         }
         _ => return None,
     };
@@ -265,6 +265,16 @@ mod tests {
             short
                 .tracks
                 .iter()
+                .find(|t| t.id == "t2")
+                .unwrap()
+                .clips
+                .is_empty(),
+            "templates must not pre-populate t2 titles/captions"
+        );
+        assert!(
+            short
+                .tracks
+                .iter()
                 .find(|t| t.id == "t1")
                 .unwrap()
                 .clips
@@ -291,6 +301,16 @@ mod tests {
         )
         .expect("faceless-explainer instantiates");
         assert_eq!(explainer.canvas.aspect_preset, AspectPreset::Square1x1);
+        assert!(
+            explainer
+                .tracks
+                .iter()
+                .find(|t| t.id == "t2")
+                .unwrap()
+                .clips
+                .is_empty(),
+            "explainer template must not pre-populate t2 titles/captions"
+        );
         assert!(
             explainer
                 .tracks

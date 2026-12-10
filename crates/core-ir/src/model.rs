@@ -161,6 +161,7 @@ pub enum CaptionPreset {
     MonoCaps,
     Karaoke,
     Minimal,
+    EditorialSerif,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -693,10 +694,34 @@ impl Project {
             .map(|c| c.start_sec + c.duration_sec)
             .fold(0.0_f64, f64::max)
     }
+
+    pub fn ensure_canonical_tracks(&mut self) -> bool {
+        if self.tracks.iter().any(|t| t.id == "t2") {
+            return false;
+        }
+        let insert_idx = self.tracks.iter().position(|t| t.id == "t1").unwrap_or(0);
+        self.tracks.insert(insert_idx, canonical_t2_track());
+        true
+    }
+}
+
+pub fn canonical_t2_track() -> Track {
+    Track {
+        id: "t2".to_string(),
+        code: "T2".to_string(),
+        name: "TEXT".to_string(),
+        subtitle: "titles".to_string(),
+        kind: TrackKind::Text,
+        muted: false,
+        solo: false,
+        locked: false,
+        clips: Vec::new(),
+    }
 }
 
 pub fn default_tracks() -> Vec<Track> {
     vec![
+        canonical_t2_track(),
         Track {
             id: "t1".to_string(),
             code: "T1".to_string(),
@@ -870,5 +895,13 @@ mod tests {
         assert!(manifest.energy_sections.is_empty());
         assert_eq!(manifest.sfx_peak_onset_sec, None);
         assert_eq!(manifest.sfx_tail_decay_sec, None);
+    }
+
+    #[test]
+    fn caption_preset_editorial_serif_roundtrips_as_snake_case() {
+        let json = serde_json::to_string(&CaptionPreset::EditorialSerif).unwrap();
+        assert_eq!(json, r#""editorial_serif""#);
+        let decoded: CaptionPreset = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, CaptionPreset::EditorialSerif);
     }
 }

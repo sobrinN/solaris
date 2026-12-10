@@ -33,12 +33,13 @@
 - `--accent`: `color-mix(in srgb, var(--laranja-criacao) 16%, var(--carbono))` — **exclusively** a dark hover tint for menu rows and selectable items. Never use `--accent` as a bright focal text or border color.
 - **Destructive Contrast Rule**: Never use `Vermelho Foco` as bare body text on Void/Carbono. Use `bg-vermelho-foco text-areia` or `border-vermelho-foco/40 bg-vermelho-foco/15 text-areia`.
 
-### Curated 7-Track Semantic Accents (Timeline Clips Only)
-Timeline clips remain low-glare obsidian (`#141010` / `#181313`) topped with a crisp **2px luminous semantic strip** so 7 tracks stay scannable without overpowering the Program Monitor:
+### Curated 8-Track Semantic Accents (Timeline Clips Only)
+Timeline clips remain low-glare obsidian (`#141010` / `#181313`) topped with a crisp **2px luminous semantic strip** so 8 tracks stay scannable without overpowering the Preview Monitor:
 
 | Track | Code | Role | Top Strip Hex |
 | --- | --- | --- | --- |
-| `T1` | `TEXT` | Word-synced captions | `#F7B733` (Amarelo Ideias) |
+| `T2` | `TEXT` | Editorial kinetic titles (`titles`) | `#FDBA74` (Warm Apricot) |
+| `T1` | `TEXT` | Word-synced captions (`captions`) | `#F7B733` (Amarelo Ideias) |
 | `G1` | `GFX` | HTML/GSAP motion overlays | `#FB7185` (Coral Rose) |
 | `V2` | `B-ROLL` | Insert footage & Ken Burns stills | `#38BDF8` (Ice Cyan) |
 | `V1` | `A-ROLL` | Primary speaker / spine cuts | `#60A5FA` (Steel Blue) |
@@ -68,7 +69,7 @@ Solaris uses a **single-family system** built on bundled **Sora** (`@fontsource-
 
 - **Pre-Editor `MediaComposer`**: `rounded-[24px]` translucent Carbono glass (`bg-carbono/80 backdrop-blur-xl border border-areia/14`).
 - **3-Zone Studio Header (`StudioHeader`) & Grounded Status Bar (`StudioStatusBar`)**: Compact `h-11` top bar with Solaris wordmark + `ProjectManagerPopover`, centered undo/redo + multi-agent Swarm Presence dot cluster, and right-aligned studio utilities (`Logs`, `AI`, `Brand`, and `.btn-solar-primary` `Export` CTA), paired with an `h-6` grounded footer displaying live engine status, revision, clip count, duration, keyboard hints, and canvas telemetry.
-- **Aspect-Aware Studio Grid & Resizable Timeline**: On `lg+` viewports, `StudioWorkspace` measures the grid height and fits the Program Monitor column snugly to `9:16`, `1:1`, or `16:9` canvases—redistributing reclaimed horizontal width to Director & Swarm (with integrated searchable 26-asset `GfxBinPanel` tab), toggleable Broadcast Scopes, and the segmented Inspector (with full-chroma 3-way color wheels, dynamic `--slider-track` fills, 5 canonical Look Presets + vignette/grain, clip transition/speed-ramp controls, and audio carving/EQ/compression controls)—above a resizable multi-track Timeline (`156–420px`) with uniform ultra-thin `26px` track rows and zero horizontal scrollbar at `1.0×` zoom.
+- **Aspect-Aware Studio Grid & Resizable Timeline**: On `lg+` viewports, `StudioWorkspace` measures the grid height and fits the Program Monitor column snugly to `9:16`, `1:1`, or `16:9` canvases—redistributing reclaimed horizontal width to Director & Swarm (`Prompt | Activity | Media` tabs), toggleable Broadcast Scopes, and the segmented Inspector (with full-chroma 3-way color wheels, dynamic `--slider-track` fills, 5 canonical Look Presets + vignette/grain, clip transition/speed-ramp controls, and audio carving/EQ/compression controls)—above a resizable multi-track Timeline (`156–420px`) with uniform ultra-thin `26px` track rows and zero horizontal scrollbar at `1.0×` zoom.
 - **Studio Panels & Cards**: `rounded-xl` / `rounded-2xl` (`12px–16px`) with hairline `border-areia/10`–`14`.
 - **Pills & Primary CTAs**: `rounded-full` with `.btn-solar-outline` hairline gradient border (`Areia` → `Laranja Criação` → `Amarelo Ideias`).
 - **Swarm Cursors**: Pure CSS `transform: translate3d(x, y, 0)` transitions (`cubic-bezier(0.16, 1, 0.3, 1)`), tagged with agent role pills (`director`, `razor`, `broll`, `grade`, `caps`, `gfx`, `mix`, `mcp`) and a 1-click **Swarm / Focus** visibility toggle.

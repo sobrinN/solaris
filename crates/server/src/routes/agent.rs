@@ -570,6 +570,8 @@ pub struct GenerateCaptionsRequest {
     pub preset: Option<solaris_core_ir::CaptionPreset>,
     #[serde(default)]
     pub words_per_burst: Option<usize>,
+    #[serde(default)]
+    pub track_id: Option<String>,
 }
 
 pub async fn generate_captions_route(
@@ -590,6 +592,9 @@ pub async fn generate_captions_route(
     }
     if let Some(wpb) = req.words_per_burst {
         args["words_per_burst"] = serde_json::json!(wpb);
+    }
+    if let Some(tid) = req.track_id {
+        args["track_id"] = serde_json::Value::String(tid);
     }
     let out = solaris_agent_runtime::tools::execute_tool(
         &state,

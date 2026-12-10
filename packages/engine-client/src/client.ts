@@ -643,7 +643,12 @@ export class SolarisEngineClient {
 
   generateCaptions(
     projectId: string,
-    req?: { media_id?: string; preset?: CaptionPreset; words_per_burst?: number },
+    req?: {
+      media_id?: string;
+      preset?: CaptionPreset;
+      words_per_burst?: number;
+      track_id?: string;
+    },
   ): Promise<{ placed_count: number }> {
     return this.request<{ placed_count: number }>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/captions/generate`,

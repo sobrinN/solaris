@@ -12,6 +12,7 @@
   --color-primary: color-mix(in srgb, #f05a00 76%, #c31818);
   --color-accent: color-mix(in srgb, #f05a00 16%, #1a0e0e);
 
+  --color-track-t2: #fdba74;
   --color-track-t1: #f7b733;
   --color-track-g1: #fb7185;
   --color-track-v2: #38bdf8;

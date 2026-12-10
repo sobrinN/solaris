@@ -1742,4 +1742,33 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn initialize_backfills_missing_t2_on_legacy_projects() {
+        let dir = std::env::temp_dir().join(format!("solaris_legacy_t2_{}", Uuid::new_v4()));
+        let projects_dir = dir.join("projects");
+        fs::create_dir_all(&projects_dir).expect("create projects dir");
+
+        let mut legacy =
+            Project::new_default("legacy_srv", solaris_core_ir::AspectPreset::Vertical9x16);
+        legacy.tracks.retain(|t| t.id != "t2");
+        assert_eq!(legacy.tracks.len(), 7);
+        let pid = legacy.id.clone();
+        save_project_atomic(&legacy, &projects_dir.join(format!("{pid}.json")))
+            .expect("save legacy project");
+
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let guard = state.inner.projects.blocking_read();
+        let loaded = guard.get(&pid).expect("project loaded").project();
+        assert_eq!(loaded.tracks.len(), 8);
+        let codes: Vec<&str> = loaded.tracks.iter().map(|t| t.code.as_str()).collect();
+        assert_eq!(codes, vec!["T2", "T1", "G1", "V2", "V1", "FX", "A1", "A2"]);
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

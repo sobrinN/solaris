@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { hasAlphaStream, inspectPngPixels } from "./media.mjs";
 
-const CANONICAL_TRACK_IDS = ["t1", "g1", "v2", "v1", "fx", "a1", "a2"];
+const CANONICAL_TRACK_IDS = ["t2", "t1", "g1", "v2", "v1", "fx", "a1", "a2"];
 
 /**
  * Asserts an HTTP response failed with the expected status (or one of allowed statuses)
@@ -231,7 +231,7 @@ export async function assertMediaProbe(probeOrPath, expectations = {}) {
 }
 
 /**
- * Asserts a Project contains Solaris's 7 canonical timeline tracks in exact order (`t1..a2`).
+ * Asserts a Project contains Solaris's 8 canonical timeline tracks in exact order (`t2..a2`).
  */
 export function assertProjectHasCanonicalTracks(project) {
   assert.ok(project && typeof project === "object", "Expected Project object");

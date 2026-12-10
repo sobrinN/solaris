@@ -329,3 +329,38 @@ fn refinement_tools_never_offer_asset_save_or_cross_role_tools() {
             .any(|n| n == "captions_generate_from_transcript")
     );
 }
+
+#[test]
+fn t2_clips_appear_before_t1_in_snapshot_and_gfx_owns_g1_t2_disjoint_from_caps() {
+    let mut project = cut_project();
+    push_clip(
+        &mut project,
+        "t2",
+        "title-1",
+        ClipKind::Gfx {
+            gfx: GfxInstance {
+                asset_id: None,
+                props: json!({}),
+                inline_html: Some("<div class=\"clip\">Title</div>".to_string()),
+                motion_assertions: Vec::new(),
+            },
+        },
+    );
+    let snapshot = build_refine_snapshot(&project, &focus(&[], &[]));
+    let track_ids: Vec<&str> = snapshot["tracks"]
+        .as_array()
+        .expect("tracks array")
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(track_ids, vec!["t2", "t1", "g1", "v1"]);
+
+    let gfx_tracks = refinement_tracks(AgentRole::Gfx);
+    let caps_tracks = refinement_tracks(AgentRole::Caps);
+    assert_eq!(gfx_tracks, &["g1", "t2"]);
+    assert_eq!(caps_tracks, &["t1"]);
+    assert!(
+        gfx_tracks.iter().all(|t| !caps_tracks.contains(t)),
+        "Gfx and Caps refinement tracks must stay disjoint to prevent parallel lock contention"
+    );
+}

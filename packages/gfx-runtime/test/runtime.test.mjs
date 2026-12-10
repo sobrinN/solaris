@@ -428,3 +428,56 @@ test("buildSandboxedGfxDoc auto-tracks gsap.timeline in __solarisAutoTimelines a
   assert.ok(autoOnly);
 });
 
+test("buildSandboxedGfxDoc selectively embeds only referenced offline @font-face declarations", () => {
+  const allReferencedDoc = buildSandboxedGfxDoc({
+    htmlSource:
+      '<div class="clip" data-start="0" data-duration="2" style="font-family:\'JetBrains Mono\',monospace">Fonts</div>',
+    props: {},
+    brandTokens: {
+      bg: "#080404",
+      surface: "#1A0E0E",
+      ink: "#F7F5EF",
+      accent: "#F05A00",
+      accent_secondary: "#F7B733",
+      font_display: "Instrument Serif",
+      font_body: "Inter",
+    },
+    durationSec: 2.0,
+  });
+
+  const expectedFaces = [
+    { family: "Sora", style: "normal", weight: "100 800" },
+    { family: "Instrument Serif", style: "normal", weight: "400" },
+    { family: "Instrument Serif", style: "italic", weight: "400" },
+    { family: "Inter", style: "normal", weight: "100 900" },
+    { family: "JetBrains Mono", style: "normal", weight: "100 800" },
+  ];
+
+  for (const face of expectedFaces) {
+    const escapedFamily = face.family.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(
+      `@font-face\\s*\\{[^}]*font-family:\\s*"${escapedFamily}";[^}]*font-style:\\s*${face.style};[^}]*font-weight:\\s*${face.weight};[^}]*font-display:\\s*block;[^}]*src:\\s*url\\("data:font/woff2;base64,[A-Za-z0-9+/=]+"\\)\\s*format\\("woff2"\\);`,
+    );
+    assert.match(allReferencedDoc, re, `missing @font-face for ${face.family} (${face.style})`);
+  }
+
+  const soraOnlyDoc = buildSandboxedGfxDoc({
+    htmlSource: '<div class="clip" data-start="0" data-duration="2">Simple Sora clip</div>',
+    props: {},
+    brandTokens: {
+      bg: "#080404",
+      surface: "#1A0E0E",
+      ink: "#F7F5EF",
+      accent: "#F05A00",
+      accent_secondary: "#F7B733",
+      font_display: "Sora",
+      font_body: "Sora",
+    },
+    durationSec: 2.0,
+  });
+  assert.match(soraOnlyDoc, /font-family:\s*"Sora"/);
+  assert.doesNotMatch(soraOnlyDoc, /font-family:\s*"Instrument Serif"/);
+  assert.doesNotMatch(soraOnlyDoc, /font-family:\s*"Inter"/);
+  assert.doesNotMatch(soraOnlyDoc, /font-family:\s*"JetBrains Mono"/);
+});
+

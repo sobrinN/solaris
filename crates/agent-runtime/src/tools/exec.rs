@@ -3,10 +3,11 @@ use std::collections::HashSet;
 use base64::Engine;
 use serde_json::{Value, json};
 use solaris_core_ir::{
-    AgentRole, AspectPreset, AudioSettings, CaptionBlock, CaptionPreset, CaptionWord, Clip,
-    ClipKind, ColorGrade, CommandMeta, ExportFormat, ExportQuality, ExportRequest, GfxInstance,
-    MediaAsset, MediaKind, MotionAssertion, Project, RgbTriplet, SavedCodeAsset, TimelineCommand,
-    TrackKind, TranscriptWord, Transform2D, validate_single_asset,
+    AgentRole, AspectPreset, AudioSettings, BrandPlaybook, CaptionBlock, CaptionPreset,
+    CaptionWord, Clip, ClipKind, ColorGrade, CommandMeta, ExportFormat, ExportQuality,
+    ExportRequest, GfxInstance, MediaAsset, MediaKind, MotionAssertion, Project, RgbTriplet,
+    SavedCodeAsset, TimelineCommand, Track, TrackKind, TranscriptWord, Transform2D,
+    validate_single_asset,
 };
 
 use crate::backend::SolarisBackend;
@@ -49,6 +50,49 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, AgentError> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| AgentError::ToolError(format!("missing required string argument '{key}'")))
+}
+
+fn optional_non_empty_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, AgentError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Some(_) => Err(AgentError::ToolError(format!(
+            "invalid argument '{key}': expected string"
+        ))),
+    }
+}
+
+fn resolve_text_track<'a>(proj: &'a Project, track_id: &str) -> Result<&'a Track, AgentError> {
+    let track = proj
+        .tracks
+        .iter()
+        .find(|t| t.id == track_id)
+        .ok_or_else(|| AgentError::ToolError(format!("track '{track_id}' not found")))?;
+    if track.kind != TrackKind::Text {
+        return Err(AgentError::ToolError(format!(
+            "track '{}' ({:?}) is not a Text track (expected t1 or t2)",
+            track.id, track.kind
+        )));
+    }
+    Ok(track)
+}
+
+fn resolve_overlay_track<'a>(proj: &'a Project, track_id: &str) -> Result<&'a Track, AgentError> {
+    let track = proj
+        .tracks
+        .iter()
+        .find(|t| t.id == track_id)
+        .ok_or_else(|| AgentError::ToolError(format!("track '{track_id}' not found")))?;
+    if !matches!(track.kind, TrackKind::Gfx | TrackKind::Text) {
+        return Err(AgentError::ToolError(format!(
+            "track '{}' ({:?}) does not support GFX overlays (expected g1, t2, or t1)",
+            track.id, track.kind
+        )));
+    }
+    Ok(track)
 }
 
 fn extract_inline_html(args: &Value) -> Option<String> {
@@ -371,6 +415,66 @@ fn tokenize_caption_text(text: &str) -> Vec<String> {
         tokens.extend(split_long_cjk_token(raw));
     }
     tokens
+}
+
+fn resolve_caption_style_defaults(
+    args: &Value,
+    preset: CaptionPreset,
+    brand: Option<&BrandPlaybook>,
+) -> Result<(String, String), AgentError> {
+    let explicit_font = optional_non_empty_str(args, "font_family")?;
+    let explicit_highlight = optional_non_empty_str(args, "highlight_color")?;
+    let brand_font = brand
+        .map(|b| b.tokens.font_display.trim())
+        .filter(|s| !s.is_empty());
+    let font_family = if let Some(f) = explicit_font {
+        f.to_string()
+    } else if preset == CaptionPreset::EditorialSerif {
+        match brand_font {
+            Some(f) if !f.eq_ignore_ascii_case("sora") => f.to_string(),
+            _ => "Instrument Serif".to_string(),
+        }
+    } else {
+        brand_font.unwrap_or("Sora").to_string()
+    };
+
+    let brand_highlight = brand
+        .map(|b| b.tokens.accent_secondary.trim())
+        .filter(|s| !s.is_empty());
+    let highlight_color = if let Some(c) = explicit_highlight {
+        c.to_string()
+    } else if preset == CaptionPreset::EditorialSerif {
+        let locked = brand.is_some_and(|b| b.lock_brand_palette);
+        match brand_highlight {
+            Some(c) if locked || !c.eq_ignore_ascii_case("#F7B733") => c.to_string(),
+            _ => "#E8C57B".to_string(),
+        }
+    } else {
+        brand_highlight.unwrap_or("#F7B733").to_string()
+    };
+    Ok((font_family, highlight_color))
+}
+
+fn apply_caption_style_patch(
+    next: &mut CaptionBlock,
+    preset: Option<CaptionPreset>,
+    font_family: Option<&str>,
+    highlight_color: Option<&str>,
+) {
+    if let Some(p) = preset {
+        next.preset = p;
+    }
+    if let Some(f) = font_family {
+        next.font_family = f.to_string();
+    } else if preset == Some(CaptionPreset::EditorialSerif) {
+        let trimmed = next.font_family.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("sora") {
+            next.font_family = "Instrument Serif".to_string();
+        }
+    }
+    if let Some(c) = highlight_color {
+        next.highlight_color = c.to_string();
+    }
 }
 
 fn build_caption_clips_from_bursts(
@@ -889,11 +993,14 @@ pub async fn execute_tool(
             let track_id = req_str(&args, "track_id")?.to_string();
             let clip_id = req_str(&args, "clip_id")?.to_string();
             let proj = backend.get_project(pid).await?;
-            let existing = proj
+            let existing_clip = proj
                 .tracks
                 .iter()
                 .find(|t| t.id == track_id)
-                .and_then(|t| t.clips.iter().find(|c| c.id == clip_id))
+                .and_then(|t| t.clips.iter().find(|c| c.id == clip_id));
+            let is_gfx_overlay = matches!(track_id.as_str(), "g1" | "t2")
+                && existing_clip.is_some_and(|c| matches!(c.payload, ClipKind::Gfx { .. }));
+            let existing = existing_clip
                 .map(|c| c.transform.clone())
                 .unwrap_or_default();
             let transform = Transform2D {
@@ -916,20 +1023,35 @@ pub async fn execute_tool(
                     .and_then(|v| parse_smart_reframe(Some(v)))
                     .or(existing.smart_reframe),
             };
+            let applied_scale = transform.scale;
             let (res, _) = backend
                 .apply_op(
                     pid,
                     TimelineCommand::UpdateClipTransform {
-                        track_id,
+                        track_id: track_id.clone(),
                         clip_id,
                         transform,
                     },
                     meta,
                 )
                 .await?;
+            let mut structured = serde_json::to_value(&res).unwrap_or_default();
+            if is_gfx_overlay
+                && applied_scale.is_finite()
+                && applied_scale < 0.99
+                && let Some(obj) = structured.as_object_mut()
+            {
+                let min_authored_font_px = (14.0 / applied_scale.max(0.25)).ceil() as u32;
+                obj.insert(
+                    "scale_font_floor_warning".to_string(),
+                    json!(format!(
+                        "Track '{track_id}' GFX transform.scale={applied_scale:.2} scales rendered CSS font sizes; keep authored font-size >= {min_authored_font_px}px so rendered size stays >= 14px CSS."
+                    )),
+                );
+            }
             Ok(ToolOutput {
                 text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
+                structured,
                 image_png_base64: None,
                 images_png_base64: Vec::new(),
             })
@@ -1460,7 +1582,12 @@ pub async fn execute_tool(
         }
         "captions.generate_from_transcript" => {
             let pid = req_str(&args, "project_id")?;
+            let track_id = optional_non_empty_str(&args, "track_id")?
+                .unwrap_or("t1")
+                .to_string();
             let proj = backend.get_project(pid).await?;
+            let target_track = resolve_text_track(&proj, &track_id)?;
+            let track_code = target_track.code.clone();
             let brand = backend.get_brand(&proj.brand_playbook_id).await.ok();
             let preset: CaptionPreset =
                 parse_optional_enum(&args, "preset")?.unwrap_or(CaptionPreset::NeonGlow);
@@ -1547,19 +1674,13 @@ pub async fn execute_tool(
             timeline_words.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
 
             if timeline_words.is_empty() {
-                return Err(AgentError::ToolError(
-                    "no transcript words mapped to placed V1/A1 clip ranges; existing T1 captions were preserved".to_string(),
-                ));
+                return Err(AgentError::ToolError(format!(
+                    "no transcript words mapped to placed V1/A1 clip ranges; existing {track_code} captions were preserved"
+                )));
             }
 
-            let font_family = brand
-                .as_ref()
-                .map(|b| b.tokens.font_display.clone())
-                .unwrap_or_else(|| "Sora".to_string());
-            let highlight_color = brand
-                .as_ref()
-                .map(|b| b.tokens.accent_secondary.clone())
-                .unwrap_or_else(|| "#F7B733".to_string());
+            let (font_family, highlight_color) =
+                resolve_caption_style_defaults(&args, preset, brand.as_ref())?;
 
             let bursts = split_caption_bursts(&timeline_words, words_per_burst, 0.6);
             let clips = build_caption_clips_from_bursts(
@@ -1571,31 +1692,29 @@ pub async fn execute_tool(
                 &highlight_color,
             );
             if clips.is_empty() {
-                return Err(AgentError::ToolError(
-                    "captions.generate_from_transcript produced 0 caption clips; existing T1 captions were preserved".to_string(),
-                ));
+                return Err(AgentError::ToolError(format!(
+                    "captions.generate_from_transcript produced 0 caption clips; existing {track_code} captions were preserved"
+                )));
             }
 
             let mut batch_cmds: Vec<TimelineCommand> = Vec::new();
-            // Replace existing caption clips on T1 so regenerating never stacks duplicates
-            if let Some(t1) = proj.tracks.iter().find(|t| t.id == "t1") {
-                for old_id in t1
-                    .clips
-                    .iter()
-                    .filter(|c| matches!(c.payload, ClipKind::Caption { .. }))
-                    .map(|c| c.id.clone())
-                {
-                    batch_cmds.push(TimelineCommand::DeleteClip {
-                        track_id: "t1".to_string(),
-                        clip_id: old_id,
-                    });
-                }
+            // Replace existing caption clips on the target text track so regenerating never stacks duplicates
+            for old_id in target_track
+                .clips
+                .iter()
+                .filter(|c| matches!(c.payload, ClipKind::Caption { .. }))
+                .map(|c| c.id.clone())
+            {
+                batch_cmds.push(TimelineCommand::DeleteClip {
+                    track_id: track_id.clone(),
+                    clip_id: old_id,
+                });
             }
 
             let placed = clips.len();
             for clip in clips {
                 batch_cmds.push(TimelineCommand::PlaceClip {
-                    track_id: "t1".to_string(),
+                    track_id: track_id.clone(),
                     clip,
                 });
             }
@@ -1605,7 +1724,9 @@ pub async fn execute_tool(
                         pid,
                         TimelineCommand::Batch {
                             commands: chunk.to_vec(),
-                            summary: Some(format!("Placed {placed} caption burst(s) on T1")),
+                            summary: Some(format!(
+                                "Placed {placed} caption burst(s) on {track_code}"
+                            )),
                         },
                         meta.clone(),
                     )
@@ -1613,35 +1734,33 @@ pub async fn execute_tool(
             }
 
             Ok(ToolOutput {
-                text: format!("Placed {placed} caption burst(s) on T1"),
-                structured: json!({ "placed_count": placed }),
+                text: format!("Placed {placed} caption burst(s) on {track_code}"),
+                structured: json!({ "placed_count": placed, "track_id": track_id }),
                 image_png_base64: None,
                 images_png_base64: Vec::new(),
             })
         }
         "captions.set_style" => {
             let pid = req_str(&args, "project_id")?;
+            let track_id = optional_non_empty_str(&args, "track_id")?
+                .unwrap_or("t1")
+                .to_string();
             let preset: CaptionPreset = args
                 .get("preset")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .ok_or_else(|| AgentError::ToolError("invalid caption preset".to_string()))?;
+            let font_arg = optional_non_empty_str(&args, "font_family")?;
+            let highlight_arg = optional_non_empty_str(&args, "highlight_color")?;
             let proj = backend.get_project(pid).await?;
-            let Some(t1) = proj.tracks.iter().find(|t| t.id == "t1") else {
-                return Err(AgentError::ToolError("T1 track missing".to_string()));
-            };
+            let target_track = resolve_text_track(&proj, &track_id)?;
+            let track_code = target_track.code.clone();
             let mut batch_cmds: Vec<TimelineCommand> = Vec::new();
-            for clip in &t1.clips {
+            for clip in &target_track.clips {
                 if let ClipKind::Caption { caption } = &clip.payload {
                     let mut next = caption.clone();
-                    next.preset = preset;
-                    if let Some(f) = args.get("font_family").and_then(|v| v.as_str()) {
-                        next.font_family = f.to_string();
-                    }
-                    if let Some(c) = args.get("highlight_color").and_then(|v| v.as_str()) {
-                        next.highlight_color = c.to_string();
-                    }
+                    apply_caption_style_patch(&mut next, Some(preset), font_arg, highlight_arg);
                     batch_cmds.push(TimelineCommand::UpdateCaptionClip {
-                        track_id: "t1".to_string(),
+                        track_id: track_id.clone(),
                         clip_id: clip.id.clone(),
                         caption: next,
                     });
@@ -1656,7 +1775,7 @@ pub async fn execute_tool(
                             TimelineCommand::Batch {
                                 commands: chunk.to_vec(),
                                 summary: Some(format!(
-                                    "Updated style on {updated} caption clip(s)"
+                                    "Updated style on {updated} caption clip(s) on {track_code}"
                                 )),
                             },
                             meta.clone(),
@@ -1665,15 +1784,20 @@ pub async fn execute_tool(
                 }
             }
             Ok(ToolOutput {
-                text: format!("Updated style on {updated} caption clip(s)"),
-                structured: json!({ "updated_count": updated }),
+                text: format!("Updated style on {updated} caption clip(s) on {track_code}"),
+                structured: json!({ "updated_count": updated, "track_id": track_id }),
                 image_png_base64: None,
                 images_png_base64: Vec::new(),
             })
         }
         "captions.place_script" => {
             let pid = req_str(&args, "project_id")?;
+            let track_id = optional_non_empty_str(&args, "track_id")?
+                .unwrap_or("t1")
+                .to_string();
             let proj = backend.get_project(pid).await?;
+            let target_track = resolve_text_track(&proj, &track_id)?;
+            let track_code = target_track.code.clone();
             let brand = backend.get_brand(&proj.brand_playbook_id).await.ok();
             let preset: CaptionPreset =
                 parse_optional_enum(&args, "preset")?.unwrap_or(CaptionPreset::NeonGlow);
@@ -1806,14 +1930,8 @@ pub async fn execute_tool(
                 segment_word_groups.push(seg_words);
             }
 
-            let font_family = brand
-                .as_ref()
-                .map(|b| b.tokens.font_display.clone())
-                .unwrap_or_else(|| "Sora".to_string());
-            let highlight_color = brand
-                .as_ref()
-                .map(|b| b.tokens.accent_secondary.clone())
-                .unwrap_or_else(|| "#F7B733".to_string());
+            let (font_family, highlight_color) =
+                resolve_caption_style_defaults(&args, preset, brand.as_ref())?;
 
             // Pre-build and validate all bursts & clips BEFORE touching existing T1 clips.
             let bursts: Vec<Vec<&TranscriptWord>> = segment_word_groups
@@ -1834,8 +1952,8 @@ pub async fn execute_tool(
                 ));
             }
 
-            if replace_existing && let Some(t1) = proj.tracks.iter().find(|t| t.id == "t1") {
-                let existing_cap_ids: Vec<String> = t1
+            if replace_existing {
+                let existing_cap_ids: Vec<String> = target_track
                     .clips
                     .iter()
                     .filter(|c| matches!(c.payload, ClipKind::Caption { .. }))
@@ -1846,7 +1964,7 @@ pub async fn execute_tool(
                         .apply_op(
                             pid,
                             TimelineCommand::DeleteClip {
-                                track_id: "t1".to_string(),
+                                track_id: track_id.clone(),
                                 clip_id: old_id,
                             },
                             meta.clone(),
@@ -1861,7 +1979,7 @@ pub async fn execute_tool(
                     .apply_op(
                         pid,
                         TimelineCommand::PlaceClip {
-                            track_id: "t1".to_string(),
+                            track_id: track_id.clone(),
                             clip,
                         },
                         meta.clone(),
@@ -1871,10 +1989,11 @@ pub async fn execute_tool(
             }
 
             Ok(ToolOutput {
-                text: format!("Placed {placed} scripted caption burst(s) on T1"),
+                text: format!("Placed {placed} scripted caption burst(s) on {track_code}"),
                 structured: json!({
                     "placed_count": placed,
                     "truncated_segments": truncated_segments,
+                    "track_id": track_id,
                 }),
                 image_png_base64: None,
                 images_png_base64: Vec::new(),
@@ -1956,14 +2075,44 @@ pub async fn execute_tool(
         "gfx.update_clip" => {
             let pid = req_str(&args, "project_id")?;
             let clip_id = req_str(&args, "clip_id")?.to_string();
+            let req_track_id = optional_non_empty_str(&args, "track_id")?;
             let proj = backend.get_project(pid).await?;
-            let existing = proj
-                .tracks
-                .iter()
-                .find(|t| t.id == "g1")
-                .and_then(|t| t.clips.iter().find(|c| c.id == clip_id))
-                .cloned()
-                .ok_or_else(|| AgentError::ToolError(format!("G1 clip '{clip_id}' not found")))?;
+            let (track_id, existing) = if let Some(tid) = req_track_id {
+                let track = resolve_overlay_track(&proj, tid)?;
+                let clip = track
+                    .clips
+                    .iter()
+                    .find(|c| c.id == clip_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        AgentError::ToolError(format!("{} clip '{clip_id}' not found", track.code))
+                    })?;
+                (track.id.clone(), clip)
+            } else {
+                let mut overlay_tracks: Vec<&Track> = proj
+                    .tracks
+                    .iter()
+                    .filter(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text))
+                    .collect();
+                overlay_tracks.sort_by_key(|t| match t.id.as_str() {
+                    "g1" => 0,
+                    "t2" => 1,
+                    "t1" => 2,
+                    _ => 3,
+                });
+                overlay_tracks
+                    .into_iter()
+                    .find_map(|t| {
+                        t.clips
+                            .iter()
+                            .find(|c| c.id == clip_id)
+                            .cloned()
+                            .map(|c| (t.id.clone(), c))
+                    })
+                    .ok_or_else(|| {
+                        AgentError::ToolError(format!("GFX clip '{clip_id}' not found on G1/T2/T1"))
+                    })?
+            };
             let ClipKind::Gfx { gfx } = &existing.payload else {
                 return Err(AgentError::ToolError(format!(
                     "clip '{clip_id}' is not a GFX clip"
@@ -2029,11 +2178,11 @@ pub async fn execute_tool(
                     TimelineCommand::Batch {
                         commands: vec![
                             TimelineCommand::DeleteClip {
-                                track_id: "g1".to_string(),
+                                track_id: track_id.clone(),
                                 clip_id: clip_id.clone(),
                             },
                             TimelineCommand::PlaceGfx {
-                                track_id: "g1".to_string(),
+                                track_id: track_id.clone(),
                                 clip_id: clip_id.clone(),
                                 label: label.clone(),
                                 start_sec,
@@ -2041,7 +2190,7 @@ pub async fn execute_tool(
                                 gfx: next_gfx,
                             },
                             TimelineCommand::UpdateClipTransform {
-                                track_id: "g1".to_string(),
+                                track_id,
                                 clip_id: clip_id.clone(),
                                 transform: existing.transform.clone(),
                             },
@@ -2065,13 +2214,32 @@ pub async fn execute_tool(
         "captions.update_clip" => {
             let pid = req_str(&args, "project_id")?;
             let clip_id = req_str(&args, "clip_id")?.to_string();
+            let req_track_id = optional_non_empty_str(&args, "track_id")?;
             let proj = backend.get_project(pid).await?;
-            let clip = proj
-                .tracks
-                .iter()
-                .find(|t| t.id == "t1")
-                .and_then(|t| t.clips.iter().find(|c| c.id == clip_id))
-                .ok_or_else(|| AgentError::ToolError(format!("T1 clip '{clip_id}' not found")))?;
+            let (track_id, clip) = if let Some(tid) = req_track_id {
+                let track = resolve_text_track(&proj, tid)?;
+                let clip = track
+                    .clips
+                    .iter()
+                    .find(|c| c.id == clip_id)
+                    .ok_or_else(|| {
+                        AgentError::ToolError(format!("{} clip '{clip_id}' not found", track.code))
+                    })?;
+                (track.id.clone(), clip)
+            } else {
+                proj.tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Text)
+                    .find_map(|t| {
+                        t.clips
+                            .iter()
+                            .find(|c| c.id == clip_id)
+                            .map(|c| (t.id.clone(), c))
+                    })
+                    .ok_or_else(|| {
+                        AgentError::ToolError(format!("Text clip '{clip_id}' not found on T1/T2"))
+                    })?
+            };
             let ClipKind::Caption { caption } = &clip.payload else {
                 return Err(AgentError::ToolError(format!(
                     "clip '{clip_id}' is not a caption clip"
@@ -2087,17 +2255,12 @@ pub async fn execute_tool(
             {
                 next.words = retime_caption_words(&caption.words, text, clip);
             }
-            if let Some(preset) = parse_optional_enum::<CaptionPreset>(&args, "preset")? {
-                next.preset = preset;
-            }
-            if let Some(f) = args.get("font_family").and_then(|v| v.as_str()) {
-                next.font_family = f.to_string();
-            }
-            if let Some(c) = args.get("highlight_color").and_then(|v| v.as_str()) {
-                next.highlight_color = c.to_string();
-            }
+            let preset = parse_optional_enum::<CaptionPreset>(&args, "preset")?;
+            let font_arg = optional_non_empty_str(&args, "font_family")?;
+            let highlight_arg = optional_non_empty_str(&args, "highlight_color")?;
+            apply_caption_style_patch(&mut next, preset, font_arg, highlight_arg);
             batch_cmds.push(TimelineCommand::UpdateCaptionClip {
-                track_id: "t1".to_string(),
+                track_id,
                 clip_id,
                 caption: next,
             });
@@ -2111,10 +2274,15 @@ pub async fn execute_tool(
         }
         "gfx.place" => {
             let pid = req_str(&args, "project_id")?;
+            let track_id = optional_non_empty_str(&args, "track_id")?
+                .unwrap_or("g1")
+                .to_string();
             let clip_id = req_str(&args, "clip_id")?.to_string();
             let label = req_str(&args, "label")?.to_string();
             let start_sec = req_f64(&args, "start_sec")?;
             let duration_sec = req_f64(&args, "duration_sec")?;
+            let proj = backend.get_project(pid).await?;
+            resolve_overlay_track(&proj, &track_id)?;
             let asset_id = args
                 .get("asset_id")
                 .and_then(|v| v.as_str())
@@ -2156,7 +2324,7 @@ pub async fn execute_tool(
                 .apply_op(
                     pid,
                     TimelineCommand::PlaceGfx {
-                        track_id: "g1".to_string(),
+                        track_id,
                         clip_id: clip_id.clone(),
                         label,
                         start_sec,
@@ -2790,8 +2958,9 @@ async fn finalize_gfx_tool_with_preflight(
         && let Some(clip) = updated_project
             .tracks
             .iter()
-            .find(|t| t.id == "g1")
-            .and_then(|t| t.clips.iter().find(|c| c.id == clip_id))
+            .filter(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text))
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id && matches!(c.payload, ClipKind::Gfx { .. }))
     {
         let anchor = format!("timeline.clip.{clip_id}");
         let short_lbl: String = clip.label.chars().take(18).collect();
@@ -2899,8 +3068,8 @@ mod tests {
     use super::*;
     use crate::backend::{BoxFuture, CapturedFrame, KeyframeResult};
     use solaris_core_ir::{
-        AgentRole, BrandPlaybook, ExportJobStatus, ExportRequest, MediaIntelligenceManifest,
-        OpResult, ProjectEngine,
+        AgentRole, ExportJobStatus, ExportRequest, MediaIntelligenceManifest, OpResult,
+        ProjectEngine,
     };
     use tokio::sync::RwLock;
 
@@ -3843,8 +4012,14 @@ mod tests {
             .is_err()
         );
 
-        // All four presets parse cleanly, and same word count preserves timings
-        for preset in ["neon_glow", "mono_caps", "karaoke", "minimal"] {
+        // All five presets parse cleanly, and same word count preserves timings
+        for (preset, expected) in [
+            ("neon_glow", CaptionPreset::NeonGlow),
+            ("mono_caps", CaptionPreset::MonoCaps),
+            ("karaoke", CaptionPreset::Karaoke),
+            ("minimal", CaptionPreset::Minimal),
+            ("editorial_serif", CaptionPreset::EditorialSerif),
+        ] {
             execute_tool(
                 &backend,
                 "captions.update_clip",
@@ -3858,11 +4033,18 @@ mod tests {
             )
             .await
             .unwrap();
+            let current = backend.get_project(&pid).await.unwrap();
+            let t1_cur = current.tracks.iter().find(|t| t.id == "t1").unwrap();
+            let ClipKind::Caption { caption } = &t1_cur.clips[0].payload else {
+                panic!("expected caption clip");
+            };
+            assert_eq!(caption.preset, expected);
         }
         let after_same = backend.get_project(&pid).await.unwrap();
         let t1 = after_same.tracks.iter().find(|t| t.id == "t1").unwrap();
         if let ClipKind::Caption { caption } = &t1.clips[0].payload {
-            assert_eq!(caption.preset, CaptionPreset::Minimal);
+            assert_eq!(caption.preset, CaptionPreset::EditorialSerif);
+            assert_eq!(caption.font_family, "Instrument Serif");
             assert_eq!(caption.words.len(), 2);
             assert_eq!(
                 (caption.words[0].start_sec, caption.words[0].end_sec),
@@ -4404,5 +4586,464 @@ mod tests {
         .unwrap();
         assert_eq!(review_out.images_png_base64.len(), 1);
         assert_eq!(review_out.structured["sheets"][0]["mode"], "beats");
+    }
+
+    #[tokio::test]
+    async fn t2_track_supports_captions_and_gfx_title_placement_and_updates() {
+        let project = Project::new_default("t2_tools_test", AspectPreset::Vertical9x16);
+        let pid = project.id.clone();
+        let backend = ExecMockBackend {
+            engine: RwLock::new(ProjectEngine::new(project)),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        };
+        let meta = CommandMeta::default();
+
+        // 1. captions.place_script onto track_id: "t2" leaves T1 untouched and places on T2
+        let cap_out = execute_tool(
+            &backend,
+            "captions.place_script",
+            json!({
+                "project_id": pid,
+                "track_id": "t2",
+                "preset": "minimal",
+                "words_per_burst": 4,
+                "y": -0.25,
+                "segments": [
+                    { "text": "Kinetic chapter headline", "start_sec": 0.0, "duration_sec": 2.5 }
+                ]
+            }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cap_out.structured["placed_count"], 1);
+        assert_eq!(cap_out.structured["track_id"], "t2");
+        assert!(cap_out.text.contains("T2"));
+
+        let t2_cap_id = {
+            let proj = backend.get_project(&pid).await.unwrap();
+            assert!(
+                proj.tracks
+                    .iter()
+                    .find(|t| t.id == "t1")
+                    .unwrap()
+                    .clips
+                    .is_empty(),
+                "T1 must remain empty when placing onto T2"
+            );
+            let t2 = proj.tracks.iter().find(|t| t.id == "t2").unwrap();
+            assert_eq!(t2.clips.len(), 1);
+            assert!((t2.clips[0].transform.y - -0.25).abs() < 1e-6);
+            t2.clips[0].id.clone()
+        };
+
+        // 2. captions.set_style & captions.update_clip target T2 cleanly (explicit and auto-detected)
+        execute_tool(
+            &backend,
+            "captions.set_style",
+            json!({
+                "project_id": pid,
+                "track_id": "t2",
+                "preset": "karaoke",
+                "highlight_color": "#F05A00"
+            }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        execute_tool(
+            &backend,
+            "captions.update_clip",
+            json!({
+                "project_id": pid,
+                "clip_id": t2_cap_id,
+                "text": "Updated chapter title"
+            }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        {
+            let proj = backend.get_project(&pid).await.unwrap();
+            let t2 = proj.tracks.iter().find(|t| t.id == "t2").unwrap();
+            let ClipKind::Caption { caption } = &t2.clips[0].payload else {
+                panic!("expected Caption clip on T2");
+            };
+            assert_eq!(caption.preset, CaptionPreset::Karaoke);
+            assert_eq!(caption.highlight_color, "#F05A00");
+            assert_eq!(t2.clips[0].label, "Updated chapter title");
+        }
+
+        // 3. captions.* rejects non-Text tracks (e.g. "g1")
+        assert!(
+            execute_tool(
+                &backend,
+                "captions.place_script",
+                json!({
+                    "project_id": pid,
+                    "track_id": "g1",
+                    "segments": [{ "text": "Bad", "start_sec": 0.0, "duration_sec": 1.0 }]
+                }),
+                meta.clone(),
+            )
+            .await
+            .is_err()
+        );
+
+        // 4. gfx.place onto track_id: "t2" + gfx.update_clip (auto-resolving "t2" without track_id)
+        execute_tool(
+            &backend,
+            "gfx.place",
+            json!({
+                "project_id": pid,
+                "track_id": "t2",
+                "clip_id": "t2-title-1",
+                "label": "Hero Kinetic Title",
+                "start_sec": 2.6,
+                "duration_sec": 2.4,
+                "inline_html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.4\" style=\"color:var(--brand-ink)\">TITLE</div>",
+                "props": { "title": "V1" }
+            }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        backend
+            .apply_op(
+                &pid,
+                TimelineCommand::UpdateClipTransform {
+                    track_id: "t2".into(),
+                    clip_id: "t2-title-1".into(),
+                    transform: Transform2D {
+                        y: -0.18,
+                        ..Transform2D::default()
+                    },
+                },
+                meta.clone(),
+            )
+            .await
+            .unwrap();
+
+        // Update without passing track_id: must locate clip on T2 and keep it on T2 (not G1)
+        execute_tool(
+            &backend,
+            "gfx.update_clip",
+            json!({
+                "project_id": pid,
+                "clip_id": "t2-title-1",
+                "label": "Refined Kinetic Title",
+                "props": { "subtitle": "V2" }
+            }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        {
+            let proj = backend.get_project(&pid).await.unwrap();
+            assert!(
+                proj.tracks
+                    .iter()
+                    .find(|t| t.id == "g1")
+                    .unwrap()
+                    .clips
+                    .is_empty(),
+                "G1 must stay empty when updating a T2 GFX title"
+            );
+            let t2 = proj.tracks.iter().find(|t| t.id == "t2").unwrap();
+            let title_clip = t2.clips.iter().find(|c| c.id == "t2-title-1").unwrap();
+            assert_eq!(title_clip.label, "Refined Kinetic Title");
+            assert!((title_clip.transform.y - -0.18).abs() < 1e-6);
+            let ClipKind::Gfx { gfx } = &title_clip.payload else {
+                panic!("expected Gfx clip on T2");
+            };
+            assert_eq!(gfx.props["title"], "V1");
+            assert_eq!(gfx.props["subtitle"], "V2");
+        }
+
+        // 5. gfx.place rejects non-overlay tracks (e.g. "v1")
+        assert!(
+            execute_tool(
+                &backend,
+                "gfx.place",
+                json!({
+                    "project_id": pid,
+                    "track_id": "v1",
+                    "clip_id": "bad-gfx",
+                    "label": "Bad",
+                    "start_sec": 0.0,
+                    "duration_sec": 1.0,
+                    "inline_html": "<div class=\"clip\" data-start=\"0\" data-duration=\"1\">Bad</div>"
+                }),
+                meta,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn editorial_serif_caption_tools_apply_font_and_highlight_defaults_and_overrides() {
+        let mut project = Project::new_default("editorial_serif_caps", AspectPreset::Vertical9x16);
+        let pid = project.id.clone();
+        project.media_pool.push(MediaAsset {
+            id: "m1".into(),
+            name: "talk.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: "/tmp/talk.mp4".into(),
+            added_at: project.created_at,
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 4.0,
+                has_audio: true,
+                transcript: vec![
+                    TranscriptWord {
+                        word: "Clean".into(),
+                        start_sec: 0.1,
+                        end_sec: 0.5,
+                    },
+                    TranscriptWord {
+                        word: "editorial".into(),
+                        start_sec: 0.5,
+                        end_sec: 1.0,
+                    },
+                ],
+                ..MediaIntelligenceManifest::default()
+            },
+        });
+        let mut engine = ProjectEngine::new(project);
+        let meta = CommandMeta::default();
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "v1".into(),
+                    clip: Clip {
+                        id: "v1-1".into(),
+                        label: "talk".into(),
+                        start_sec: 0.0,
+                        duration_sec: 3.0,
+                        source_in_sec: 0.0,
+                        transform: Transform2D::default(),
+                        audio: AudioSettings::default(),
+                        payload: ClipKind::Media {
+                            media_id: "m1".into(),
+                            ken_burns: false,
+                        },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
+                    },
+                },
+                meta.clone(),
+            )
+            .unwrap();
+        let backend = ExecMockBackend {
+            engine: RwLock::new(engine),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        };
+
+        // 1. generate_from_transcript with editorial_serif defaults Sora -> Instrument Serif + #E8C57B
+        execute_tool(
+            &backend,
+            "captions.generate_from_transcript",
+            json!({ "project_id": pid, "preset": "editorial_serif" }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        {
+            let proj = backend.get_project(&pid).await.unwrap();
+            let t1 = proj.tracks.iter().find(|t| t.id == "t1").unwrap();
+            let ClipKind::Caption { caption } = &t1.clips[0].payload else {
+                panic!("expected caption");
+            };
+            assert_eq!(caption.preset, CaptionPreset::EditorialSerif);
+            assert_eq!(caption.font_family, "Instrument Serif");
+            assert_eq!(caption.highlight_color, "#E8C57B");
+        }
+
+        // 2. generate_from_transcript honors explicit font_family and highlight_color overrides
+        execute_tool(
+            &backend,
+            "captions.generate_from_transcript",
+            json!({
+                "project_id": pid,
+                "preset": "editorial_serif",
+                "font_family": "Inter",
+                "highlight_color": "#D4AF37"
+            }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        {
+            let proj = backend.get_project(&pid).await.unwrap();
+            let t1 = proj.tracks.iter().find(|t| t.id == "t1").unwrap();
+            let ClipKind::Caption { caption } = &t1.clips[0].payload else {
+                panic!("expected caption");
+            };
+            assert_eq!(caption.font_family, "Inter");
+            assert_eq!(caption.highlight_color, "#D4AF37");
+        }
+
+        // 3. place_script with editorial_serif applies defaults and supports explicit overrides
+        execute_tool(
+            &backend,
+            "captions.place_script",
+            json!({
+                "project_id": pid,
+                "track_id": "t2",
+                "preset": "editorial_serif",
+                "segments": [{ "text": "Editorial title card", "start_sec": 0.0, "duration_sec": 2.0 }]
+            }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        {
+            let proj = backend.get_project(&pid).await.unwrap();
+            let t2 = proj.tracks.iter().find(|t| t.id == "t2").unwrap();
+            let ClipKind::Caption { caption } = &t2.clips[0].payload else {
+                panic!("expected caption on T2");
+            };
+            assert_eq!(caption.preset, CaptionPreset::EditorialSerif);
+            assert_eq!(caption.font_family, "Instrument Serif");
+            assert_eq!(caption.highlight_color, "#E8C57B");
+        }
+
+        // 4. set_style switching Sora -> editorial_serif updates font_family to Instrument Serif,
+        // while preserving custom non-Sora font_family
+        execute_tool(
+            &backend,
+            "captions.place_script",
+            json!({
+                "project_id": pid,
+                "track_id": "t1",
+                "preset": "minimal",
+                "segments": [{ "text": "Default Sora start", "start_sec": 0.0, "duration_sec": 2.0 }]
+            }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        execute_tool(
+            &backend,
+            "captions.set_style",
+            json!({ "project_id": pid, "track_id": "t1", "preset": "editorial_serif" }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        {
+            let proj = backend.get_project(&pid).await.unwrap();
+            let t1 = proj.tracks.iter().find(|t| t.id == "t1").unwrap();
+            let ClipKind::Caption { caption } = &t1.clips[0].payload else {
+                panic!("expected caption on T1");
+            };
+            assert_eq!(caption.preset, CaptionPreset::EditorialSerif);
+            assert_eq!(caption.font_family, "Instrument Serif");
+        }
+
+        // Custom font ("Inter") is preserved when switching preset to editorial_serif without font_family
+        execute_tool(
+            &backend,
+            "captions.set_style",
+            json!({
+                "project_id": pid,
+                "track_id": "t1",
+                "preset": "minimal",
+                "font_family": "Inter"
+            }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        execute_tool(
+            &backend,
+            "captions.set_style",
+            json!({ "project_id": pid, "track_id": "t1", "preset": "editorial_serif" }),
+            meta,
+        )
+        .await
+        .unwrap();
+        let final_proj = backend.get_project(&pid).await.unwrap();
+        let final_t1 = final_proj.tracks.iter().find(|t| t.id == "t1").unwrap();
+        let ClipKind::Caption { caption } = &final_t1.clips[0].payload else {
+            panic!("expected caption on T1");
+        };
+        assert_eq!(caption.preset, CaptionPreset::EditorialSerif);
+        assert_eq!(caption.font_family, "Inter");
+    }
+
+    #[tokio::test]
+    async fn timeline_set_transform_warns_when_scaling_down_gfx_overlay_below_099() {
+        let proj = Project::new_default("set_transform_scale_warn", AspectPreset::Vertical9x16);
+        let pid = proj.id.clone();
+        let mut engine = ProjectEngine::new(proj);
+        let meta = CommandMeta::default();
+        engine
+            .apply(
+                TimelineCommand::PlaceGfx {
+                    track_id: "g1".into(),
+                    clip_id: "g1-pill".into(),
+                    label: "Pill".into(),
+                    start_sec: 0.0,
+                    duration_sec: 3.0,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: json!({}),
+                        inline_html: Some(r#"<div class="clip">Pill</div>"#.into()),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                meta.clone(),
+            )
+            .unwrap();
+        let backend = ExecMockBackend {
+            engine: RwLock::new(engine),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        };
+
+        let down_out = execute_tool(
+            &backend,
+            "timeline.set_transform",
+            json!({
+                "project_id": pid,
+                "track_id": "g1",
+                "clip_id": "g1-pill",
+                "scale": 0.94
+            }),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+        let warn = down_out.structured["scale_font_floor_warning"]
+            .as_str()
+            .expect("expected scale_font_floor_warning for scale 0.94 on g1 GFX");
+        assert!(warn.contains("15px"), "got {warn}");
+        assert!(warn.contains("14px CSS"), "got {warn}");
+
+        let reset_out = execute_tool(
+            &backend,
+            "timeline.set_transform",
+            json!({
+                "project_id": pid,
+                "track_id": "g1",
+                "clip_id": "g1-pill",
+                "scale": 1.0
+            }),
+            meta,
+        )
+        .await
+        .unwrap();
+        assert!(
+            reset_out
+                .structured
+                .get("scale_font_floor_warning")
+                .is_none()
+        );
     }
 }

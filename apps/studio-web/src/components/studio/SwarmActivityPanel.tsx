@@ -59,8 +59,6 @@ interface SwarmActivityPanelProps {
   activityLog: ActivityEntry[];
   mediaTabContent?: React.ReactNode;
   mediaCount?: number;
-  assetsTabContent?: React.ReactNode;
-  assetsCount?: number;
   onAttachFiles?: (files: File[]) => void;
   onOpenLogsDrawer: () => void;
   onStartSwarm: (options: StartSwarmOptions) => Promise<void>;
@@ -93,7 +91,7 @@ function QaScoreBadge({ passed, score }: { passed: boolean; score: number }) {
   const meetsContract = passed && score >= 80;
   return (
     <span
-      className={`tabular-nums rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
+      className={`shrink-0 whitespace-nowrap tabular-nums rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
         meetsContract
           ? "bg-amarelo-ideias/20 text-amarelo-ideias"
           : "bg-laranja-criacao/25 text-areia"
@@ -153,8 +151,6 @@ export function SwarmActivityPanel({
   activityLog,
   mediaTabContent,
   mediaCount,
-  assetsTabContent,
-  assetsCount,
   onAttachFiles,
   onOpenLogsDrawer,
   onStartSwarm,
@@ -163,7 +159,7 @@ export function SwarmActivityPanel({
 }: SwarmActivityPanelProps) {
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
-  const [activeTab, setActiveTab] = useState<"prompt" | "activity" | "media" | "assets">("prompt");
+  const [activeTab, setActiveTab] = useState<"prompt" | "activity" | "media">("prompt");
   const [omittedClipIds, setOmittedClipIds] = useState<string[]>([]);
   const [history, setHistory] = useState<DirectorTurn[]>(() =>
     loadDirectorHistory(getSessionStorage(), projectId),
@@ -263,18 +259,15 @@ export function SwarmActivityPanel({
   };
 
   const tabs = useMemo(() => {
-    const base: Array<{ id: "prompt" | "activity" | "media" | "assets"; label: string; count?: number }> = [
+    const base: Array<{ id: "prompt" | "activity" | "media"; label: string; count?: number }> = [
       { id: "prompt", label: "Prompt" },
       { id: "activity", label: "Activity", count: activityLog.length > 0 ? activityLog.length : undefined },
     ];
     if (mediaTabContent) {
       base.push({ id: "media", label: "Media", count: mediaCount });
     }
-    if (assetsTabContent) {
-      base.push({ id: "assets", label: "Assets", count: assetsCount });
-    }
     return base;
-  }, [activityLog.length, mediaTabContent, mediaCount, assetsTabContent, assetsCount]);
+  }, [activityLog.length, mediaTabContent, mediaCount]);
 
   return (
     <div className="@container solaris-panel flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl">
@@ -413,11 +406,11 @@ export function SwarmActivityPanel({
               onClick={() => setActiveTab("activity")}
               className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-areia/10 bg-void/65 px-2.5 py-1.5 text-left text-[10px] transition-colors hover:border-amarelo-ideias/40 hover:bg-accent motion-reduce:transition-none"
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-semibold text-areia/85">QA</span>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span className="shrink-0 font-semibold text-areia/85">QA</span>
                   <span
-                    className={`tabular-nums font-semibold ${
+                    className={`shrink-0 tabular-nums font-semibold ${
                       latestQaReport.passed && latestQaReport.score >= 80
                         ? "text-amarelo-ideias"
                         : "text-laranja-criacao"
@@ -427,17 +420,17 @@ export function SwarmActivityPanel({
                   </span>
                   <QaScoreBadge passed={latestQaReport.passed} score={latestQaReport.score} />
                   {qaCounts.issues > 0 && (
-                    <span className="tabular-nums rounded bg-vermelho-foco px-1.5 py-0.5 text-[9px] font-semibold uppercase text-areia">
+                    <span className="shrink-0 whitespace-nowrap tabular-nums rounded bg-vermelho-foco px-1.5 py-0.5 text-[9px] font-semibold uppercase text-areia">
                       {qaCounts.issues} {qaCounts.issues === 1 ? "issue" : "issues"}
                     </span>
                   )}
                   {qaCounts.warnings > 0 && (
-                    <span className="tabular-nums rounded bg-laranja-criacao/25 px-1.5 py-0.5 text-[9px] font-medium text-areia/90">
+                    <span className="shrink-0 whitespace-nowrap tabular-nums rounded bg-laranja-criacao/25 px-1.5 py-0.5 text-[9px] font-medium text-areia/90">
                       {qaCounts.warnings} warn
                     </span>
                   )}
                 </div>
-                <span className="tabular-nums text-areia/50">
+                <span className="shrink-0 whitespace-nowrap tabular-nums text-areia/50">
                   {latestQaReport.frames_inspected}f · {latestQaReport.auto_fixes_applied} fixed
                 </span>
               </div>
@@ -637,9 +630,9 @@ export function SwarmActivityPanel({
         <div className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-0.5">
           {latestQaReport && (
             <div className="rounded-lg border border-areia/12 bg-void/75 px-2.5 py-2 text-[10px]">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-semibold text-areia">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span className="shrink-0 font-semibold text-areia">
                     QA Score{" "}
                     <span
                       className={`tabular-nums ${
@@ -653,7 +646,7 @@ export function SwarmActivityPanel({
                   </span>
                   <QaScoreBadge passed={latestQaReport.passed} score={latestQaReport.score} />
                 </div>
-                <span className="tabular-nums text-areia/60">
+                <span className="shrink-0 whitespace-nowrap tabular-nums text-areia/60">
                   {latestQaReport.frames_inspected}f · {latestQaReport.auto_fixes_applied} fixed
                 </span>
               </div>
@@ -735,13 +728,6 @@ export function SwarmActivityPanel({
       {activeTab === "media" && mediaTabContent && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {mediaTabContent}
-        </div>
-      )}
-
-      {/* TAB 4: ASSETS (GFX BIN) */}
-      {activeTab === "assets" && assetsTabContent && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {assetsTabContent}
         </div>
       )}
       </div>

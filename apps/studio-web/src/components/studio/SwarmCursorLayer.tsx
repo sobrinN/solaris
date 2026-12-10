@@ -57,7 +57,7 @@ const CHOREOGRAPHY_ACTORS: Array<{
   { agentId: "razor-01", role: "razor", anchors: ["timeline.track.v1"], xBias: 0.22, label: "trimming breath" },
   { agentId: "caps-01", role: "caps", anchors: ["timeline.track.t1", "captions.inspector"], xBias: 0.36, label: "syncing captions" },
   { agentId: "grade-01", role: "grade", anchors: ["color.inspector", "scopes.panel"], xBias: 0.42, label: "balancing grade" },
-  { agentId: "gfx-01", role: "gfx", anchors: ["timeline.track.g1", "effects.library"], xBias: 0.48, label: "crafting motion" },
+  { agentId: "gfx-01", role: "gfx", anchors: ["timeline.track.g1", "timeline.track.t2"], xBias: 0.48, label: "crafting motion" },
   { agentId: "inspector-01", role: "inspector", anchors: ["program.stage", "timeline.track.g1"], xBias: 0.56, label: "inspecting QA 80+" },
   { agentId: "broll-01", role: "b_roll", anchors: ["timeline.track.v2", "media.pool"], xBias: 0.62, label: "syncing insert" },
   { agentId: "mix-01", role: "mix", anchors: ["timeline.track.a2", "audio.mixer"], xBias: 0.72, label: "ducking -18 dB" },
@@ -301,7 +301,7 @@ export function SwarmCursorLayer({
               {
                 agentId: "director-01",
                 role: "director" as AgentRole,
-                anchors: ["media.pool", "timeline", "effects.library"],
+                anchors: ["media.pool", "timeline"],
                 xBias: 0.45,
                 label: "orchestrating",
               },

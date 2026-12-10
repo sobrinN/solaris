@@ -436,11 +436,22 @@ pub fn capture_composited_frame_png(
     ])
     .arg(output_png);
 
+    let _ = std::fs::remove_file(output_png);
     let out = cmd.output()?;
     if !out.status.success() {
         return Err(MediaError::ProcessFailed(
             String::from_utf8_lossy(&out.stderr).to_string(),
         ));
+    }
+
+    let valid_png = output_png
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0);
+    if !valid_png {
+        return Err(MediaError::ProcessFailed(format!(
+            "ffmpeg exited 0 but failed to write non-empty PNG at '{}' (timestamp {time_sec:.3}s may exceed media duration)",
+            output_png.display()
+        )));
     }
 
     let (png_w, png_h) = read_png_dimensions(output_png)?;
@@ -543,11 +554,22 @@ pub fn capture_overlay_only_frame_png(
     cmd.args(["-filter_complex", &fc, "-map", "[vfinal]", "-frames:v", "1"])
         .arg(output_png);
 
+    let _ = std::fs::remove_file(output_png);
     let out = cmd.output()?;
     if !out.status.success() {
         return Err(MediaError::ProcessFailed(
             String::from_utf8_lossy(&out.stderr).to_string(),
         ));
+    }
+
+    let valid_png = output_png
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0);
+    if !valid_png {
+        return Err(MediaError::ProcessFailed(format!(
+            "ffmpeg exited 0 but failed to write non-empty PNG at '{}'",
+            output_png.display()
+        )));
     }
 
     let (png_w, png_h) = read_png_dimensions(output_png)?;
@@ -623,14 +645,16 @@ fn build_composite_frame_filter_complex(
         )
     };
 
-    let rotation_suffix = if t.rotation_deg.is_finite() && t.rotation_deg.abs() > 0.05 {
+    let has_rotation = t.rotation_deg.is_finite() && t.rotation_deg.abs() > 0.05;
+    let rotation_suffix = if has_rotation {
         let rad = t.rotation_deg.to_radians();
         format!(",format=rgba,rotate={rad:.6}:c=none:ow=rotw({rad:.6}):oh=roth({rad:.6})")
     } else {
         String::new()
     };
 
-    let opacity_suffix = if t.opacity.is_finite() && t.opacity < 0.999 {
+    let has_opacity = t.opacity.is_finite() && t.opacity < 0.999;
+    let opacity_suffix = if has_opacity {
         format!(
             ",format=rgba,colorchannelmixer=aa={:.3}",
             t.opacity.clamp(0.0, 1.0)
@@ -638,6 +662,9 @@ fn build_composite_frame_filter_complex(
     } else {
         String::new()
     };
+
+    let is_full_frame_opaque =
+        scale >= 1.0 && !has_rotation && !has_opacity && overlay_ox == 0 && overlay_oy == 0;
 
     let pos_x = if overlay_ox == 0 {
         "(W-w)/2".to_string()
@@ -651,15 +678,23 @@ fn build_composite_frame_filter_complex(
     };
 
     let mut filters: Vec<String> = Vec::new();
-    filters.push(format!("color=c=black:s={out_w}x{out_h}:d=1[base]"));
-    filters.push(format!(
-        "[0:v]{scale_crop_or_pad}{rotation_suffix}{opacity_suffix}[vclip]"
-    ));
-    filters.push(format!(
-        "[base][vclip]overlay={pos_x}:{pos_y}:eof_action=pass[vcomp]"
-    ));
-
-    let mut cur = "[vcomp]".to_string();
+    let mut cur = if is_full_frame_opaque {
+        filters.push(format!(
+            "[0:v]setpts=PTS-STARTPTS,{scale_crop_or_pad},format=rgb24[vclip]"
+        ));
+        "[vclip]".to_string()
+    } else {
+        filters.push(format!(
+            "color=c=black:s={out_w}x{out_h}:d=1,format=rgb24[base]"
+        ));
+        filters.push(format!(
+            "[0:v]setpts=PTS-STARTPTS,{scale_crop_or_pad}{rotation_suffix}{opacity_suffix}[vclip]"
+        ));
+        filters.push(format!(
+            "[base][vclip]overlay={pos_x}:{pos_y}:eof_action=pass:format=rgb[vcomp]"
+        ));
+        "[vcomp]".to_string()
+    };
     if let Some(g) = grade {
         append_color_grade_filters(
             &mut filters,
@@ -679,7 +714,7 @@ fn build_composite_frame_filter_complex(
         let scaled_tag = format!("[ov_s{idx}]");
         let next_tag = format!("[vov{idx}]");
         filters.push(format!(
-            "[{in_idx}:v]scale={out_w}:{out_h}:flags=lanczos,format=rgba{scaled_tag};{cur}{scaled_tag}overlay=0:0:eof_action=repeat{next_tag}"
+            "[{in_idx}:v]setpts=PTS-STARTPTS,scale={out_w}:{out_h}:flags=lanczos,format=rgba{scaled_tag};{cur}{scaled_tag}overlay=0:0:eof_action=repeat:format=rgb{next_tag}"
         ));
         cur = next_tag;
     }
@@ -1853,6 +1888,14 @@ mod tests {
     use super::*;
     use solaris_core_ir::SmartReframeBox;
 
+    fn track_mut<'a>(project: &'a mut Project, id: &str) -> &'a mut solaris_core_ir::Track {
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap_or_else(|| panic!("missing track '{id}'"))
+    }
+
     #[test]
     fn builds_grade_preview_vf_matching_export_math_and_unquoted_lut() {
         let grade = ColorGrade {
@@ -1909,13 +1952,161 @@ mod tests {
             Some(Path::new("/tmp/warm.cube")),
             2,
         );
-        assert!(fc.contains("color=c=black:s=540x960:d=1[base]"));
+        assert!(fc.contains("color=c=black:s=540x960:d=1,format=rgb24[base]"));
+        assert!(fc.contains("[0:v]setpts=PTS-STARTPTS,"));
+        assert!(fc.contains(":format=rgb[vcomp]"));
         assert!(fc.contains("crop=iw*0.6000:ih*1.0000"));
         assert!(fc.contains("clamp((iw-540)/2-(54),0,iw-540)"));
         assert!(fc.contains("blend=all_expr='A*0.500+B*0.500'"));
-        assert!(fc.contains("[1:v]scale=540:960:flags=lanczos,format=rgba[ov_s0]"));
-        assert!(fc.contains("[2:v]scale=540:960:flags=lanczos,format=rgba[ov_s1]"));
+        assert!(
+            fc.contains("[1:v]setpts=PTS-STARTPTS,scale=540:960:flags=lanczos,format=rgba[ov_s0]")
+        );
+        assert!(
+            fc.contains("[2:v]setpts=PTS-STARTPTS,scale=540:960:flags=lanczos,format=rgba[ov_s1]")
+        );
         assert!(fc.ends_with("[vov1]null[vfinal]"));
+    }
+
+    #[test]
+    fn composite_frame_filtergraph_bypasses_black_base_for_full_frame_opaque_and_normalizes_pts() {
+        let fc_identity = build_composite_frame_filter_complex(
+            540,
+            960,
+            Some(&Transform2D::default()),
+            None,
+            None,
+            1,
+        );
+        assert!(!fc_identity.contains("color=c=black"));
+        assert!(!fc_identity.contains("[base]"));
+        assert!(fc_identity.starts_with("[0:v]setpts=PTS-STARTPTS,"));
+        assert!(fc_identity.contains(",format=rgb24[vclip]"));
+        assert!(
+            fc_identity.contains(
+                "[1:v]setpts=PTS-STARTPTS,scale=540:960:flags=lanczos,format=rgba[ov_s0]"
+            )
+        );
+        assert!(
+            fc_identity.contains("[vclip][ov_s0]overlay=0:0:eof_action=repeat:format=rgb[vov0]")
+        );
+
+        // Scaled-down transform still needs color=c=black backdrop AND normalizes [0:v] PTS
+        let scaled = Transform2D {
+            scale: 0.75,
+            ..Transform2D::default()
+        };
+        let fc_scaled =
+            build_composite_frame_filter_complex(540, 960, Some(&scaled), None, None, 0);
+        assert!(fc_scaled.contains("color=c=black:s=540x960:d=1,format=rgb24[base]"));
+        assert!(fc_scaled.contains("[0:v]setpts=PTS-STARTPTS,"));
+        assert!(fc_scaled.contains(":format=rgb[vcomp]"));
+    }
+
+    #[test]
+    fn capture_composited_frame_png_preserves_v1_pixels_on_mid_frame_seek_with_overlay_and_fails_on_eof()
+     {
+        let toolchain = MediaToolchain::from_env();
+        let Some(ffmpeg) = &toolchain.ffmpeg_path else {
+            return;
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("solaris_composite_qa_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let vid = dir.join("blue.mp4");
+        let gen_out = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=160x120:r=30:d=1.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&vid)
+            .output()
+            .unwrap();
+        assert!(gen_out.status.success());
+
+        // Create a 160x120 mostly transparent RGBA PNG with a solid red badge at top-left
+        let mut ov_rgba = vec![0u8; 160 * 120 * 4];
+        for y in 8..28usize {
+            for x in 8..40usize {
+                let idx = (y * 160 + x) * 4;
+                ov_rgba[idx..idx + 4].copy_from_slice(&[240, 30, 30, 255]);
+            }
+        }
+        let ov_png = dir.join("overlay.png");
+        std::fs::write(&ov_png, encode_png_rgba(160, 120, &ov_rgba).unwrap()).unwrap();
+
+        let out_png = dir.join("frame.png");
+        let overlays = [ov_png];
+        let (_, w, h) = capture_composited_frame_png(
+            &toolchain,
+            &vid,
+            0.37,
+            &out_png,
+            &CompositeFrameOptions {
+                canvas_width: 160,
+                canvas_height: 120,
+                max_width: None,
+                transform: Some(&Transform2D::default()),
+                grade: None,
+                resolved_lut: None,
+                overlay_pngs: &overlays,
+            },
+        )
+        .unwrap();
+        assert_eq!((w, h), (160, 120));
+
+        let decoded_bytes = std::fs::read(&out_png).unwrap();
+        let (dw, dh, rgba) = decode_png_rgba(&decoded_bytes).unwrap();
+        assert_eq!((dw, dh), (160, 120));
+
+        // Center pixel must show underlying blue video (never black [base])
+        let center_idx = ((60 * 160 + 80) * 4) as usize;
+        assert!(
+            rgba[center_idx + 2] > 200 && rgba[center_idx] < 30 && rgba[center_idx + 1] < 30,
+            "expected blue V1 pixel at center, got {:?}",
+            &rgba[center_idx..center_idx + 4]
+        );
+
+        // Top-left badge pixel must show red overlay
+        let badge_idx = ((16 * 160 + 20) * 4) as usize;
+        assert!(
+            rgba[badge_idx] > 180 && rgba[badge_idx + 2] < 40,
+            "expected red overlay pixel at badge, got {:?}",
+            &rgba[badge_idx..badge_idx + 4]
+        );
+
+        // Seeking past EOF must return an error cleanly instead of leaving stale/black PNG
+        let eof_err = capture_composited_frame_png(
+            &toolchain,
+            &vid,
+            10.0,
+            &out_png,
+            &CompositeFrameOptions {
+                canvas_width: 160,
+                canvas_height: 120,
+                max_width: None,
+                transform: Some(&Transform2D::default()),
+                grade: None,
+                resolved_lut: None,
+                overlay_pngs: &overlays,
+            },
+        );
+        assert!(
+            matches!(eof_err, Err(MediaError::ProcessFailed(_))),
+            "expected ProcessFailed on past-EOF seek, got {eof_err:?}"
+        );
     }
 
     #[test]
@@ -2228,7 +2419,7 @@ mod tests {
         });
 
         // V1 clip: start=1.0, dur=4.0, src_in=3.0, rate=2.0 -> at t=2.5, local_t = 3.0 + 1.5*2.0 = 6.0
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "c_v1".into(),
             label: "V1".into(),
             start_sec: 1.0,
@@ -2247,16 +2438,16 @@ mod tests {
         let (_, t_fast) = resolve_look_comparison_clip(&p, 2.5).unwrap().unwrap();
         assert!((t_fast - 6.0).abs() < 1e-9);
 
-        p.tracks[3].clips[0].playback_rate = Some(0.5);
+        track_mut(&mut p, "v1").clips[0].playback_rate = Some(0.5);
         let (_, t_slow) = resolve_look_comparison_clip(&p, 2.5).unwrap().unwrap();
         assert!((t_slow - 3.75).abs() < 1e-9);
 
-        p.tracks[3].clips[0].playback_rate = Some(f64::NAN);
+        track_mut(&mut p, "v1").clips[0].playback_rate = Some(f64::NAN);
         let (_, t_nan) = resolve_look_comparison_clip(&p, 2.5).unwrap().unwrap();
         assert!((t_nan - 4.5).abs() < 1e-9);
 
         // V2 image clip takes precedence unless V1 is soloed
-        p.tracks[2].clips.push(Clip {
+        track_mut(&mut p, "v2").clips.push(Clip {
             id: "c_img".into(),
             label: "Img".into(),
             start_sec: 0.0,
@@ -2277,7 +2468,7 @@ mod tests {
         assert_eq!(t_img, 0.0);
 
         // Solo V1 -> ignores V2
-        p.tracks[3].solo = true;
+        track_mut(&mut p, "v1").solo = true;
         let (v1_asset, _) = resolve_look_comparison_clip(&p, 2.5).unwrap().unwrap();
         assert_eq!(v1_asset.id, "m_v1");
 

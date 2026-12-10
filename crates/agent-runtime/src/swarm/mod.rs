@@ -184,6 +184,91 @@ pub(crate) fn is_broll_hint(hint: &str) -> bool {
     )
 }
 
+pub(crate) fn has_broll_candidates(project: &solaris_core_ir::Project) -> bool {
+    let visual_assets: Vec<&solaris_core_ir::MediaAsset> = project
+        .media_pool
+        .iter()
+        .filter(|m| matches!(m.kind, MediaKind::Video | MediaKind::Image))
+        .collect();
+    let distinct_visual_ids: std::collections::HashSet<&str> =
+        visual_assets.iter().map(|m| m.id.as_str()).collect();
+    if distinct_visual_ids.len() > 1 {
+        return true;
+    }
+    if visual_assets.iter().any(|m| m.kind == MediaKind::Image) {
+        return true;
+    }
+    let v1_media_ids: std::collections::HashSet<&str> = project
+        .tracks
+        .iter()
+        .find(|t| t.id == "v1")
+        .map(|t| {
+            t.clips
+                .iter()
+                .filter_map(|c| match &c.payload {
+                    solaris_core_ir::ClipKind::Media { media_id, .. } => Some(media_id.as_str()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    visual_assets.iter().any(|m| {
+        let hint = m.role_hint.trim().to_ascii_lowercase();
+        let is_broll_or_still = is_broll_hint(&hint) || matches!(hint.as_str(), "still" | "b-roll");
+        is_broll_or_still && !v1_media_ids.contains(m.id.as_str())
+    })
+}
+
+pub(crate) fn prompt_explicitly_requests_captions(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    let negative_phrases = [
+        "no caption",
+        "no subtitle",
+        "without caption",
+        "without subtitle",
+        "skip caption",
+        "skip subtitle",
+        "sem legenda",
+        "sem subtitulo",
+        "sem subtítulo",
+        "no T1",
+    ];
+    if negative_phrases
+        .iter()
+        .any(|p| lower.contains(&p.to_ascii_lowercase()))
+    {
+        return false;
+    }
+    let positive_phrases = [
+        "replace caption",
+        "replace subtitle",
+        "add caption",
+        "add subtitle",
+        "new caption",
+        "new subtitle",
+        "re-caption",
+        "recaption",
+        "style caption",
+        "styled caption",
+        "editorial_serif",
+        "karaoke",
+        "legenda",
+        "legendas",
+        "caption",
+        "captions",
+        "subtitle",
+        "subtitles",
+    ];
+    positive_phrases.iter().any(|p| lower.contains(p))
+}
+
+pub(crate) fn should_skip_caps_for_burned_in_subtitles(
+    burned_in_subtitles: bool,
+    prompt: &str,
+) -> bool {
+    burned_in_subtitles && !prompt_explicitly_requests_captions(prompt)
+}
+
 fn is_unrecoverable_openrouter_error(err: &AgentError) -> bool {
     match err {
         AgentError::NotConfigured | AgentError::Transport(_) => true,
@@ -259,6 +344,14 @@ pub(crate) struct DirectorPlan {
     pub gfx_notes: String,
     #[serde(default)]
     pub mix_notes: String,
+    #[serde(default)]
+    pub burned_in_subtitles: bool,
+    #[serde(default)]
+    pub burned_in_subtitle_region: String,
+    #[serde(default)]
+    pub subject_safe_regions: String,
+    #[serde(default)]
+    pub footage_palette: Vec<String>,
     #[serde(default)]
     pub scenes: Vec<SceneSpec>,
 }
@@ -1184,12 +1277,46 @@ where
         plan.clone()
     };
 
+    let skip_caps_burned_in = !programmatic_visuals
+        && should_skip_caps_for_burned_in_subtitles(plan.burned_in_subtitles, &req.prompt);
+    let run_caps = narrated && !skip_caps_burned_in;
+    if narrated && skip_caps_burned_in {
+        emit_swarm_log(
+            backend.as_ref(),
+            LogLevel::Info,
+            "swarm",
+            &project_id,
+            &run_id,
+            Some("caps-01"),
+            "Burned-in subtitles detected in source footage and prompt did not request replacement captions: caps-01 skipped (T1 stays empty)"
+                .to_string(),
+            None,
+        );
+    }
+
+    let run_broll = !programmatic_visuals && has_broll_candidates(&refreshed);
+    if !programmatic_visuals && !run_broll {
+        emit_swarm_log(
+            backend.as_ref(),
+            LogLevel::Info,
+            "swarm",
+            &project_id,
+            &run_id,
+            Some("broll-01"),
+            "No secondary B-roll or still image candidates in media_pool: broll-01 skipped"
+                .to_string(),
+            None,
+        );
+    }
+
     let mut active_roles = Vec::new();
-    if has_visual_media {
+    if run_broll {
         active_roles.push(AgentRole::BRoll);
+    }
+    if has_visual_media {
         active_roles.push(AgentRole::Grade);
     }
-    if narrated {
+    if run_caps {
         active_roles.push(AgentRole::Caps);
     }
     active_roles.push(AgentRole::Gfx);
@@ -1204,9 +1331,13 @@ where
     };
     let wave2_end: f32 = if req.skip_qa { 0.96 } else { 0.76 };
     let wave2_total: usize = if programmatic_visuals {
-        programmatic_scenes.len().max(1) + usize::from(narrated) + usize::from(has_audio_media)
+        programmatic_scenes.len().max(1) + usize::from(run_caps) + usize::from(has_audio_media)
     } else {
-        usize::from(has_visual_media) * 2 + usize::from(narrated) + 1 + usize::from(has_audio_media)
+        usize::from(run_broll)
+            + usize::from(has_visual_media)
+            + usize::from(run_caps)
+            + 1
+            + usize::from(has_audio_media)
     };
     let wave2_done = Arc::new(AtomicUsize::new(0));
     let scene_units_reported = Arc::new(AtomicUsize::new(0));
@@ -1216,9 +1347,10 @@ where
         s.progress = wave2_start;
         s.phase_label = wave2_label(
             programmatic_visuals,
+            run_broll,
             has_audio_media,
             programmatic_scenes.len(),
-            narrated,
+            run_caps,
         );
         s.active_roles = active_roles;
     });
@@ -1236,10 +1368,13 @@ where
     };
 
     let mut active_specialist_count = 0usize;
-    if has_visual_media {
-        active_specialist_count += 2; // BRoll + Grade
+    if run_broll {
+        active_specialist_count += 1; // BRoll
     }
-    active_specialist_count += 1 + usize::from(narrated); // Caps (when narrated) + Gfx
+    if has_visual_media {
+        active_specialist_count += 1; // Grade
+    }
+    active_specialist_count += 1 + usize::from(run_caps); // Caps (when active) + Gfx
     if has_audio_media {
         active_specialist_count += 1; // Mix
     }
@@ -1288,8 +1423,8 @@ where
 
     let (r_broll, r_grade, r_caps, r_gfx, r_mix) = tokio::join!(
         async {
-            if has_visual_media {
-                let res = run_specialist_with_lock(
+            if run_broll {
+                let res = run_specialist_with_locks(
                     backend.clone(),
                     openrouter.clone(),
                     use_llm_workers,
@@ -1304,7 +1439,7 @@ where
                     brand.clone(),
                     assets.clone(),
                     plan.clone(),
-                    "v2",
+                    &["v2"],
                     "broll-01",
                     AgentRole::BRoll,
                     max_turns,
@@ -1325,7 +1460,7 @@ where
         },
         async {
             if has_visual_media {
-                let res = run_specialist_with_lock(
+                let res = run_specialist_with_locks(
                     backend.clone(),
                     openrouter.clone(),
                     use_llm_workers,
@@ -1340,7 +1475,7 @@ where
                     brand.clone(),
                     assets.clone(),
                     plan.clone(),
-                    "fx",
+                    &["fx"],
                     "grade-01",
                     AgentRole::Grade,
                     max_turns,
@@ -1360,8 +1495,8 @@ where
             }
         },
         async {
-            if narrated {
-                let res = run_specialist_with_lock(
+            if run_caps {
+                let res = run_specialist_with_locks(
                     backend.clone(),
                     openrouter.clone(),
                     use_llm_workers,
@@ -1376,7 +1511,7 @@ where
                     brand.clone(),
                     assets.clone(),
                     caps_plan,
-                    "t1",
+                    &["t1"],
                     "caps-01",
                     AgentRole::Caps,
                     caps_turns,
@@ -1421,7 +1556,7 @@ where
                 )
                 .await
             } else {
-                let res = run_specialist_with_lock(
+                let res = run_specialist_with_locks(
                     backend.clone(),
                     openrouter.clone(),
                     use_llm_workers,
@@ -1436,7 +1571,7 @@ where
                     brand.clone(),
                     assets.clone(),
                     plan.clone(),
-                    "g1",
+                    &["g1", "t2"],
                     "gfx-01",
                     AgentRole::Gfx,
                     gfx_turns,
@@ -1455,7 +1590,7 @@ where
         },
         async {
             if has_audio_media {
-                let res = run_specialist_with_lock(
+                let res = run_specialist_with_locks(
                     backend.clone(),
                     openrouter.clone(),
                     use_llm_workers,
@@ -1470,7 +1605,7 @@ where
                     brand.clone(),
                     assets.clone(),
                     plan.clone(),
-                    "a2",
+                    &["a2"],
                     "mix-01",
                     AgentRole::Mix,
                     max_turns,
@@ -1538,7 +1673,7 @@ where
                 s.active_roles = vec![AgentRole::Gfx];
             });
 
-            let (rec_fb, rec_fatal, rec_err) = run_specialist_with_lock(
+            let (rec_fb, rec_fatal, rec_err) = run_specialist_with_locks(
                 backend.clone(),
                 openrouter.clone(),
                 true,
@@ -1553,7 +1688,7 @@ where
                 brand.clone(),
                 assets.clone(),
                 plan.clone(),
-                "g1",
+                &["g1"],
                 "gfx-01",
                 AgentRole::Gfx,
                 gfx_turns,
@@ -1831,19 +1966,40 @@ async fn clear_track_clips_if_non_empty(
 
 fn wave2_label(
     programmatic_visuals: bool,
+    run_broll: bool,
     has_audio_media: bool,
     scene_count: usize,
     narrated: bool,
 ) -> String {
-    let mut label = match (programmatic_visuals, has_audio_media, narrated) {
-        (true, _, true) => format!(
+    let mut label = match (programmatic_visuals, run_broll, has_audio_media, narrated) {
+        (true, _, _, true) => format!(
             "Fanning out {scene_count} parallel scene micro-agents (G1) & kinetic captions (T1)"
         ),
-        (true, _, false) => format!("Fanning out {scene_count} parallel scene micro-agents (G1)"),
-        (false, true, true) => "Wave 2: Parallel specialists editing V2, T1, G1 & A2".to_string(),
-        (false, true, false) => "Wave 2: Parallel specialists editing V2, G1 & A2".to_string(),
-        (false, false, true) => "Wave 2: Parallel specialists editing V2, T1 & G1".to_string(),
-        (false, false, false) => "Wave 2: Parallel specialists editing V2 & G1".to_string(),
+        (true, _, _, false) => {
+            format!("Fanning out {scene_count} parallel scene micro-agents (G1)")
+        }
+        (false, true, true, true) => {
+            "Wave 2: Parallel specialists editing V2, T1, T2/G1 & A2".to_string()
+        }
+        (false, true, true, false) => {
+            "Wave 2: Parallel specialists editing V2, T2/G1 & A2".to_string()
+        }
+        (false, true, false, true) => {
+            "Wave 2: Parallel specialists editing V2, T1 & T2/G1".to_string()
+        }
+        (false, true, false, false) => {
+            "Wave 2: Parallel specialists editing V2 & T2/G1".to_string()
+        }
+        (false, false, true, true) => {
+            "Wave 2: Parallel specialists editing T1, T2/G1 & A2".to_string()
+        }
+        (false, false, true, false) => {
+            "Wave 2: Parallel specialists editing T2/G1 & A2".to_string()
+        }
+        (false, false, false, true) => {
+            "Wave 2: Parallel specialists editing T1 & T2/G1".to_string()
+        }
+        (false, false, false, false) => "Wave 2: Parallel specialist editing T2/G1".to_string(),
     };
     if !narrated {
         label.push_str(" · No narration detected: captions skipped");
@@ -1861,6 +2017,7 @@ pub(crate) fn build_deterministic_plan(
         .media_pool
         .iter()
         .any(|m| matches!(m.kind, MediaKind::Video | MediaKind::Image));
+    let has_broll = has_broll_candidates(project);
     DirectorPlan {
         hook_summary: format!(
             "{} ({})",
@@ -1878,7 +2035,11 @@ pub(crate) fn build_deterministic_plan(
         } else {
             "Zero-asset programmatic mode: full-canvas HTML/GSAP scenes on G1 and no captions (T1 stays empty without narration audio).".to_string()
         },
-        broll_notes: "Place B-Roll/Image inserts on V2 with ken_burns on stills.".to_string(),
+        broll_notes: if has_broll {
+            "Place B-Roll/Image inserts on V2 with ken_burns on stills.".to_string()
+        } else {
+            "No B-roll/still candidates: V2 stays empty.".to_string()
+        },
         grade_notes: "Recover Log footage to Rec.709 and blend brand LUT if present.".to_string(),
         captions_notes: if narration_expected(project) {
             "Captions only from transcribed narration (captions.generate_from_transcript on T1, 2-4 words per burst).".to_string()
@@ -1886,13 +2047,17 @@ pub(crate) fn build_deterministic_plan(
             "No narration detected: place no captions on T1.".to_string()
         },
         gfx_notes: if has_visual {
-            "Place Brand-tokenized title/stat cards on G1.".to_string()
+            "Place Brand-tokenized title/stat cards on G1/T2.".to_string()
         } else {
             format!(
                 "Program 6 full-canvas responsive HTML/CSS/SVG/GSAP explainer scenes on G1 covering 0.0s..{target_dur:.1}s with zero gaps."
             )
         },
         mix_notes: "Normalize speech to -14 LUFS and enable -18 dB ducking on A2.".to_string(),
+        burned_in_subtitles: false,
+        burned_in_subtitle_region: "none".to_string(),
+        subject_safe_regions: String::new(),
+        footage_palette: Vec::new(),
         scenes: Vec::new(),
     }
 }
@@ -1963,6 +2128,7 @@ async fn run_spine_stage(
             project,
             brand,
             assets,
+            Some(plan),
             "razor-01",
             AgentRole::Razor,
             &["v1", "a1"],
@@ -2159,7 +2325,6 @@ async fn run_programmatic_gfx_scene_fanout(
         let c = cancel.clone();
         let ops = ops_counter.clone();
         let agent_id = format!("gfx-{:02}", scene.scene_index);
-        let save_asset = scene.scene_index == 1;
 
         join_set.spawn(async move {
             let first = run_programmatic_scene_worker(
@@ -2176,7 +2341,6 @@ async fn run_programmatic_gfx_scene_fanout(
                 &pr,
                 &scene,
                 total_scenes,
-                save_asset,
                 &agent_id,
                 GFX_SWARM_LOCK_OWNER,
                 &c,
@@ -2217,7 +2381,6 @@ async fn run_programmatic_gfx_scene_fanout(
                             &pr,
                             &scene,
                             total_scenes,
-                            save_asset,
                             &agent_id,
                             GFX_SWARM_LOCK_OWNER,
                             &c,
@@ -2325,7 +2488,7 @@ async fn run_programmatic_gfx_scene_fanout(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_specialist_with_lock(
+async fn run_specialist_with_locks(
     backend: Arc<dyn SolarisBackend>,
     openrouter: OpenRouterClient,
     use_llm: bool,
@@ -2340,7 +2503,7 @@ async fn run_specialist_with_lock(
     brand: BrandPlaybook,
     assets: Vec<SavedCodeAsset>,
     plan: DirectorPlan,
-    track_id: &'static str,
+    lock_tracks: &[&'static str],
     agent_id: &'static str,
     role: AgentRole,
     max_turns: usize,
@@ -2351,7 +2514,7 @@ async fn run_specialist_with_lock(
         return (false, false, None);
     }
     let lock_guard =
-        match TrackLockGuard::acquire(backend.clone(), &project.id, &[track_id], agent_id, role)
+        match TrackLockGuard::acquire(backend.clone(), &project.id, lock_tracks, agent_id, role)
             .await
         {
             Ok(g) => g,
@@ -2385,13 +2548,22 @@ async fn run_specialist_with_lock(
             prompt, plan.grade_notes
         ),
         AgentRole::Caps => format!(
-            "You own t1 (TEXT). User request: \"{}\". Plan: {}",
+            "You own t1 (TEXT / spoken captions). User request: \"{}\". Plan: {}",
             prompt, plan.captions_notes
         ),
-        AgentRole::Gfx => format!(
-            "You own g1 (GFX). User request: \"{}\". Plan: {}",
-            prompt, plan.gfx_notes
-        ),
+        AgentRole::Gfx => {
+            if lock_tracks.contains(&"t2") {
+                format!(
+                    "You own g1 (GFX overlays) and t2 (TEXT / kinetic titles). User request: \"{}\". Plan: {}",
+                    prompt, plan.gfx_notes
+                )
+            } else {
+                format!(
+                    "You own g1 (GFX). User request: \"{}\". Plan: {}",
+                    prompt, plan.gfx_notes
+                )
+            }
+        }
         AgentRole::Mix => format!(
             "You own a2 (MUSIC). User request: \"{}\". Plan: {}",
             prompt, plan.mix_notes
@@ -2415,9 +2587,10 @@ async fn run_specialist_with_lock(
             &project,
             &brand,
             &assets,
+            Some(&plan),
             agent_id,
             role,
-            &[track_id],
+            lock_tracks,
             &instruction,
             max_turns,
             SwarmRunMode::Generate,
@@ -3113,5 +3286,137 @@ mod tests {
             "expected intermediate fractional progress updates"
         );
         assert!((updates.last().unwrap().progress - 1.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn has_broll_candidates_requires_secondary_visual_or_still_media() {
+        let mut single_aroll = Project::new_default("single_aroll", AspectPreset::Vertical9x16);
+        single_aroll.media_pool.push(MediaAsset {
+            id: "v1-main".into(),
+            name: "talking_head.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: "/tmp/talk.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 12.0,
+                has_audio: true,
+                ..MediaIntelligenceManifest::default()
+            },
+        });
+        assert!(!has_broll_candidates(&single_aroll));
+
+        // Adding background music alone still provides zero B-roll candidates
+        single_aroll.media_pool.push(MediaAsset {
+            id: "music-1".into(),
+            name: "bg.wav".into(),
+            kind: MediaKind::Audio,
+            role_hint: "music".into(),
+            path: "/tmp/bg.wav".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 20.0,
+                has_audio: true,
+                ..MediaIntelligenceManifest::default()
+            },
+        });
+        assert!(!has_broll_candidates(&single_aroll));
+
+        // Deterministic swarm on a single A-roll + music project must leave V2 empty
+        let pid = single_aroll.id.clone();
+        let backend = InMemBackend::new(single_aroll.clone(), Vec::new());
+        let client = test_support::offline_client();
+        let advisor = Arc::new(ModelAdvisor::new(client.clone()));
+        let status = run_swarm(
+            backend.clone(),
+            client,
+            advisor,
+            pid,
+            "run-no-broll".into(),
+            SwarmRunRequest {
+                prompt: "Polish talking head reel".into(),
+                model_override: None,
+                allow_local_fallback: true,
+                max_turns_per_worker: Some(2),
+                skip_qa: true,
+                approved_plan: None,
+                mode: SwarmRunMode::Generate,
+                selected_clip_ids: Vec::new(),
+                playhead_sec: None,
+                conversation_history: Vec::new(),
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+        assert_eq!(status.state, SwarmRunState::Completed);
+        {
+            let guard = backend.engine.read().await;
+            let v2 = guard
+                .project()
+                .tracks
+                .iter()
+                .find(|t| t.id == "v2")
+                .unwrap();
+            assert!(
+                v2.clips.is_empty(),
+                "single-video edit must not spawn V2 clips"
+            );
+        }
+
+        // Adding an image still enables B-roll candidates
+        let mut with_image = single_aroll.clone();
+        with_image.media_pool.push(MediaAsset {
+            id: "img-1".into(),
+            name: "diagram.png".into(),
+            kind: MediaKind::Image,
+            role_hint: "still".into(),
+            path: "/tmp/diagram.png".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        assert!(has_broll_candidates(&with_image));
+
+        // Adding a second video enables B-roll candidates
+        let mut with_second_video = single_aroll;
+        with_second_video.media_pool.push(MediaAsset {
+            id: "v2-broll".into(),
+            name: "broll.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "b_roll".into(),
+            path: "/tmp/broll.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        assert!(has_broll_candidates(&with_second_video));
+
+        // DirectorPlan defaults new visual-inspection fields cleanly on partial JSON
+        let plan = llm::parse_director_plan(r#"{"hook_summary":"Hook"}"#, 15.0).unwrap();
+        assert!(!plan.burned_in_subtitles);
+        assert!(plan.burned_in_subtitle_region.is_empty());
+        assert!(plan.subject_safe_regions.is_empty());
+        assert!(plan.footage_palette.is_empty());
+    }
+
+    #[test]
+    fn burned_in_subtitles_skips_caps_unless_prompt_explicitly_requests_captions() {
+        assert!(should_skip_caps_for_burned_in_subtitles(
+            true,
+            "Edit this concert intro with editorial titles and film grade"
+        ));
+        assert!(!should_skip_caps_for_burned_in_subtitles(
+            false,
+            "Edit this concert intro with editorial titles"
+        ));
+        assert!(!should_skip_caps_for_burned_in_subtitles(
+            true,
+            "Replace the captions with editorial_serif style"
+        ));
+        assert!(should_skip_caps_for_burned_in_subtitles(
+            true,
+            "Polish the cut with no captions please"
+        ));
     }
 }

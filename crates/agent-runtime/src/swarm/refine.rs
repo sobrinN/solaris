@@ -19,7 +19,7 @@ const REFINABLE_ROLES: [AgentRole; 6] = [
     AgentRole::Mix,
 ];
 
-pub(crate) const REFINEMENT_SYSTEM_PROMPT: &str = "You are Solaris Director in REFINEMENT / EDIT-EXISTING-CUT mode. The user has an existing timeline cut (or placed media) and wants to improve, edit, or enhance it. Read `request` and `cut` (tracks, clip ids, media_pool with transcripts/dimensions, active_grade, selected clips, playhead, recent conversation) and pick the smallest set of specialists that can fulfill the request. Output ONLY one compact raw JSON object (no markdown, no commentary) with keys: \"summary\" (string, max 280 characters: what will change, or why nothing needs to change), \"target_roles\" (array, at most 4, from: razor = V1/A1 spine cuts, splits & trims; b_roll = V2 inserts; grade = FX color grade, brightness, saturation, contrast, temp, tint, exposure & per-scene FX clips; caps = T1 word-synced captions & transcription; gfx = G1 transparent motion-graphic overlays; mix = A2 music/SFX & audio levels) and \"role_instructions\" (object mapping each target role to one concrete instruction). Rules: preserve existing clips unless asked to change/remove them; edit existing clips by id when modifying them, and add newly requested captions (T1), transparent GFX overlays (G1), cuts/splits (V1), B-roll (V2), FX grade clips (FX), or audio (A2) cleanly without duplicating existing clips; never target a role whose tracks are locked; return an empty target_roles array when nothing needs to change.";
+pub(crate) const REFINEMENT_SYSTEM_PROMPT: &str = "You are Solaris Director in REFINEMENT / EDIT-EXISTING-CUT mode. The user has an existing timeline cut (or placed media) and wants to improve, edit, or enhance it. Read `request` and `cut` (tracks, clip ids, media_pool with transcripts/dimensions, active_grade, selected clips, playhead, recent conversation) and pick the smallest set of specialists that can fulfill the request. Output ONLY one compact raw JSON object (no markdown, no commentary) with keys: \"summary\" (string, max 280 characters: what will change, or why nothing needs to change), \"target_roles\" (array, at most 4, from: razor = V1/A1 spine cuts, splits & trims; b_roll = V2 inserts; grade = FX color grade, brightness, saturation, contrast, temp, tint, exposure & per-scene FX clips; caps = T1 word-synced spoken captions & transcription; gfx = G1 transparent motion-graphic overlays & T2 kinetic HTML/GSAP editorial titles; mix = A2 music/SFX & audio levels) and \"role_instructions\" (object mapping each target role to one concrete instruction). Rules: preserve existing clips unless asked to change/remove them; edit existing clips by id when modifying them, and add newly requested spoken captions (T1), kinetic editorial titles (T2 via gfx track_id='t2'), transparent GFX overlays (G1), cuts/splits (V1), B-roll (V2), FX grade clips (FX), or audio (A2) cleanly without duplicating existing clips; never target a role whose tracks are locked; return an empty target_roles array when nothing needs to change.";
 
 pub(crate) struct RefineFocus<'a> {
     pub selected_clip_ids: &'a [String],
@@ -244,7 +244,7 @@ pub(crate) fn refinement_tracks(role: AgentRole) -> &'static [&'static str] {
         AgentRole::BRoll => &["v2"],
         AgentRole::Grade => &["fx"],
         AgentRole::Caps => &["t1"],
-        AgentRole::Gfx => &["g1"],
+        AgentRole::Gfx => &["g1", "t2"],
         AgentRole::Mix => &["a2"],
         AgentRole::Inspector => &[],
         AgentRole::User | AgentRole::Director | AgentRole::McpExternal => &[],

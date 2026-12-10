@@ -17,11 +17,9 @@ import {
 import type {
   Clip,
   MediaAsset,
-  SavedCodeAsset,
   Track,
   TrackKind,
 } from "@solaris/engine-client";
-import { GFX_ASSET_DRAG_MIME } from "../../lib/dragPayloads";
 import {
   computeRulerTicks,
   formatCompactDuration,
@@ -39,7 +37,6 @@ interface TimelinePanelProps {
   tracks: Track[];
   activeTrackIds?: string[];
   mediaPool?: MediaAsset[];
-  savedAssets?: SavedCodeAsset[];
   playheadSec: number;
   totalDurationSec: number;
   fps?: number;
@@ -64,7 +61,6 @@ interface TimelinePanelProps {
     },
   ) => void;
   onDropMediaOnTrack?: (trackId: string, mediaId: string, startSec: number) => void;
-  onPlaceGfxFromAsset?: (asset: SavedCodeAsset, startSec: number) => void;
   onToggleTrackFlag: (
     trackId: string,
     field: "muted" | "solo" | "locked",
@@ -91,6 +87,18 @@ const TRACK_CLIP_TINTS: Record<TrackKind, string> = {
   voice: "bg-track-a1/[0.16] border-track-a1/40 hover:border-track-a1/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
   music: "bg-track-a2/[0.16] border-track-a2/40 hover:border-track-a2/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
 };
+
+function getTrackStripColor(track: Track): string {
+  if (track.id === "t2") return "bg-track-t2";
+  return TRACK_STRIP_COLORS[track.kind];
+}
+
+function getTrackClipTint(track: Track): string {
+  if (track.id === "t2") {
+    return "bg-track-t2/[0.16] border-track-t2/40 hover:border-track-t2/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]";
+  }
+  return TRACK_CLIP_TINTS[track.kind];
+}
 
 function formatTimecode(sec: number, fps: number): string {
   const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0);
@@ -162,7 +170,6 @@ export function TimelinePanel({
   tracks,
   activeTrackIds = [],
   mediaPool = [],
-  savedAssets = [],
   playheadSec,
   totalDurationSec,
   fps = 30,
@@ -178,7 +185,6 @@ export function TimelinePanel({
   onGroupMove,
   onTrimOrMoveClip,
   onDropMediaOnTrack,
-  onPlaceGfxFromAsset,
   onToggleTrackFlag,
 }: TimelinePanelProps) {
   const [zoom, setZoom] = useState(1);
@@ -191,7 +197,7 @@ export function TimelinePanel({
   const [dropHoverTrackId, setDropHoverTrackId] = useState<string | null>(null);
   const [emptyDropHover, setEmptyDropHover] = useState(false);
   const [showAllTracks, setShowAllTracks] = useState(true);
-  const [draggingPayload, setDraggingPayload] = useState<"media" | "gfx" | null>(null);
+  const [draggingPayload, setDraggingPayload] = useState<"media" | null>(null);
 
   const activeTrackSet = useMemo(() => new Set(activeTrackIds), [activeTrackIds]);
   const visibleTracks = useMemo(() => {
@@ -203,9 +209,6 @@ export function TimelinePanel({
         !t.locked &&
         (t.id === "v1" || t.id === "v2" || t.id === "a1" || t.id === "a2")
       ) {
-        return true;
-      }
-      if (draggingPayload === "gfx" && !t.locked && t.id === "g1") {
         return true;
       }
       return false;
@@ -675,11 +678,6 @@ export function TimelinePanel({
         }}
         onDragOver={(e) => {
           if (
-            Boolean(onPlaceGfxFromAsset) &&
-            e.dataTransfer.types.includes(GFX_ASSET_DRAG_MIME)
-          ) {
-            if (draggingPayload !== "gfx") setDraggingPayload("gfx");
-          } else if (
             Boolean(onDropMediaOnTrack) &&
             e.dataTransfer.types.includes("application/x-solaris-media-id")
           ) {
@@ -778,10 +776,7 @@ export function TimelinePanel({
               const hasMedia =
                 Boolean(onDropMediaOnTrack) &&
                 e.dataTransfer.types.includes("application/x-solaris-media-id");
-              const hasGfx =
-                Boolean(onPlaceGfxFromAsset) &&
-                e.dataTransfer.types.includes(GFX_ASSET_DRAG_MIME);
-              if (hasMedia || hasGfx) {
+              if (hasMedia) {
                 e.preventDefault();
                 e.dataTransfer.dropEffect = "copy";
                 setEmptyDropHover(true);
@@ -790,17 +785,6 @@ export function TimelinePanel({
             onDragLeave={() => setEmptyDropHover(false)}
             onDrop={(e) => {
               setEmptyDropHover(false);
-              if (onPlaceGfxFromAsset) {
-                const gfxId =
-                  e.dataTransfer.getData(GFX_ASSET_DRAG_MIME) ||
-                  e.dataTransfer.getData("text/plain");
-                const asset = gfxId ? savedAssets.find((a) => a.id === gfxId) : undefined;
-                if (asset) {
-                  e.preventDefault();
-                  onPlaceGfxFromAsset(asset, 0);
-                  return;
-                }
-              }
               if (onDropMediaOnTrack) {
                 const mediaId = e.dataTransfer.getData("application/x-solaris-media-id");
                 if (mediaId) {
@@ -823,7 +807,7 @@ export function TimelinePanel({
             }`}
           >
             <span className="pointer-events-none">
-              Timeline is empty — direct the swarm or drop media/GFX here to create channels.
+              Timeline is empty — direct the swarm or drop media here to create channels.
             </span>
           </div>
         ) : null}
@@ -833,8 +817,6 @@ export function TimelinePanel({
             Boolean(onDropMediaOnTrack) &&
             !track.locked &&
             (track.id === "v1" || track.id === "v2" || track.id === "a1" || track.id === "a2");
-          const acceptsGfxDrop =
-            Boolean(onPlaceGfxFromAsset) && !track.locked && track.id === "g1";
           const isPopulated =
             track.clips.length > 0 ||
             activeTrackSet.has(track.id) ||
@@ -855,7 +837,7 @@ export function TimelinePanel({
                   <span
                     className={`w-[3px] self-stretch ${
                       isPopulated ? "opacity-100" : "opacity-45"
-                    } ${TRACK_STRIP_COLORS[track.kind]}`}
+                    } ${getTrackStripColor(track)}`}
                   />
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span
@@ -923,10 +905,7 @@ export function TimelinePanel({
                   const hasMedia =
                     acceptsMediaDrop &&
                     e.dataTransfer.types.includes("application/x-solaris-media-id");
-                  const hasGfx =
-                    acceptsGfxDrop &&
-                    e.dataTransfer.types.includes(GFX_ASSET_DRAG_MIME);
-                  if (hasMedia || hasGfx) {
+                  if (hasMedia) {
                     e.preventDefault();
                     e.dataTransfer.dropEffect = "copy";
                     setDropHoverTrackId(track.id);
@@ -943,25 +922,6 @@ export function TimelinePanel({
                       ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
                       : 0;
                   const dropSec = ratio * timelineSpan;
-
-                  if (acceptsGfxDrop && onPlaceGfxFromAsset) {
-                    const gfxId =
-                      e.dataTransfer.getData(GFX_ASSET_DRAG_MIME) ||
-                      e.dataTransfer.getData("text/plain");
-                    if (gfxId) {
-                      const asset = savedAssets.find((a) => a.id === gfxId);
-                      if (asset) {
-                        e.preventDefault();
-                        const maxStart = Math.max(0, totalDurationSec);
-                        const snapped = Math.min(
-                          maxStart,
-                          snapTimeSec(dropSec, snapEnabled),
-                        );
-                        onPlaceGfxFromAsset(asset, snapped);
-                        return;
-                      }
-                    }
-                  }
 
                   if (!acceptsMediaDrop || !onDropMediaOnTrack) return;
                   const mediaId = e.dataTransfer.getData("application/x-solaris-media-id");
@@ -1063,7 +1023,7 @@ export function TimelinePanel({
                       } ${
                         selected
                           ? "border-amarelo-ideias bg-carbono/95 ring-1 ring-laranja-criacao/75 shadow-[0_0_12px_-3px_rgba(247,183,51,0.45)]"
-                          : TRACK_CLIP_TINTS[track.kind]
+                          : getTrackClipTint(track)
                       }`}
                       style={{
                         left: `${leftPct}%`,
@@ -1071,7 +1031,7 @@ export function TimelinePanel({
                       }}
                     >
                       <div
-                        className={`absolute inset-x-0 top-0 h-[2px] ${TRACK_STRIP_COLORS[track.kind]}`}
+                        className={`absolute inset-x-0 top-0 h-[2px] ${getTrackStripColor(track)}`}
                       />
                       {!track.locked && onTrimOrMoveClip && (
                         <div
@@ -1105,7 +1065,7 @@ export function TimelinePanel({
                           {slicedPeaks.map((peak, i) => (
                             <span
                               key={i}
-                              className={`flex-1 rounded-t-xs ${TRACK_STRIP_COLORS[track.kind]}`}
+                              className={`flex-1 rounded-t-xs ${getTrackStripColor(track)}`}
                               style={{
                                 height: `${Math.max(15, Math.round(peak * 100))}%`,
                               }}

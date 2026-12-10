@@ -1359,7 +1359,10 @@ pub fn save_project_atomic(project: &Project, path: &Path) -> Result<(), CoreErr
 
 pub fn load_project(path: &Path) -> Result<Project, CoreError> {
     let raw = fs::read_to_string(path).map_err(|e| CoreError::Persistence(e.to_string()))?;
-    serde_json::from_str(&raw).map_err(|e| CoreError::Persistence(e.to_string()))
+    let mut project: Project =
+        serde_json::from_str(&raw).map_err(|e| CoreError::Persistence(e.to_string()))?;
+    project.ensure_canonical_tracks();
+    Ok(project)
 }
 
 #[cfg(test)]
@@ -1389,11 +1392,13 @@ mod tests {
     }
 
     #[test]
-    fn default_project_has_seven_semantic_tracks() {
+    fn default_project_has_eight_semantic_tracks() {
         let project = Project::new_default("ai_tools_reel_v1", AspectPreset::Vertical9x16);
-        assert_eq!(project.tracks.len(), 7);
+        assert_eq!(project.tracks.len(), 8);
         let codes: Vec<&str> = project.tracks.iter().map(|t| t.code.as_str()).collect();
-        assert_eq!(codes, vec!["T1", "G1", "V2", "V1", "FX", "A1", "A2"]);
+        assert_eq!(codes, vec!["T2", "T1", "G1", "V2", "V1", "FX", "A1", "A2"]);
+        assert_eq!(project.tracks[0].id, "t2");
+        assert_eq!(project.tracks[0].subtitle, "titles");
         assert_eq!(project.canvas.width, 1080);
         assert_eq!(project.canvas.height, 1920);
     }
@@ -2806,5 +2811,178 @@ mod tests {
         let c3 = v1.clips.iter().find(|c| c.id == "c3").unwrap();
         // c2 started at 2.5 with source_in 5.0; split at 3.5 => 1.0s * 0.5 = 0.5s source elapsed => 5.5
         assert!((c3.source_in_sec - 5.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn load_project_backfills_missing_t2_track() {
+        let mut legacy = Project::new_default("legacy_7_track", AspectPreset::Vertical9x16);
+        legacy.tracks.retain(|t| t.id != "t2");
+        assert_eq!(legacy.tracks.len(), 7);
+        let legacy_codes: Vec<&str> = legacy.tracks.iter().map(|t| t.code.as_str()).collect();
+        assert_eq!(legacy_codes, vec!["T1", "G1", "V2", "V1", "FX", "A1", "A2"]);
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "solaris_legacy_7_track_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        save_project_atomic(&legacy, &tmp_path).expect("write legacy 7-track project");
+
+        let mut loaded = load_project(&tmp_path).expect("load_project backfills t2");
+        let _ = fs::remove_file(&tmp_path);
+
+        assert_eq!(loaded.tracks.len(), 8);
+        let codes: Vec<&str> = loaded.tracks.iter().map(|t| t.code.as_str()).collect();
+        assert_eq!(codes, vec!["T2", "T1", "G1", "V2", "V1", "FX", "A1", "A2"]);
+        assert_eq!(loaded.tracks[0].id, "t2");
+        assert_eq!(loaded.tracks[0].name, "TEXT");
+        assert_eq!(loaded.tracks[0].subtitle, "titles");
+        assert_eq!(loaded.tracks[0].kind, crate::model::TrackKind::Text);
+        assert!(!loaded.ensure_canonical_tracks());
+
+        let mut no_t1 = Project::new_default("no_t1", AspectPreset::Vertical9x16);
+        no_t1.tracks.retain(|t| t.id != "t2" && t.id != "t1");
+        assert!(no_t1.ensure_canonical_tracks());
+        assert_eq!(no_t1.tracks[0].id, "t2");
+    }
+
+    #[test]
+    fn t2_track_supports_captions_and_gfx_titles() {
+        let mut engine =
+            ProjectEngine::new(Project::new_default("t2_test", AspectPreset::Vertical9x16));
+        let meta = CommandMeta::default();
+
+        let cap_clip = Clip {
+            id: "t2_cap1".to_string(),
+            label: "One Two".to_string(),
+            start_sec: 0.0,
+            duration_sec: 4.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Caption {
+                caption: crate::model::CaptionBlock {
+                    words: vec![
+                        crate::model::CaptionWord {
+                            text: "One".to_string(),
+                            start_sec: 0.2,
+                            end_sec: 1.0,
+                        },
+                        crate::model::CaptionWord {
+                            text: "Two".to_string(),
+                            start_sec: 2.5,
+                            end_sec: 3.5,
+                        },
+                    ],
+                    preset: crate::model::CaptionPreset::NeonGlow,
+                    font_family: "Sora".to_string(),
+                    highlight_color: "#F7B733".to_string(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        };
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "t2".to_string(),
+                    clip: cap_clip,
+                },
+                meta.clone(),
+            )
+            .expect("place caption on t2");
+
+        engine
+            .apply(
+                TimelineCommand::SplitClip {
+                    track_id: "t2".to_string(),
+                    clip_id: "t2_cap1".to_string(),
+                    split_at_timeline_sec: 2.0,
+                    right_clip_id: "t2_cap2".to_string(),
+                },
+                meta.clone(),
+            )
+            .expect("split caption on t2");
+
+        engine
+            .apply(
+                TimelineCommand::UpdateCaptionClip {
+                    track_id: "t2".to_string(),
+                    clip_id: "t2_cap2".to_string(),
+                    caption: crate::model::CaptionBlock {
+                        words: vec![crate::model::CaptionWord {
+                            text: "Updated".to_string(),
+                            start_sec: 2.2,
+                            end_sec: 3.6,
+                        }],
+                        preset: crate::model::CaptionPreset::Minimal,
+                        font_family: "Sora".to_string(),
+                        highlight_color: "#F05A00".to_string(),
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("update caption on t2");
+
+        engine
+            .apply(
+                TimelineCommand::PlaceGfx {
+                    track_id: "t2".to_string(),
+                    clip_id: "t2_title1".to_string(),
+                    label: "Title Card".to_string(),
+                    start_sec: 4.5,
+                    duration_sec: 3.0,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: serde_json::json!({ "headline": "CHAPTER 1" }),
+                        inline_html: Some(
+                            "<div class=\"clip\"><h1>CHAPTER 1</h1></div>".to_string(),
+                        ),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("place gfx title on t2");
+
+        engine
+            .apply(
+                TimelineCommand::SplitClip {
+                    track_id: "t2".to_string(),
+                    clip_id: "t2_title1".to_string(),
+                    split_at_timeline_sec: 6.0,
+                    right_clip_id: "t2_title2".to_string(),
+                },
+                meta,
+            )
+            .expect("split gfx title on t2");
+
+        let t2 = engine
+            .project()
+            .tracks
+            .iter()
+            .find(|t| t.id == "t2")
+            .expect("t2 track exists");
+        assert_eq!(t2.clips.len(), 4);
+        match (
+            &t2.clips[0].payload,
+            &t2.clips[1].payload,
+            &t2.clips[2].payload,
+            &t2.clips[3].payload,
+        ) {
+            (
+                ClipKind::Caption { caption: left },
+                ClipKind::Caption { caption: right },
+                ClipKind::Gfx { .. },
+                ClipKind::Gfx { .. },
+            ) => {
+                assert_eq!(left.words.len(), 1);
+                assert_eq!(left.words[0].text, "One");
+                assert_eq!(right.words.len(), 1);
+                assert_eq!(right.words[0].text, "Updated");
+                assert_eq!(right.preset, crate::model::CaptionPreset::Minimal);
+            }
+            _ => panic!("expected 2 caption clips and 2 gfx clips on t2"),
+        }
     }
 }

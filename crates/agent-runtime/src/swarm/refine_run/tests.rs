@@ -264,6 +264,56 @@ async fn track_lock_guard_releases_its_lock_when_dropped() {
     panic!("track lock survived the guard drop");
 }
 
+#[tokio::test]
+async fn gfx_and_caps_acquire_disjoint_t2_g1_and_t1_locks_concurrently() {
+    let project = cut_project();
+    let pid = project.id.clone();
+    let backend = InMemBackend::new(project, Vec::new());
+
+    let gfx_guard = TrackLockGuard::acquire(
+        backend.clone(),
+        &pid,
+        &["g1", "t2"],
+        "gfx-01",
+        AgentRole::Gfx,
+    )
+    .await
+    .expect("gfx acquires g1 and t2");
+    let caps_guard =
+        TrackLockGuard::acquire(backend.clone(), &pid, &["t1"], "caps-01", AgentRole::Caps)
+            .await
+            .expect("caps acquires t1 without contending on t2");
+
+    {
+        let locks = backend.engine.read().await;
+        assert_eq!(
+            locks
+                .track_locks()
+                .get("g1")
+                .map(|l| l.holder_agent_id.as_str()),
+            Some("gfx-01")
+        );
+        assert_eq!(
+            locks
+                .track_locks()
+                .get("t2")
+                .map(|l| l.holder_agent_id.as_str()),
+            Some("gfx-01")
+        );
+        assert_eq!(
+            locks
+                .track_locks()
+                .get("t1")
+                .map(|l| l.holder_agent_id.as_str()),
+            Some("caps-01")
+        );
+    }
+
+    caps_guard.release().await;
+    gfx_guard.release().await;
+    assert!(backend.engine.read().await.track_locks().is_empty());
+}
+
 #[test]
 fn describe_targets_lists_each_role_with_its_instruction() {
     let plan = RefinementPlan {

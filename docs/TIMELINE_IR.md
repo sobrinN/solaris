@@ -17,7 +17,7 @@ Project {
   canvas: CanvasConfig,          // width, height, fps_num, fps_den, aspect_preset
   brand_playbook_id: String,     // Active BrandPlaybook ID
   media_pool: Vec<MediaAsset>,   // Probed + analyzed source assets (includes has_audio, peaks, silences, LUFS)
-  tracks: Vec<Track>,            // 7 canonical semantic tracks
+  tracks: Vec<Track>,            // 8 canonical semantic tracks (T2..A2)
   active_grade: ColorGrade,      // Master / FX grade baseline
   activity_log: Vec<OpLogEntry>, // Append-only capped operation history (max 200)
 }
@@ -30,17 +30,18 @@ Project {
 
 ---
 
-## 2. The 7 Semantic Tracks
+## 2. The 8 Semantic Tracks
 
-Every new `Project` initializes 7 ordered tracks matching professional short-form & explainer workflows:
+Every new `Project` initializes 8 ordered tracks matching professional short-form & explainer workflows (legacy 7-track project JSONs are backfilled automatically on load via `Project::ensure_canonical_tracks()`):
 
-1. `T1` (`TrackKind::Text`) — `TEXT` / `captions`: Word-synced kinetic captions.
-2. `G1` (`TrackKind::Gfx`) — `GFX` / `overlays`: Saved or inline HTML/GSAP motion graphic components.
-3. `V2` (`TrackKind::BRoll`) — `B-ROLL` / `inserts`: Video inserts and Ken Burns animated stills.
-4. `V1` (`TrackKind::ARoll`) — `A-ROLL` / `primary`: Primary speaker spine, breath/silence trims, punch-in zooms.
-5. `FX` (`TrackKind::Grade`) — `GRADE` / `adjustment`: Adjustment clips carrying Lift/Gamma/Gain & `.cube` LUTs.
-6. `A1` (`TrackKind::Voice`) — `VOICE` / `dialog`: Primary voiceover / dialog waveform & LUFS target.
-7. `A2` (`TrackKind::Music`) — `MUSIC` / `beat + sfx`: Background music bed (with sidechain ducking) + SFX hits.
+1. `T2` (`TrackKind::Text`) — `TEXT` / `titles`: Editorial kinetic HTML/GSAP titles and secondary text overlays composited above `T1` and `G1`.
+2. `T1` (`TrackKind::Text`) — `TEXT` / `captions`: Word-synced kinetic captions.
+3. `G1` (`TrackKind::Gfx`) — `GFX` / `overlays`: Saved or inline HTML/GSAP motion graphic components.
+4. `V2` (`TrackKind::BRoll`) — `B-ROLL` / `inserts`: Video inserts and Ken Burns animated stills.
+5. `V1` (`TrackKind::ARoll`) — `A-ROLL` / `primary`: Primary speaker spine, breath/silence trims, punch-in zooms.
+6. `FX` (`TrackKind::Grade`) — `GRADE` / `adjustment`: Adjustment clips carrying Lift/Gamma/Gain & `.cube` LUTs.
+7. `A1` (`TrackKind::Voice`) — `VOICE` / `dialog`: Primary voiceover / dialog waveform & LUFS target.
+8. `A2` (`TrackKind::Music`) — `MUSIC` / `beat + sfx`: Background music bed (with sidechain ducking) + SFX hits.
 
 ---
 
@@ -70,8 +71,8 @@ To let parallel specialist agents (`director`, `razor`, `b_roll`, `grade`, `caps
 | `SetClipTransition` | `timeline.clip.<id>` | Sets or clears `transition_in` (`TransitionSpec`: `kind`, `duration_sec`) for native FFmpeg `xfade`/`acrossfade` |
 | `SetClipSpeed` | `timeline.clip.<id>` | Sets or clears `playback_rate` (`0.25–4.0`) and `speed_ramp` (`Uniform`, `EaseIn`, `EaseOut`, `Pulse`) |
 | `SetColorGrade` | `color.inspector` | Updates master `active_grade` or clip-scoped `ClipKind::Grade` Lift/Gamma/Gain, temp/tint/contrast/sat/exp/brightness, `.cube` LUT (`lut_path`, `lut_intensity`), `vignette`, `grain`, and `look_preset` |
-| `UpdateCaptionClip` | `captions.inspector` | Updates caption words, preset (`NeonGlow`, `MonoCaps`, `Karaoke`, `Minimal`), font, color (used by `captions.update_clip`) |
-| `PlaceGfx` | `timeline.track.g1` | Instantiates a saved `SavedCodeAsset` (with typed JSON props) or inline HTML/GSAP onto `G1` (including optional `motion_assertions`) |
+| `UpdateCaptionClip` | `captions.inspector` | Updates caption words, preset (`NeonGlow`, `MonoCaps`, `Karaoke`, `Minimal`, `EditorialSerif`), font, color on `T1`/`T2` (used by `captions.update_clip`) |
+| `PlaceGfx` | `timeline.track.g1` | Instantiates a saved `SavedCodeAsset` (with typed JSON props) or inline HTML/GSAP onto `G1` or `T2` (including optional `motion_assertions`) |
 | `UpdateGfxProps` | `program.stage` | Updates typed JSON props on an existing `G1` GFX clip |
 | `SetAudioSettings` | `audio.mixer` | Updates `gain_db`, `ducking_enabled`, `duck_target_db`, fades, `carve_against_voice`, `highpass_hz`, `presence_db`, and `compress` |
 | `SetTrackFlags` | `timeline.track.<code_lower>` | Toggles `muted`, `solo`, `locked` |
@@ -100,4 +101,4 @@ Every committed command broadcasts an `EngineEventEnvelope` over `/api/v1/ws`:
 - `ExportProgress`: `{ project_id, job }` (queued, rendering_gfx, compositing, completed, failed)
 - `SwarmProgress`: `{ project_id, run }` (live multi-agent Swarm status snapshots: stage transitions, active specialist roles including `inspector`, fallback flag, `refinement_summary`, and round-by-round `qa_report` updates toward the `>= 80/100` gate)
 - `PlayheadSeek`: `{ project_id, time_sec, agent_id, role }` (broadcast when an agent—such as `inspector-01` scrubbing frames during QA—or MCP client runs `preview.seek` so Studio Web syncs the playhead and animates the cursor in real time)
-- `AssetsChanged`: `{ action, asset_id }` (broadcast when saved GFX assets are saved, deleted, restored, or imported so Studio Web refreshes the GFX bin live)
+- `AssetsChanged`: `{ action, asset_id }` (broadcast when backend GFX starter/pack assets are saved, deleted, restored, or imported over the REST/MCP API)

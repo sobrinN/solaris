@@ -15,7 +15,7 @@ use crate::swarm::TrackLockGuard;
 
 use checks::{
     check_and_fix_audio, check_and_fix_log_grade, check_and_fix_safe_zones,
-    check_gfx_dom_and_contrast, check_gfx_lint, check_timeline_pacing,
+    check_gfx_dom_and_contrast, check_gfx_lint, check_overlay_cut_overhangs, check_timeline_pacing,
 };
 use repair::repair_gfx_clips_from_vision;
 use vision::{VisionClipFix, inspect_playback_frames};
@@ -148,7 +148,10 @@ pub async fn run_qa_pass_with_options(
                 id: "timeline-empty".to_string(),
                 category: "timeline".to_string(),
                 severity: QaSeverity::Issue,
-                message: "Timeline has 0 clips placed across all 7 tracks.".to_string(),
+                message: format!(
+                    "Timeline has 0 clips placed across all {} tracks.",
+                    project.tracks.len()
+                ),
                 time_sec: Some(0.0),
                 auto_fixed: false,
                 ..Default::default()
@@ -207,10 +210,11 @@ pub async fn run_qa_pass_with_options(
         project = updated;
     }
 
-    // 4. Deterministic GFX HTML lint + Chromium CDP DOM/motion/WCAG-contrast audit
+    // 4. Deterministic GFX HTML lint, cut-overhang check + Chromium CDP DOM/motion/WCAG-contrast audit
     let mut dom_clip_fixes = Vec::new();
     if !cancel.is_cancelled() {
         check_gfx_lint(&project, &assets, &mut checks);
+        check_overlay_cut_overhangs(&project, &assets, &mut checks);
         dom_clip_fixes =
             check_gfx_dom_and_contrast(&project, brand.as_ref(), &assets, None, &mut checks).await;
     }
@@ -312,6 +316,11 @@ pub async fn run_qa_pass_with_options(
                 .iter()
                 .filter(|c| c.severity == QaSeverity::Issue)
                 .count();
+            let pre_warns = current_report
+                .checks
+                .iter()
+                .filter(|c| c.severity == QaSeverity::Warning)
+                .count();
 
             let round_repair_ops = AtomicU32::new(0);
             let round_repaired_ids = repair_gfx_clips_from_vision(
@@ -406,8 +415,16 @@ pub async fn run_qa_pass_with_options(
                 .iter()
                 .filter(|c| c.severity == QaSeverity::Issue)
                 .count();
+            let cand_warns = candidate_report
+                .checks
+                .iter()
+                .filter(|c| c.severity == QaSeverity::Warning)
+                .count();
             let regressed = cand_issues > pre_issues
-                || (cand_issues == pre_issues && candidate_report.score < pre_score);
+                || (cand_issues == pre_issues && candidate_report.score < pre_score)
+                || (cand_issues == pre_issues
+                    && candidate_report.score == pre_score
+                    && cand_warns > pre_warns);
             if regressed {
                 let rollback_ops = round_repair_ops.load(Ordering::Relaxed);
                 for _ in 0..rollback_ops {
@@ -479,10 +496,10 @@ pub async fn run_qa_pass_with_options(
     )
 }
 
-pub(super) async fn apply_locked_op(
+pub(super) async fn apply_locked_op_tracks(
     backend: &dyn SolarisBackend,
     project_id: &str,
-    track_id: &str,
+    track_ids: &[&str],
     command: TimelineCommand,
     reason: &str,
     ops_counter: Option<&AtomicU32>,
@@ -490,7 +507,7 @@ pub(super) async fn apply_locked_op(
     let Ok(guard) = TrackLockGuard::acquire_ref(
         backend,
         project_id,
-        &[track_id],
+        track_ids,
         "inspector-01",
         AgentRole::Inspector,
     )
@@ -509,12 +526,48 @@ pub(super) async fn apply_locked_op(
     ok
 }
 
+pub(super) async fn apply_locked_op(
+    backend: &dyn SolarisBackend,
+    project_id: &str,
+    track_id: &str,
+    command: TimelineCommand,
+    reason: &str,
+    ops_counter: Option<&AtomicU32>,
+) -> bool {
+    apply_locked_op_tracks(
+        backend,
+        project_id,
+        &[track_id],
+        command,
+        reason,
+        ops_counter,
+    )
+    .await
+}
+
 fn qa_meta(reason: &str) -> CommandMeta {
     CommandMeta {
         agent_id: "inspector-01".to_string(),
         role: AgentRole::Inspector,
         reason: Some(reason.to_string()),
     }
+}
+
+fn is_non_gfx_vision_role_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("vision_role_caps" | "vision_role_grade" | "vision_role_b_roll" | "vision_role_razor")
+    )
+}
+
+fn parse_first_usize(text: &str) -> Option<usize> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok())
+}
+
+fn parse_reverify_frame_count(text: &str) -> Option<usize> {
+    text.split("re-verified").nth(1).and_then(parse_first_usize)
 }
 
 fn merge_post_repair_checks(
@@ -535,20 +588,52 @@ fn merge_post_repair_checks(
         }
     }
 
+    let verify_covered_full_timeline = verify_checks.iter().any(|c| c.id == "visual-frame-capture");
     checks.retain(|c| {
-        !c.id.starts_with("vision-issue-")
-            && !c.id.starts_with("vision-warn-")
-            && !c.id.starts_with("vision-unresolved-")
-            && !(c.id.starts_with("dom-audit-")
-                && c.clip_id
-                    .as_deref()
-                    .is_some_and(|cid| round_set.contains(cid)))
+        if verify_covered_full_timeline && c.id == "visual-frame-capture" {
+            return false;
+        }
+        if c.id.starts_with("vision-unresolved-") {
+            return false;
+        }
+        if c.id.starts_with("dom-audit-") {
+            return !c
+                .clip_id
+                .as_deref()
+                .is_some_and(|cid| round_set.contains(cid));
+        }
+        if c.id.starts_with("vision-issue-") || c.id.starts_with("vision-warn-") {
+            if verify_covered_full_timeline {
+                return false;
+            }
+            if let Some(cid) = c.clip_id.as_deref() {
+                return !round_set.contains(cid);
+            }
+            if !round_set.is_empty()
+                && matches!(c.category.as_str(), "visual" | "gfx")
+                && !is_non_gfx_vision_role_code(c.code.as_deref())
+            {
+                return false;
+            }
+            return true;
+        }
+        true
     });
-    // Only emit vision-unresolved-* for Vision-QA fixes; untouched DOM audit findings are
-    // already preserved in `checks` under `dom-audit-*` so they are never double-counted.
+
+    let retained_vision_clips: HashSet<String> = checks
+        .iter()
+        .filter(|c| c.id.starts_with("vision-issue-") || c.id.starts_with("vision-warn-"))
+        .filter_map(|c| c.clip_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    // Only emit vision-unresolved-* for Vision-QA fixes whose clip is not already retained under
+    // dom-audit-* or vision-issue-*/vision-warn-*, so unrepaired clips are never double-counted.
     let mut unresolved_idx = 0usize;
     for f in &untouched_fixes {
-        if f.from_dom_audit {
+        if f.from_dom_audit || retained_vision_clips.contains(f.clip_id.trim()) {
             continue;
         }
         checks.push(QaCheckItem {
@@ -571,7 +656,46 @@ fn merge_post_repair_checks(
         });
         unresolved_idx += 1;
     }
-    checks.extend(verify_checks);
+
+    let mut reverified_frames_total = 0usize;
+    let mut used_ids: HashSet<String> = checks.iter().map(|c| c.id.clone()).collect();
+    for mut vc in verify_checks {
+        if vc.id == "visual-frame-reverify" {
+            reverified_frames_total += parse_first_usize(&vc.message).unwrap_or(0);
+            continue;
+        }
+        if used_ids.contains(&vc.id) {
+            let base = vc.id.clone();
+            let mut suffix = 1usize;
+            while used_ids.contains(&format!("{base}-v{suffix}")) {
+                suffix += 1;
+            }
+            vc.id = format!("{base}-v{suffix}");
+        }
+        used_ids.insert(vc.id.clone());
+        checks.push(vc);
+    }
+
+    if reverified_frames_total > 0 {
+        if let Some(capture_item) = checks.iter_mut().find(|c| c.id == "visual-frame-capture") {
+            let initial_frames = parse_first_usize(&capture_item.message).unwrap_or(0);
+            let prev_reverified = parse_reverify_frame_count(&capture_item.message).unwrap_or(0);
+            let cumulative_reverified = prev_reverified + reverified_frames_total;
+            capture_item.message = format!(
+                "Captured {initial_frames} timeline frame(s) in initial audit and re-verified {cumulative_reverified} repaired clip frame(s)."
+            );
+        } else {
+            checks.push(QaCheckItem {
+                id: "visual-frame-capture".to_string(),
+                category: "visual".to_string(),
+                severity: QaSeverity::Pass,
+                message: format!("Re-verified {reverified_frames_total} repaired clip frame(s)."),
+                time_sec: None,
+                auto_fixed: false,
+                ..Default::default()
+            });
+        }
+    }
 
     for dom_fix in verified_dom_fixes {
         if seen_untouched.insert((
@@ -958,7 +1082,8 @@ mod tests {
         )
         .await;
 
-        assert_eq!(report.frames_inspected, 3);
+        // 3 footage anchors (0.5s, 3.0s, 5.1s) + 1 G1 overlay settled midpoint (1.86s) = 4 frames
+        assert_eq!(report.frames_inspected, 4);
         assert!(report.auto_fixes_applied >= 4);
         assert!(!report.passed);
 
@@ -1629,8 +1754,9 @@ mod tests {
             (17.0, 4.0),
             (21.0, 3.0),
         ];
+        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
         for (i, (start, dur)) in scenes.into_iter().enumerate() {
-            proj.tracks[1].clips.push(Clip {
+            g1.clips.push(Clip {
                 id: format!("gfx-s{:02}", i + 1),
                 label: format!("Scene {}", i + 1),
                 start_sec: start,
@@ -1833,5 +1959,419 @@ mod tests {
         let report_80 = finalize_report(four_warnings, 6, 0, Some("Release ready".into()));
         assert!(report_80.passed, "score 80 with 0 issues must pass");
         assert_eq!(report_80.score, 80);
+    }
+
+    #[tokio::test]
+    async fn qa_checks_t2_captions_and_t2_gfx_safe_zones_lint_and_overlap() {
+        let proj = Project::new_default("qa_t2_checks", AspectPreset::Vertical9x16);
+        let pid = proj.id.clone();
+        let mut engine = ProjectEngine::new(proj);
+        let meta = CommandMeta::default();
+
+        // Out-of-bounds caption on T2 (y = -0.45 -> clamped to -0.32)
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "t2".into(),
+                    clip: Clip {
+                        id: "t2-cap".into(),
+                        label: "T2 Cap".into(),
+                        start_sec: 0.0,
+                        duration_sec: 3.0,
+                        source_in_sec: 0.0,
+                        transform: Transform2D {
+                            y: -0.45,
+                            ..Transform2D::default()
+                        },
+                        audio: AudioSettings::default(),
+                        payload: ClipKind::Caption {
+                            caption: CaptionBlock {
+                                words: vec![CaptionWord {
+                                    text: "Title".into(),
+                                    start_sec: 0.0,
+                                    end_sec: 2.0,
+                                }],
+                                preset: CaptionPreset::Minimal,
+                                font_family: "Sora".into(),
+                                highlight_color: "#F7B733".into(),
+                            },
+                        },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
+                    },
+                },
+                meta.clone(),
+            )
+            .unwrap();
+
+        // Floating G1 GFX colliding with clamped T2 caption (y = -0.30 -> moved to +0.22)
+        engine
+            .apply(
+                TimelineCommand::PlaceGfx {
+                    track_id: "g1".into(),
+                    clip_id: "g1-card".into(),
+                    label: "G1 Card".into(),
+                    start_sec: 0.0,
+                    duration_sec: 3.0,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: json!({}),
+                        inline_html: Some(
+                            r#"<div class="clip" data-start="0" data-duration="3" style="color:var(--brand-ink);">Card</div>"#
+                                .into(),
+                        ),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                meta.clone(),
+            )
+            .unwrap();
+        engine
+            .apply(
+                TimelineCommand::UpdateClipTransform {
+                    track_id: "g1".into(),
+                    clip_id: "g1-card".into(),
+                    transform: Transform2D {
+                        y: -0.30,
+                        ..Transform2D::default()
+                    },
+                },
+                meta.clone(),
+            )
+            .unwrap();
+
+        // T2 GFX title with unsafe <script src> and out-of-bounds y = 0.45 -> clamped to 0.32 + lint error caught
+        engine
+            .apply(
+                TimelineCommand::PlaceGfx {
+                    track_id: "t2".into(),
+                    clip_id: "t2-bad-gfx".into(),
+                    label: "T2 Bad GFX".into(),
+                    start_sec: 4.0,
+                    duration_sec: 3.0,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: json!({}),
+                        inline_html: Some(
+                            r#"<script src="https://evil.test/x.js"></script>"#.into(),
+                        ),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                meta.clone(),
+            )
+            .unwrap();
+        engine
+            .apply(
+                TimelineCommand::UpdateClipTransform {
+                    track_id: "t2".into(),
+                    clip_id: "t2-bad-gfx".into(),
+                    transform: Transform2D {
+                        y: 0.45,
+                        ..Transform2D::default()
+                    },
+                },
+                meta,
+            )
+            .unwrap();
+
+        let backend = QaMockBackend {
+            engine: RwLock::new(engine),
+        };
+        let report = run_qa_pass(
+            &backend,
+            None,
+            None,
+            &pid,
+            true,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+
+        assert!(report.auto_fixes_applied >= 3);
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.id == "gfx-lint-t2-bad-gfx" && c.severity == QaSeverity::Issue),
+            "T2 GFX lint failure must be caught"
+        );
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.id == "overlap-g1-card" && c.auto_fixed),
+            "G1 overlay overlapping T2 caption must auto-offset"
+        );
+
+        let guard = backend.engine.read().await;
+        let p = guard.project();
+        let t2 = p.tracks.iter().find(|t| t.id == "t2").unwrap();
+        let t2_cap = t2.clips.iter().find(|c| c.id == "t2-cap").unwrap();
+        let t2_gfx = t2.clips.iter().find(|c| c.id == "t2-bad-gfx").unwrap();
+        let g1_card = p
+            .tracks
+            .iter()
+            .find(|t| t.id == "g1")
+            .unwrap()
+            .clips
+            .iter()
+            .find(|c| c.id == "g1-card")
+            .unwrap();
+        assert!((t2_cap.transform.y - -0.32).abs() < 1e-6);
+        assert!((t2_gfx.transform.y - 0.32).abs() < 1e-6);
+        assert!((g1_card.transform.y - 0.22).abs() < 1e-6);
+    }
+
+    #[test]
+    fn merge_post_repair_checks_preserves_unrelated_vision_issues_and_non_gfx_categories() {
+        let mut checks = vec![
+            QaCheckItem {
+                id: "vision-issue-0".into(),
+                category: "visual".into(),
+                severity: QaSeverity::Issue,
+                message: "Targeted clip fixed".into(),
+                clip_id: Some("gfx-1".into()),
+                ..Default::default()
+            },
+            QaCheckItem {
+                id: "vision-issue-1".into(),
+                category: "visual".into(),
+                severity: QaSeverity::Issue,
+                message: "Untouched clip still broken".into(),
+                clip_id: Some("gfx-2".into()),
+                ..Default::default()
+            },
+            QaCheckItem {
+                id: "vision-issue-2".into(),
+                category: "captions".into(),
+                severity: QaSeverity::Issue,
+                message: "Duplicate T1 pill over burned-in subtitles".into(),
+                clip_id: None,
+                code: Some("vision_role_caps".into()),
+                ..Default::default()
+            },
+            QaCheckItem {
+                id: "vision-warn-0".into(),
+                category: "color".into(),
+                severity: QaSeverity::Warning,
+                message: "Slightly washed skin tones".into(),
+                clip_id: None,
+                ..Default::default()
+            },
+            QaCheckItem {
+                id: "vision-warn-1".into(),
+                category: "timeline".into(),
+                severity: QaSeverity::Warning,
+                message: "Abrupt cut at 4.0s".into(),
+                clip_id: None,
+                ..Default::default()
+            },
+        ];
+
+        let mut round_set = HashSet::new();
+        round_set.insert("gfx-1".to_string());
+
+        let prior_fixes = vec![VisionClipFix {
+            clip_id: "gfx-2".into(),
+            severity: "issue".into(),
+            defect: "Untouched clip still broken".into(),
+            ..Default::default()
+        }];
+
+        let _merged = merge_post_repair_checks(
+            &mut checks,
+            prior_fixes,
+            &round_set,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert!(
+            !checks.iter().any(|c| c.clip_id.as_deref() == Some("gfx-1")),
+            "repaired clip check must be replaced"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.id == "vision-issue-1" && c.clip_id.as_deref() == Some("gfx-2")),
+            "unrelated clip vision-issue-* must be preserved"
+        );
+        assert!(
+            !checks
+                .iter()
+                .any(|c| c.id.starts_with("vision-unresolved-")),
+            "already-preserved vision-issue-1 for gfx-2 must not be double-counted as vision-unresolved-*"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.id == "vision-issue-2" && c.category == "captions"),
+            "captions vision issue must be preserved"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.id == "vision-warn-0" && c.category == "color"),
+            "color vision warning must be preserved"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.id == "vision-warn-1" && c.category == "timeline"),
+            "timeline vision warning must be preserved"
+        );
+    }
+
+    #[test]
+    fn check_gfx_lint_flags_unresolved_template_placeholders_in_visible_html() {
+        let mut proj = Project::new_default("unresolved_props_test", AspectPreset::Vertical9x16);
+        let asset = SavedCodeAsset {
+            id: "tmpl-1".into(),
+            name: "Template".into(),
+            category: "titles".into(),
+            tags: vec![],
+            props_schema: json!({}),
+            default_props: json!({ "eyebrow": "READY" }),
+            html_source: r#"<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink);"><span>{{eyebrow}}</span><span>{{headline}}</span></div><script>const x = {{a: 1}};</script>"#.into(),
+            default_duration_sec: 2.0,
+            created_at: Utc::now(),
+        };
+        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        g1.clips.push(Clip {
+            id: "g1-missing".into(),
+            label: "Missing Headline".into(),
+            start_sec: 0.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: Some("tmpl-1".into()),
+                    props: json!({}),
+                    inline_html: None,
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        g1.clips.push(Clip {
+            id: "g1-complete".into(),
+            label: "Complete".into(),
+            start_sec: 2.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: Some("tmpl-1".into()),
+                    props: json!({ "headline": "SHIPPED" }),
+                    inline_html: None,
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let mut checks = Vec::new();
+        checks::check_gfx_lint(&proj, &[asset], &mut checks);
+        let issue = checks
+            .iter()
+            .find(|c| c.id == "gfx-unresolved-props-g1-missing")
+            .expect("expected unresolved placeholder issue on g1-missing");
+        assert_eq!(issue.severity, QaSeverity::Issue);
+        assert_eq!(issue.clip_id.as_deref(), Some("g1-missing"));
+        assert!(issue.message.contains("{{headline}}"));
+        assert!(
+            !checks
+                .iter()
+                .any(|c| c.id == "gfx-unresolved-props-g1-complete"),
+            "fully resolved props and JS object literal {{a: 1}} must not be flagged"
+        );
+    }
+
+    #[test]
+    fn merge_post_repair_checks_reconciles_pass0_and_pass1_frame_counts() {
+        let mut checks = vec![
+            QaCheckItem {
+                id: "visual-frame-capture".into(),
+                category: "visual".into(),
+                severity: QaSeverity::Pass,
+                message: "Captured and inspected 7 playback frame(s) across timeline scenes."
+                    .into(),
+                ..Default::default()
+            },
+            QaCheckItem {
+                id: "vision-issue-0".into(),
+                category: "visual".into(),
+                severity: QaSeverity::Issue,
+                message: "Clipped pill".into(),
+                clip_id: Some("gfx-1".into()),
+                ..Default::default()
+            },
+        ];
+        let mut round_set = HashSet::new();
+        round_set.insert("gfx-1".to_string());
+
+        let verify_checks = vec![QaCheckItem {
+            id: "visual-frame-reverify".into(),
+            category: "visual".into(),
+            severity: QaSeverity::Pass,
+            message: "Re-verified 3 repaired clip frame(s).".into(),
+            ..Default::default()
+        }];
+
+        merge_post_repair_checks(
+            &mut checks,
+            Vec::new(),
+            &round_set,
+            verify_checks,
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert!(!checks.iter().any(|c| c.id == "visual-frame-reverify"));
+        let capture = checks
+            .iter()
+            .find(|c| c.id == "visual-frame-capture")
+            .expect("visual-frame-capture check must remain");
+        assert_eq!(
+            capture.message,
+            "Captured 7 timeline frame(s) in initial audit and re-verified 3 repaired clip frame(s)."
+        );
+
+        // Second repair pass accumulates re-verified count cleanly
+        let verify_checks_pass2 = vec![QaCheckItem {
+            id: "visual-frame-reverify".into(),
+            category: "visual".into(),
+            severity: QaSeverity::Pass,
+            message: "Re-verified 2 repaired clip frame(s).".into(),
+            ..Default::default()
+        }];
+        merge_post_repair_checks(
+            &mut checks,
+            Vec::new(),
+            &round_set,
+            verify_checks_pass2,
+            Vec::new(),
+            Vec::new(),
+        );
+        let capture_after = checks
+            .iter()
+            .find(|c| c.id == "visual-frame-capture")
+            .unwrap();
+        assert_eq!(
+            capture_after.message,
+            "Captured 7 timeline frame(s) in initial audit and re-verified 5 repaired clip frame(s)."
+        );
     }
 }

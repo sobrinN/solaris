@@ -97,4 +97,95 @@ describe("studioLayout", () => {
       );
     }
   });
+
+  it("syncs lg and xl breakpoints to viewportWidth when grid width is inset by padding", () => {
+    assert.equal(
+      computeStudioGridLayout({
+        width: 1007,
+        viewportWidth: 1023,
+        height: 580,
+        canvasAspect: 9 / 16,
+        scopesOpen: true,
+        viewerMode: "program",
+      }),
+      null,
+    );
+
+    const lgLayout = computeStudioGridLayout({
+      width: 1008,
+      viewportWidth: 1024,
+      height: 580,
+      canvasAspect: 9 / 16,
+      scopesOpen: true,
+      viewerMode: "program",
+    });
+    assert.ok(lgLayout);
+    assert.equal(lgLayout.scopesPx, 0);
+    assert.equal(
+      lgLayout.directorPx + lgLayout.programPx + lgLayout.scopesPx + lgLayout.inspectorPx + 16,
+      1008,
+    );
+
+    const justBelowXl = computeStudioGridLayout({
+      width: 1263,
+      viewportWidth: 1279,
+      height: 580,
+      canvasAspect: 9 / 16,
+      scopesOpen: true,
+      viewerMode: "program",
+    });
+    assert.ok(justBelowXl);
+    assert.equal(justBelowXl.scopesPx, 0);
+    assert.equal(
+      justBelowXl.directorPx +
+        justBelowXl.programPx +
+        justBelowXl.scopesPx +
+        justBelowXl.inspectorPx +
+        16,
+      1263,
+    );
+
+    const xlBoundary = computeStudioGridLayout({
+      width: 1264,
+      viewportWidth: 1280,
+      height: 580,
+      canvasAspect: 9 / 16,
+      scopesOpen: true,
+      viewerMode: "program",
+    });
+    assert.ok(xlBoundary);
+    assert.ok(xlBoundary.scopesPx > 0);
+    assert.equal(
+      xlBoundary.directorPx +
+        xlBoundary.programPx +
+        xlBoundary.scopesPx +
+        xlBoundary.inspectorPx +
+        24,
+      1264,
+    );
+  });
+
+  it("keeps narrow 9:16 monitor width >= 268px so Preview + 9:16 + Scopes never clip", () => {
+    for (const [viewportWidth, width] of [
+      [1024, 1008],
+      [1280, 1264],
+      [1440, 1424],
+    ] as const) {
+      for (const height of [320, 480]) {
+        const layout = computeStudioGridLayout({
+          width,
+          viewportWidth,
+          height,
+          canvasAspect: 9 / 16,
+          scopesOpen: true,
+          viewerMode: "program",
+        });
+        assert.ok(layout);
+        assert.ok(
+          layout.programPx >= 268,
+          `expected programPx >= 268 at ${viewportWidth}x${height}, got ${layout.programPx}`,
+        );
+      }
+    }
+  });
 });

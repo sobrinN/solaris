@@ -18,7 +18,6 @@ import type {
   Project,
   ProjectSummary,
   QaReport,
-  SavedCodeAsset,
   SolarisEngineClient,
   SpeedRampPreset,
   SwarmRunStatus,
@@ -26,9 +25,18 @@ import type {
   Transform2D,
   TransitionSpec,
 } from "@solaris/engine-client";
-import { escapeHtml } from "@solaris/gfx-runtime";
 import { SolarisAudioEngine } from "../../lib/audioEngine";
 import { composeEffectiveGrade } from "../../lib/colorLooks";
+import { resolveCaptionFontForPreset } from "../../lib/inspectorConstants";
+import {
+  collectActiveCaptionOverlays,
+  collectActiveGfxOverlays,
+  hasVisualTrackSolo,
+  isVisualTrackActive as isVisualTrackActiveInTracks,
+  resolvePrimaryCaptionEntry,
+  resolveTargetCaptionTrackId,
+  type StageOverlayClip,
+} from "../../lib/overlayLayers";
 import { computeStudioGridLayout } from "../../lib/studioLayout";
 import {
   buildBatchDelete,
@@ -43,7 +51,6 @@ import {
   type SampledPixelFrame,
 } from "./BroadcastScopes";
 import { ExportModal } from "./ExportModal";
-import { GfxBinPanel } from "./GfxBinPanel";
 import { InspectorPanel } from "./InspectorPanel";
 import { LogsDrawer } from "./LogsDrawer";
 import { MediaBinPanel } from "./MediaBinPanel";
@@ -57,7 +64,6 @@ import {
 } from "./SwarmActivityPanel";
 import { SwarmCursorLayer } from "./SwarmCursorLayer";
 import { TimelinePanel } from "./TimelinePanel";
-import { useGfxAssetSync } from "./useGfxAssetSync";
 import { WebGLProgramStage, type StageVisualLayer } from "./WebGLProgramStage";
 
 const EMPTY_ROLES: AgentRole[] = [];
@@ -68,7 +74,6 @@ interface StudioWorkspaceProps {
   project: Project;
   projects: ProjectSummary[];
   activeBrand: BrandPlaybook | null;
-  assets: SavedCodeAsset[];
   events: EngineEventEnvelope[];
   logs: LogEntry[];
   onClearLogs: () => Promise<void>;
@@ -86,8 +91,6 @@ interface StudioWorkspaceProps {
   onClearSwarmError?: () => void;
   onQaReportChange: (report: QaReport | null) => void;
   onExportJobChange: (job: ExportJobStatus | null) => void;
-  onAssetCreated: (asset: SavedCodeAsset) => void;
-  onAssetsReplaced: (assets: SavedCodeAsset[]) => void;
   onProjectUpdate: (project: Project) => void;
   onSelectProject: (projectId: string) => Promise<void>;
   onCreateBlankProject: (name: string, aspect: AspectPreset) => Promise<void>;
@@ -114,7 +117,6 @@ export function StudioWorkspace({
   project,
   projects,
   activeBrand,
-  assets,
   events,
   logs,
   onClearLogs,
@@ -132,8 +134,6 @@ export function StudioWorkspace({
   onClearSwarmError,
   onQaReportChange,
   onExportJobChange,
-  onAssetCreated,
-  onAssetsReplaced,
   onProjectUpdate,
   onSelectProject,
   onCreateBlankProject,
@@ -188,7 +188,11 @@ export function StudioWorkspace({
   }>({ voicePct: 0, musicPct: 0, momentaryLufs: null });
 
   const studioGridRef = useRef<HTMLDivElement | null>(null);
-  const [studioGridSize, setStudioGridSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [studioGridSize, setStudioGridSize] = useState<{
+    w: number;
+    h: number;
+    viewportW: number;
+  }>({ w: 0, h: 0, viewportW: 0 });
   const scopesRef = useRef<BroadcastScopesHandle | null>(null);
   const audioEngineRef = useRef<SolarisAudioEngine | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -203,6 +207,8 @@ export function StudioWorkspace({
     sig: string;
     layers: StageVisualLayer[];
   }>({ sig: "", layers: [] });
+  const activeGfxCacheRef = useRef<StageOverlayClip[]>([]);
+  const activeCaptionsCacheRef = useRef<StageOverlayClip[]>([]);
 
   const mediaStreamUrl = useCallback(
     (asset: MediaAsset) =>
@@ -252,21 +258,24 @@ export function StudioWorkspace({
       // Subtract px-2 horizontal padding (16px) so gridTemplateColumns fits the content box
       const w = Math.max(0, Math.floor(rect.width) - 16);
       const h = Math.floor(rect.height);
+      const viewportW =
+        typeof window !== "undefined" ? window.innerWidth : Math.floor(rect.width);
       if (w <= 0 || h <= 0) return;
-      setStudioGridSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      setStudioGridSize((prev) =>
+        prev.w === w && prev.h === h && prev.viewportW === viewportW
+          ? prev
+          : { w, h, viewportW },
+      );
     };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
+    window.addEventListener("resize", measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", measure);
+    };
   }, []);
-
-  useGfxAssetSync({
-    client,
-    events,
-    onAssets: onAssetsReplaced,
-    onError: (message) => showErrorToast(message, "GFX library refresh failed"),
-  });
 
   useEffect(() => {
     const engine = new SolarisAudioEngine();
@@ -291,6 +300,12 @@ export function StudioWorkspace({
       setIsPlaying(false);
     }
   }, [viewerMode]);
+
+  useEffect(() => {
+    if (viewerMode === "source" && project.media_pool.length === 0) {
+      setViewerMode("program");
+    }
+  }, [viewerMode, project.media_pool.length]);
 
   // Load Brand Playbook uploaded custom fonts (.woff2/.ttf/.otf) as data URI @font-face CSS for sandboxed GFX iframes
   useEffect(() => {
@@ -485,44 +500,53 @@ export function StudioWorkspace({
     [project.tracks],
   );
 
-  // Honor track.solo across visual tracks + exclusive end boundary `playheadSec < start + dur`
+  // Honor track.solo across visual tracks (`v1`, `v2`, `g1`, `t1`, `t2`) + exclusive end boundary `playheadSec < start + dur`
   const anyVisualSolo = useMemo(
-    () =>
-      project.tracks.some(
-        (t) =>
-          (t.id === "v1" || t.id === "v2" || t.id === "g1" || t.id === "t1") && t.solo,
-      ),
+    () => hasVisualTrackSolo(project.tracks),
     [project.tracks],
   );
 
   const isVisualTrackActive = useCallback(
-    (trackId: string) => {
-      const t = project.tracks.find((tr) => tr.id === trackId);
-      if (!t || t.muted) return false;
-      return !anyVisualSolo || t.solo;
-    },
+    (trackId: string) =>
+      isVisualTrackActiveInTracks(project.tracks, trackId, anyVisualSolo),
     [project.tracks, anyVisualSolo],
   );
 
-  const activeGfxClips = useMemo(() => {
-    if (!isVisualTrackActive("g1")) return [];
-    const g1 = project.tracks.find((t) => t.id === "g1");
-    if (!g1) return [];
-    return g1.clips.filter(
-      (c) => playheadSec >= c.start_sec && playheadSec < c.start_sec + c.duration_sec,
-    );
-  }, [project.tracks, playheadSec, isVisualTrackActive]);
+  const activeGfxClips = useMemo<StageOverlayClip[]>(() => {
+    const next = collectActiveGfxOverlays(project.tracks, playheadSec, anyVisualSolo);
+    const prev = activeGfxCacheRef.current;
+    if (
+      next.length === prev.length &&
+      next.every((e, i) => e.trackId === prev[i].trackId && e.clip === prev[i].clip)
+    ) {
+      return prev;
+    }
+    activeGfxCacheRef.current = next;
+    return next;
+  }, [project.tracks, playheadSec, anyVisualSolo]);
 
-  const activeCaptionClip = useMemo(() => {
-    if (!isVisualTrackActive("t1")) return null;
-    const t1 = project.tracks.find((t) => t.id === "t1");
-    if (!t1) return null;
-    return (
-      t1.clips.find(
-        (c) => playheadSec >= c.start_sec && playheadSec < c.start_sec + c.duration_sec,
-      ) ?? null
-    );
-  }, [project.tracks, playheadSec, isVisualTrackActive]);
+  const activeCaptionClips = useMemo<StageOverlayClip[]>(() => {
+    const next = collectActiveCaptionOverlays(project.tracks, playheadSec, anyVisualSolo);
+    const prev = activeCaptionsCacheRef.current;
+    if (
+      next.length === prev.length &&
+      next.every((e, i) => e.trackId === prev[i].trackId && e.clip === prev[i].clip)
+    ) {
+      return prev;
+    }
+    activeCaptionsCacheRef.current = next;
+    return next;
+  }, [project.tracks, playheadSec, anyVisualSolo]);
+
+  const activeCaptionEntry = useMemo(
+    () => resolvePrimaryCaptionEntry(activeCaptionClips),
+    [activeCaptionClips],
+  );
+
+  const targetCaptionTrackId = useMemo(
+    () => resolveTargetCaptionTrackId(selectedClip, activeCaptionClips),
+    [selectedClip, activeCaptionClips],
+  );
 
   // Composite V1 (bottom) and V2 (top); memoize by active clip signature so 60fps playhead ticks keep stable array identity
   const activeVisualLayers = useMemo<StageVisualLayer[]>(() => {
@@ -881,6 +905,7 @@ export function StudioWorkspace({
       onProjectUpdate(updated);
       if (selectedMediaId === mediaId) {
         setSelectedMediaId(null);
+        setViewerMode("program");
       }
     } catch (err) {
       showErrorToast(err, "Failed to remove media");
@@ -1364,49 +1389,6 @@ export function StudioWorkspace({
     handleSplitSelectedClip,
   ]);
 
-  const handlePlaceSavedAsset = async (
-    asset: SavedCodeAsset,
-    atSec?: number,
-    customDurationSec?: number,
-  ) => {
-    const clipId = `gfx-${Date.now()}`;
-    const startSec = Number(Math.max(0, atSec ?? playheadSec).toFixed(2));
-    const durationSec = Number(
-      Math.max(0.25, customDurationSec ?? asset.default_duration_sec).toFixed(2),
-    );
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "place_gfx",
-          track_id: "g1",
-          clip_id: clipId,
-          label: asset.name,
-          start_sec: startSec,
-          duration_sec: durationSec,
-          gfx: {
-            asset_id: asset.id,
-            props: asset.default_props,
-            inline_html: asset.html_source,
-          },
-        },
-        { agent_id: "user", role: "user", reason: `placed ${asset.name}` },
-      );
-      onProjectUpdate(res.project);
-      setSelectedClipIds([clipId]);
-      setSelectionAnchorId(clipId);
-    } catch (err) {
-      showErrorToast(err, "Failed to place GFX asset (G1 track may be locked)");
-    }
-  };
-
-  const handlePlaceGfxFromDrop = (asset: SavedCodeAsset, startSec: number) => {
-    const remaining = Math.max(0, totalDurationSec - startSec);
-    const durationSec =
-      remaining >= 0.25 ? Math.min(4, remaining) : Math.min(4, asset.default_duration_sec);
-    void handlePlaceSavedAsset(asset, startSec, durationSec);
-  };
-
   const handleUpdateGfxProps = async (
     trackId: string,
     clipId: string,
@@ -1432,17 +1414,25 @@ export function StudioWorkspace({
   const handleUpdateCaptionPreset = async (preset: CaptionPreset) => {
     const target =
       selectedClip?.clip.payload.kind === "caption"
-        ? selectedClip.clip
-        : activeCaptionClip;
-    if (!target || target.payload.kind !== "caption") return;
+        ? selectedClip
+        : activeCaptionEntry;
+    if (!target || target.clip.payload.kind !== "caption") return;
+    const nextFont = resolveCaptionFontForPreset(
+      target.clip.payload.caption.font_family,
+      preset,
+    );
     try {
       const res = await client.applyOp(
         project.id,
         {
           type: "update_caption_clip",
-          track_id: "t1",
-          clip_id: target.id,
-          caption: { ...target.payload.caption, preset },
+          track_id: target.trackId,
+          clip_id: target.clip.id,
+          caption: {
+            ...target.clip.payload.caption,
+            preset,
+            ...(nextFont !== undefined ? { font_family: nextFont } : {}),
+          },
         },
         { agent_id: "user", role: "user" },
       );
@@ -1457,19 +1447,25 @@ export function StudioWorkspace({
     font_family?: string;
     highlight_color?: string;
   }) => {
-    const t1 = project.tracks.find((t) => t.id === "t1");
-    if (!t1) return;
+    const targetTrackId = targetCaptionTrackId;
+    const targetTrack = project.tracks.find((t) => t.id === targetTrackId);
+    if (!targetTrack) return;
     const commands: TimelineCommand[] = [];
-    for (const clip of t1.clips) {
+    for (const clip of targetTrack.clips) {
       if (clip.payload.kind !== "caption") continue;
+      const presetFont =
+        style.preset !== undefined && style.font_family === undefined
+          ? resolveCaptionFontForPreset(clip.payload.caption.font_family, style.preset)
+          : undefined;
+      const nextFont = style.font_family ?? presetFont;
       commands.push({
         type: "update_caption_clip",
-        track_id: "t1",
+        track_id: targetTrackId,
         clip_id: clip.id,
         caption: {
           ...clip.payload.caption,
           ...(style.preset !== undefined ? { preset: style.preset } : {}),
-          ...(style.font_family !== undefined ? { font_family: style.font_family } : {}),
+          ...(nextFont !== undefined ? { font_family: nextFont } : {}),
           ...(style.highlight_color !== undefined
             ? { highlight_color: style.highlight_color }
             : {}),
@@ -1480,7 +1476,7 @@ export function StudioWorkspace({
     await handleApplyBatchCommand({
       type: "batch",
       commands,
-      summary: "Updated caption style on T1",
+      summary: `Updated caption style on ${targetTrackId.toUpperCase()}`,
     });
   };
 
@@ -1548,41 +1544,6 @@ export function StudioWorkspace({
     }
   };
 
-  const handleSaveClipAsAsset = async (clip: Clip) => {
-    if (clip.payload.kind !== "gfx") return;
-    const html =
-      clip.payload.gfx.inline_html ??
-      `<div class="clip" data-start="0" data-duration="${clip.duration_sec.toFixed(2)}" style="padding:12px 18px;border-radius:14px;background:rgba(8,4,4,0.85);border:1px solid var(--brand-accent);color:var(--brand-ink);">${escapeHtml(clip.label)}</div>`;
-    const props = clip.payload.gfx.props;
-    const properties: Record<string, { type: string }> = {};
-    for (const [k, v] of Object.entries(props)) {
-      properties[k] = {
-        type:
-          typeof v === "number"
-            ? "number"
-            : typeof v === "boolean"
-              ? "boolean"
-              : "string",
-      };
-    }
-    try {
-      const saved = await client.saveAsset({
-        id: `custom-${Date.now()}`,
-        name: `${clip.label} (Saved)`,
-        category: "custom",
-        tags: ["saved", "custom"],
-        props_schema: { type: "object", properties },
-        default_props: props,
-        html_source: html,
-        default_duration_sec: clip.duration_sec,
-        created_at: new Date().toISOString(),
-      });
-      onAssetCreated(saved);
-    } catch (err) {
-      showErrorToast(err, "Failed to save GFX asset");
-    }
-  };
-
   const handleStartSwarm = async (options: StartSwarmOptions) => {
     onClearSwarmError?.();
     onQaReportChange(null);
@@ -1632,12 +1593,20 @@ export function StudioWorkspace({
     const layout = computeStudioGridLayout({
       width: studioGridSize.w,
       height: studioGridSize.h,
+      viewportWidth: studioGridSize.viewportW,
       canvasAspect,
       scopesOpen,
       viewerMode,
     });
     return layout ? { gridTemplateColumns: layout.gridTemplateColumns } : undefined;
-  }, [studioGridSize.w, studioGridSize.h, viewerMode, canvasAspect, scopesOpen]);
+  }, [
+    studioGridSize.w,
+    studioGridSize.h,
+    studioGridSize.viewportW,
+    viewerMode,
+    canvasAspect,
+    scopesOpen,
+  ]);
 
   // Show active swarm tracks live as agents work on them so channels appear dynamically.
   const activeSwarmTrackIds = useMemo(() => {
@@ -1653,6 +1622,7 @@ export function StudioWorkspace({
         ids.add("fx");
       } else if (role === "gfx") {
         ids.add("g1");
+        ids.add("t2");
       } else if (role === "caps") {
         ids.add("t1");
       } else if (role === "mix") {
@@ -1854,23 +1824,6 @@ export function StudioWorkspace({
                 onDeleteMedia={handleDeleteMedia}
               />
             }
-            assetsCount={assets.length}
-            assetsTabContent={
-              <GfxBinPanel
-                client={client}
-                projectId={project.id}
-                ticketVersion={ticketVersion}
-                assets={assets}
-                aspect={aspectBadge}
-                brandTokens={fallbackTokens}
-                brandFontCss={brandFontCss}
-                playheadSec={playheadSec}
-                onAddAtPlayhead={(asset) => void handlePlaceSavedAsset(asset)}
-                onAssetsChanged={onAssetsReplaced}
-                onNotice={showStatusToast}
-                onError={(msg) => showErrorToast(msg, "GFX asset operation failed")}
-              />
-            }
             onAttachFiles={(files) => void handleImportMediaFiles(files)}
             onOpenLogsDrawer={() => setLogsDrawerOpen(true)}
             onStartSwarm={handleStartSwarm}
@@ -1884,52 +1837,39 @@ export function StudioWorkspace({
           data-cursor-anchor="program.stage"
           className="solaris-panel flex min-h-[320px] flex-col overflow-hidden rounded-xl lg:min-h-0"
         >
-          <div className="flex h-9 shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5 text-[10px] font-semibold uppercase tracking-[0.14em]">
-            {project.media_pool.length > 0 ? (
-              <div
-                role="tablist"
-                aria-label="Viewer"
-                className="flex items-center gap-0.5 rounded-full border border-areia/10 bg-void/65 p-0.5"
+          <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5 text-[10px] font-semibold uppercase tracking-[0.14em]">
+            {viewerMode === "source" ? (
+              <button
+                type="button"
+                onClick={() => setViewerMode("program")}
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-areia/12 bg-void/70 px-2 py-0.5 text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
               >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewerMode === "program"}
-                  onClick={() => setViewerMode("program")}
-                  className={`rounded-full px-2.5 py-0.5 transition-colors motion-reduce:transition-none ${
-                    viewerMode === "program"
-                      ? "bg-laranja-criacao/20 text-areia"
-                      : "text-areia/55 hover:text-areia"
-                  }`}
-                >
-                  Program
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewerMode === "source"}
-                  data-cursor-anchor="source.monitor"
-                  onClick={() => setViewerMode("source")}
-                  className={`rounded-full px-2.5 py-0.5 transition-colors motion-reduce:transition-none ${
-                    viewerMode === "source"
-                      ? "bg-laranja-criacao/20 text-areia"
-                      : "text-areia/55 hover:text-areia"
-                  }`}
-                >
-                  Source
-                </button>
-              </div>
+                <span aria-hidden="true">←</span>
+                <span>Preview</span>
+              </button>
             ) : (
-              <div className="flex items-center gap-1.5 text-areia/80">
-                <span className="h-1.5 w-1.5 rounded-full bg-laranja-criacao" />
-                <span>Program</span>
+              <div className="flex min-w-0 items-center gap-1.5 text-areia/80">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-laranja-criacao" />
+                <span className="truncate">Preview</span>
               </div>
             )}
 
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div
+              className={`flex items-center gap-1.5 ${
+                viewerMode === "source" ? "min-w-0" : "shrink-0"
+              }`}
+            >
               <span
-                title={viewerMode === "program" ? `${aspectBadge} · ${project.canvas.width}×${project.canvas.height}` : (selectedMedia?.name ?? "No clip")}
-                className="truncate rounded-full border border-areia/10 bg-void/70 px-2 py-0.5 tabular-nums text-amarelo-ideias"
+                title={
+                  viewerMode === "program"
+                    ? `${aspectBadge} · ${project.canvas.width}×${project.canvas.height}`
+                    : (selectedMedia?.name ?? "No clip")
+                }
+                className={`rounded-full border border-areia/10 bg-void/70 px-2 py-0.5 tabular-nums text-amarelo-ideias ${
+                  viewerMode === "source"
+                    ? "min-w-0 truncate"
+                    : "shrink-0 whitespace-nowrap"
+                }`}
               >
                 {viewerMode === "program"
                   ? canvasAspect < 0.85
@@ -1942,13 +1882,13 @@ export function StudioWorkspace({
                 onClick={() => setScopesOpen((v) => !v)}
                 title={scopesOpen ? "Hide Broadcast Scopes" : "Show Broadcast Scopes"}
                 aria-pressed={scopesOpen}
-                className={`hidden items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
+                className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
                   scopesOpen
                     ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
                     : "border-areia/12 bg-void/65 text-areia/65 hover:bg-accent hover:text-areia"
                 }`}
               >
-                <Activity className="h-3 w-3" />
+                <Activity className="h-3 w-3 shrink-0" />
                 <span>Scopes</span>
               </button>
             </div>
@@ -1970,8 +1910,7 @@ export function StudioWorkspace({
               activeLayers={activeVisualLayers}
               upcomingLayers={upcomingLayers}
               activeGfxClips={activeGfxClips}
-              savedAssets={assets}
-              activeCaptionClip={activeCaptionClip}
+              activeCaptionClips={activeCaptionClips}
               brandTokens={fallbackTokens}
               brandFontCss={brandFontCss}
               brandLut={brandLut}
@@ -1979,7 +1918,10 @@ export function StudioWorkspace({
             />
           </div>
           {viewerMode === "source" && project.media_pool.length > 0 && (
-            <div className="m-1.5 flex min-h-0 flex-1 overflow-hidden rounded-lg border border-areia/[0.06] bg-void">
+            <div
+              data-cursor-anchor="source.monitor"
+              className="m-1.5 flex min-h-0 flex-1 overflow-hidden rounded-lg border border-areia/[0.06] bg-void"
+            >
               <SourceMonitor
                 key={selectedMedia?.id ?? "none"}
                 media={selectedMedia}
@@ -2027,11 +1969,11 @@ export function StudioWorkspace({
               setSelectionAnchorId(null);
             }}
             activeCaptionPreset={
-              activeCaptionClip?.payload.kind === "caption"
-                ? activeCaptionClip.payload.caption.preset
+              activeCaptionEntry?.clip.payload.kind === "caption"
+                ? activeCaptionEntry.clip.payload.caption.preset
                 : null
             }
-            savedAssets={assets}
+            activeCaptionTrackId={targetCaptionTrackId}
             onUpdateGfxProps={(trackId, clipId, props) =>
               void handleUpdateGfxProps(trackId, clipId, props)
             }
@@ -2056,7 +1998,6 @@ export function StudioWorkspace({
             autoCaptionsBusy={autoCaptionsBusy}
             onAddFxGradeClip={() => void handleAddFxGradeClip()}
             selectedMediaKind={selectedMediaKind}
-            onSaveClipAsAsset={handleSaveClipAsAsset}
             swarmRoleCounts={swarmRoleCounts}
           />
         </div>
@@ -2100,7 +2041,6 @@ export function StudioWorkspace({
           tracks={project.tracks}
           activeTrackIds={activeSwarmTrackIds}
           mediaPool={project.media_pool}
-          savedAssets={assets}
           playheadSec={playheadSec}
           totalDurationSec={totalDurationSec}
           fps={projectFps}
@@ -2126,7 +2066,6 @@ export function StudioWorkspace({
               void handleAddMediaToTimeline(found, trackId, startSec);
             }
           }}
-          onPlaceGfxFromAsset={handlePlaceGfxFromDrop}
           onToggleTrackFlag={(trackId, field, value) =>
             void handleToggleTrackFlag(trackId, field, value)
           }

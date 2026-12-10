@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, BookmarkPlus, Captions, Loader2, Plus, Volume2, VolumeX } from "lucide-react";
+import { AlertTriangle, Captions, Loader2, Plus, Volume2, VolumeX } from "lucide-react";
 import type {
   AudioSettings,
   CaptionBlock,
@@ -7,7 +7,6 @@ import type {
   Clip,
   ColorGrade,
   MediaKind,
-  SavedCodeAsset,
   SpeedRampPreset,
   TimelineCommand,
   Transform2D,
@@ -22,7 +21,12 @@ import {
   resolveEffectiveColorGrade,
   sliderTrackGradient,
 } from "../../lib/colorLooks";
-import { CAPTION_PRESETS, SLIDER_COMMIT_KEYS } from "../../lib/inspectorConstants";
+import {
+  CAPTION_PRESETS,
+  getCaptionFontOptions,
+  resolveSelectedCaptionFont,
+  SLIDER_COMMIT_KEYS,
+} from "../../lib/inspectorConstants";
 import type { SelectedClip } from "../../lib/timelineSelection";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
@@ -38,7 +42,7 @@ interface InspectorPanelProps {
   onApplyBatchCommand?: (command: TimelineCommand, lockedSkipped?: number) => void;
   onClearSelection?: () => void;
   activeCaptionPreset?: CaptionPreset | null;
-  savedAssets: SavedCodeAsset[];
+  activeCaptionTrackId?: string;
   onUpdateGfxProps: (
     trackId: string,
     clipId: string,
@@ -80,17 +84,8 @@ interface InspectorPanelProps {
   autoCaptionsBusy?: boolean;
   onAddFxGradeClip?: () => void;
   selectedMediaKind?: MediaKind | null;
-  onSaveClipAsAsset: (clip: Clip) => Promise<void>;
   swarmRoleCounts: Record<string, number>;
 }
-
-const CAPTION_FONTS = [
-  "Sora",
-  "Inter",
-  "Montserrat",
-  "Space Grotesk",
-  "Bebas Neue",
-] as const;
 
 const TRANSITION_KINDS: Array<{ id: TransitionKind; label: string }> = [
   { id: "crossfade", label: "Crossfade" },
@@ -120,7 +115,7 @@ export function InspectorPanel({
   onApplyBatchCommand,
   onClearSelection,
   activeCaptionPreset,
-  savedAssets,
+  activeCaptionTrackId = "t1",
   onUpdateGfxProps,
   onUpdateClipTransform,
   onUpdateClipAudio,
@@ -133,14 +128,12 @@ export function InspectorPanel({
   autoCaptionsBusy = false,
   onAddFxGradeClip,
   selectedMediaKind = null,
-  onSaveClipAsAsset,
   swarmRoleCounts,
 }: InspectorPanelProps) {
   const [captionPreset, setCaptionPreset] = useState<CaptionPreset>(
     activeCaptionPreset ?? "neon_glow",
   );
   const [inspectorTab, setInspectorTab] = useState<"color" | "captions" | "clip">("color");
-  const [savingAsset, setSavingAsset] = useState(false);
   const [localProps, setLocalProps] = useState<Record<string, unknown>>({});
   const [captionTextDraft, setCaptionTextDraft] = useState("");
   const [captionColorDraft, setCaptionColorDraft] = useState("#F7B733");
@@ -164,6 +157,9 @@ export function InspectorPanel({
     selectedClip?.clip.payload.kind === "caption"
       ? selectedClip.clip.payload.caption
       : null;
+  const captionTrackCode = (
+    (selectedCaption ? selectedClip?.trackId : activeCaptionTrackId) ?? "t1"
+  ).toUpperCase();
 
   const captionWordsSig = selectedCaption
     ? selectedCaption.words.map((w) => `${w.text}:${w.start_sec}:${w.end_sec}`).join("|")
@@ -267,12 +263,7 @@ export function InspectorPanel({
     }
   }, [activeCaptionPreset, selectedCaption]);
 
-  const matchedAsset = selectedGfx?.asset_id
-    ? savedAssets.find((a) => a.id === selectedGfx.asset_id)
-    : undefined;
-  const gfxFields = selectedGfx
-    ? extractPropFields(matchedAsset?.props_schema ?? {}, localProps)
-    : [];
+  const gfxFields = selectedGfx ? extractPropFields({}, localProps) : [];
 
   const gfxLintIssues = useMemo(() => {
     if (!selectedGfx?.inline_html) return [];
@@ -510,28 +501,19 @@ export function InspectorPanel({
         <>
       {/* Contextual Selected GFX Prop Editor */}
       {selectedClip && selectedGfx && (
-        <div className="space-y-2.5 rounded-xl border border-track-g1/35 bg-void/70 p-2.5">
+        <div
+          className={`space-y-2.5 rounded-xl border bg-void/70 p-2.5 ${
+            selectedClip.trackId === "t2" ? "border-track-t2/35" : "border-track-g1/35"
+          }`}
+        >
           <div className="flex items-center justify-between gap-1">
-            <span className="truncate text-[10px] font-semibold uppercase tracking-[0.14em] text-track-g1">
-              GFX · {selectedClip.clip.label}
-            </span>
-            <button
-              type="button"
-              disabled={savingAsset}
-              onClick={async () => {
-                setSavingAsset(true);
-                try {
-                  await onSaveClipAsAsset(selectedClip.clip);
-                } finally {
-                  setSavingAsset(false);
-                }
-              }}
-              className="flex shrink-0 items-center gap-1 rounded-full border border-areia/14 px-2 py-0.5 text-[10px] text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent disabled:opacity-50"
-              title="Save this component to your Reusable Asset Library"
+            <span
+              className={`truncate text-[10px] font-semibold uppercase tracking-[0.14em] ${
+                selectedClip.trackId === "t2" ? "text-track-t2" : "text-track-g1"
+              }`}
             >
-              <BookmarkPlus className="h-3 w-3 text-amarelo-ideias" />
-              <span>{savingAsset ? "Saving..." : "Save"}</span>
-            </button>
+              {selectedClip.trackId === "t2" ? "T2 GFX" : "GFX"} · {selectedClip.clip.label}
+            </span>
           </div>
 
           {gfxLintIssues.length > 0 && (
@@ -594,10 +576,18 @@ export function InspectorPanel({
 
       {/* Contextual Caption Text & Highlight Editor */}
       {selectedClip && selectedCaption && onUpdateCaptionClip && (
-        <div className="space-y-2 rounded-xl border border-track-t1/35 bg-void/70 p-2.5">
+        <div
+          className={`space-y-2 rounded-xl border bg-void/70 p-2.5 ${
+            selectedClip.trackId === "t2" ? "border-track-t2/35" : "border-track-t1/35"
+          }`}
+        >
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-track-t1">
-              Caption Clip
+            <span
+              className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${
+                selectedClip.trackId === "t2" ? "text-track-t2" : "text-track-t1"
+              }`}
+            >
+              Caption Clip · {selectedClip.trackId.toUpperCase()}
             </span>
             <input
               type="color"
@@ -1569,19 +1559,22 @@ export function InspectorPanel({
           ))}
         </div>
 
-        {onApplyStyleToAllCaptions && (
+        {onApplyStyleToAllCaptions && (() => {
+          const selectedCaptionFont = resolveSelectedCaptionFont(selectedCaption?.font_family);
+          const captionFontOptions = getCaptionFontOptions(selectedCaptionFont);
+          return (
           <div className="space-y-2 rounded-lg border border-areia/[0.08] bg-void/55 p-2.5">
             <div className="flex items-center justify-between gap-2 text-[10px]">
               <span className="text-areia/65">Font</span>
               <select
                 aria-label="Caption font family"
-                value={selectedCaption?.font_family ?? "Sora"}
+                value={selectedCaptionFont}
                 onChange={(e) =>
                   onApplyStyleToAllCaptions({ font_family: e.target.value })
                 }
                 className="h-6 rounded border border-areia/15 bg-carbono px-2 text-[10px] text-areia focus:border-laranja-criacao focus:outline-none"
               >
-                {CAPTION_FONTS.map((f) => (
+                {captionFontOptions.map((f) => (
                   <option key={f} value={f}>
                     {f}
                   </option>
@@ -1606,10 +1599,11 @@ export function InspectorPanel({
               onClick={() => onApplyStyleToAllCaptions({ preset: captionPreset })}
               className="w-full rounded-md border border-areia/15 bg-carbono py-1 text-[10px] font-medium text-areia/85 hover:border-amarelo-ideias/45 hover:text-areia"
             >
-              Apply Preset to All T1 Captions
+              Apply Preset to All {captionTrackCode} Captions
             </button>
           </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* Swarm Telemetry */}

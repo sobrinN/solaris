@@ -3719,9 +3719,10 @@ mod tests {
     #[test]
     fn all_starter_code_assets_pass_lint_with_zero_warnings() {
         let assets = solaris_core_ir::starter_code_assets();
-        assert!(
-            assets.len() >= 26,
-            "expected at least 26 starter assets, found {}",
+        assert_eq!(
+            assets.len(),
+            30,
+            "expected 30 starter assets, found {}",
             assets.len()
         );
         for asset in &assets {

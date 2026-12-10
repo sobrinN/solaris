@@ -1,5 +1,12 @@
 import { brandTokensToCss, type GfxBrandTokens } from "./tokens.js";
-import { GSAP_UMD_SOURCE, SORA_WOFF2_BASE64 } from "./vendorAssets.js";
+import {
+  GSAP_UMD_SOURCE,
+  INSTRUMENT_SERIF_ITALIC_WOFF2_BASE64,
+  INSTRUMENT_SERIF_NORMAL_WOFF2_BASE64,
+  INTER_WOFF2_BASE64,
+  JETBRAINS_MONO_WOFF2_BASE64,
+  SORA_WOFF2_BASE64,
+} from "./vendorAssets.js";
 
 export function escapeHtml(value: string): string {
   return value
@@ -46,13 +53,59 @@ export interface BuildGfxDocOptions {
   fontCss?: string;
 }
 
-const BUNDLED_SORA_FONT_CSS = `@font-face {
+const SORA_FONT_FACE = `@font-face {
   font-family: "Sora";
   font-style: normal;
   font-weight: 100 800;
   font-display: block;
   src: url("data:font/woff2;base64,${SORA_WOFF2_BASE64}") format("woff2");
 }`;
+
+const INSTRUMENT_SERIF_FONT_FACES = `@font-face {
+  font-family: "Instrument Serif";
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url("data:font/woff2;base64,${INSTRUMENT_SERIF_NORMAL_WOFF2_BASE64}") format("woff2");
+}
+@font-face {
+  font-family: "Instrument Serif";
+  font-style: italic;
+  font-weight: 400;
+  font-display: block;
+  src: url("data:font/woff2;base64,${INSTRUMENT_SERIF_ITALIC_WOFF2_BASE64}") format("woff2");
+}`;
+
+const INTER_FONT_FACE = `@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: block;
+  src: url("data:font/woff2;base64,${INTER_WOFF2_BASE64}") format("woff2");
+}`;
+
+const JETBRAINS_MONO_FONT_FACE = `@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: block;
+  src: url("data:font/woff2;base64,${JETBRAINS_MONO_WOFF2_BASE64}") format("woff2");
+}`;
+
+function selectBundledFontsCss(htmlSource: string, brandTokens: GfxBrandTokens): string {
+  const haystack = `${htmlSource}\n${brandTokens.font_display}\n${brandTokens.font_body}`.toLowerCase();
+  const blocks: string[] = [SORA_FONT_FACE];
+  if (haystack.includes("instrument serif") || haystack.includes("serif")) {
+    blocks.push(INSTRUMENT_SERIF_FONT_FACES);
+  }
+  if (haystack.includes("inter")) {
+    blocks.push(INTER_FONT_FACE);
+  }
+  if (haystack.includes("jetbrains") || haystack.includes("monospace")) {
+    blocks.push(JETBRAINS_MONO_FONT_FACE);
+  }
+  return blocks.join("\n");
+}
 
 const SAFE_GSAP_SOURCE = GSAP_UMD_SOURCE.replace(/<\/script/gi, "<\\/script");
 
@@ -66,6 +119,7 @@ export function buildSandboxedGfxDoc({
 }: BuildGfxDocOptions): string {
   const bodyContent = interpolateProps(htmlSource, props);
   const cssTokens = brandTokensToCss(brandTokens);
+  const bundledFontsCss = selectBundledFontsCss(bodyContent, brandTokens);
   const finiteDuration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 3;
   const safeDuration = Math.max(0.1, finiteDuration);
   const finiteInitial = Number.isFinite(initialTimeSec) && initialTimeSec >= 0 ? initialTimeSec : 0;
@@ -84,7 +138,7 @@ export function buildSandboxedGfxDoc({
 <meta name="color-scheme" content="dark" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:;" />
 <style>
-${BUNDLED_SORA_FONT_CSS}
+${bundledFontsCss}
 ${safeFontCss}
 ${cssTokens}
 * { box-sizing: border-box; margin: 0; padding: 0; }

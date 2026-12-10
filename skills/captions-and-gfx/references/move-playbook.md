@@ -1,13 +1,13 @@
 # Solaris Programmatic GFX Move Playbook (10-Category Pattern Library)
 
-Use this playbook whenever choosing or authoring a `G1` motion-graphic move—either as a **transparent overlay** on top of a talking-head video (`V1`) or as a **full-canvas programmatic scene** (`100vw × 100vh`) in a faceless explainer or zero-asset video.
+Use this playbook whenever choosing or authoring a `G1` motion-graphic move or `T2` kinetic editorial title—either as a **transparent overlay** on top of a talking-head video (`V1`) or as a **full-canvas programmatic scene** (`100vw × 100vh`) in a faceless explainer or zero-asset video.
 
 ## Placement Rules Before Building
 
 1. **One Move Per Idea Worth Seeing**: Place a graphic only when the speaker states a concrete number, comparison, step, tool, quote, or turning point. Never stack two floating overlays within `4.0s` of each other.
 2. **Instrument, Not a Sentence**: To show "fast", animate a counter or stopwatch stopping; "growth", a sparkline or bar race; "comparison", a 2×2 matrix or pros/cons split; "proof", a receipt, quote card, or KPI tile.
-3. **Overlay vs Full-Canvas Cutaway**:
-   - **Floating Overlay (over `V1` talking head)**: Transparent background (no full-screen backdrop/vignette), give cards enough opaque/frosted body (`rgba(26,14,14,0.88)` + `1px` rim) to read over any footage, enter from empty at `t=0`, exit cleanly in the last `0.30–0.40s`, and call `timeline.set_transform(track_id="g1", y=-0.22)` so it stays clear of the face and `T1` captions (`y: 0.20`).
+3. **Overlay vs Full-Canvas Cutaway & Anti-Dark-Box Restraint**:
+   - **Floating Overlay (`G1` cards) & Editorial Titles (`T2`) over `V1` talking head**: Keep `html, body { background: transparent !important; }` (zero full-screen backdrop/vignette) and NEVER set `width:100vw;height:100vh;` on floating cards/titles. Sample `footage_palette` (warm cream `#F4F1EA`, deep forest slate `#183123`, obsidian `#141915`, subtle `1px` hairlines) instead of stamping dark translucent orange boxes on every beat, and **alternate visual forms across the cut** (cream UI card → perimeter hairline frame → borderless `T2` serif title → sleek creator pill). Enter cleanly at `t=0`, exit in the last `0.30–0.40s`, and place in **upper headroom (`6vh..22vh`, `y: -0.22..-0.30`)**, **lower-third edge (`72vh..82vh` above captions)**, or **perimeter (`inset: 6vh 5vw`)**—never dead-center (`y: 0.0`) over faces, eyes, microphones, or hands.
    - **Full-Canvas Programmatic Scene (zero-asset or B-roll cutaway)**: Fill `100vw × 100vh` with layered ambient glow + subtle grid/grain, keep `Transform2D` at `(0, 0)`, and hold core visuals visible to the scene cut (no fade-to-black before exit). On `9:16`, keep foreground inside `6vh..62vh` when `T1` captions are active, or distribute evenly across `8vh..84vh` when no `T1` captions exist (never leaving a bottom-half black void).
 
 ---
@@ -17,7 +17,7 @@ Use this playbook whenever choosing or authoring a `G1` motion-graphic move—ei
 A **curated 10-category taxonomy distilled from 260+ motion moves**. Match what the script or speaker says to the exact visual archetype:
 
 > **Overlay vs Explainer Quick-Pick**
-> - **Talking-Head Overlay Stars** (transparent alpha over `V1`): `notify-stack`, `chapter-tag`, `listicle-number`, `follower-ticker-chip`, `verdict-card`, `strike-correct`, `headline-highlight`, `captions-burn`.
+> - **Talking-Head Overlay & `T2` Title Stars** (transparent alpha over `V1`): `editorial-headline-split` (`T2`), `magazine-frame-border`, `prompt-composer-card`, `editorial-profile-pill`, `notify-stack`, `chapter-tag`, `listicle-number`, `follower-ticker-chip`, `verdict-card`, `strike-correct`, `headline-highlight`, `captions-burn`.
 > - **Full-Canvas Explainer Stars** (`100vw × 100vh` 3-zone grid): `kpi-tiles`, `bar-race`, `waterfall-chart`, `dashboard-assembly`, `exploded-ui`, `spotlight-dim`, `tool-call-trace`, `terminal-run`, `code-diff`.
 
 ### A. Data & Proof (Numbers, Growth, Rankings, Comparisons)
@@ -52,7 +52,7 @@ A **curated 10-category taxonomy distilled from 260+ motion moves**. Match what 
 | Spoken Cue / Script Beat | Visual Move Archetype | Core Solaris SVG/GSAP Mechanic |
 | --- | --- | --- |
 | Multi-stage workflow ("brief → research → edit") | **`agent-pipeline`** / **`tool-map`** | Connected glass nodes along glowing SVG rail; active pulse travels node-to-node lighting each stage |
-| "Just type this prompt..." / AI streams answer | **`ask-bar`** / **`ai-stream`** / **`prompt-template-copy`** | Command bar types query (`28 cps`), cursor clicks Send, response lines stream in with subtle caret |
+| "Just type this prompt..." / AI streams answer | **`ask-bar`** / **`prompt-composer-card`** / **`ai-stream`** | Warm-cream (`#F4F1EA`) or command bar types query (`28 cps`), mono status pill (`DONE`), response lines stream cleanly |
 | Multiple agents working in parallel / hub | **`agents-board`** / **`agent-hub`** | Central core with radial SVG data paths firing into 3–5 concurrent status cards |
 | "It cites sources / checks before acting" | **`cited-answer`** / **`agent-approval`** / **`tool-call-trace`** | Answer chips pop inline `[1] [2]`, or trace log steps tick green sequentially ending in Approve button press |
 | Context limits / model switching / automations | **`context-meter`** / **`model-picker`** / **`automation-rule`** / **`connector-toggle`** | Segmented fill bar approaching limit, dropdown selection click, `IF → THEN` rule bridge, or switch toggles snapping green |
@@ -72,14 +72,14 @@ A **curated 10-category taxonomy distilled from 260+ motion moves**. Match what 
 | Reads viewer comment / viral post / CTA | **`comment-card`** / **`comment-keyword`** / **`post-card`** / **`tweet-thread`** | Author avatar circle + quote + heart/reply counters; keyword pill types and highlights |
 | Audience poll, ratings, testimonials | **`community-poll`** / **`review-stars`** / **`testimonial-wall`** | Animated poll bars racing to `%`, 5 SVG stars filling sequentially, or staggered 2×2 quote cards |
 | Growth / retention / CTR / listicle number | **`reel-insights`** / **`retention-graph`** / **`thumb-ctr-row`** / **`listicle-number`** / **`chapter-tag`** | Metric tiles + retention curve highlight, giant ordinal badge (`03`), or scrub-bar chapter indicator |
-| Subscribe / Follow / Lead magnet | **`follow-card`** / **`subscribe-button`** / **`lead-magnet-cover`** | Cursor clicks Follow/Subscribe → button flips to `Following ✓` with subtle particle ring |
+| Subscribe / Follow / Lead magnet | **`editorial-profile-pill`** / **`follow-card`** / **`subscribe-button`** | High-contrast obsidian/cream creator handle + `Following ✓` pill or cursor click with subtle particle ring |
 
 ### F. Business, Productivity, Editorial Paper & System UI
 | Category | High-Impact Archetypes | Core Visual Mechanic |
 | --- | --- | --- |
 | **Business & Commerce** | `pricing-toggle`, `price-tag` (strike old → reveal new), `invoice-paid`, `payment-success`, `crm-deal-card`, `money-flow-path`, `coupon-code-badge`, `order-tracker`, `waitlist-spot` | Monthly→Yearly toggle flip, semantic green `PAID` stamp, animated SVG flow arrows between wallet/bank/revenue nodes |
 | **Productivity & Workflow** | `checklist`, `step-tracker`, `kanban-move`, `calendar-week`, `inbox-zero`, `spotlight-search`, `spreadsheet-fill`, `timer-stopwatch`, `meeting-notes` | Sequential green SVG checkmarks (`strokeDashoffset`), card sliding column-to-column, crisp `⌘K` search bar typing |
-| **Editorial & Paper** | `headline-highlight`, `strike-correct`, `stamp-approve`, `receipt-print`, `report-card`, `sticky-note`, `index-card-flip`, `blueprint`, `quote-card`, `paper-tear` | Yellow/accent highlighter wipe behind text, red diagonal strike + replacement word slam, thermal receipt scrolling up, 3D `rotateY(180deg)` card flip |
+| **Editorial & Paper** | `editorial-headline-split`, `magazine-frame-border`, `headline-highlight`, `strike-correct`, `stamp-approve`, `receipt-print`, `report-card`, `sticky-note`, `index-card-flip`, `blueprint`, `quote-card`, `paper-tear` | Borderless `Instrument Serif` + `<em>` italic + `Inter` pairing, `1px` perimeter hairline masthead, chisel highlighter wipe, red diagonal strike, thermal receipt |
 | **OS & System UI** | `notify-stack`, `keycap-shortcut`, `control-toggles`, `software-update`, `storage-bar`, `battery-charge`, `window-tile`, `tabs-multiply`, `permission-dialog`, `location-pin-chip` | 3 stacked frosted notifications popping in, tactile 3D keycap depression (`y: +4px` + shadow shrink), switches flipping green |
 
 ---
@@ -98,7 +98,7 @@ Best for: proving 2–4 real sourced metrics on the drop or payoff beat.
     .amb i{position:absolute;border-radius:50%;filter:blur(90px);opacity:.38;background:radial-gradient(circle,var(--brand-accent,#F05A00) 0%,transparent 68%)}
     /* Use height: 56vh; padding: 6vh 5vw when T1 captions are active */
     .stage{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box;perspective:1600px}
-    .eyebrow{font-size:clamp(12px,2.4vmin,18px);font-weight:700;letter-spacing:.18em;text-transform:uppercase;color:var(--brand-accent-secondary,#F7B733)}
+    .eyebrow{font-size:clamp(14px,2.6vmin,18px);font-weight:700;letter-spacing:.18em;text-transform:uppercase;color:var(--brand-accent-secondary,#F7B733)}
     .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:2.4vmin;transform-style:preserve-3d}
     .tile{position:relative;padding:2.6vmin;border-radius:22px;overflow:hidden;
       background:linear-gradient(155deg,rgba(255,255,255,.15),rgba(255,255,255,.04));
@@ -109,12 +109,12 @@ Best for: proving 2–4 real sourced metrics on the drop or payoff beat.
     .hero-ring{position:absolute;inset:0;border-radius:inherit;pointer-events:none;opacity:0;
       box-shadow:inset 0 1px 0 rgba(255,255,255,.55),inset 0 0 0 2px color-mix(in srgb,var(--brand-accent,#F05A00) 75%,white),0 28px 70px -20px color-mix(in srgb,var(--brand-accent,#F05A00) 45%,transparent)}
     .top{display:flex;justify-content:space-between;align-items:center;margin-bottom:1.2vmin}
-    .lbl{font-size:clamp(12px,2.5vmin,18px);font-weight:600;opacity:.72}
-    .delta{font-size:clamp(11px,2.1vmin,15px);font-weight:700;padding:.3em .65em;border-radius:999px;color:#2BD67B;background:rgba(43,214,123,.16);font-variant-numeric:tabular-nums}
+    .lbl{font-size:clamp(14px,2.6vmin,18px);font-weight:600;opacity:.72}
+    .delta{font-size:clamp(14px,2.6vmin,16px);font-weight:700;padding:.3em .65em;border-radius:999px;color:#2BD67B;background:rgba(43,214,123,.16);font-variant-numeric:tabular-nums}
     .num{font-family:var(--brand-font-display,Sora),sans-serif;font-size:clamp(26px,6.4vmin,56px);font-weight:800;letter-spacing:-0.025em;line-height:1.05;font-variant-numeric:tabular-nums}
     .sp{width:100%;height:5.5vh;margin-top:1.2vmin;overflow:visible}
     .sp path{fill:none;stroke:var(--brand-accent-secondary,#F7B733);stroke-width:3;stroke-linecap:round}
-    .foot{display:inline-flex;align-items:center;gap:1.2vmin;justify-self:start;padding:1vmin 2vmin;border-radius:999px;font-size:clamp(12px,2.2vmin,16px);font-weight:600;background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 1px rgba(255,255,255,.12)}
+    .foot{display:inline-flex;align-items:center;gap:1.2vmin;justify-self:start;padding:1vmin 2vmin;border-radius:999px;font-size:clamp(14px,2.6vmin,16px);font-weight:600;background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 1px rgba(255,255,255,.12)}
   </style>
   <div class="amb"><i id="orb0" style="width:65vw;height:45vh;left:35%;top:2%"></i><i id="orb1" style="width:70vw;height:45vh;left:-25%;top:55%;opacity:.26"></i></div>
   <div class="stage" id="rig">
@@ -167,7 +167,7 @@ Best for: `0.0–3.0s` opening hook with instant frame-0 ink, bold accent word, 
     .wrap{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box}
     .pill{display:inline-flex;align-items:center;gap:1.4vmin;justify-self:start;padding:1.2vmin 2.4vmin;border-radius:999px;
       background:rgba(255,255,255,.08);box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset 0 0 0 1px rgba(255,255,255,.12);
-      font-size:clamp(13px,2.6vmin,20px);font-weight:700;font-variant-numeric:tabular-nums}
+      font-size:clamp(14px,2.6vmin,20px);font-weight:700;font-variant-numeric:tabular-nums}
     .dot{width:1.4vmin;height:1.4vmin;border-radius:50%;background:var(--brand-accent,#F05A00);box-shadow:0 0 14px var(--brand-accent,#F05A00)}
     .h1{font-size:clamp(36px,9.4vmin,88px);font-weight:800;letter-spacing:-0.025em;line-height:0.96}
     .lit{color:var(--brand-accent-secondary,#F7B733);text-shadow:0 0 28px color-mix(in srgb,var(--brand-accent,#F05A00) 60%,transparent)}
@@ -246,10 +246,10 @@ Best for: comparing options by one number where a clear leader overtakes and sta
     .bar.win{background:linear-gradient(90deg,var(--brand-accent,#F05A00),var(--brand-accent-secondary,#F7B733))}
     .bar.win::after{content:"";position:absolute;inset:0;pointer-events:none;mix-blend-mode:screen;
       background:linear-gradient(110deg,transparent calc(var(--sheen,-45%) - 18%),rgba(255,255,255,.38) var(--sheen,-45%),transparent calc(var(--sheen,-45%) + 18%))}
-    .lbl{position:absolute;left:1.6vmin;top:50%;transform:translateY(-50%);font-size:clamp(13px,2.4vmin,18px);font-weight:700;z-index:2}
+    .lbl{position:absolute;left:1.6vmin;top:50%;transform:translateY(-50%);font-size:clamp(14px,2.6vmin,18px);font-weight:700;z-index:2}
     .val{font-size:clamp(15px,2.8vmin,22px);font-weight:800;font-variant-numeric:tabular-nums;min-width:4.5ch;text-align:right}
     .stamp-wrap{position:relative;justify-self:start;display:inline-grid;place-items:center}
-    .stamp{padding:.75vmin 2vmin;border-radius:10px;border:2px solid #2BD67B;color:#2BD67B;font-size:clamp(13px,2.4vmin,18px);font-weight:800;letter-spacing:.12em;opacity:0}
+    .stamp{padding:.75vmin 2vmin;border-radius:10px;border:2px solid #2BD67B;color:#2BD67B;font-size:clamp(14px,2.6vmin,18px);font-weight:800;letter-spacing:.12em;opacity:0}
     .ring{position:absolute;inset:-6px;border-radius:14px;border:2px solid #2BD67B;opacity:0;pointer-events:none}
   </style>
   <div class="amb" id="amb"></div>
@@ -298,9 +298,9 @@ Best for: showing an AI agent running a deterministic command, verifying steps, 
     .term{padding:2.6vmin;border-radius:20px;background:rgba(255,255,255,.06);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);
       box-shadow:inset 0 1px 0 rgba(255,255,255,.28),inset 0 0 0 1px rgba(255,255,255,.12),0 24px 55px -20px rgba(0,0,0,.7);display:flex;flex-direction:column;gap:1.8vh}
     .cmd{font-size:clamp(14px,2.5vmin,19px);font-weight:700;color:var(--brand-accent-secondary,#F7B733);font-variant-numeric:tabular-nums;min-height:1.4em}
-    .step{display:flex;align-items:center;gap:1.4vmin;font-size:clamp(13px,2.3vmin,18px);font-weight:600;opacity:0}
+    .step{display:flex;align-items:center;gap:1.4vmin;font-size:clamp(14px,2.6vmin,18px);font-weight:600;opacity:0}
     .ic{width:24px;height:24px;flex:0 0 24px}
-    .foot{display:inline-flex;align-items:center;gap:1.2vmin;justify-self:start;padding:.9vmin 2vmin;border-radius:999px;background:rgba(43,214,123,.14);color:#2BD67B;font-size:clamp(13px,2.3vmin,18px);font-weight:800;opacity:0}
+    .foot{display:inline-flex;align-items:center;gap:1.2vmin;justify-self:start;padding:.9vmin 2vmin;border-radius:999px;background:rgba(43,214,123,.14);color:#2BD67B;font-size:clamp(14px,2.6vmin,18px);font-weight:800;opacity:0}
     .pulse{width:10px;height:10px;border-radius:50%;background:#2BD67B;box-shadow:0 0 12px #2BD67B}
   </style>
   <div class="stage">
@@ -355,7 +355,7 @@ Best for: editorial/newsprint quote or headline proof with organic 12fps boil an
     .grain{position:absolute;inset:0;width:100%;height:100%;opacity:.18;pointer-events:none}
     /* Use height: 56vh; padding: 6vh 5vw when T1 captions are active */
     .cam{position:relative;width:100%;height:100vh;display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box}
-    .kicker{font-size:clamp(12px,2.2vmin,16px);font-weight:700;letter-spacing:.18em;color:#F5EFE2;opacity:.72}
+    .kicker{font-size:clamp(14px,2.6vmin,16px);font-weight:700;letter-spacing:.18em;color:#F5EFE2;opacity:.72}
     .paper{position:relative;padding:4vmin 3.8vmin;border-radius:8px;background:#F5EFE2;color:#141210;box-shadow:0 28px 65px -20px rgba(0,0,0,.85);
       translate:var(--bx,0px) var(--by,0px);rotate:var(--br,0deg)}
     .tape{position:absolute;top:-14px;left:50%;transform:translateX(-50%) rotate(-2deg);width:110px;height:28px;background:rgba(247,183,51,.55);box-shadow:0 2px 8px rgba(0,0,0,.18)}
@@ -363,7 +363,7 @@ Best for: editorial/newsprint quote or headline proof with organic 12fps boil an
     .mark{position:relative;display:inline-block;padding:0 .16em}
     .mark::before{content:"";position:absolute;inset:8% -2% 4%;background:var(--brand-accent-secondary,#F7B733);mix-blend-mode:multiply;
       transform-origin:left center;transform:scaleX(var(--hl,0));border-radius:4px}
-    .src{font-family:var(--brand-font-body,Sora),sans-serif;font-size:clamp(12px,2.2vmin,16px);font-weight:600;color:#F5EFE2;opacity:.7}
+    .src{font-family:var(--brand-font-body,Sora),sans-serif;font-size:clamp(14px,2.6vmin,16px);font-weight:600;color:#F5EFE2;opacity:.7}
   </style>
   <svg class="grain" viewBox="0 0 200 200" preserveAspectRatio="none">
     <filter id="gf"><feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" stitchTiles="stitch"/></filter>
@@ -462,7 +462,7 @@ Best for: isolating one critical UI module by dimming surroundings with a feathe
     .mod.focal::after{content:"";position:absolute;inset:0;pointer-events:none;mix-blend-mode:screen;
       background:linear-gradient(110deg,transparent calc(var(--sheen,-45%) - 18%),rgba(255,255,255,.35) var(--sheen,-45%),transparent calc(var(--sheen,-45%) + 18%))}
     .spot-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:2}
-    .pill{justify-self:start;z-index:3;padding:1vmin 2vmin;border-radius:999px;background:color-mix(in srgb,var(--brand-accent,#F05A00) 18%,transparent);box-shadow:inset 0 0 0 1px var(--brand-accent,#F05A00);font-size:clamp(13px,2.3vmin,17px);font-weight:700}
+    .pill{justify-self:start;z-index:3;padding:1vmin 2vmin;border-radius:999px;background:color-mix(in srgb,var(--brand-accent,#F05A00) 18%,transparent);box-shadow:inset 0 0 0 1px var(--brand-accent,#F05A00);font-size:clamp(14px,2.6vmin,17px);font-weight:700}
   </style>
   <div class="stage">
     <svg class="spot-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none">
@@ -511,6 +511,99 @@ Best for: isolating one critical UI module by dimming surroundings with a feathe
         pill.style.transform = "translateY(" + ((1 - pillIn) * 12).toFixed(1) + "px)";
       }
     }, 0);
+    window.__timelines = { main: tl };
+  </script>
+</div>
+```
+
+### Blueprint 9: Borderless `T2` Editorial Serif + Italic Kinetic Headline
+Best for: refined talking-head hooks or section headlines on **`T2`** (`track_id: "t2"`, `y: -0.25` in upper headroom) pairing bundled `Instrument Serif` (normal + `<em>` italic) with `Inter` and `JetBrains Mono`—zero heavy dark box.
+
+```html
+<div class="clip" data-start="0" data-duration="2.6" style="display:grid;place-items:center;background:transparent;">
+  <style>
+    .ehs{text-align:center;max-width:min(90vw,600px);padding:8px 12px;color:var(--brand-ink,#F7F5EF)}
+    .ehs-eye{font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:600;letter-spacing:0.16em;text-transform:uppercase;color:var(--brand-accent-secondary,#E8C57B);text-shadow:0 2px 10px rgba(0,0,0,0.72)}
+    .ehs-title{font-family:'Instrument Serif',Georgia,serif;font-size:clamp(36px,8.5vmin,56px);font-weight:400;line-height:1.0;letter-spacing:-0.015em;margin-top:8px;text-shadow:0 4px 22px rgba(0,0,0,0.72),0 1px 4px rgba(0,0,0,0.85)}
+    .ehs-title em{font-style:italic;color:var(--brand-accent-secondary,#E8C57B)}
+    .ehs-sub{font-family:'Inter',var(--brand-font-body,Sora),sans-serif;font-size:14px;font-weight:800;letter-spacing:0.16em;text-transform:uppercase;margin-top:12px;text-shadow:0 2px 14px rgba(0,0,0,0.78)}
+  </style>
+  <div class="ehs" id="ehs">
+    <div class="ehs-eye" id="eye">FIELD NOTES // ISSUE 01</div>
+    <div class="ehs-title" id="tit">Design that speaks <em>without noise</em></div>
+    <div class="ehs-sub" id="sub">BUILT FOR CLARITY</div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#eye", { opacity: 0, y: 8 }, { opacity: 1, y: 0, duration: 0.24, ease: "power3.out" }, 0.04);
+    tl.fromTo("#tit", { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.36, ease: "expo.out" }, 0.10);
+    tl.fromTo("#sub", { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: 0.28, ease: "power3.out" }, 0.20);
+    tl.to("#ehs", { opacity: 0, y: -10, duration: 0.28, ease: "power2.in", immediateRender: false }, 2.30);
+    window.__timelines = { main: tl };
+  </script>
+</div>
+```
+
+### Blueprint 10: Warm Cream UI Prompt Composer Card (Anti-Dark-Box `G1` Overlay)
+Best for: breaking up dark overlays over talking-head footage (`y: -0.22` headroom or `y: 0.16` above captions) with `#F4F1EA` warm paper cream, `#141915` obsidian ink, `JetBrains Mono` metadata, and `Inter` body text.
+
+```html
+<div class="clip" data-start="0" data-duration="3.0" style="display:grid;place-items:center;background:transparent;font-family:'Inter',var(--brand-font-body,Sora),sans-serif;">
+  <style>
+    .pcc{max-width:min(90vw,460px);width:100%;border-radius:14px;background:#F4F1EA;color:#141915;border:1px solid rgba(20,25,21,0.16);box-shadow:0 20px 48px rgba(8,4,4,0.34);overflow:hidden}
+    .pcc-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 16px;border-bottom:1px solid rgba(20,25,21,0.10);background:rgba(20,25,21,0.03)}
+    .pcc-rec{font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:#3A423C}
+    .pcc-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:rgba(21,128,61,0.12);border:1px solid rgba(21,128,61,0.32);font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:700;letter-spacing:0.08em;color:#14532D}
+    .pcc-dot{width:6px;height:6px;border-radius:999px;background:#16A34A}
+    .pcc-bd{padding:16px 18px 18px}
+    .pcc-tx{font-size:16px;font-weight:500;line-height:1.42;letter-spacing:-0.01em;color:#141915}
+    .pcc-bar{margin-top:12px;height:2px;width:42px;border-radius:999px;background:var(--brand-accent,#F05A00);transform-origin:left center}
+  </style>
+  <div class="pcc" id="pcc">
+    <div class="pcc-hd">
+      <span class="pcc-rec">SOLARIS // COMPOSER</span>
+      <span class="pcc-pill" id="pill"><span class="pcc-dot"></span><span>DONE</span></span>
+    </div>
+    <div class="pcc-bd">
+      <div class="pcc-tx" id="tx">Cut the dead air, pace the B-roll to the beat, and grade for film contrast.</div>
+      <div class="pcc-bar" id="bar"></div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#pcc", { opacity: 0, y: 16, scale: 0.96 }, { opacity: 1, y: 0, scale: 1, duration: 0.38, ease: "expo.out" }, 0);
+    tl.fromTo("#tx", { opacity: 0, y: 8 }, { opacity: 1, y: 0, duration: 0.30, ease: "power3.out" }, 0.12);
+    tl.fromTo("#pill", { scale: 0.88 }, { scale: 1, duration: 0.28, ease: "back.out(1.6)" }, 0.20);
+    tl.fromTo("#bar", { scaleX: 0 }, { scaleX: 1, duration: 0.34, ease: "power3.out" }, 0.24);
+    tl.to("#pcc", { opacity: 0, y: -10, duration: 0.30, ease: "power2.in", immediateRender: false }, 2.68);
+    window.__timelines = { main: tl };
+  </script>
+</div>
+```
+
+### Blueprint 11: Perimeter Magazine Hairline Frame (`G1` Subject-Safe Framing)
+Best for: adding editorial authority around talking-head footage without touching faces, mics, or captions (`Transform2D` stays `(0,0)`).
+
+```html
+<div class="clip" data-start="0" data-duration="3.4" style="position:fixed;inset:6vh 5vw;pointer-events:none;background:transparent;">
+  <style>
+    .mfb{position:absolute;inset:0;border:1px solid var(--brand-ink,#F7F5EF);border-radius:2px;background:transparent}
+    .mfb-top{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:12px 16px}
+    .mfb-head{font-family:'Instrument Serif',Georgia,serif;font-size:20px;font-weight:400;letter-spacing:0.04em;color:var(--brand-ink,#F7F5EF);text-shadow:0 1px 10px rgba(0,0,0,0.75)}
+    .mfb-meta{font-family:'JetBrains Mono',monospace;font-size:14px;font-weight:600;letter-spacing:0.12em;text-transform:uppercase;color:var(--brand-ink,#F7F5EF);opacity:0.90;text-shadow:0 1px 10px rgba(0,0,0,0.75)}
+  </style>
+  <div class="mfb" id="mfb">
+    <div class="mfb-top">
+      <div class="mfb-head" id="mh">SOLARIS JOURNAL</div>
+      <div class="mfb-meta" id="mm">NO. 01 · OCT 2026</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#mfb", { opacity: 0, scale: 0.985 }, { opacity: 1, scale: 1, duration: 0.42, ease: "expo.out" }, 0);
+    tl.fromTo("#mh", { opacity: 0, y: -6 }, { opacity: 1, y: 0, duration: 0.32, ease: "power3.out" }, 0.10);
+    tl.fromTo("#mm", { opacity: 0, y: -6 }, { opacity: 1, y: 0, duration: 0.32, ease: "power3.out" }, 0.16);
+    tl.to("#mfb", { opacity: 0, duration: 0.32, ease: "power2.in", immediateRender: false }, 3.06);
     window.__timelines = { main: tl };
   </script>
 </div>

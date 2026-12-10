@@ -277,7 +277,8 @@ export function createLegacyQaReport(overrides = {}) {
  * deliberately omitting all M1–M6 optional `#[serde(default)]` fields to test backward compatibility.
  */
 export function createLegacyProjectJson(overrides = {}) {
-  const projectId = overrides.id ?? `legacy-${randomUUID().slice(0, 8)}`;
+  const { includeT2 = true, ...projectOverrides } = overrides;
+  const projectId = projectOverrides.id ?? `legacy-${randomUUID().slice(0, 8)}`;
   const mediaId = "legacy-media-1";
   const now = "2026-01-01T00:00:00Z";
 
@@ -311,6 +312,21 @@ export function createLegacyProjectJson(overrides = {}) {
       },
     ],
     tracks: [
+      ...(includeT2
+        ? [
+            {
+              id: "t2",
+              code: "T2",
+              name: "TEXT",
+              subtitle: "titles",
+              kind: "text",
+              muted: false,
+              solo: false,
+              locked: false,
+              clips: [],
+            },
+          ]
+        : []),
       {
         id: "t1",
         code: "T1",
@@ -430,6 +446,6 @@ export function createLegacyProjectJson(overrides = {}) {
 
   return {
     ...base,
-    ...overrides,
+    ...projectOverrides,
   };
 }

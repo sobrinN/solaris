@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -230,6 +230,24 @@ describe("E2E Harness Smoke Suite", () => {
       false,
       `Expected temp dataDir ${tempDirPath} to be removed after stop()`
     );
+
+    // Verify 7-track legacy project JSON without T2 is automatically backfilled on startup.
+    const legacy7 = createLegacyProjectJson({ includeT2: false });
+    assert.equal(legacy7.tracks.length, 7);
+    const legacyDataDir = path.join(tmpDir, "legacy-t2-backfill");
+    await mkdir(path.join(legacyDataDir, "projects"), { recursive: true });
+    await writeFile(
+      path.join(legacyDataDir, "projects", `${legacy7.id}.json`),
+      JSON.stringify(legacy7),
+      "utf8"
+    );
+    const legacyServer = await startSolarisServer({ dataDir: legacyDataDir });
+    try {
+      const backfilled = await legacyServer.getProject(legacy7.id);
+      assertProjectHasCanonicalTracks(backfilled);
+    } finally {
+      await legacyServer.stop();
+    }
   });
 
   it("drives project CRUD, media import, TimelineCommands, undo/redo, WS events, QA, and draft MP4 export", async () => {

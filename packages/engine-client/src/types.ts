@@ -68,7 +68,12 @@ export interface ColorGrade {
   look_preset?: string | null;
 }
 
-export type CaptionPreset = "neon_glow" | "mono_caps" | "karaoke" | "minimal";
+export type CaptionPreset =
+  | "neon_glow"
+  | "mono_caps"
+  | "karaoke"
+  | "minimal"
+  | "editorial_serif";
 
 export interface CaptionWord {
   text: string;

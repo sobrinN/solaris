@@ -480,6 +480,7 @@ async fn run_refine_role(
         ctx.project,
         ctx.brand,
         ctx.assets,
+        None,
         agent_id,
         target.role,
         tracks,

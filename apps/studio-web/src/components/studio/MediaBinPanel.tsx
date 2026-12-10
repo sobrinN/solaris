@@ -228,9 +228,10 @@ export function MediaBinPanel({
                         e.stopPropagation();
                         onPreviewInSource(media.id);
                       }}
+                      title="Inspect clip & IN/OUT trim"
                       className="h-6 rounded-md border border-areia/12 bg-void/70 px-2 text-[10px] font-medium text-areia/80 hover:bg-accent hover:text-areia"
                     >
-                      Source
+                      Inspect
                     </button>
                   )}
 

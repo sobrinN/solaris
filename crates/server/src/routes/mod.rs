@@ -735,7 +735,9 @@ mod tests {
             .await
             .unwrap();
         let created: Project = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(created.tracks.len(), 7);
+        assert_eq!(created.tracks.len(), 8);
+        assert_eq!(created.tracks[0].id, "t2");
+        assert_eq!(created.tracks[1].id, "t1");
 
         let op_body = serde_json::to_string(&serde_json::json!({
             "command": TimelineCommand::PlaceClip {

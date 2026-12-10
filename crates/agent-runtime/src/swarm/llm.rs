@@ -5,7 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::Utc;
 use serde_json::json;
 use solaris_core_ir::{
-    AgentRole, BrandPlaybook, CommandMeta, LogEntry, LogLevel, MediaKind, Project, SavedCodeAsset,
+    AgentRole, BrandPlaybook, ClipKind, CommandMeta, LogEntry, LogLevel, MediaKind, Project,
+    SavedCodeAsset, TrackKind,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -18,7 +19,7 @@ use crate::openrouter::{
 use crate::planner::CreativePlan;
 use crate::skills::{get_skill_resource, skill_references_for_role, skills_for_role};
 use crate::swarm::speech::narration_expected;
-use crate::swarm::{DirectorPlan, SceneSpec, SwarmRunMode, is_voice_hint};
+use crate::swarm::{DirectorPlan, SceneSpec, SwarmRunMode, has_broll_candidates, is_voice_hint};
 use crate::tools::{
     execute_tool, is_mutating_tool, normalize_tool_name, tools_for_refinement, tools_for_role,
 };
@@ -145,23 +146,42 @@ fn validate_worker_tool_scope(
     }
 
     // Track-level scope enforcement for mutating timeline/audio/color tools
-    let implicit_track = match norm {
-        "gfx.update_clip" | "gfx.place" => Some("g1"),
-        "captions.update_clip" | "captions.set_style" | "captions.generate_from_transcript" => {
-            Some("t1")
+    let opt_track = args
+        .get("track_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ensure_track = |tid: &str| {
+        if !allowed_tracks.contains(&tid) {
+            return Err(format!(
+                "specialist {role:?} may not mutate track '{tid}' (allowed: {allowed_tracks:?})"
+            ));
         }
-        "color.place_grade_clip" => Some("fx"),
-        _ => None,
+        Ok(())
     };
-    if let Some(tid) = implicit_track
-        && !allowed_tracks.contains(&tid)
-    {
-        return Err(format!(
-            "specialist {role:?} may not mutate track '{tid}' (allowed: {allowed_tracks:?})"
-        ));
+    match norm {
+        "gfx.place" => ensure_track(opt_track.unwrap_or("g1"))?,
+        "gfx.update_clip" => {
+            if let Some(tid) = opt_track {
+                ensure_track(tid)?;
+            } else if !allowed_tracks
+                .iter()
+                .any(|t| matches!(*t, "g1" | "t2" | "t1"))
+            {
+                return Err(format!(
+                    "specialist {role:?} may not mutate GFX overlay tracks (allowed: {allowed_tracks:?})"
+                ));
+            }
+        }
+        "captions.update_clip"
+        | "captions.set_style"
+        | "captions.place_script"
+        | "captions.generate_from_transcript" => ensure_track(opt_track.unwrap_or("t1"))?,
+        "color.place_grade_clip" => ensure_track("fx")?,
+        _ => {}
     }
     if is_mutating_tool(norm)
-        && let Some(tid) = args.get("track_id").and_then(|v| v.as_str())
+        && let Some(tid) = opt_track
     {
         let permitted = match (role, norm) {
             // Mix owns a2 for placing music, and may tune audio gain/fades on a1/v1 speech
@@ -292,9 +312,9 @@ pub(crate) async fn build_openrouter_director_plan(
 
     let has_captions = narration_expected(project);
     let captions_rule = if has_captions {
-        "Captions: transcribed narration is present, so plan captions from its transcript (captions_notes: caption style and timing only)."
+        "Captions: transcribed narration is present, so plan spoken captions on T1 from its transcript (captions_notes: preset such as `editorial_serif`/`minimal`/`karaoke`/`mono_caps`/`neon_glow` and timing only). Reserve T2 (`titles`) for optional kinetic editorial titles above G1/T1."
     } else {
-        "Captions: NO narration with a transcript was detected, so plan no captions and set `captions_notes` to \"No captions: no narration detected\"."
+        "Captions: NO narration with a transcript was detected, so plan no T1 captions and set `captions_notes` to \"No captions: no narration detected\" (kinetic editorial titles may still use T2 if desired)."
     };
     let portrait_band_note = if has_captions {
         "contained cleanly inside `6vh..62vh` for 9:16 so `64vh..76vh` stays clear for T1 captions, with layered ambient glow/grid across 100vh"
@@ -312,12 +332,30 @@ pub(crate) async fn build_openrouter_director_plan(
              In `scenes`, output 5 to 7 contiguous scene objects covering 0.0s to {:.1}s with ZERO gaps: \
              each object MUST have `scene_index` (1..N), `title`, `start_sec`, `duration_sec`, `visual_brief` (specific diagram/UI/visual focal point {portrait_band_note}), `motion_cue` (fast headline entrance <= 0.35s + continuous living mid-scene motion through scene end so no scene freezes for >2s, NO fade-to-black before scene end), and `narration` (natural punchy voiceover line that complements the on-screen graphic rather than repeating the headline verbatim). \
              Keep the brief summary in `gfx_notes`. \
-             Set `spine_notes`, `broll_notes`, `grade_notes`, and `mix_notes` to brief 1-line notes (\"Programmatic G1/T1 mode\").",
+             Set `spine_notes`, `broll_notes`, `grade_notes`, and `mix_notes` to brief 1-line notes (\"Programmatic G1/T2/T1 mode\"). \
+             Set `burned_in_subtitles` to `false`, `burned_in_subtitle_region` to \"none\", `subject_safe_regions` to \"\", and `footage_palette` to [].",
             inferred_duration_sec, inferred_duration_sec
         )
     } else {
+        let has_broll = has_broll_candidates(project);
+        let broll_rule = if has_broll {
+            "Plan V2 B-roll/still cutaways grounded in the secondary visual assets in media_pool."
+        } else {
+            "No secondary B-roll/still media exists in media_pool: set `broll_notes` to \"No B-roll/still candidates: V2 stays empty\" and do NOT invent B-roll inserts."
+        };
+        let palette_rule = if brand.lock_brand_palette {
+            "Because `brand.lock_brand_palette` is true, populate `footage_palette` with 3-5 harmonious `#RRGGBB` hex colors derived from `brand.tokens`."
+        } else {
+            "Populate `footage_palette` with 3-5 harmonious `#RRGGBB` hex colors sampled directly from the scene's lighting, wardrobe, and environment."
+        };
         format!(
-            "PRODUCTION MODE: FOOTAGE EDIT. Plan cuts, B-roll, color grade, GFX, and audio mix grounded in the supplied media_pool. {captions_rule} Set `scenes` to []."
+            "PRODUCTION MODE: FOOTAGE EDIT. Visually inspect ALL attached video proxies, extracted keyframes, and images before planning cuts, color grade, captions, GFX (G1 transparent overlays + optional T2 kinetic titles), and audio mix grounded in the supplied media_pool. {broll_rule} {captions_rule} \
+             Populate these visual-inspection fields accurately: \
+             - `burned_in_subtitles`: boolean — `true` if raw baked-in/hardcoded captions or subtitles are already visible in the source video frames, otherwise `false`. When `true`, inspect the visible burned-in captions in video frames to verify proper-noun spellings (people, pets, songs) rather than trusting raw STT phonetic guesses. \
+             - `burned_in_subtitle_region`: \"bottom-center\", \"bottom\", or \"none\" describing where any raw burned-in subtitles appear. \
+             - `subject_safe_regions`: concise spatial description of where subjects' eyes/faces/hands/microphones sit vs. clear headroom and perimeter safe slots, explicitly noting per-shot framing shifts (`wide` vs `close-up`) across timestamps (e.g., \"0-4s wide: clear headroom 6vh..24vh; 4-8s close-up: face fills 18vh..72vh; upper-right corner stays clear\"). In `gfx_notes`, instruct Gfx to snap floating `G1`/`T2` overlay out-points cleanly before shot cuts (`V1` cuts / `scene_cuts`). \
+             - `footage_palette`: {palette_rule} \
+             Set `scenes` to []."
         )
     };
 
@@ -331,6 +369,8 @@ pub(crate) async fn build_openrouter_director_plan(
          {{\"hook_summary\": string, \"target_duration_sec\": number, \"art_direction\": string, \
          \"spine_notes\": string, \"broll_notes\": string, \"grade_notes\": string, \
          \"captions_notes\": string, \"gfx_notes\": string, \"mix_notes\": string, \
+         \"burned_in_subtitles\": boolean, \"burned_in_subtitle_region\": string, \
+         \"subject_safe_regions\": string, \"footage_palette\": [string], \
          \"scenes\": [{{\"scene_index\": number, \"title\": string, \"start_sec\": number, \"duration_sec\": number, \"visual_brief\": string, \"motion_cue\": string, \"narration\": string}}]}}.\n\
          Keep every field crisp and high-signal so the JSON always terminates cleanly.\n\
          {mode_guidance}{approved_guidance}\n\n{skill_text}"
@@ -514,9 +554,19 @@ pub(crate) async fn build_openrouter_director_plan(
         let dir_backend = backend.clone();
         let dir_pid = project.id.clone();
         let dir_anchors = if programmatic_visuals {
-            ["timeline.track.g1", "timeline.track.t1", "effects.library"]
+            [
+                "timeline.track.g1",
+                "timeline.track.t2",
+                "timeline.track.t1",
+                "effects.library",
+            ]
         } else {
-            ["media.pool", "timeline.track.v1", "color.inspector"]
+            [
+                "media.pool",
+                "timeline.track.v1",
+                "color.inspector",
+                "timeline.track.t2",
+            ]
         };
         let dir_label = if programmatic_visuals {
             "storyboarding scenes"
@@ -640,7 +690,8 @@ pub(crate) async fn build_openrouter_director_plan(
                             "Your previous JSON output failed to parse ({parse_err}; finish_reason={finish_reason}). \
                              Output ONLY a single compact, valid, complete raw JSON object (no markdown fences) with keys: \
                              hook_summary, target_duration_sec, art_direction, spine_notes, broll_notes, grade_notes, \
-                             captions_notes, gfx_notes, mix_notes, and scenes. \
+                             captions_notes, gfx_notes, mix_notes, burned_in_subtitles, burned_in_subtitle_region, \
+                             subject_safe_regions, footage_palette, and scenes. \
                              REQUIRED for programmatic mode: include `art_direction` (1-2 crisp sentences) AND a compact `scenes` array \
                              of 5-7 contiguous objects covering 0.0 to {inferred_duration_sec:.1}s with keys \
                              `scene_index`, `title`, `start_sec`, `duration_sec`, `visual_brief`, `motion_cue`, `narration` \
@@ -650,8 +701,10 @@ pub(crate) async fn build_openrouter_director_plan(
                         format!(
                             "Your previous JSON output failed to parse ({parse_err}; finish_reason={finish_reason}). \
                              Output ONLY a single compact, valid, complete raw JSON object with keys: \
-                             hook_summary, target_duration_sec, art_direction, spine_notes, broll_notes, grade_notes, captions_notes, gfx_notes, mix_notes, scenes ([]). \
-                             Keep every string short (1-2 sentences, total JSON under 250 words) and do NOT wrap in markdown code fences."
+                             hook_summary, target_duration_sec, art_direction, spine_notes, broll_notes, grade_notes, \
+                             captions_notes, gfx_notes, mix_notes, burned_in_subtitles, burned_in_subtitle_region, \
+                             subject_safe_regions, footage_palette, scenes ([]). \
+                             Keep every string short (1-2 sentences, total JSON under 280 words) and do NOT wrap in markdown code fences."
                         )
                     };
                     messages.push(ChatMessage::user_text(retry_prompt));
@@ -756,14 +809,20 @@ fn anchor_for_tool_call(
 ) -> String {
     let norm = normalize_tool_name(tool_name);
     match norm {
-        "gfx.place" => {
+        "gfx.place" | "gfx.update_clip" => {
+            let tid = args
+                .get("track_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("g1");
             if let Some(s) = args.get("start_sec").and_then(|v| v.as_f64())
                 && s.is_finite()
                 && s >= 0.0
             {
-                return format!("timeline.track.g1@{s:.2}");
+                return format!("timeline.track.{tid}@{s:.2}");
             }
-            "timeline.track.g1".to_string()
+            format!("timeline.track.{tid}")
         }
         "timeline.place_clip" => {
             let tid = args
@@ -792,6 +851,12 @@ fn anchor_for_tool_call(
             format!("timeline.track.{tid}")
         }
         "captions.place_script" => {
+            let tid = args
+                .get("track_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("t1");
             if let Some(s) = args
                 .get("segments")
                 .and_then(|v| v.as_array())
@@ -801,12 +866,18 @@ fn anchor_for_tool_call(
                 && s.is_finite()
                 && s >= 0.0
             {
-                return format!("timeline.track.t1@{s:.2}");
+                return format!("timeline.track.{tid}@{s:.2}");
             }
-            "timeline.track.t1".to_string()
+            format!("timeline.track.{tid}")
         }
-        "captions.generate_from_transcript" | "captions.set_style" => {
-            "timeline.track.t1".to_string()
+        "captions.generate_from_transcript" | "captions.set_style" | "captions.update_clip" => {
+            let tid = args
+                .get("track_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("t1");
+            format!("timeline.track.{tid}")
         }
         "color.set_grade" | "color.apply_lut" => "color.inspector".to_string(),
         "audio.set_mix" | "audio.normalize_lufs" => "audio.mixer".to_string(),
@@ -831,6 +902,7 @@ pub(crate) async fn run_llm_worker_loop(
     project: &Project,
     brand: &BrandPlaybook,
     assets: &[SavedCodeAsset],
+    director_plan: Option<&DirectorPlan>,
     agent_id: &str,
     role: AgentRole,
     allowed_tracks: &[&str],
@@ -933,10 +1005,10 @@ pub(crate) async fn run_llm_worker_loop(
                  - Keep each scene compact (~2–4 KB of crisp HTML/CSS/SVG/GSAP) yet visually rich: fill the full canvas (`position:fixed;inset:0;width:100vw;height:100vh;overflow:hidden;`), extend layered gradient/ambient-glow/grid atmosphere across the FULL `100vh` (so the bottom half never looks like a dead pitch-black void), and build bold editorial typography, bespoke inline `<svg viewBox=...>` diagrams, crisp non-blurred UI cards, and consistent icons.\n\
                  - Use responsive viewport units (`vw`, `vh`, `vmin`, `clamp(...)`, `%`, `<svg viewBox>`) so every scene renders identically in both compact Studio preview and full {}x{} export. In vertical 9:16, stack diagrams vertically (1–2 columns max, NEVER 4 horizontal columns) and keep readable labels `>= 14px`.\n\
                  - `window.gsap` is ALREADY pre-loaded globally offline — NEVER write `<script src=...>` or `<link>` tags; write ONLY inline `<script>...</script>` (`window.__timelines = window.__timelines || {{}}; const tl = gsap.timeline({{paused:true}}); ... window.__timelines['main'] = tl;`) OR CSS `@keyframes`. Complete primary headline entrance by `t <= 0.35s` and keep elements visible (no fade-to-black before exit).\n\
-                 - Use brand CSS variables (`--brand-bg`, `--brand-surface`, `--brand-ink`, `--brand-accent`, `--brand-accent-secondary`, `--brand-font-display`, `--brand-font-body`). Never print internal Solaris asset IDs (e.g. `progress-bar-solar`) as visible text.\n\
+                 - Use brand CSS variables (`--brand-bg`, `--brand-surface`, `--brand-ink`, `--brand-accent`, `--brand-accent-secondary`, `--brand-font-display`, `--brand-font-body`); all 5 font faces (`Sora`, `Instrument Serif` normal & italic, `Inter`, `JetBrains Mono`) are bundled offline. Never print internal Solaris asset IDs (e.g. `progress-bar-solar`) as visible text.\n\
                  - Balanced vertical framing: in 9:16 portrait, if T1 captions exist keep foreground inside `6vh..62vh` (`64vh..76vh` clear for captions); when NO T1 captions exist, compose varied full-stage scenes across `8vh..84vh` (full-bleed hero illustrations/SVGs, bold kinetic typography, clean visual callouts) so the bottom half is never an empty black void without repeating the same boxed slide template on every scene. NEVER add scene counters (`01 / 06`, `2/6`) or bottom loading/progress bars unless the user explicitly requested them. Never render heavily blurred ghost cards (`filter: blur(...)` on text cards), keep icons 100% consistent, prevent any badge/label from overlapping or clipping text, and never repeat list items verbatim in subtitles. Leave `transform` at `(0,0)` for full-canvas scenes.\n\
                  - Follow strict sandbox rules: root `<div class=\"clip\" data-start=\"0\" data-duration=\"...\">`, ZERO `<script src=...>`, ZERO external URLs/CDNs, ZERO `Math.random`, `Date.now`, `setInterval`, `setTimeout`, `requestAnimationFrame`, `fetch`.\n\
-                 - After all scenes cover `0.0s..{:.1}s`, save 1 reusable custom scene template via `assets_save`. Director runs final Vision QA automatically after specialists finish.",
+                 - After all scenes cover `0.0s..{:.1}s`, reply concisely — Director runs final Vision QA automatically after specialists finish.",
                 target_duration_sec,
                 target_duration_sec,
                 project.canvas.width,
@@ -950,19 +1022,45 @@ pub(crate) async fn run_llm_worker_loop(
         }
     } else {
         match role {
-            AgentRole::Gfx => "\n\n## FOOTAGE OVERLAY GFX MODE\n\
-                 Real camera footage is playing on V1/V2! Your `G1` overlays sit ON TOP of the video.\n\
+            AgentRole::Caps => "\n\n## FOOTAGE CAPTIONS & BURNED-IN SUBTITLE HYGIENE\n\
+                 Check `burned_in_subtitles`, `burned_in_subtitle_region`, `subject_safe_regions`, `footage_palette`, and `brand.lock_brand_palette` in your context JSON:\n\
+                 - **IF `burned_in_subtitles` IS `true`**: Raw subtitles are ALREADY baked into the source footage at `burned_in_subtitle_region`! NEVER awkwardly stack duplicate tiny or loud yellow karaoke pills right above raw burned-in subtitles. Choose the cleanest strategy for the prompt: either style/place `T1` captions to cleanly replace/mask that `burned_in_subtitle_region` band (high-contrast boxed/pill caption or `editorial_serif` aligned over the raw band), OR place concise emphasis captions cleanly clear of the raw text (`subject_safe_regions` / upper safe band via `captions_place_script` or `timeline_set_transform`), OR rely on `T2` editorial titles and leave `T1` empty if replacement/emphasis captions were not requested.\n\
+                 - **IF `burned_in_subtitles` IS `false`**: Call `captions_generate_from_transcript` for crisp 2-4 word bursts on `T1` positioned inside the social safe zone clear of `subject_safe_regions` (prefer `editorial_serif`—defaulting to bundled `Instrument Serif` + `#E8C57B`—for refined editorial/creator cuts).\n\
+                 - **PROPER-NOUN & LYRIC SPELLING VERIFICATION**: Always cross-check Whisper transcript words against proper names (people, pets, songs), artist/brand names, and key phrases mentioned in the user prompt or visible in the footage; when `burned_in_subtitles` is `true`, verify proper-noun spellings directly against the visible burned-in captions in video frames rather than raw STT phonetic guesses, and fix any misspelled clips immediately via `captions_update_clip`.\n\
+                 - Harmonize `highlight_color` and styling (`captions_set_style`) with `footage_palette` unless `brand.lock_brand_palette` is `true` (when locked, strictly use `brand.tokens`)."
+                .to_string(),
+            AgentRole::Gfx => "\n\n## FOOTAGE OVERLAY GFX MODE (G1 OVERLAYS & T2 TITLES)\n\
+                 Real camera footage is playing on V1/V2! You own `g1` (transparent GFX overlays, cards, lower-thirds, callouts) and `t2` (kinetic HTML/GSAP titles rendered above `T1` spoken captions and `G1`).\n\
+                 - **INSPECT VISUAL CONTEXT FIRST**: Read `subject_safe_regions` (including per-shot `wide` vs `close-up` framing shifts), `burned_in_subtitles` / `burned_in_subtitle_region`, `footage_palette`, `media_pool[*].intelligence.scene_cuts`, and `brand.lock_brand_palette` in your context JSON.\n\
                  - **TRANSPARENT BACKGROUNDS ONLY**: Always set `html, body { background: transparent !important; }` and NEVER paint an opaque full-screen backdrop covering the video unless the user explicitly requested a full-screen title card/intertitle.\n\
-                 - Design crisp lower-thirds, speaker nameplates, song/topic badges, or kinetic callouts that stay clear of faces and `T1` captions (`6vh..58vh` or upper/corner safe zones in 9:16), using `window.gsap` (pre-loaded offline) or CSS `@keyframes`.\n\
-                 - Keep each inline HTML overlay compact (~1.5-3 KB) and call `gfx_place` directly."
+                 - **SAFE-ZONE PLACEMENT & CUT-ALIGNED TIMING**: Place overlays in clear headroom (`6vh..22vh`), perimeter framing, or clean lower-third slots strictly clear of faces, eyes, hands, microphones (`subject_safe_regions`), `T1` captions, and any `burned_in_subtitle_region`. Snap floating `G1`/`T2` overlay out-points (`start_sec + duration_sec`) to finish cleanly BEFORE shot cuts (`V1` cuts / `scene_cuts`) so beat cards/pills never linger across a cut onto a close-up face.\n\
+                 - **VISIBLE BURNED-IN SPELLING CHECK**: When `burned_in_subtitles` is `true`, verify proper-noun spellings (people, pets, songs) against the visible burned-in captions in video frames rather than raw STT phonetic guesses.\n\
+                 - **TRACK DISCIPLINE & TYPOGRAPHY**: Place editorial kinetic typography titles/chapter cards on `T2` (`gfx_place` with `track_id: \"t2\"`) and graphic cards/lower-thirds/badges on `G1` (`gfx_place` with `track_id: \"g1\"`). All 5 font faces (`Sora`, `Instrument Serif` normal/italic, `Inter`, `JetBrains Mono`) are bundled offline.\n\
+                 - **COLOR HARMONY & ANTI-DARK-BOX RESTRAINT**: Harmonize colors with `footage_palette` (unless `brand.lock_brand_palette` is `true`, when `--brand-*` tokens apply), alternating visual forms across the cut (e.g. `editorial-headline-split` on `t2`, `magazine-frame-border`, warm-cream `prompt-composer-card`, `editorial-profile-pill` via `assets_search`) instead of stamping dark translucent orange boxes on every beat.\n\
+                 - **CONCRETE PROPS REQUIRED**: Whenever placing a saved template via `asset_id` (from `assets_search`), ALWAYS pass concrete, non-empty `props` values matching its `props_schema` — NEVER leave `{{placeholder}}` braces or template tokens in visible HTML! Keep inline HTML compact (~1.5-3 KB) and call `gfx_place` directly."
                 .to_string(),
             AgentRole::Grade => "\n\n## FOOTAGE COLOR GRADE MODE\n\
-                 Call `color_get_scope_stats` and `preview_capture_frame` on active V1 timestamps to inspect the actual footage before grading.\n\
-                 - Adjust `exposure`, `brightness`, `contrast`, `saturation`, `temp`, `tint`, and `lift`/`gamma`/`gain` with restraint. Use `color_place_grade_clip` on `fx` if different scenes need different grades."
+                 Inspect `footage_palette` and `subject_safe_regions` in your context JSON, and call `color_get_scope_stats` and `preview_capture_frame` on active V1 timestamps to inspect the actual footage before grading.\n\
+                 - Adjust `exposure`, `brightness`, `contrast`, `saturation`, `temp`, `tint`, and `lift`/`gamma`/`gain` with restraint while preserving natural skin tones. Use `color_place_grade_clip` on `fx` if different scenes need different grades."
+                .to_string(),
+            AgentRole::Razor => "\n\n## FOOTAGE SPINE EDITING MODE\n\
+                 Inspect `subject_safe_regions` and `burned_in_subtitles` in your context JSON when assembling `V1`/`A1`. Avoid punch-in scale crops that slice off faces/eyes or clip raw burned-in subtitles at the frame edge, and follow the user's pacing intent."
                 .to_string(),
             _ => String::new(),
         }
     };
+
+    let burned_in_subtitles = director_plan.is_some_and(|p| p.burned_in_subtitles);
+    let burned_in_subtitle_region = director_plan
+        .map(|p| p.burned_in_subtitle_region.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+    let subject_safe_regions = director_plan
+        .map(|p| p.subject_safe_regions.as_str())
+        .unwrap_or("");
+    let footage_palette: Vec<String> = director_plan
+        .map(|p| p.footage_palette.clone())
+        .unwrap_or_default();
 
     let mode_override = if mode == SwarmRunMode::Refine {
         "\n\n## REFINEMENT / EDIT-EXISTING-CUT MODE\nYou are editing an EXISTING timeline cut. Preserve existing clips unless the user asked to change or remove them; edit existing clips by clip id when modifying them, and add newly requested elements cleanly on your tracks without duplicating existing clips."
@@ -981,6 +1079,10 @@ pub(crate) async fn run_llm_worker_loop(
         "target_duration_sec": target_duration_sec,
         "canvas": project.canvas,
         "brand": brand_context_json(brand),
+        "burned_in_subtitles": burned_in_subtitles,
+        "burned_in_subtitle_region": burned_in_subtitle_region,
+        "subject_safe_regions": subject_safe_regions,
+        "footage_palette": footage_palette,
         "media_pool": compact_media,
         "attached_documents": attached_documents,
         "placed_tracks": compact_tracks,
@@ -1353,7 +1455,6 @@ pub(crate) async fn run_programmatic_scene_worker(
     prompt: &str,
     scene: &SceneSpec,
     total_scenes: usize,
-    save_reusable_asset: bool,
     agent_id: &str,
     mutation_agent_id: &str,
     cancel: &CancellationToken,
@@ -1371,33 +1472,29 @@ pub(crate) async fn run_programmatic_scene_worker(
         .await;
 
     let clip_id = format!("gfx-s{:02}-{run_tag}", scene.scene_index);
-    let reusable_asset_id = build_reusable_asset_id(&project.name, run_tag);
-    let save_note = if save_reusable_asset {
-        format!(
-            "After placing this scene with `gfx_place`, also save it as a reusable template via `assets_save` (id: `{reusable_asset_id}`)."
-        )
-    } else {
-        "Do NOT call `assets_save` (scene 1 handles saving the template).".to_string()
-    };
 
     let is_portrait = project.canvas.height > project.canvas.width;
     let has_captions = narration_expected(project)
-        || project
-            .tracks
-            .iter()
-            .any(|t| t.id == "t1" && !t.muted && !t.clips.is_empty());
+        || project.tracks.iter().any(|t| {
+            t.kind == TrackKind::Text
+                && !t.muted
+                && (!t.clips.is_empty()
+                    || t.clips
+                        .iter()
+                        .any(|c| matches!(c.payload, ClipKind::Caption { .. })))
+        });
     let layout_zone_rule = match (is_portrait, has_captions) {
         (true, true) => {
-            "VERTICAL 9:16 SAFE-BAND LAYOUT (CAPTIONS ACTIVE — ZERO OVERLAP): Keep ALL foreground content (top pill, headline, cards, diagrams, lower badges) cleanly between `top: 6vh` and `62vh` (`max-height: 56vh` container starting at `6vh`) so `64vh..76vh` stays clear for `T1` kinetic captions (`y=0.20`) and `78vh..100vh` stays clear for social UI. Extend layered radial glows, architectural grid lines, and bottom horizon glow across the FULL `100vh`. Stack cards/diagrams vertically (1–2 columns max, NEVER 4 horizontal columns) and keep all readable body/SVG label text >= 14px (SVG `font-size >= 18` in a `540`-wide `viewBox`)."
+            "VERTICAL 9:16 SAFE-BAND LAYOUT (T1/T2 TEXT ACTIVE — ZERO OVERLAP): Keep ALL foreground content (top pill, headline, cards, diagrams, lower badges) cleanly between `top: 6vh` and `62vh` (`max-height: 56vh` container starting at `6vh`) so `64vh..76vh` stays clear for `T1` kinetic captions (`y=0.20`) / `T2` titles and `78vh..100vh` stays clear for social UI. Extend layered radial glows, architectural grid lines, and bottom horizon glow across the FULL `100vh`. Stack cards/diagrams vertically (1–2 columns max, NEVER 4 horizontal columns) and keep all readable body/SVG label text >= 14px (SVG `font-size >= 18` in a `540`-wide `viewBox`)."
         }
         (true, false) => {
-            "VERTICAL 9:16 FULL-STAGE LAYOUT (NO T1 CAPTIONS — ZERO BOTTOM-HALF VOID): This video has NO T1 captions, so DO NOT cram everything into the top 55%! Use a 3-zone CSS Grid (`display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box;`) inside `position:fixed;inset:0;width:100vw;height:100vh;` so Header, Hero Visual (`1fr`, occupying ~50–65% of stage height), and Bottom Takeaway/Legend automatically fill `7vh..87vh` (strictly inside the `6vh..88vh` safe zone) with ZERO bottom-half dead void and `>= 18px` vertical clearance between `header`/`.sub` and `.hero`. NEVER force `height:100%` stretch on tall `.hero` cards or apply `scale > 1.0` to a full-height card into the header subtitle or footer. Extend rich layered ambient glows and subtle atmosphere across the FULL `100vh`. Stack elements vertically (1–2 columns max, NEVER 4 horizontal columns) and keep all readable body/SVG label text >= 14px (SVG `font-size >= 18` in a `540`-wide `viewBox`) with generous horizontal padding so no text or badge ever clips."
+            "VERTICAL 9:16 FULL-STAGE LAYOUT (NO T1/T2 CAPTIONS — ZERO BOTTOM-HALF VOID): This video has NO T1 captions (and no T2 text overlays), so DO NOT cram everything into the top 55%! Use a 3-zone CSS Grid (`display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:7vh 5vw 13vh;box-sizing:border-box;`) inside `position:fixed;inset:0;width:100vw;height:100vh;` so Header, Hero Visual (`1fr`, occupying ~50–65% of stage height), and Bottom Takeaway/Legend automatically fill `7vh..87vh` (strictly inside the `6vh..88vh` safe zone) with ZERO bottom-half dead void and `>= 18px` vertical clearance between `header`/`.sub` and `.hero`. NEVER force `height:100%` stretch on tall `.hero` cards or apply `scale > 1.0` to a full-height card into the header subtitle or footer. Extend rich layered ambient glows and subtle atmosphere across the FULL `100vh`. Stack elements vertically (1–2 columns max, NEVER 4 horizontal columns) and keep all readable body/SVG label text >= 14px (SVG `font-size >= 18` in a `540`-wide `viewBox`) with generous horizontal padding so no text or badge ever clips."
         }
         (false, true) => {
-            "WIDESCREEN/SQUARE SAFE-BAND LAYOUT (CAPTIONS ACTIVE): Keep ALL foreground content cleanly inside `6vh..72vh` so `75vh..88vh` stays completely clear for `T1` kinetic captions. Keep all readable body/diagram text >= 15px."
+            "WIDESCREEN/SQUARE SAFE-BAND LAYOUT (T1/T2 TEXT ACTIVE): Keep ALL foreground content cleanly inside `6vh..72vh` so `75vh..88vh` stays completely clear for `T1` kinetic captions / `T2` titles. Keep all readable body/diagram text >= 15px."
         }
         (false, false) => {
-            "WIDESCREEN/SQUARE FULL-STAGE LAYOUT (NO T1 CAPTIONS): Use a 3-zone CSS Grid (`display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:6vh 5vw 8vh;box-sizing:border-box;`) inside `position:fixed;inset:0;width:100vw;height:100vh;` so Header, Hero Visual (`1fr`), and Bottom Callout balance cleanly across `6vh..92vh` with zero dead voids and `>= 18px` clearance from `header`/`.sub` (never force `height:100%` + `scale > 1.0` on tall `.hero` cards). Keep all readable body/diagram text >= 15px."
+            "WIDESCREEN/SQUARE FULL-STAGE LAYOUT (NO T1/T2 CAPTIONS): Use a 3-zone CSS Grid (`display:grid;grid-template-rows:auto 1fr auto;row-gap:2vh;align-items:center;padding:6vh 5vw 8vh;box-sizing:border-box;`) inside `position:fixed;inset:0;width:100vw;height:100vh;` so Header, Hero Visual (`1fr`), and Bottom Callout balance cleanly across `6vh..92vh` with zero dead voids and `>= 18px` clearance from `header`/`.sub` (never force `height:100%` + `scale > 1.0` on tall `.hero` cards). Keep all readable body/diagram text >= 15px."
         }
     };
 
@@ -1431,13 +1528,13 @@ pub(crate) async fn run_programmatic_scene_worker(
          - Fill the entire canvas (`position:fixed;inset:0;width:100vw;height:100vh;overflow:hidden;`) with a cohesive, broadcast-grade visual composition: extend rich layered ambient radial glows, subtle architectural grid/mesh lines, and subtle bottom horizon glow across the ENTIRE `100vh` (so the bottom 40% never looks like an empty pitch-black void), with bold editorial typography and bespoke inline `<svg viewBox=...>` visuals.\n\
          - {layout_zone_rule} Keep `transform` at default `(0,0)`.\n\
          - SVG & DIAGRAM ANTI-COLLISION & CENTERING (CRITICAL): Render multi-word labels, risk cards, callouts, and pills in HTML CSS Flex/Grid containers — NEVER hand-place `<text x y>` or `position:absolute` labels over dense SVG node graphs (especially in Portuguese/Spanish where phrases run longer). Scope backdrop SVGs with a direct-child selector (`.funnel > svg`) or explicit class, and place 9:16 badges in normal Flex/Grid flow (see `gfx-contract.md` #5). When a short label (`<= 2` words) sits near an SVG node, offset it cleanly outside the circle radius (`>= 16px` clearance, never touching the ring border or connecting strokes). NEVER place a dot/node on top of a text label or central panel title. Center hero SVG diagrams symmetrically at `(W/2, H/2)` inside their container/shield with `>= 32px` inner padding, and keep radial orbit radii compact enough that wide labels keep `>= 24px` margin from viewport edges. NEVER animate `rotation` or `scale` on an SVG `<g>`/`<path>` without explicit `svgOrigin: \"<cx> <cy>\"` matching the `viewBox` center (rotating around SVG `(0,0)` orbits elements off-center into pills and edges!). NEVER render empty hollow node circles with orphan labels — every node circle must contain a crisp linear icon or a solid glowing core dot.\n\
-         - BROADCAST HYGIENE & CONTRAST FLOOR: NEVER render scene or step counters/enumeration badges (`01 / 06`, `02/06`, `ETAPA 02`, `PASSO 1`, `STEP 2`, `Scene 1/6`) and NEVER render bottom loading/progress bars or timeline scrub rails unless the user's prompt explicitly asks for them! Preserve accurate native-language spelling and diacritics (e.g., Portuguese `Não`, `xícara`, `médio`, `atenção` — never strip accents to ASCII), keep any numbered headline count strictly matching the rendered items, keep at least `16px` (`3vw`) clearance from card/viewport edges, keep even secondary footers/disclaimers `>= 13px` at `>= 0.70` ink opacity (readable at `360px` phone width), never render heavily blurred ghost cards (`filter: blur(...)` on text cards), keep iconography 100% consistent, never repeat card/list item text verbatim in the scene subtitle, and never print internal Solaris asset/tool IDs as visible text.\n\
+         - BROADCAST HYGIENE & CONTRAST FLOOR: NEVER render scene or step counters/enumeration badges (`01 / 06`, `02/06`, `ETAPA 02`, `PASSO 1`, `STEP 2`, `Scene 1/6`) and NEVER render bottom loading/progress bars or timeline scrub rails unless the user's prompt explicitly asks for them! Preserve accurate native-language spelling and diacritics (e.g., Portuguese `Não`, `xícara`, `médio`, `atenção` — never strip accents to ASCII), keep any numbered headline count strictly matching the rendered items, keep at least `16px` (`3vw`) clearance from card/viewport edges, keep even secondary footers/disclaimers `>= 14px` CSS rendered size at `>= 0.70` ink opacity (readable at `360px` phone width), never render heavily blurred ghost cards (`filter: blur(...)` on text cards), keep iconography 100% consistent, never repeat card/list item text verbatim in the scene subtitle, and never print internal Solaris asset/tool IDs as visible text.\n\
          - Use responsive viewport units (`vw`, `vh`, `vmin`, `clamp(...)`, `%`, `<svg viewBox>`) so the scene scales crisply across Studio preview and {}x{} export.\n\
-         - {palette_rule}\n\
+         - {palette_rule} All 5 font faces (`Sora`, `Instrument Serif` normal & italic, `Inter`, `JetBrains Mono`) are bundled offline (zero `<link>`/`@import`).\n\
          - GSAP 3 (`window.gsap`) IS ALREADY INJECTED GLOBALLY OFFLINE — NEVER write `<script src=...>` or `<link>` tags! Write ONLY an inline `<script>...</script>` (`window.__timelines = window.__timelines || {{}}; const tl = gsap.timeline({{paused:true}}); ... window.__timelines['main'] = tl;`). Complete the primary headline entrance by `t <= 0.35s` (immediately readable hook!), and overlap staggers so **ALL core hero, output, and footer/takeaway elements finish entering by `<= 45%` of `duration_sec` (max `~1.8s`)** — NEVER delay key elements to `2.1s..2.8s` on a `4.0s` clip, so viewers get comfortable reading hold time and settled frames never show `opacity: 0` voids. ALWAYS add continuous subtle deterministic GSAP mid-scene motion through `data-duration` on every scene `> 3.0s` (e.g., centered `svgOrigin` orbital rotation, animated `stroke-dashoffset` data packets along graph edges, pulsing alert rings, or gentle `scale: 1.0 -> 1.03` push on compact diagrams — NEVER leave a scene frozen motionless for 3–6 seconds!) while keeping landed headlines dead still and core elements at full opacity through the end of the clip (do NOT fade the scene out to black before exit).\n\
          - Strict sandbox rules: root `<div class=\"clip\" data-start=\"0\" data-duration=\"<scene.duration_sec>\">`, ZERO `<script src=...>`, ZERO external URLs/CDNs, ZERO `Math.random`, `Date.now`, `new Date`, `setInterval`, `setTimeout`, `requestAnimationFrame`, `fetch`, `XMLHttpRequest`, `WebSocket`, `import()`.\n\
          - Keep `inline_html` crisp and focused (~2.5–6 KB) so it renders fast and cleanly.\n\
-         - Follow `scene.save_instruction` from the user JSON. `gfx_place` / `gfx_update_clip` runs a live Inspector Chromium preflight automatically — if `preflight_passed` is false, fix those exact selectors immediately with `gfx_update_clip`. Once clean, stop and reply concisely — Inspector verifies full QA >= 80/100 automatically.\n\n{craft_refs}",
+         - `gfx_place` / `gfx_update_clip` runs a live Inspector Chromium preflight automatically — if `preflight_passed` is false, fix those exact selectors immediately with `gfx_update_clip`. Once clean, stop and reply concisely — Inspector verifies full QA >= 80/100 automatically.\n\n{craft_refs}",
         project.canvas.width, project.canvas.height, project.canvas.width, project.canvas.height,
     );
 
@@ -1455,7 +1552,6 @@ pub(crate) async fn run_programmatic_scene_worker(
             "visual_brief": scene.visual_brief,
             "motion_cue": scene.motion_cue,
             "synchronized_narration": scene.narration,
-            "save_instruction": save_note,
         },
         "project_id": project.id,
         "canvas": project.canvas,
@@ -1467,22 +1563,12 @@ pub(crate) async fn run_programmatic_scene_worker(
         ChatMessage::system_cached(system_prompt),
         ChatMessage::user_text(user_prompt),
     ];
-    let allowed_scene_tools: &[&str] = if save_reusable_asset {
-        &[
-            "gfx.place",
-            "gfx.update_clip",
-            "gfx.lint_html",
-            "brand.get_playbook",
-            "assets.save",
-        ]
-    } else {
-        &[
-            "gfx.place",
-            "gfx.update_clip",
-            "gfx.lint_html",
-            "brand.get_playbook",
-        ]
-    };
+    let allowed_scene_tools: &[&str] = &[
+        "gfx.place",
+        "gfx.update_clip",
+        "gfx.lint_html",
+        "brand.get_playbook",
+    ];
     let tools: Vec<_> = tools_for_role(AgentRole::Gfx)
         .into_iter()
         .filter(|t| allowed_scene_tools.contains(&normalize_tool_name(&t.function.name)))
@@ -1504,7 +1590,6 @@ pub(crate) async fn run_programmatic_scene_worker(
     }
     let mut active_model_idx: usize = 0;
     let mut placed_scene = false;
-    let mut saved_asset = !save_reusable_asset;
     let mut preflight_needs_fix = false;
     let mut preflight_fixes_attempted = 0u8;
     let mut mutating_ops_succeeded = 0u32;
@@ -1779,8 +1864,6 @@ pub(crate) async fn run_programmatic_scene_worker(
                                                     )
                                                     .await;
                                             }
-                                        } else if norm_name == "assets.save" {
-                                            saved_asset = true;
                                         }
                                     }
                                     emit_swarm_log(
@@ -1818,7 +1901,7 @@ pub(crate) async fn run_programmatic_scene_worker(
             messages.push(ChatMessage::tool_result(tc.id, reply_str));
         }
 
-        if placed_scene && saved_asset && (!preflight_needs_fix || preflight_fixes_attempted >= 1) {
+        if placed_scene && (!preflight_needs_fix || preflight_fixes_attempted >= 1) {
             break;
         }
     }
@@ -1830,39 +1913,6 @@ pub(crate) async fn run_programmatic_scene_worker(
         )));
     }
     Ok(mutating_ops_succeeded)
-}
-
-pub(crate) fn build_reusable_asset_id(project_name: &str, run_tag: &str) -> String {
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    for ch in project_name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !slug.is_empty() && !prev_dash {
-            slug.push('-');
-            prev_dash = true;
-        }
-        if slug.len() >= 36 {
-            break;
-        }
-    }
-    let clean_slug = slug.trim_matches('-');
-    let clean_tag: String = run_tag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(12)
-        .collect();
-    let suffix = if clean_tag.is_empty() {
-        "template"
-    } else {
-        clean_tag.as_str()
-    };
-    if clean_slug.is_empty() {
-        format!("explainer-scene-{suffix}")
-    } else {
-        format!("scene-{clean_slug}-{suffix}")
-    }
 }
 
 pub(crate) fn normalize_programmatic_gfx_place_args(
@@ -2221,18 +2271,111 @@ mod tests {
     }
 
     #[test]
-    fn build_reusable_asset_id_generates_unique_safe_slugs() {
-        let id = build_reusable_asset_id("Create a 30s Video (PT-BR)!", "7a637b");
-        assert!(id.starts_with("scene-create-a-30s-video-pt-br-"));
-        assert!(id.ends_with("-7a637b"));
-        assert!(id.len() <= 64);
-        assert!(
-            id.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        );
+    fn t2_scope_allows_gfx_titles_and_blocks_cross_role_access() {
+        for mode in [SwarmRunMode::Generate, SwarmRunMode::Refine] {
+            // Gfx with ["g1", "t2"] can place and update kinetic titles on T2
+            assert!(
+                validate_worker_tool_scope(
+                    AgentRole::Gfx,
+                    "gfx_place",
+                    &json!({"project_id": "p1", "track_id": "t2", "clip_id": "title-1"}),
+                    &["g1", "t2"],
+                    mode,
+                )
+                .is_ok(),
+                "{mode:?}"
+            );
+            assert!(
+                validate_worker_tool_scope(
+                    AgentRole::Gfx,
+                    "gfx_update_clip",
+                    &json!({"project_id": "p1", "track_id": "t2", "clip_id": "title-1"}),
+                    &["g1", "t2"],
+                    mode,
+                )
+                .is_ok(),
+                "{mode:?}"
+            );
+            // Gfx without track_id still succeeds when holding g1/t2, and fails when holding only v2
+            assert!(
+                validate_worker_tool_scope(
+                    AgentRole::Gfx,
+                    "gfx_update_clip",
+                    &json!({"project_id": "p1", "clip_id": "title-1"}),
+                    &["t2"],
+                    mode,
+                )
+                .is_ok(),
+                "{mode:?}"
+            );
+            assert!(
+                validate_worker_tool_scope(
+                    AgentRole::Gfx,
+                    "gfx_update_clip",
+                    &json!({"project_id": "p1", "clip_id": "title-1"}),
+                    &["v2"],
+                    mode,
+                )
+                .is_err(),
+                "{mode:?}"
+            );
+            // Gfx cannot target T1 (Caps' spoken caption track) or V1
+            assert!(
+                validate_worker_tool_scope(
+                    AgentRole::Gfx,
+                    "gfx_place",
+                    &json!({"project_id": "p1", "track_id": "t1", "clip_id": "bad"}),
+                    &["g1", "t2"],
+                    mode,
+                )
+                .is_err(),
+                "{mode:?}"
+            );
+            // Gfx cannot call caption tools even when holding t2
+            assert!(
+                validate_worker_tool_scope(
+                    AgentRole::Gfx,
+                    "captions_update_clip",
+                    &json!({"project_id": "p1", "track_id": "t2", "clip_id": "c1"}),
+                    &["g1", "t2"],
+                    mode,
+                )
+                .is_err(),
+                "{mode:?}"
+            );
+            // Caps with ["t1"] cannot target t2
+            assert!(
+                validate_worker_tool_scope(
+                    AgentRole::Caps,
+                    "captions_generate_from_transcript",
+                    &json!({"project_id": "p1", "track_id": "t2"}),
+                    &["t1"],
+                    mode,
+                )
+                .is_err(),
+                "{mode:?}"
+            );
+        }
 
-        let fallback = build_reusable_asset_id("!!!", "ab12cd");
-        assert_eq!(fallback, "explainer-scene-ab12cd");
+        // Dynamic anchor routing reflects track_id for T2/G1
+        assert_eq!(
+            anchor_for_tool_call(
+                AgentRole::Gfx,
+                "gfx_place",
+                &json!({"track_id": "t2", "start_sec": 1.5}),
+                "timeline.track.g1"
+            ),
+            "timeline.track.t2@1.50"
+        );
+        assert_eq!(
+            anchor_for_tool_call(
+                AgentRole::Caps,
+                "captions_place_script",
+                &json!({"track_id": "t2", "segments": [{"start_sec": 2.25}]}),
+                "timeline.track.t1"
+            ),
+            "timeline.track.t2@2.25"
+        );
     }
 
     #[test]

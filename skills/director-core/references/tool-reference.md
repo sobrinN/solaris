@@ -24,7 +24,7 @@ External MCP uses dotted names (`project.get`); internal OpenRouter swarm uses u
 | `project.run_qa` | `project_id` | `auto_fix` (`boolean`). Runs hook, gap, safe-zone, collision, LUFS, ducking, and GFX lint checks. |
 | `project.undo` | `project_id` | Reverts latest timeline op while preserving `media_pool[*].intelligence` (transcripts, proxies, waveforms). |
 | `project.redo` | `project_id` | Reapplies undone op. |
-| `project.lock_track` | `project_id`, `track_id` | Acquires agent lock on `t1`, `g1`, `v2`, `v1`, `fx`, `a1`, or `a2`. Fails if user-locked. |
+| `project.lock_track` | `project_id`, `track_id` | Acquires agent lock on `t2`, `t1`, `g1`, `v2`, `v1`, `fx`, `a1`, or `a2`. Fails if user-locked. |
 | `project.unlock_track` | `project_id`, `track_id` | Releases agent lock. Cannot unlock a `User`-locked track. |
 
 ### Media & Intelligence (4 tools)
@@ -44,7 +44,7 @@ External MCP uses dotted names (`project.get`); internal OpenRouter swarm uses u
 | `timeline.split_clip` | `project_id`, `track_id`, `clip_id`, `split_at_timeline_sec`, `right_clip_id` | Splits an existing clip into two contiguous clips; scales `right_source_in` by `playback_rate`. |
 | `timeline.trim_clip` | `project_id`, `track_id`, `clip_id` | `new_start_sec`, `new_duration_sec`, `new_source_in_sec`. Slips/trims clip boundaries without deleting it. |
 | `timeline.delete_clip` | `project_id`, `track_id`, `clip_id` | Removes clip from track. |
-| `timeline.set_transform` | `project_id`, `track_id`, `clip_id` | `x`, `y`, `scale`, `rotation_deg`, `opacity`. Works on visual, caption (`t1`), and GFX (`g1`) clips. |
+| `timeline.set_transform` | `project_id`, `track_id`, `clip_id` | `x`, `y`, `scale`, `rotation_deg`, `opacity`. Works on visual, caption (`t1`), and GFX/title (`g1`, `t2`) clips. |
 | `timeline.set_transition` | `project_id`, `track_id`, `clip_id` | `kind` (`crossfade` \| `wipe_left` \| `wipe_right` \| `dip_black` \| `zoom_in`, or `null` to clear), `duration_sec` (`0.05–5.0`, default `0.35`). Compiles to FFmpeg `xfade`/`acrossfade`. |
 | `timeline.set_speed` | `project_id`, `track_id`, `clip_id` | `playback_rate` (`0.25–4.0`, or `null` to reset), `speed_ramp` (`uniform` \| `ease_in` \| `ease_out` \| `pulse`). |
 | `timeline.batch` | `project_id`, `commands` (`TimelineCommand[]`) | `summary`, `dry_run` (`boolean`). Executes up to 256 commands atomically as one undo step; `dry_run: true` validates against a cloned state without mutating revision. |
@@ -63,15 +63,15 @@ External MCP uses dotted names (`project.get`); internal OpenRouter swarm uses u
 
 | Tool | Required Params | Optional Params & Notes |
 | --- | --- | --- |
-| `captions.generate_from_transcript` | `project_id` | `media_id`, `preset` (`neon_glow` \| `mono_caps` \| `karaoke` \| `minimal`), `words_per_burst` (`1–6`). Maps against `V1` and `A1`, splits across `>0.6s` silences, sets `y: 0.20`, and replaces prior auto-captions. |
-| `captions.place_script` | `project_id`, `segments` (`[{text, start_sec, duration_sec}]`) | `preset`, `words_per_burst` (`1–6`), `y` (default `0.24`), `replace_existing` (default `true`). Places word-synced captions on `T1` only for narration already on the timeline that has no transcript. Never use for silent or zero-asset videos. |
-| `captions.set_style` | `project_id`, `preset` | `font_family`, `highlight_color` (hex). Restyles all `T1` clips. |
-| `captions.update_clip` | `project_id`, `clip_id` | `text` (keeps transcript word timings when the word count is unchanged, otherwise re-spreads words over the same span), `preset`, `font_family`, `highlight_color`. Edits ONE existing `T1` caption clip in place. |
-| `assets.search` | — | `query`, `category`. Synonym-aware multi-term search across 26 built-in starter assets + saved assets (`id`, `name`, `tags`, `category`, `props_schema` keys). |
-| `assets.save` | `id`, `name`, `html_source` | `category`, `tags`, `props_schema`, `default_props`, `default_duration_sec`. Lints HTML and validates ID regex `[a-zA-Z0-9_-]{1,64}`. |
-| `gfx.place` | `project_id`, `clip_id`, `label`, `start_sec`, `duration_sec` | `asset_id` + `props` (deep-merged over `default_props`), OR `inline_html` (aliases `html`/`html_source`), plus optional `motion_assertions` (`[{selector, min_opacity?, visible_at_sec?, no_overflow?}]`). Enforces `lint_gfx_html` server-side automatically. Always places at default `x:0, y:0, scale:1`—call `timeline.set_transform` afterward for floating cards (keep full-canvas programmatic scenes at `(0,0)`). |
-| `gfx.update_clip` | `project_id`, `clip_id` | `label`, `start_sec`, `duration_sec`, `asset_id`, `props` (deep-merged), `inline_html` (aliases `html`/`html_source`, linted), `motion_assertions`. Edits ONE existing `G1` clip in place as a single undo step. |
-| `gfx.lint_html` | `html` | Validates sandbox rules (rejects banned APIs/URLs/tags; warns if `data-start`/`data-duration` or `--brand-` tokens are missing). Use to pre-verify or debug rejections (`gfx.place`, `gfx.update_clip`, and `assets.save` run it automatically and enforce the `128 KB` size limit). |
+| `captions.generate_from_transcript` | `project_id` | `track_id` (`t1` default, or `t2`), `media_id`, `preset` (`neon_glow` \| `mono_caps` \| `karaoke` \| `minimal` \| `editorial_serif`), `words_per_burst` (`1–6`), `font_family`, `highlight_color`. Maps against `V1` and `A1`, splits across `>0.6s` silences, sets `y: 0.20`, and replaces prior auto-captions (`editorial_serif` defaults to `"Instrument Serif"` + `#E8C57B`). |
+| `captions.place_script` | `project_id`, `segments` (`[{text, start_sec, duration_sec}]`) | `track_id` (`t1` default, or `t2`), `preset` (`... \| editorial_serif`), `words_per_burst` (`1–6`), `font_family`, `highlight_color`, `y` (default `0.24`), `replace_existing` (default `true`). Places word-synced captions on `T1`/`T2` only for narration already on the timeline without a transcript. Never use for silent or zero-asset videos. |
+| `captions.set_style` | `project_id`, `preset` | `track_id` (`t1` default, or `t2`), `font_family`, `highlight_color` (hex). Restyles all target-track caption clips (switching `"Sora"`/empty → `"Instrument Serif"` for `editorial_serif`). |
+| `captions.update_clip` | `project_id`, `clip_id` | `track_id` (optional `t1`/`t2`; auto-detected), `text` (keeps transcript timings when word count matches), `preset` (`... \| editorial_serif`), `font_family`, `highlight_color`. Edits ONE existing `T1`/`T2` caption clip in place. |
+| `assets.search` | — | `query`, `category`. Synonym-aware multi-term search across 30 built-in starter assets + saved assets (`id`, `name`, `tags`, `category`, `props_schema` keys). |
+| `assets.save` | `id`, `name`, `html_source` | External MCP only (not exposed to internal swarm `Gfx` workers—never auto-save Scene 1 or custom GFX; pass `inline_html` directly to `gfx.place`). `category`, `tags`, `props_schema`, `default_props`, `default_duration_sec`. Lints HTML and validates ID regex `[a-zA-Z0-9_-]{1,64}`. |
+| `gfx.place` | `project_id`, `clip_id`, `label`, `start_sec`, `duration_sec` | `track_id` (`g1` default, or `t2`/`t1` for kinetic HTML/GSAP titles), `asset_id` + concrete non-empty `props` (deep-merged over `default_props`), OR `inline_html` (aliases `html`/`html_source`), plus optional `motion_assertions`. Enforces `lint_gfx_html` server-side automatically. Follow with `timeline.set_transform` for floating cards (default `scale: 1.0` so text stays `>= 14px` CSS; keep full-canvas programmatic scenes and perimeter frames at `(0,0)`). |
+| `gfx.update_clip` | `project_id`, `clip_id` | `track_id` (optional `g1`/`t2`/`t1`; auto-detected), `label`, `start_sec`, `duration_sec`, `asset_id`, `props` (deep-merged), `inline_html` (linted), `motion_assertions`. Edits ONE existing `G1`/`T2`/`T1` clip in place as a single undo step. |
+| `gfx.lint_html` | `html` | Validates sandbox rules (rejects banned APIs/URLs/tags; warns if `data-start`/`data-duration` or `--brand-` tokens are missing). Use to pre-verify or debug rejections (`gfx.place` and `gfx.update_clip` run it automatically and enforce the `128 KB` size limit). |
 
 ### Audio Mix (3 tools)
 
@@ -88,20 +88,21 @@ External MCP uses dotted names (`project.get`); internal OpenRouter swarm uses u
 | `brand.list_playbooks` | — | Lists all available Brand Playbooks. |
 | `brand.get_playbook` | `brand_id` | Returns `brand_md`, `tokens`, `pacing_rules`, `default_lut`, and `reference_media` with notes. |
 | `preview.seek` | `project_id`, `time_sec` | Moves the live Studio UI Program Monitor playhead. |
-| `preview.capture_frame` | `project_id`, `time_sec` | Returns a composited PNG (V1/V2 + transforms + ColorGrade/LUT + Chromium G1/T1 overlays, OR programmatic overlay-only G1/T1 frames over the brand backdrop when no V1/V2 media is present; headless Chromium is required to render `G1`/`T1` overlays). |
+| `preview.capture_frame` | `project_id`, `time_sec` | Returns a composited PNG (V1/V2 + transforms + ColorGrade/LUT + Chromium G1/T1/T2 overlays, OR programmatic overlay-only G1/T1/T2 frames over the brand backdrop when no V1/V2 media is present; headless Chromium is required to render overlays). |
 | `preview.capture_review_sheets` | `project_id` | `mode` (`cut_seams` \| `beats` \| `phone_360`), `max_frames`. Captures and tiles labeled PNG contact sheets for rapid multi-timestamp visual QA. |
 | `preview.compare_reference` | `project_id`, `time_sec`, `reference_path` | Captures frame at `time_sec` and computes SSIM/PSNR + diff heatmap against a confined reference image (from `media_pool`, `brand.reference_media`, or workspace media/exports). |
 | `render.export` | `project_id` | `format` (`mp4` \| `mov_pro_res4444` \| `webm_alpha`), `quality` (`draft` \| `standard` \| `high`), `target_lufs` (clamped `-70` to `-5`, default `-14.0`), `output_name`. Starts an async job and returns `job_id`. |
 
 ---
 
-## 2. Track Architecture & Role Hints
+## 2. 8-Track Architecture & Role Hints
 
 | Track ID | Code | Allowed Content | Z-Order / Audio Behavior |
 | --- | --- | --- | --- |
-| `t1` | `TEXT` | Word-synced captions (`ClipKind::Caption`) | Topmost visual layer (always composites *above* `g1`). |
-| `g1` | `GFX` | Programmable HTML/CSS/GSAP overlays | Composites above `v2`/`v1` and under `t1`. |
-| `v2` | `B-ROLL` | Cutaways, screen recordings, Ken Burns stills | Composites over `v1`. Set `gain_db: -99` unless ambience is desired. |
+| `t2` | `TITLES` | Kinetic HTML/GSAP titles (`ClipKind::Gfx`) & title captions (`ClipKind::Caption`) | Topmost visual layer (composites *above* `t1` captions & `g1`). |
+| `t1` | `TEXT` | Word-synced spoken captions (`ClipKind::Caption`) | Composites above `g1` and under `t2`. |
+| `g1` | `GFX` | Programmable HTML/CSS/GSAP overlays & full-canvas scenes | Composites above `v2`/`v1` and under `t1`/`t2`. |
+| `v2` | `B-ROLL` | Genuine secondary cutaways, screen recordings, Ken Burns stills | Composites over `v1`. Set `gain_db: -99` unless ambience is desired; leave empty when no secondary B-roll exists. |
 | `v1` | `A-ROLL` | Primary speaker / visual spine | Base visual layer + primary dialog audio when `a1` is empty. |
 | `fx` | `GRADE` | Adjustment-layer `ClipKind::Grade` | Applies grade over its `[start, end]` range; place via `color.place_grade_clip` or edit global grade via `color.set_grade` without `track_id`/`clip_id`. |
 | `a1` | `VOICE` | Dedicated voiceover / narration audio | Primary speech bus; feeds sidechain ducking key. |
@@ -129,8 +130,8 @@ All clip transforms (`timeline.set_transform`) use **canvas-normalized fractions
 
 ### Safe-Zone Bounds Enforced by Solaris QA
 - **Captions (`t1`)**: `y` in `[-0.35, 0.35]` (default `0.20`, anchored safely above the bottom 22% Reels/TikTok chrome); `x` in `[-0.20, 0.20]` for `9:16` (`[-0.35, 0.35]` for `16:9` / `1:1`); `scale` in `[0.75, 1.35]`.
-- **GFX (`g1`)**: `y` in `[-0.35, 0.35]`; `x` in `[-0.20, 0.20]` for `9:16` (`[-0.35, 0.35]` for `16:9` / `1:1`); `scale` in `[0.50, 1.50]`.
-- **Caption/GFX Separation**: Whenever a `g1` clip overlaps a `t1` clip in time, keep `|gfx.y - cap.y| >= 0.08` (e.g., captions at `y: 0.20`, stat/title card at `y: -0.22`).
+- **GFX & Titles (`g1`, `t2`)**: `y` in `[-0.35, 0.35]`; `x` in `[-0.20, 0.20]` for `9:16` (`[-0.35, 0.35]` for `16:9` / `1:1`); `scale` in `[0.50, 1.50]`.
+- **Caption/GFX Separation**: Whenever a floating `g1` or `t2` clip overlaps a `t1` clip in time, keep `|gfx.y - cap.y| >= 0.08` (e.g., captions at `y: 0.20`, editorial title/card in upper headroom `y: -0.22..-0.28`).
 
 ---
 

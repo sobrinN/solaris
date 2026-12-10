@@ -66,6 +66,22 @@ pub fn build_export_plan(
     )
 }
 
+fn compute_export_duration_sec(project: &Project) -> f64 {
+    let unmuted_max = project
+        .tracks
+        .iter()
+        .filter(|t| !t.muted)
+        .flat_map(|t| t.clips.iter())
+        .map(|c| c.start_sec + c.duration_sec)
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .fold(0.0_f64, f64::max);
+    if unmuted_max > 0.0 {
+        unmuted_max
+    } else {
+        project.duration_sec()
+    }
+}
+
 pub fn build_export_plan_with_options(
     project: &Project,
     req: &ExportRequest,
@@ -83,7 +99,7 @@ pub fn build_export_plan_with_options(
     let fps_den = project.canvas.fps_den.max(1);
     let fps_expr = format!("{fps_num}/{fps_den}");
     let fps_float = (fps_num as f64 / fps_den as f64).clamp(1.0, 240.0);
-    let duration = project.duration_sec().max(1.0);
+    let duration = compute_export_duration_sec(project).max(1.0);
     let target_lufs = sanitize_f64(req.target_lufs, -14.0, -70.0, -5.0);
 
     let media_map: HashMap<&str, &MediaAsset> = project
@@ -278,12 +294,13 @@ pub fn build_export_plan_with_options(
                 }
             } else {
                 // Fast input seeking (-ss / -t before -i) avoids O(N) full-file decoding on split clips.
+                // Over-read slightly (+0.15s) so residual `-ss` first_pts > 0 never starves `trim=duration=...`.
                 if eff_src_in > 0.001 {
                     inputs.extend([
                         "-ss".into(),
                         format!("{eff_src_in:.3}"),
                         "-t".into(),
-                        format!("{eff_src_dur:.3}"),
+                        format!("{:.3}", eff_src_dur + 0.15),
                         "-i".into(),
                         asset.path.clone(),
                     ]);
@@ -417,13 +434,12 @@ pub fn build_export_plan_with_options(
                 format!(
                     "[{input_idx}:v]{scale_crop_or_pad},fps={fps_float:.3},{setpts_zero}{rotation_suffix}{opacity_suffix}"
                 )
-            } else if pre_trimmed {
-                format!(
-                    "[{input_idx}:v]trim=duration={eff_src_dur:.3},{setpts_zero}{tpad_suffix},{scale_crop_or_pad}{rotation_suffix}{opacity_suffix}"
-                )
             } else {
+                let _ = pre_trimmed;
+                // Normalize PTS to 0 and clone-pad 100ms before `trim=duration=...` so residual
+                // `-ss` first_pts or slightly shorter video streams never drop the final frame.
                 format!(
-                    "[{input_idx}:v]trim=start={eff_src_in:.3}:duration={eff_src_dur:.3},{setpts_zero}{tpad_suffix},{scale_crop_or_pad}{rotation_suffix}{opacity_suffix}"
+                    "[{input_idx}:v]setpts=PTS-STARTPTS,tpad=stop_duration=0.100:stop_mode=clone,trim=duration={eff_src_dur:.3},{setpts_zero}{tpad_suffix},{scale_crop_or_pad}{rotation_suffix}{opacity_suffix}"
                 )
             };
 
@@ -1858,7 +1874,7 @@ where
         std::fs::create_dir_all(parent)?;
     }
 
-    let total_us = (project.duration_sec().max(1.0) * 1_000_000.0).max(1.0);
+    let total_us = (compute_export_duration_sec(project).max(1.0) * 1_000_000.0).max(1.0);
     let plan =
         build_export_plan_with_options(project, req, output_path, options.clone(), hw_encoders)?;
     let used_hw = req.format == ExportFormat::Mp4
@@ -1887,6 +1903,14 @@ mod tests {
         AspectPreset, AudioSettings, MediaAsset, MediaIntelligenceManifest, SmartReframeBox,
         Transform2D,
     };
+
+    fn track_mut<'a>(project: &'a mut Project, id: &str) -> &'a mut solaris_core_ir::Track {
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap_or_else(|| panic!("missing track '{id}'"))
+    }
 
     fn seeded_project() -> Project {
         let mut p = Project::new_default("export_test", AspectPreset::Vertical9x16);
@@ -1918,7 +1942,7 @@ mod tests {
             intelligence: MediaIntelligenceManifest::default(),
         });
 
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "c_v1".into(),
             label: "A-Roll".into(),
             start_sec: 0.0,
@@ -1934,7 +1958,7 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        p.tracks[5].clips.push(Clip {
+        track_mut(&mut p, "a1").clips.push(Clip {
             id: "c_a1".into(),
             label: "Voice".into(),
             start_sec: 0.0,
@@ -1950,7 +1974,7 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        p.tracks[6].clips.push(Clip {
+        track_mut(&mut p, "a2").clips.push(Clip {
             id: "c_a2".into(),
             label: "Beat".into(),
             start_sec: 0.0,
@@ -2017,7 +2041,7 @@ mod tests {
             added_at: Utc::now(),
             intelligence: MediaIntelligenceManifest::default(),
         });
-        p.tracks[2].clips.push(Clip {
+        track_mut(&mut p, "v2").clips.push(Clip {
             id: "c_v2_img".into(),
             label: "Still Ken Burns".into(),
             start_sec: 0.5,
@@ -2043,7 +2067,7 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        p.tracks[4].clips.push(Clip {
+        track_mut(&mut p, "fx").clips.push(Clip {
             id: "c_fx_1".into(),
             label: "Warm Boost".into(),
             start_sec: 1.0,
@@ -2133,7 +2157,7 @@ mod tests {
             added_at: Utc::now(),
             intelligence: MediaIntelligenceManifest::default(),
         });
-        p.tracks[6].clips.push(Clip {
+        track_mut(&mut p, "a2").clips.push(Clip {
             id: "c_sfx".into(),
             label: "Whoosh SFX".into(),
             start_sec: 1.0,
@@ -2174,7 +2198,7 @@ mod tests {
         assert!(plan.filter_complex.contains("afade=t=out:st=0.000:d=0.400"));
 
         // Muting A1 must NOT fall back and unmute V1 embedded audio
-        p.tracks[5].muted = true;
+        track_mut(&mut p, "a1").muted = true;
         let muted_plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
         assert!(!muted_plan.filter_complex.contains("[0:a]"));
         assert!(!muted_plan.filter_complex.contains("sidechaincompress="));
@@ -2183,7 +2207,7 @@ mod tests {
     #[test]
     fn folds_pan_into_crop_for_zoomed_clips_and_rejects_bad_paths() {
         let mut p = seeded_project();
-        p.tracks[3].clips[0].transform = Transform2D {
+        track_mut(&mut p, "v1").clips[0].transform = Transform2D {
             x: 0.1,
             y: -0.05,
             scale: 1.2,
@@ -2263,8 +2287,8 @@ mod tests {
     #[test]
     fn honors_track_solo_and_full_clip_fade_out() {
         let mut p = seeded_project();
-        p.tracks[6].solo = true;
-        p.tracks[6].clips[0].audio.fade_out_sec = 4.0; // equals duration_sec
+        track_mut(&mut p, "a2").solo = true;
+        track_mut(&mut p, "a2").clips[0].audio.fade_out_sec = 4.0; // equals duration_sec
         let req = ExportRequest {
             format: ExportFormat::Mp4,
             quality: ExportQuality::Standard,
@@ -2333,7 +2357,7 @@ mod tests {
                 ..MediaIntelligenceManifest::default()
             },
         });
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "c1".into(),
             label: "Src".into(),
             start_sec: 0.0,
@@ -2415,7 +2439,7 @@ mod tests {
         });
 
         // Two V1 clips: 0..4s (no A1 overlap) and 4..8s (overlapped by A1 4..8s)
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "v1_1".into(),
             label: "V1 1".into(),
             start_sec: 0.0,
@@ -2431,7 +2455,7 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "v1_2".into(),
             label: "V1 2".into(),
             start_sec: 4.0,
@@ -2448,7 +2472,7 @@ mod tests {
             speed_ramp: None,
         });
         // Two V2 clips: one unmuted (gain 0), one muted (gain -99)
-        p.tracks[2].clips.push(Clip {
+        track_mut(&mut p, "v2").clips.push(Clip {
             id: "v2_1".into(),
             label: "V2 Sound".into(),
             start_sec: 1.0,
@@ -2464,7 +2488,7 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        p.tracks[2].clips.push(Clip {
+        track_mut(&mut p, "v2").clips.push(Clip {
             id: "v2_2".into(),
             label: "V2 Muted".into(),
             start_sec: 5.0,
@@ -2484,7 +2508,7 @@ mod tests {
             speed_ramp: None,
         });
         // A1 voiceover covering only 4..8s
-        p.tracks[5].clips.push(Clip {
+        track_mut(&mut p, "a1").clips.push(Clip {
             id: "a1_1".into(),
             label: "VO".into(),
             start_sec: 4.0,
@@ -2546,7 +2570,7 @@ mod tests {
             intelligence: MediaIntelligenceManifest::default(),
         });
 
-        p.tracks[5].clips.push(Clip {
+        track_mut(&mut p, "a1").clips.push(Clip {
             id: "c_vo".into(),
             label: "Voiceover".into(),
             start_sec: 1.0,
@@ -2567,7 +2591,7 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        p.tracks[6].clips.push(Clip {
+        track_mut(&mut p, "a2").clips.push(Clip {
             id: "c_music".into(),
             label: "Bed".into(),
             start_sec: 0.0,
@@ -2642,7 +2666,7 @@ mod tests {
             added_at: Utc::now(),
             intelligence: intel,
         });
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "c1".into(),
             label: "C1".into(),
             start_sec: 0.0,
@@ -2658,7 +2682,7 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "c2".into(),
             label: "C2".into(),
             start_sec: 4.0,
@@ -2732,7 +2756,7 @@ mod tests {
             added_at: Utc::now(),
             intelligence: intel,
         });
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "c1".into(),
             label: "Fast".into(),
             start_sec: 0.0,
@@ -2840,7 +2864,7 @@ mod tests {
                 }),
             ),
         ] {
-            p.tracks[3].clips.push(Clip {
+            track_mut(&mut p, "v1").clips.push(Clip {
                 id: id.into(),
                 label: id.into(),
                 start_sec: start,
@@ -2878,7 +2902,7 @@ mod tests {
         );
 
         // Clips < ~0.0102s fall back cleanly to hard cut (no xfade / acrossfade)
-        p.tracks[3].clips[1].duration_sec = 0.009;
+        track_mut(&mut p, "v1").clips[1].duration_sec = 0.009;
         let hard_plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
         assert!(!hard_plan.filter_complex.contains("xfade="));
         assert!(!hard_plan.filter_complex.contains("acrossfade="));
@@ -2908,7 +2932,7 @@ mod tests {
             added_at: Utc::now(),
             intelligence: MediaIntelligenceManifest::default(),
         });
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "c1".into(),
             label: "C1".into(),
             start_sec: 0.0,
@@ -2924,7 +2948,7 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "c2".into(),
             label: "C2".into(),
             start_sec: 4.0,
@@ -2943,7 +2967,7 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        p.tracks[3].clips.push(Clip {
+        track_mut(&mut p, "v1").clips.push(Clip {
             id: "c3".into(),
             label: "C3".into(),
             start_sec: 8.0,
@@ -2960,7 +2984,7 @@ mod tests {
             speed_ramp: None,
         });
         // Image on B-Roll with playback_rate=2.0 should ignore rate for image duration
-        p.tracks[2].clips.push(Clip {
+        track_mut(&mut p, "v2").clips.push(Clip {
             id: "img1".into(),
             label: "Still".into(),
             start_sec: 1.0,
@@ -2999,8 +3023,8 @@ mod tests {
         assert!(
             plan.inputs
                 .windows(4)
-                .any(|w| w == ["-ss", "3.500", "-t", "4.500"]),
-            "expected c2 pre-roll -ss 3.500 -t 4.500 in inputs: {:?}",
+                .any(|w| w == ["-ss", "3.500", "-t", "4.650"]),
+            "expected c2 pre-roll -ss 3.500 -t 4.650 in inputs: {:?}",
             plan.inputs
         );
         assert!(
@@ -3026,7 +3050,7 @@ mod tests {
             added_at: Utc::now(),
             intelligence: MediaIntelligenceManifest::default(),
         });
-        p.tracks[5].clips.push(Clip {
+        track_mut(&mut p, "a1").clips.push(Clip {
             id: "vo_1".into(),
             label: "VO".into(),
             start_sec: 0.0,
@@ -3107,7 +3131,7 @@ mod tests {
                     ..Default::default()
                 },
             });
-            lp.tracks[3].clips.push(Clip {
+            track_mut(&mut lp, "v1").clips.push(Clip {
                 id: "c1".into(),
                 label: "C1".into(),
                 start_sec: 0.0,
@@ -3123,7 +3147,7 @@ mod tests {
                 playback_rate: None,
                 speed_ramp: None,
             });
-            lp.tracks[3].clips.push(Clip {
+            track_mut(&mut lp, "v1").clips.push(Clip {
                 id: "c2".into(),
                 label: "C2".into(),
                 start_sec: 2.0,
@@ -3257,7 +3281,7 @@ mod tests {
                     ..Default::default()
                 },
             });
-            lp.tracks[3].clips.push(Clip {
+            track_mut(&mut lp, "v1").clips.push(Clip {
                 id: "c1".into(),
                 label: "Ramped".into(),
                 start_sec: 0.0,
@@ -3315,13 +3339,13 @@ mod tests {
     fn voice_and_music_pretrim_scales_duration_by_playback_rate() {
         let mut p = seeded_project();
         // Voice: source_in=1.0, dur=2.0, rate=2.0 -> -ss 1.000 -t 4.000
-        p.tracks[5].clips[0].source_in_sec = 1.0;
-        p.tracks[5].clips[0].duration_sec = 2.0;
-        p.tracks[5].clips[0].playback_rate = Some(2.0);
+        track_mut(&mut p, "a1").clips[0].source_in_sec = 1.0;
+        track_mut(&mut p, "a1").clips[0].duration_sec = 2.0;
+        track_mut(&mut p, "a1").clips[0].playback_rate = Some(2.0);
         // Music: source_in=0.5, dur=1.5, rate=0.5 -> -ss 0.500 -t 0.750
-        p.tracks[6].clips[0].source_in_sec = 0.5;
-        p.tracks[6].clips[0].duration_sec = 1.5;
-        p.tracks[6].clips[0].playback_rate = Some(0.5);
+        track_mut(&mut p, "a2").clips[0].source_in_sec = 0.5;
+        track_mut(&mut p, "a2").clips[0].duration_sec = 1.5;
+        track_mut(&mut p, "a2").clips[0].playback_rate = Some(0.5);
 
         let req = ExportRequest {
             format: ExportFormat::Mp4,
@@ -3370,7 +3394,7 @@ mod tests {
                 ..Default::default()
             },
         });
-        p.tracks[2].clips.push(Clip {
+        track_mut(&mut p, "v2").clips.push(Clip {
             id: "c_broll".into(),
             label: "B-Roll".into(),
             start_sec: 0.0,
@@ -3386,7 +3410,7 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        p.tracks[2].solo = true;
+        track_mut(&mut p, "v2").solo = true;
 
         let req = ExportRequest {
             format: ExportFormat::Mp4,
@@ -3690,5 +3714,153 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn export_duration_ignores_muted_overhang_and_normalizes_pts_before_trim() {
+        let mut p = seeded_project();
+        track_mut(&mut p, "v1").clips[0].source_in_sec = 1.5;
+        track_mut(&mut p, "v1").clips[0].duration_sec = 3.0;
+        // Muted A2 clip extending to 12.0s must not pad black [base0] past 3.0s
+        track_mut(&mut p, "a2").muted = true;
+        track_mut(&mut p, "a2").clips[0].duration_sec = 12.0;
+        // Muted A1 clip extending to 10.0s also ignored
+        track_mut(&mut p, "a1").muted = true;
+        track_mut(&mut p, "a1").clips[0].duration_sec = 10.0;
+
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Draft,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        assert!(
+            plan.filter_complex.contains("d=3.000[base0]"),
+            "muted tracks should not extend base0 duration: {}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.inputs
+                .windows(4)
+                .any(|w| w == ["-ss", "1.500", "-t", "3.150"]),
+            "expected +0.15s over-read on -ss/-t input: {:?}",
+            plan.inputs
+        );
+        assert!(
+            plan.filter_complex
+                .contains("[0:v]setpts=PTS-STARTPTS,tpad=stop_duration=0.100:stop_mode=clone,trim=duration=3.000,"),
+            "expected setpts+tpad before trim=duration: {}",
+            plan.filter_complex
+        );
+    }
+
+    #[test]
+    fn export_trailing_frame_remains_non_black_when_source_video_is_slightly_short_live() {
+        let toolchain = MediaToolchain::from_env();
+        let Some(ffmpeg) = &toolchain.ffmpeg_path else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("solaris_tail_frame_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirCleanup(dir.clone());
+
+        // Video stream slightly shorter (2.94s) than audio (3.05s), cut from 1.0s for 2.0s
+        let src_vid = dir.join("short_tail.mp4");
+        let gen_out = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=160x120:r=30:d=2.94",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:r=48000:d=3.05",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&src_vid)
+            .output()
+            .unwrap();
+        assert!(gen_out.status.success());
+
+        let mut p = Project::new_default("tail_frame", AspectPreset::Landscape16x9);
+        p.canvas.width = 160;
+        p.canvas.height = 120;
+        p.media_pool.push(MediaAsset {
+            id: "m1".into(),
+            name: "short_tail.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: src_vid.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 3.0,
+                has_audio: true,
+                ..Default::default()
+            },
+        });
+        track_mut(&mut p, "v1").clips.push(Clip {
+            id: "c1".into(),
+            label: "Tail".into(),
+            start_sec: 0.0,
+            duration_sec: 2.0,
+            source_in_sec: 1.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let out_vid = dir.join("out.mp4");
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Draft,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        execute_export(&toolchain, &p, &req, &out_vid, None).unwrap();
+
+        let raw_out = Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-i",
+                out_vid.to_string_lossy().as_ref(),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(raw_out.status.success());
+        let frame_bytes = 160 * 120 * 3;
+        let frame_count = raw_out.stdout.len() / frame_bytes;
+        assert!(frame_count >= 55, "expected ~60 frames, got {frame_count}");
+        let last_off = (frame_count - 1) * frame_bytes + (60 * 160 + 80) * 3;
+        let last_rgb = &raw_out.stdout[last_off..last_off + 3];
+        assert!(
+            last_rgb[2] > 200 && last_rgb[0] < 30 && last_rgb[1] < 30,
+            "expected non-black blue final frame, got {:?}",
+            last_rgb
+        );
     }
 }

@@ -1,4 +1,4 @@
 interface:
   display_name: "Solaris Director Core"
-  short_description: "Directs 7-track Solaris timelines end-to-end with shotlists, QA, and export"
+  short_description: "Directs 8-track Solaris timelines (T2, T1, G1, V2, V1, FX, A1, A2) end-to-end with shotlists, QA, and export"
   default_prompt: "Inspect my Solaris project, media manifests, and brand playbook, propose a tight numbered shotlist plan, and assemble a release-ready cut."

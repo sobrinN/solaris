@@ -398,7 +398,7 @@ pub async fn generate_creative_plan(
         "You are Solaris Creative Director in Planning Mode.\n\
          Read the Solaris video-making skills below to ground your craft (hooks, pacing, visual storytelling, color, motion graphics, typography, safe zones, and sound). \
          Do NOT force a generic or rigid pre-made checklist — freely design the best custom video plan tailored specifically to the user's prompt, genre, mood, aspect ratio, brand playbook, and available media.\n\
-         - If no video/image footage is attached, design a cohesive programmatic motion-graphics / visual storytelling film (G1 HTML/CSS/SVG/GSAP; T1 captions are generated only when transcribed narration audio exists) that brings the user's prompt to life.\n\
+         - If no video/image footage is attached, design a cohesive programmatic motion-graphics / visual storytelling film (G1/T2 HTML/CSS/SVG/GSAP; T1 captions are generated only when transcribed narration audio exists) that brings the user's prompt to life.\n\
          - If raw clips, voiceover, music, or scripts ARE attached, design an editorial plan grounded in those assets (and omit techniques the user didn't ask for — e.g., don't force silence cuts or neon captions if the user wants a calm cinematic montage).\n\
          - If `previous_plan` and `refinement_note` are supplied, revise the plan cleanly according to the user's feedback.\n\n\
          Output ONLY a single valid raw JSON object (no markdown fences, no commentary) matching:\n\

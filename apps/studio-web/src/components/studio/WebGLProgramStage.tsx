@@ -1,22 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Sparkles } from "lucide-react";
 import type {
   BrandTokens,
   CaptionBlock,
+  CaptionPreset,
   Clip,
   ColorGrade,
   MediaAsset,
   ParsedCubeLut,
-  SavedCodeAsset,
   SolarisEngineClient,
 } from "@solaris/engine-client";
 import { buildSandboxedGfxDoc, escapeHtml } from "@solaris/gfx-runtime";
 import { computeClipSourceTiming } from "../../lib/clipSpeed";
 import { resolveEffectiveColorGrade } from "../../lib/colorLooks";
+import { resolveCaptionFontFamily } from "../../lib/inspectorConstants";
+import type { StageOverlayClip } from "../../lib/overlayLayers";
 import type { SampledPixelFrame } from "./BroadcastScopes";
 import { SandboxedGfxFrame } from "./SandboxedGfxFrame";
 
-export type { SampledPixelFrame };
+export type { SampledPixelFrame, StageOverlayClip };
 
 export interface StageVisualLayer {
   trackId: "v1" | "v2";
@@ -65,9 +67,9 @@ interface WebGLProgramStageProps {
   grade: ColorGrade;
   activeLayers: StageVisualLayer[];
   upcomingLayers?: StageVisualLayer[];
-  activeGfxClips: Clip[];
-  savedAssets?: SavedCodeAsset[];
-  activeCaptionClip: Clip | null;
+  activeGfxClips: Array<StageOverlayClip | Clip>;
+  activeCaptionClips?: StageOverlayClip[];
+  activeCaptionClip?: Clip | null;
   brandTokens: BrandTokens;
   brandFontCss?: string;
   brandLut: ParsedCubeLut | null;
@@ -215,8 +217,8 @@ export function WebGLProgramStage({
   activeLayers,
   upcomingLayers = [],
   activeGfxClips,
-  savedAssets = [],
-  activeCaptionClip,
+  activeCaptionClips,
+  activeCaptionClip = null,
   brandTokens,
   brandFontCss = "",
   brandLut,
@@ -232,8 +234,20 @@ export function WebGLProgramStage({
   const lastSampleTimeRef = useRef<number>(0);
   const playheadRef = useRef<number>(playheadSec);
   playheadRef.current = playheadSec;
-  const activeGfxRef = useRef<Clip[]>(activeGfxClips);
-  activeGfxRef.current = activeGfxClips;
+  const normalizedGfxClips = useMemo<StageOverlayClip[]>(
+    () =>
+      activeGfxClips.map((item) =>
+        "clip" in item ? item : { trackId: "g1", clip: item },
+      ),
+    [activeGfxClips],
+  );
+  const normalizedCaptionClips = useMemo<StageOverlayClip[]>(() => {
+    if (activeCaptionClips) return activeCaptionClips;
+    return activeCaptionClip ? [{ trackId: "t1", clip: activeCaptionClip }] : [];
+  }, [activeCaptionClips, activeCaptionClip]);
+
+  const activeGfxRef = useRef<StageOverlayClip[]>(normalizedGfxClips);
+  activeGfxRef.current = normalizedGfxClips;
   const [glRestoreSeq, setGlRestoreSeq] = useState(0);
 
   const playableLayers = useMemo(
@@ -659,7 +673,7 @@ export function WebGLProgramStage({
       if (!ev.data || ev.data.type !== "solaris:gfx-ready") return;
       const srcWin = ev.source as Window | null;
       if (!srcWin) return;
-      for (const clip of activeGfxRef.current) {
+      for (const { clip } of activeGfxRef.current) {
         const iframe = iframeRefs.current[clip.id];
         if (iframe?.contentWindow === srcWin) {
           srcWin.postMessage(
@@ -679,7 +693,7 @@ export function WebGLProgramStage({
 
   // PostMessage seek to sandboxed GFX iframes
   useEffect(() => {
-    for (const clip of activeGfxClips) {
+    for (const { clip } of normalizedGfxClips) {
       const iframe = iframeRefs.current[clip.id];
       if (!iframe?.contentWindow) continue;
       const localTime = Math.max(0, playheadSec - clip.start_sec);
@@ -688,31 +702,27 @@ export function WebGLProgramStage({
         "*",
       );
     }
-  }, [playheadSec, activeGfxClips]);
+  }, [playheadSec, normalizedGfxClips]);
 
-  // Stable GFX srcDoc generation (includes start_sec so moved clips re-sync cleanly)
-  const gfxKeySignature = activeGfxClips
-    .map((c) => {
+  // Stable GFX srcDoc generation (includes trackId & start_sec so moved clips re-sync cleanly)
+  const gfxKeySignature = normalizedGfxClips
+    .map(({ trackId, clip: c }) => {
       const gfx = c.payload.kind === "gfx" ? c.payload.gfx : null;
-      const saved = gfx?.asset_id ? savedAssets.find((a) => a.id === gfx.asset_id) : null;
-      return `${c.id}:${c.start_sec}:${c.duration_sec}:${c.label}:${gfx?.inline_html ?? saved?.html_source ?? ""}:${JSON.stringify(gfx?.props ?? {})}`;
+      return `${trackId}:${c.id}:${c.start_sec}:${c.duration_sec}:${c.label}:${gfx?.inline_html ?? ""}:${JSON.stringify(gfx?.props ?? {})}`;
     })
     .join("|");
 
-  const gfxDocs = useMemo(() => {
-    return activeGfxClips.map((clip) => {
+  const gfxDocByClipId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const { clip } of normalizedGfxClips) {
       const gfx = clip.payload.kind === "gfx" ? clip.payload.gfx : null;
-      const saved = gfx?.asset_id ? savedAssets.find((a) => a.id === gfx.asset_id) : null;
       const html =
         gfx?.inline_html ??
-        saved?.html_source ??
         `<div style="padding:12px 18px;border-radius:14px;background:rgba(8,4,4,0.85);border:1px solid var(--brand-accent);font-weight:600;">${escapeHtml(clip.label)}</div>`;
-      const props = { ...(saved?.default_props ?? {}), ...(gfx?.props ?? {}) };
-      return {
-        clipId: clip.id,
-        startSec: clip.start_sec,
-        transform: clip.transform,
-        doc: buildSandboxedGfxDoc({
+      const props = { ...(gfx?.props ?? {}) };
+      map.set(
+        clip.id,
+        buildSandboxedGfxDoc({
           htmlSource: html,
           props,
           brandTokens,
@@ -720,15 +730,11 @@ export function WebGLProgramStage({
           durationSec: clip.duration_sec,
           initialTimeSec: 0,
         }),
-      };
-    });
+      );
+    }
+    return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gfxKeySignature, brandTokens, brandFontCss]);
-
-  const captionData: CaptionBlock | null =
-    activeCaptionClip?.payload.kind === "caption"
-      ? activeCaptionClip.payload.caption
-      : null;
 
   const stageWellRef = useRef<HTMLDivElement | null>(null);
   const [stageWellSize, setStageWellSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -801,7 +807,7 @@ export function WebGLProgramStage({
       className="relative flex h-full w-full items-center justify-center overflow-hidden"
     >
       <div
-        className="relative flex items-center justify-center overflow-hidden rounded-xl border border-areia/15 bg-carbono/60 shadow-2xl"
+        className="relative isolate flex items-center justify-center overflow-hidden rounded-xl border border-areia/15 bg-carbono/60 shadow-2xl"
         style={fittedStageStyle}
       >
       {/* Hidden backing media sources for V1 + V2 WebGL2 compositing */}
@@ -904,7 +910,7 @@ export function WebGLProgramStage({
         );
       })()}
 
-      {!hasVisualMedia && activeGfxClips.length === 0 && !activeCaptionClip && (
+      {!hasVisualMedia && normalizedGfxClips.length === 0 && normalizedCaptionClips.length === 0 && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-4 text-center">
           <Sparkles className="h-6 w-6 text-laranja-criacao" />
           <span className="text-xs font-medium text-areia/80">
@@ -916,75 +922,122 @@ export function WebGLProgramStage({
         </div>
       )}
 
-      {/* Sandboxed HTML/GSAP GFX Layer (composited under T1 captions in canonical design coordinates) */}
-      {gfxDocs.map(({ clipId, startSec, transform, doc }) => (
-        <div
-          key={clipId}
-          className="pointer-events-none absolute top-0 left-0 origin-top-left"
-          style={{
-            width: `${gfxDesignSize.w}px`,
-            height: `${gfxDesignSize.h}px`,
-            transform: `scale(${gfxScale})`,
-            opacity: transform.opacity,
-          }}
-        >
-          <SandboxedGfxFrame
-            client={client}
-            ticketVersion={ticketVersion}
-            doc={doc}
-            title={`GFX ${clipId}`}
-            iframeRef={(el) => {
-              iframeRefs.current[clipId] = el;
-            }}
-            onLoad={(e) => {
-              const win = e.currentTarget.contentWindow;
-              if (win) {
-                win.postMessage(
-                  { type: "solaris:seek", time: Math.max(0, playheadRef.current - startSec) },
-                  "*",
-                );
-              }
-            }}
-            style={{
-              transform: `translate(${(transform.x * 100).toFixed(2)}%, ${(transform.y * 100).toFixed(2)}%) scale(${transform.scale}) rotate(${transform.rotation_deg}deg)`,
-            }}
-            className="pointer-events-none h-full w-full border-0 bg-transparent"
-          />
-        </div>
-      ))}
+      {/* Sandboxed GFX & Word-Synced Captions composited in exact G1 -> T1 -> T2 Z-order */}
+      {(() => {
+        const stageW = fittedDims.measured ? fittedDims.w : 240;
+        const stageH = fittedDims.measured
+          ? fittedDims.h
+          : Math.round(240 / Math.max(0.25, aspectRatio));
+        const isPortrait = height > width;
 
-      {/* Authentic 80% Title-Safe Word-Synced Captions (clear of bottom 22% social chrome) */}
-      {activeCaptionClip && captionData && (
-        <CaptionOverlay
-          clip={activeCaptionClip}
-          caption={captionData}
-          playheadSec={playheadSec}
-          stageWidth={fittedDims.measured ? fittedDims.w : 240}
-          stageHeight={
-            fittedDims.measured
-              ? fittedDims.h
-              : Math.round(240 / Math.max(0.25, aspectRatio))
-          }
-          isPortrait={height > width}
-        />
-      )}
+        const renderGfxFrame = (clip: Clip, zIndex: number) => {
+          const doc = gfxDocByClipId.get(clip.id);
+          if (!doc) return null;
+          const tr = clip.transform;
+          return (
+            <div
+              key={`gfx:${clip.id}`}
+              className="pointer-events-none absolute top-0 left-0 origin-top-left"
+              style={{
+                zIndex,
+                width: `${gfxDesignSize.w}px`,
+                height: `${gfxDesignSize.h}px`,
+                transform: `scale(${gfxScale})`,
+                opacity: tr.opacity,
+              }}
+            >
+              <SandboxedGfxFrame
+                client={client}
+                ticketVersion={ticketVersion}
+                doc={doc}
+                title={`GFX ${clip.id}`}
+                iframeRef={(el) => {
+                  iframeRefs.current[clip.id] = el;
+                }}
+                onLoad={(e) => {
+                  const win = e.currentTarget.contentWindow;
+                  if (win) {
+                    win.postMessage(
+                      {
+                        type: "solaris:seek",
+                        time: Math.max(0, playheadRef.current - clip.start_sec),
+                      },
+                      "*",
+                    );
+                  }
+                }}
+                style={{
+                  transform: `translate(${(tr.x * 100).toFixed(2)}%, ${(tr.y * 100).toFixed(2)}%) scale(${tr.scale}) rotate(${tr.rotation_deg}deg)`,
+                }}
+                className="pointer-events-none h-full w-full border-0 bg-transparent"
+              />
+            </div>
+          );
+        };
+
+        const renderCaption = (clip: Clip, zIndex: number) => {
+          if (clip.payload.kind !== "caption") return null;
+          return (
+            <CaptionOverlay
+              key={`cap:${clip.id}`}
+              clip={clip}
+              caption={clip.payload.caption}
+              playheadSec={playheadSec}
+              stageWidth={stageW}
+              stageHeight={stageH}
+              isPortrait={isPortrait}
+              zIndex={zIndex}
+            />
+          );
+        };
+
+        const g1Gfx = normalizedGfxClips.filter(
+          (e) => e.trackId !== "t1" && e.trackId !== "t2",
+        );
+        const t1Captions = normalizedCaptionClips.filter(
+          (e) => e.trackId !== "t2",
+        );
+        const t1Gfx = normalizedGfxClips.filter((e) => e.trackId === "t1");
+        const t2Captions = normalizedCaptionClips.filter(
+          (e) => e.trackId === "t2",
+        );
+        const t2Gfx = normalizedGfxClips.filter((e) => e.trackId === "t2");
+
+        return (
+          <>
+            <Fragment key="layer-g1">
+              {g1Gfx.map(({ clip }) => renderGfxFrame(clip, 10))}
+            </Fragment>
+            <Fragment key="layer-t1">
+              {t1Captions.map(({ clip }) => renderCaption(clip, 20))}
+              {t1Gfx.map(({ clip }) => renderGfxFrame(clip, 20))}
+            </Fragment>
+            <Fragment key="layer-t2">
+              {t2Captions.map(({ clip }) => renderCaption(clip, 30))}
+              {t2Gfx.map(({ clip }) => renderGfxFrame(clip, 30))}
+            </Fragment>
+          </>
+        );
+      })()}
       </div>
     </div>
   );
 }
 
-function resolveCaptionFontFamily(fontFamily?: string): string {
-  const trimmed = fontFamily?.trim();
-  if (
-    !trimmed ||
-    trimmed.toLowerCase() === "sora" ||
-    trimmed.toLowerCase() === "sora variable"
-  ) {
-    return '"Sora Variable", "Sora", -apple-system, BlinkMacSystemFont, sans-serif';
-  }
-  const safe = trimmed.replace(/"/g, "");
-  return `"${safe}", "Sora Variable", "Sora", -apple-system, BlinkMacSystemFont, sans-serif`;
-}
+export { resolveCaptionFontFamily };
+
+const CAPTION_PRESET_BOX_CLASSES: Record<CaptionPreset, string> = {
+  neon_glow:
+    "items-center gap-x-[0.28em] rounded-2xl bg-void/80 px-3.5 py-1.5 font-extrabold uppercase tracking-[0.02em] border border-areia/15 shadow-[0_10px_30px_rgba(0,0,0,0.7)]",
+  mono_caps:
+    "items-center gap-x-[0.26em] rounded-lg bg-void/90 px-3 py-1 font-extrabold uppercase tracking-[0.12em] border border-areia/20 shadow-[0_8px_24px_rgba(0,0,0,0.65)]",
+  karaoke:
+    "items-center gap-x-[0.26em] rounded-full bg-carbono/88 px-4 py-1.5 font-extrabold tracking-[0.01em] leading-[1.18] border border-amarelo-ideias/35 shadow-[0_8px_26px_rgba(0,0,0,0.65)]",
+  minimal:
+    "items-center gap-x-[0.26em] rounded-[14px] bg-void/62 px-3.5 py-1.5 font-semibold tracking-[0.01em] leading-[1.18] shadow-[0_4px_16px_rgba(0,0,0,0.55)] [text-shadow:0_2px_12px_rgba(0,0,0,0.85)]",
+  editorial_serif:
+    "items-baseline gap-x-[0.26em] rounded-[14px] border border-[#F4F1EA]/16 bg-[#100F0E]/84 px-[18px] py-2 font-normal tracking-[-0.015em] leading-[1.15] shadow-[0_8px_24px_rgba(0,0,0,0.45)]",
+};
 
 function CaptionOverlay({
   clip,
@@ -993,6 +1046,7 @@ function CaptionOverlay({
   stageWidth,
   stageHeight,
   isPortrait,
+  zIndex = 20,
 }: {
   clip: Clip;
   caption: CaptionBlock;
@@ -1000,6 +1054,7 @@ function CaptionOverlay({
   stageWidth: number;
   stageHeight: number;
   isPortrait: boolean;
+  zIndex?: number;
 }) {
   // Align vertical clamp & font scaling with gfx_render.rs Chromium export
   const maxY = isPortrait ? 0.32 : 0.42;
@@ -1016,31 +1071,24 @@ function CaptionOverlay({
 
   const rawFontPx = isPortrait ? stageWidth * 0.052 : stageHeight * 0.054;
   const responsiveFontPx = Math.max(11, Math.round(rawFontPx));
-
-  const presetBoxClass =
-    caption.preset === "mono_caps"
-      ? "rounded-lg bg-void/90 px-3 py-1 font-extrabold uppercase tracking-[0.12em] border border-areia/20 shadow-[0_8px_24px_rgba(0,0,0,0.65)]"
-      : caption.preset === "karaoke"
-        ? "rounded-full bg-carbono/90 px-3.5 py-1.5 font-extrabold tracking-tight border border-amarelo-ideias/35 shadow-[0_8px_26px_rgba(0,0,0,0.65)]"
-        : caption.preset === "minimal"
-          ? "rounded-lg bg-void/65 px-3 py-1 font-semibold tracking-normal shadow-[0_4px_16px_rgba(0,0,0,0.55)]"
-          : "rounded-2xl bg-void/80 px-3.5 py-1.5 font-extrabold uppercase tracking-[0.02em] border border-areia/15 shadow-[0_10px_30px_rgba(0,0,0,0.7)]";
+  const presetBoxClass = CAPTION_PRESET_BOX_CLASSES[caption.preset];
 
   return (
     <div
-      className="pointer-events-none absolute z-10 w-[86%] text-center"
+      className="pointer-events-none absolute w-[86%] text-center"
       style={{
+        zIndex,
         top: `${topPct}%`,
         left: `${leftPct}%`,
         transform: `translate(-50%, -50%) scale(${clip.transform.scale}) rotate(${clip.transform.rotation_deg}deg)`,
         opacity: clip.transform.opacity,
-        fontFamily: resolveCaptionFontFamily(caption.font_family),
+        fontFamily: resolveCaptionFontFamily(caption.font_family, caption.preset),
         fontSize: `${responsiveFontPx}px`,
         lineHeight: 1.15,
         textWrap: "balance",
       }}
     >
-      <div className={`inline-flex max-w-full flex-wrap items-center justify-center gap-x-[0.28em] gap-y-0.5 ${presetBoxClass}`}>
+      <div className={`inline-flex max-w-full flex-wrap justify-center gap-y-0.5 ${presetBoxClass}`}>
         {words.map((w, idx) => {
           const nextStart =
             idx + 1 < words.length
@@ -1051,35 +1099,41 @@ function CaptionOverlay({
           const isActive = playheadSec >= sliceStart && playheadSec < sliceEnd;
           const isSpoken = playheadSec >= sliceEnd;
           const activeColor = caption.highlight_color || "#F7B733";
+
+          const wordStyle: React.CSSProperties = isActive
+            ? {
+                color: caption.preset === "karaoke" ? "#080404" : activeColor,
+                backgroundColor:
+                  caption.preset === "karaoke" ? activeColor : "transparent",
+                fontStyle: caption.preset === "editorial_serif" ? "italic" : undefined,
+                borderBottom:
+                  caption.preset === "mono_caps" ? `2px solid ${activeColor}` : undefined,
+                textShadow:
+                  caption.preset === "neon_glow"
+                    ? `0 0 16px ${activeColor}, 0 0 4px ${activeColor}`
+                    : undefined,
+              }
+            : caption.preset === "editorial_serif"
+              ? isSpoken
+                ? { color: "#F4F1EA", opacity: 0.96 }
+                : { color: "rgba(244, 241, 234, 0.72)" }
+              : {
+                  color:
+                    caption.preset === "karaoke" && isSpoken
+                      ? activeColor
+                      : "#F7F5EF",
+                  opacity:
+                    caption.preset === "karaoke" && !isSpoken
+                      ? 0.65
+                      : caption.preset === "minimal"
+                        ? 0.84
+                        : 0.94,
+                };
+
           return (
             <span
               key={`${w.text}-${idx}`}
-              style={
-                isActive
-                  ? {
-                      color: caption.preset === "karaoke" ? "#080404" : activeColor,
-                      backgroundColor:
-                        caption.preset === "karaoke" ? activeColor : "transparent",
-                      borderBottom:
-                        caption.preset === "mono_caps" ? `2px solid ${activeColor}` : undefined,
-                      textShadow:
-                        caption.preset === "neon_glow"
-                          ? `0 0 16px ${activeColor}, 0 0 4px ${activeColor}`
-                          : undefined,
-                    }
-                  : {
-                      color:
-                        caption.preset === "karaoke" && isSpoken
-                          ? activeColor
-                          : "#F7F5EF",
-                      opacity:
-                        caption.preset === "karaoke" && !isSpoken
-                          ? 0.65
-                          : caption.preset === "minimal" && !isActive
-                            ? 0.84
-                            : 0.94,
-                    }
-              }
+              style={wordStyle}
               className={`rounded px-0.5 transition-transform duration-100 motion-reduce:transition-none ${
                 isActive && caption.preset === "neon_glow" ? "scale-105" : ""
               }`}

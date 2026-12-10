@@ -255,7 +255,7 @@ impl McpServer {
                         "name": "solaris-mcp",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Solaris is a 7-track AI video editor (T1, G1, V2, V1, FX, A1, A2). Before mutating a timeline, read the `skill://director-core` resource (and relevant craft skills/references via `resources/list` and `resources/read`) for workflow, safe-zone, color, audio, and HTML/GSAP GFX rules."
+                    "instructions": "Solaris is an 8-track AI video editor (T2, T1, G1, V2, V1, FX, A1, A2). Before mutating a timeline, read the `skill://director-core` resource (and relevant craft skills/references via `resources/list` and `resources/read`) for workflow, safe-zone, color, audio, and HTML/GSAP GFX rules."
                 }))
             }
             "ping" => Ok(json!({})),

@@ -96,7 +96,7 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "project.create",
             llm_name: "project_create",
-            description: "Create a new Solaris 7-track project.",
+            description: "Create a new Solaris 8-track project.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -160,7 +160,7 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "project.lock_track",
             llm_name: "project_lock_track",
-            description: "Acquire an exclusive agent lock on a track (t1, g1, v2, v1, fx, a1, a2).",
+            description: "Acquire an exclusive agent lock on a track (t2, t1, g1, v2, v1, fx, a1, a2).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -525,14 +525,20 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "captions.generate_from_transcript",
             llm_name: "captions_generate_from_transcript",
-            description: "Generate 2-4 word social safe-zone caption clips on T1 from stored media transcripts, aligned to placed V1 and A1 clips.",
+            description: "Generate 2-4 word social safe-zone caption clips on T1 (or T2 when track_id is 't2') from stored media transcripts, aligned to placed V1 and A1 clips. Supports neon_glow, mono_caps, karaoke, minimal, and editorial_serif (harmonized serif pill).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string"},
+                    "track_id": {
+                        "type": "string",
+                        "description": "Optional text track ID ('t1' default for spoken captions, or 't2' for kinetic titles/secondary text)."
+                    },
                     "media_id": {"type": "string"},
-                    "preset": {"type": "string", "enum": ["neon_glow", "mono_caps", "karaoke", "minimal"]},
-                    "words_per_burst": {"type": "integer"}
+                    "preset": {"type": "string", "enum": ["neon_glow", "mono_caps", "karaoke", "minimal", "editorial_serif"]},
+                    "words_per_burst": {"type": "integer"},
+                    "font_family": {"type": "string"},
+                    "highlight_color": {"type": "string"}
                 },
                 "required": ["project_id"]
             }),
@@ -541,12 +547,16 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "captions.set_style",
             llm_name: "captions_set_style",
-            description: "Update caption preset, font_family, or highlight_color across T1 caption clips.",
+            description: "Update caption preset (neon_glow, mono_caps, karaoke, minimal, or editorial_serif harmonized serif pill), font_family, or highlight_color across T1 (or T2 when track_id is 't2') caption clips.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string"},
-                    "preset": {"type": "string", "enum": ["neon_glow", "mono_caps", "karaoke", "minimal"]},
+                    "track_id": {
+                        "type": "string",
+                        "description": "Optional text track ID ('t1' default for spoken captions, or 't2' for kinetic titles/secondary text)."
+                    },
+                    "preset": {"type": "string", "enum": ["neon_glow", "mono_caps", "karaoke", "minimal", "editorial_serif"]},
                     "font_family": {"type": "string"},
                     "highlight_color": {"type": "string"}
                 },
@@ -557,13 +567,19 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "captions.place_script",
             llm_name: "captions_place_script",
-            description: "Place word-synced caption bursts on T1 for a script that IS spoken by narration audio already on the timeline but lacks a transcript. Never use on silent/no-audio videos: Solaris captions must reflect real narration.",
+            description: "Place word-synced caption bursts on T1 (or T2 when track_id is 't2') for a script that IS spoken by narration audio already on the timeline but lacks a transcript (supports editorial_serif harmonized serif pill and other presets). Never use on silent/no-audio videos: Solaris captions must reflect real narration.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string"},
-                    "preset": {"type": "string", "enum": ["neon_glow", "mono_caps", "karaoke", "minimal"]},
+                    "track_id": {
+                        "type": "string",
+                        "description": "Optional text track ID ('t1' default for spoken captions, or 't2' for kinetic titles/secondary text)."
+                    },
+                    "preset": {"type": "string", "enum": ["neon_glow", "mono_caps", "karaoke", "minimal", "editorial_serif"]},
                     "words_per_burst": {"type": "integer", "minimum": 1, "maximum": 6},
+                    "font_family": {"type": "string"},
+                    "highlight_color": {"type": "string"},
                     "y": {"type": "number", "minimum": -0.32, "maximum": 0.32},
                     "replace_existing": {"type": "boolean"},
                     "segments": {
@@ -588,14 +604,18 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "captions.update_clip",
             llm_name: "captions_update_clip",
-            description: "Edit ONE existing T1 caption clip in place: replace its text (keeps transcript word timings when the word count is unchanged), preset, font_family, or highlight_color.",
+            description: "Edit ONE existing T1/T2 caption clip in place: replace its text (keeps transcript word timings when the word count is unchanged), preset (including editorial_serif harmonized serif pill), font_family, or highlight_color.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string"},
+                    "track_id": {
+                        "type": "string",
+                        "description": "Optional text track ID ('t1' default for spoken captions, or 't2' for kinetic titles/secondary text)."
+                    },
                     "clip_id": {"type": "string"},
                     "text": {"type": "string"},
-                    "preset": {"type": "string", "enum": ["neon_glow", "mono_caps", "karaoke", "minimal"]},
+                    "preset": {"type": "string", "enum": ["neon_glow", "mono_caps", "karaoke", "minimal", "editorial_serif"]},
                     "font_family": {"type": "string"},
                     "highlight_color": {"type": "string"}
                 },
@@ -639,11 +659,15 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "gfx.place",
             llm_name: "gfx_place",
-            description: "Place a programmable HTML/GSAP GFX overlay clip on G1.",
+            description: "Place a programmable HTML/GSAP GFX overlay clip on G1 (or kinetic title on T2/T1 via track_id).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string"},
+                    "track_id": {
+                        "type": "string",
+                        "description": "Target overlay track ID ('g1' default for motion graphics, or 't2'/'t1' for kinetic HTML/GSAP titles)."
+                    },
                     "clip_id": {"type": "string"},
                     "label": {"type": "string"},
                     "start_sec": {"type": "number"},
@@ -679,11 +703,15 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "gfx.update_clip",
             llm_name: "gfx_update_clip",
-            description: "Surgically edit ONE existing G1 GFX clip in place (same clip_id, single undo step): change label, start_sec, duration_sec, inline_html (auto-linted), asset_id, motion_assertions, or deep-merge props. Use this instead of placing a duplicate clip when refining.",
+            description: "Surgically edit ONE existing G1/T2/T1 GFX clip in place (same clip_id, single undo step): change label, start_sec, duration_sec, inline_html (auto-linted), asset_id, motion_assertions, or deep-merge props. Use this instead of placing a duplicate clip when refining.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string"},
+                    "track_id": {
+                        "type": "string",
+                        "description": "Optional overlay track ID ('g1', 't2', or 't1'); auto-detected across overlay tracks if omitted."
+                    },
                     "clip_id": {"type": "string"},
                     "label": {"type": "string"},
                     "start_sec": {"type": "number", "minimum": 0.0},
@@ -808,7 +836,7 @@ pub fn all_tools() -> Vec<ToolSpec> {
         ToolSpec {
             mcp_name: "preview.capture_frame",
             llm_name: "preview_capture_frame",
-            description: "Capture a PNG frame from the active timeline at time_sec for multimodal visual QA (supports both video/image tracks and programmatic G1/T1 overlay-only timelines).",
+            description: "Capture a PNG frame from the active timeline at time_sec for multimodal visual QA (supports both video/image tracks and programmatic G1/T1/T2 overlay-only timelines).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -962,7 +990,6 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
             "media.extract_keyframes",
             "brand.get_playbook",
             "assets.search",
-            "assets.save",
             "gfx.lint_html",
             "gfx.place",
             "gfx.update_clip",
@@ -1012,12 +1039,6 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
 
 pub fn tools_for_refinement(role: AgentRole) -> Vec<ToolDefinition> {
     tools_for_role(role)
-        .into_iter()
-        .filter(|def| {
-            let name = normalize_tool_name(&def.function.name);
-            name != "assets.save"
-        })
-        .collect()
 }
 
 pub fn is_mutating_tool(raw_name: &str) -> bool {

@@ -515,14 +515,19 @@ pub(super) async fn check_and_fix_safe_zones(
         0.35
     };
 
-    if let Some(t1) = project.tracks.iter().find(|t| t.id == "t1" && !t.muted) {
-        for cap in &t1.clips {
+    for text_track in project
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Text && !t.muted)
+    {
+        for cap in &text_track.clips {
             if cancel.is_cancelled() {
                 return any_mutated;
             }
-            if let ClipKind::Caption { caption } = &cap.payload
-                && caption.words.len() > 6
-            {
+            let ClipKind::Caption { caption } = &cap.payload else {
+                continue;
+            };
+            if caption.words.len() > 6 {
                 checks.push(QaCheckItem {
                     id: format!("cap-density-{}", cap.id),
                     category: "safe_zone".to_string(),
@@ -555,9 +560,9 @@ pub(super) async fn check_and_fix_safe_zones(
                     let fixed = apply_locked_op(
                         backend,
                         &project.id,
-                        "t1",
+                        &text_track.id,
                         TimelineCommand::UpdateClipTransform {
-                            track_id: "t1".to_string(),
+                            track_id: text_track.id.clone(),
                             clip_id: cap.id.clone(),
                             transform: next,
                         },
@@ -604,11 +609,18 @@ pub(super) async fn check_and_fix_safe_zones(
         }
     }
 
-    // Check G1 GFX safe-zone bounds too
-    if let Some(g1) = project.tracks.iter().find(|t| t.id == "g1" && !t.muted) {
-        for gfx in &g1.clips {
+    // Check GFX safe-zone bounds across G1 and kinetic title tracks (T2/T1)
+    for overlay_track in project
+        .tracks
+        .iter()
+        .filter(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && !t.muted)
+    {
+        for gfx in &overlay_track.clips {
             if cancel.is_cancelled() {
                 return any_mutated;
+            }
+            if !matches!(gfx.payload, ClipKind::Gfx { .. }) {
+                continue;
             }
             let out_of_bounds = gfx.transform.y < -0.35
                 || gfx.transform.y > 0.35
@@ -624,9 +636,9 @@ pub(super) async fn check_and_fix_safe_zones(
                     let fixed = apply_locked_op(
                         backend,
                         &project.id,
-                        "g1",
+                        &overlay_track.id,
                         TimelineCommand::UpdateClipTransform {
-                            track_id: "g1".to_string(),
+                            track_id: overlay_track.id.clone(),
                             clip_id: gfx.id.clone(),
                             transform: next,
                         },
@@ -675,107 +687,121 @@ pub(super) async fn check_and_fix_safe_zones(
         *project = refreshed;
     }
 
-    if let (Some(t1), Some(g1)) = (
-        project.tracks.iter().find(|t| t.id == "t1" && !t.muted),
-        project.tracks.iter().find(|t| t.id == "g1" && !t.muted),
-    ) {
-        for gfx in &g1.clips {
-            if cancel.is_cancelled() {
-                return any_mutated;
-            }
-            // Full-canvas programmatic scenes sit at (0,0) and reserve bottom safe space internally;
-            // never shift a full-bleed 100vw/100vh background off-screen to dodge captions.
-            if is_full_canvas_gfx(gfx, assets) {
-                continue;
-            }
-            let gfx_end = gfx.start_sec + gfx.duration_sec;
-            let overlapping_caps: Vec<&Clip> = t1
-                .clips
-                .iter()
-                .filter(|cap| {
-                    let cap_end = cap.start_sec + cap.duration_sec;
-                    gfx.start_sec < cap_end && cap.start_sec < gfx_end
-                })
-                .collect();
-            let colliding_cap = overlapping_caps
-                .iter()
-                .copied()
-                .find(|cap| (gfx.transform.y - cap.transform.y).abs() < 0.08);
-            if let Some(cap) = colliding_cap {
-                let primary_candidate = if cap.transform.y >= 0.0 { -0.22 } else { 0.22 };
-                let candidates = [primary_candidate, -primary_candidate, 0.0, -0.30, 0.30];
-                // Pick the first vertical band that does not collide with ANY overlapping caption
-                let target_y = candidates.into_iter().find(|&cand| {
-                    overlapping_caps
-                        .iter()
-                        .all(|other| (cand - other.transform.y).abs() >= 0.08)
-                });
-                if auto_fix
-                    && let Some(target_y) = target_y
-                    && (gfx.transform.y - target_y).abs() >= 1e-4
-                {
-                    let mut next = gfx.transform.clone();
-                    next.y = target_y;
-                    let fixed = apply_locked_op(
-                        backend,
-                        &project.id,
-                        "g1",
-                        TimelineCommand::UpdateClipTransform {
-                            track_id: "g1".to_string(),
-                            clip_id: gfx.id.clone(),
-                            transform: next,
-                        },
-                        "Offset GFX to non-colliding vertical band from captions",
-                        ops_counter,
-                    )
-                    .await;
-                    if fixed {
-                        any_mutated = true;
-                        *auto_fixes_applied += 1;
+    let caption_clips: Vec<&Clip> = project
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Text && !t.muted)
+        .flat_map(|t| t.clips.iter())
+        .filter(|c| matches!(c.payload, ClipKind::Caption { .. }))
+        .collect();
+
+    if !caption_clips.is_empty() {
+        for overlay_track in project
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && !t.muted)
+        {
+            for gfx in &overlay_track.clips {
+                if cancel.is_cancelled() {
+                    return any_mutated;
+                }
+                if !matches!(gfx.payload, ClipKind::Gfx { .. }) {
+                    continue;
+                }
+                // Full-canvas programmatic scenes sit at (0,0) and reserve bottom safe space internally;
+                // never shift a full-bleed 100vw/100vh background off-screen to dodge captions.
+                if is_full_canvas_gfx(gfx, assets) {
+                    continue;
+                }
+                let gfx_end = gfx.start_sec + gfx.duration_sec;
+                let overlapping_caps: Vec<&Clip> = caption_clips
+                    .iter()
+                    .copied()
+                    .filter(|cap| {
+                        let cap_end = cap.start_sec + cap.duration_sec;
+                        gfx.start_sec < cap_end && cap.start_sec < gfx_end
+                    })
+                    .collect();
+                let colliding_cap = overlapping_caps
+                    .iter()
+                    .copied()
+                    .find(|cap| (gfx.transform.y - cap.transform.y).abs() < 0.08);
+                if let Some(cap) = colliding_cap {
+                    let primary_candidate = if cap.transform.y >= 0.0 { -0.22 } else { 0.22 };
+                    let candidates = [primary_candidate, -primary_candidate, 0.0, -0.30, 0.30];
+                    // Pick the first vertical band that does not collide with ANY overlapping caption
+                    let target_y = candidates.into_iter().find(|&cand| {
+                        overlapping_caps
+                            .iter()
+                            .all(|other| (cand - other.transform.y).abs() >= 0.08)
+                    });
+                    if auto_fix
+                        && let Some(target_y) = target_y
+                        && (gfx.transform.y - target_y).abs() >= 1e-4
+                    {
+                        let mut next = gfx.transform.clone();
+                        next.y = target_y;
+                        let fixed = apply_locked_op(
+                            backend,
+                            &project.id,
+                            &overlay_track.id,
+                            TimelineCommand::UpdateClipTransform {
+                                track_id: overlay_track.id.clone(),
+                                clip_id: gfx.id.clone(),
+                                transform: next,
+                            },
+                            "Offset GFX to non-colliding vertical band from captions",
+                            ops_counter,
+                        )
+                        .await;
+                        if fixed {
+                            any_mutated = true;
+                            *auto_fixes_applied += 1;
+                        }
+                        checks.push(QaCheckItem {
+                            id: format!("overlap-{}", gfx.id),
+                            category: "safe_zone".to_string(),
+                            severity: if fixed {
+                                QaSeverity::Fixed
+                            } else {
+                                QaSeverity::Warning
+                            },
+                            message: if fixed {
+                                format!(
+                                    "Repositioned GFX '{}' to band ({target_y:.2}) to avoid caption collision.",
+                                    gfx.label
+                                )
+                            } else {
+                                format!(
+                                    "GFX '{}' overlaps caption band at {:.2}s.",
+                                    gfx.label, gfx.start_sec
+                                )
+                            },
+                            time_sec: Some(gfx.start_sec),
+                            auto_fixed: fixed,
+                            ..Default::default()
+                        });
+                    } else {
+                        checks.push(QaCheckItem {
+                            id: format!("overlap-{}", gfx.id),
+                            category: "safe_zone".to_string(),
+                            severity: QaSeverity::Warning,
+                            message: if auto_fix && target_y.is_none() {
+                                format!(
+                                    "GFX '{}' overlaps caption band at {:.2}s (no collision-free vertical band available).",
+                                    gfx.label, gfx.start_sec
+                                )
+                            } else {
+                                format!(
+                                    "GFX '{}' overlaps caption band at {:.2}s.",
+                                    gfx.label, gfx.start_sec
+                                )
+                            },
+                            time_sec: Some(gfx.start_sec),
+                            auto_fixed: false,
+                            ..Default::default()
+                        });
                     }
-                    checks.push(QaCheckItem {
-                        id: format!("overlap-{}", gfx.id),
-                        category: "safe_zone".to_string(),
-                        severity: if fixed {
-                            QaSeverity::Fixed
-                        } else {
-                            QaSeverity::Warning
-                        },
-                        message: if fixed {
-                            format!(
-                                "Repositioned GFX '{}' to band ({target_y:.2}) to avoid caption collision.",
-                                gfx.label
-                            )
-                        } else {
-                            format!(
-                                "GFX '{}' overlaps caption band at {:.2}s.",
-                                gfx.label, gfx.start_sec
-                            )
-                        },
-                        time_sec: Some(gfx.start_sec),
-                        auto_fixed: fixed,
-                        ..Default::default()
-                    });
-                } else {
-                    checks.push(QaCheckItem {
-                        id: format!("overlap-{}", gfx.id),
-                        category: "safe_zone".to_string(),
-                        severity: QaSeverity::Warning,
-                        message: if auto_fix && target_y.is_none() {
-                            format!(
-                                "GFX '{}' overlaps caption band at {:.2}s (no collision-free vertical band available).",
-                                gfx.label, gfx.start_sec
-                            )
-                        } else {
-                            format!(
-                                "GFX '{}' overlaps caption band at {:.2}s.",
-                                gfx.label, gfx.start_sec
-                            )
-                        },
-                        time_sec: Some(gfx.start_sec),
-                        auto_fixed: false,
-                        ..Default::default()
-                    });
                 }
             }
         }
@@ -797,28 +823,180 @@ pub(super) async fn check_and_fix_safe_zones(
     any_mutated
 }
 
+fn merge_json_props(
+    defaults: &serde_json::Value,
+    overrides: &serde_json::Value,
+) -> serde_json::Value {
+    match (defaults, overrides) {
+        (serde_json::Value::Object(def_map), serde_json::Value::Object(ov_map)) => {
+            let mut merged = def_map.clone();
+            for (k, v) in ov_map {
+                let next = match merged.get(k) {
+                    Some(existing) if existing.is_object() && v.is_object() => {
+                        merge_json_props(existing, v)
+                    }
+                    _ => v.clone(),
+                };
+                merged.insert(k.clone(), next);
+            }
+            serde_json::Value::Object(merged)
+        }
+        (_, serde_json::Value::Null) => defaults.clone(),
+        (_, ov) => ov.clone(),
+    }
+}
+
+fn resolve_prop_value<'a>(
+    props: &'a serde_json::Value,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    if let Some(v) = props.get(key) {
+        return Some(v);
+    }
+    if !key.contains('.') {
+        return None;
+    }
+    let mut cur = props;
+    for part in key.split('.') {
+        cur = cur.get(part)?;
+    }
+    Some(cur)
+}
+
+fn is_valid_prop_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn resolve_template_preserving_missing(html_source: &str, props: &serde_json::Value) -> String {
+    let mut out = String::with_capacity(html_source.len());
+    let mut rest = html_source;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            let key = after[..end].trim();
+            let resolved = is_valid_prop_key(key)
+                .then(|| resolve_prop_value(props, key))
+                .flatten()
+                .and_then(|v| match v {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    serde_json::Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                });
+            if let Some(s) = resolved {
+                out.push_str(&s);
+                rest = &after[end + 2..];
+            } else {
+                out.push_str("{{");
+                out.push_str(&after[..end]);
+                out.push_str("}}");
+                rest = &after[end + 2..];
+            }
+        } else {
+            out.push_str("{{");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_visible_html_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'<' {
+            if lower[i..].starts_with("<!--") {
+                if let Some(end_rel) = lower[i + 4..].find("-->") {
+                    i += 4 + end_rel + 3;
+                    continue;
+                }
+                break;
+            }
+            if lower[i..].starts_with("<script") {
+                if let Some(end_rel) = lower[i..].find("</script>") {
+                    i += end_rel + "</script>".len();
+                    continue;
+                }
+                break;
+            }
+            if lower[i..].starts_with("<style") {
+                if let Some(end_rel) = lower[i..].find("</style>") {
+                    i += end_rel + "</style>".len();
+                    continue;
+                }
+                break;
+            }
+            if let Some(close_rel) = html[i..].find('>') {
+                out.push(' ');
+                i += close_rel + 1;
+                continue;
+            }
+            break;
+        }
+        let ch = html[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(super) fn find_unresolved_template_tokens(
+    html_source: &str,
+    props: &serde_json::Value,
+) -> Vec<String> {
+    let resolved = resolve_template_preserving_missing(html_source, props);
+    let visible = extract_visible_html_text(&resolved);
+    let mut tokens = Vec::new();
+    let mut rest = visible.as_str();
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let inner = after[..end].trim();
+        if !inner.is_empty() && !inner.contains('\n') && inner.len() <= 64 {
+            tokens.push(format!("{{{{{inner}}}}}"));
+        }
+        rest = &after[end + 2..];
+    }
+    tokens
+}
+
 pub(super) fn check_gfx_lint(
     project: &Project,
     assets: &[SavedCodeAsset],
     checks: &mut Vec<QaCheckItem>,
 ) {
-    let Some(g1) = project.tracks.iter().find(|t| t.id == "g1") else {
-        return;
-    };
     let mut gfx_count = 0usize;
     let mut error_count = 0usize;
 
-    for clip in &g1.clips {
+    for clip in project
+        .tracks
+        .iter()
+        .filter(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text))
+        .flat_map(|t| t.clips.iter())
+    {
         let ClipKind::Gfx { gfx } = &clip.payload else {
             continue;
         };
         gfx_count += 1;
-        let html = gfx.inline_html.as_deref().or_else(|| {
-            gfx.asset_id
-                .as_deref()
-                .and_then(|aid| assets.iter().find(|a| a.id == aid))
-                .map(|a| a.html_source.as_str())
-        });
+        let saved_asset = gfx
+            .asset_id
+            .as_deref()
+            .and_then(|aid| assets.iter().find(|a| a.id == aid));
+        let html = gfx
+            .inline_html
+            .as_deref()
+            .or_else(|| saved_asset.map(|a| a.html_source.as_str()));
         if let Some(source) = html {
             let report = lint_gfx_html(source);
             if !report.valid {
@@ -851,6 +1029,38 @@ pub(super) fn check_gfx_lint(
                     auto_fixed: false,
                     code: Some("descendant_svg_trap".to_string()),
                     clip_id: Some(clip.id.clone()),
+                    ..Default::default()
+                });
+            }
+
+            let effective_props = match saved_asset {
+                Some(asset) => merge_json_props(&asset.default_props, &gfx.props),
+                None => gfx.props.clone(),
+            };
+            let unresolved = find_unresolved_template_tokens(source, &effective_props);
+            if !unresolved.is_empty() {
+                error_count += 1;
+                let sample = unresolved
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                checks.push(QaCheckItem {
+                    id: format!("gfx-unresolved-props-{}", clip.id),
+                    category: "gfx".to_string(),
+                    severity: QaSeverity::Issue,
+                    message: format!(
+                        "GFX '{}' has unresolved template placeholder token(s) ({sample}) in visible HTML.",
+                        clip.label
+                    ),
+                    time_sec: Some(clip.start_sec),
+                    auto_fixed: false,
+                    code: Some("unresolved_template_props".to_string()),
+                    clip_id: Some(clip.id.clone()),
+                    fix_hint: Some(
+                        "Supply concrete non-empty props matching the template schema or replace {{...}} placeholders in inline_html.".to_string(),
+                    ),
                     ..Default::default()
                 });
             }
@@ -919,19 +1129,18 @@ pub(super) async fn check_gfx_dom_and_contrast(
     only_clip_ids: Option<&HashSet<String>>,
     checks: &mut Vec<QaCheckItem>,
 ) -> Vec<VisionClipFix> {
-    let has_g1 = project
+    let has_gfx = project
         .tracks
         .iter()
-        .find(|t| t.id == "g1" && !t.muted)
-        .is_some_and(|t| {
-            t.clips.iter().any(|c| {
-                matches!(c.payload, ClipKind::Gfx { .. })
-                    && c.duration_sec.is_finite()
-                    && c.duration_sec > 0.05
-                    && only_clip_ids.is_none_or(|ids| ids.contains(&c.id))
-            })
+        .filter(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && !t.muted)
+        .flat_map(|t| t.clips.iter())
+        .any(|c| {
+            matches!(c.payload, ClipKind::Gfx { .. })
+                && c.duration_sec.is_finite()
+                && c.duration_sec > 0.05
+                && only_clip_ids.is_none_or(|ids| ids.contains(&c.id))
         });
-    if !has_g1 {
+    if !has_gfx {
         return Vec::new();
     }
 
@@ -1127,4 +1336,282 @@ pub(super) fn is_full_canvas_gfx(clip: &Clip, assets: &[SavedCodeAsset]) -> bool
         }
     }
     false
+}
+
+pub(super) fn collect_footage_shot_cuts(project: &Project) -> Vec<f64> {
+    let v_tracks: Vec<_> = project
+        .tracks
+        .iter()
+        .filter(|t| (t.id == "v1" || t.id == "v2") && !t.muted)
+        .collect();
+    if v_tracks.is_empty() {
+        return Vec::new();
+    }
+
+    let max_v_end = v_tracks
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .filter(|c| c.start_sec.is_finite() && c.duration_sec.is_finite() && c.duration_sec > 0.0)
+        .map(|c| c.start_sec + c.duration_sec)
+        .fold(0.0_f64, f64::max);
+
+    let mut cuts: Vec<f64> = Vec::new();
+    for track in &v_tracks {
+        for clip in &track.clips {
+            if !clip.start_sec.is_finite()
+                || !clip.duration_sec.is_finite()
+                || clip.duration_sec <= 0.0
+            {
+                continue;
+            }
+            if clip.start_sec > 0.1 {
+                cuts.push(clip.start_sec);
+            }
+            let clip_end = clip.start_sec + clip.duration_sec;
+            if track.id == "v2" && clip_end > 0.1 && clip_end < max_v_end - 0.1 {
+                cuts.push(clip_end);
+            }
+            if track.id == "v1"
+                && let ClipKind::Media { media_id, .. } = &clip.payload
+                && let Some(media) = project.media_pool.iter().find(|m| m.id == *media_id)
+            {
+                let rate = clip
+                    .playback_rate
+                    .filter(|r| r.is_finite() && *r > 0.0)
+                    .unwrap_or(1.0);
+                for &src_cut in &media.intelligence.scene_cuts {
+                    if !src_cut.is_finite() {
+                        continue;
+                    }
+                    let timeline_cut = clip.start_sec + (src_cut - clip.source_in_sec) / rate;
+                    if timeline_cut > 0.1
+                        && timeline_cut > clip.start_sec + 0.05
+                        && timeline_cut < clip_end - 0.05
+                    {
+                        cuts.push(timeline_cut);
+                    }
+                }
+            }
+        }
+    }
+
+    cuts.sort_by(f64::total_cmp);
+    let mut deduped: Vec<f64> = Vec::with_capacity(cuts.len());
+    for c in cuts {
+        if deduped.last().is_none_or(|prev| (c - *prev).abs() > 0.05) {
+            deduped.push(c);
+        }
+    }
+    deduped
+}
+
+pub(super) fn check_overlay_cut_overhangs(
+    project: &Project,
+    assets: &[SavedCodeAsset],
+    checks: &mut Vec<QaCheckItem>,
+) {
+    let shot_cuts = collect_footage_shot_cuts(project);
+    if shot_cuts.is_empty() {
+        return;
+    }
+
+    for track in project
+        .tracks
+        .iter()
+        .filter(|t| (t.id == "g1" || t.id == "t2") && !t.muted)
+    {
+        for clip in &track.clips {
+            if !matches!(clip.payload, ClipKind::Gfx { .. })
+                || !clip.start_sec.is_finite()
+                || !clip.duration_sec.is_finite()
+                || clip.duration_sec <= 0.05
+                || clip.duration_sec > 5.5
+                || is_full_canvas_gfx(clip, assets)
+            {
+                continue;
+            }
+            let clip_end = clip.start_sec + clip.duration_sec;
+            let cuts_inside = shot_cuts
+                .iter()
+                .filter(|&&cut_t| clip.start_sec + 0.05 < cut_t && cut_t < clip_end - 0.05)
+                .count();
+            if cuts_inside >= 2 {
+                continue;
+            }
+            if let Some(&cut_t) = shot_cuts.iter().find(|&&cut_t| {
+                cut_t < clip_end
+                    && (clip_end - cut_t) >= 0.15
+                    && (clip_end - cut_t) <= 1.50
+                    && (cut_t - clip.start_sec) >= 0.40
+            }) {
+                let overhang = clip_end - cut_t;
+                let trimmed_duration = (cut_t - clip.start_sec).max(0.40);
+                checks.push(QaCheckItem {
+                    id: format!("overlay-cut-overhang-{}", clip.id),
+                    category: "gfx".to_string(),
+                    severity: QaSeverity::Warning,
+                    message: format!(
+                        "Overlay clip '{}' ({}) lingers {overhang:.2}s past shot cut at {cut_t:.2}s; trim duration_sec to ~{trimmed_duration:.2}s so it ends cleanly before {cut_t:.2}s.",
+                        clip.id,
+                        track.id.to_uppercase(),
+                    ),
+                    time_sec: Some(cut_t),
+                    auto_fixed: false,
+                    code: Some("overlay-cut-overhang".to_string()),
+                    clip_id: Some(clip.id.clone()),
+                    fix_hint: Some(format!(
+                        "Trim '{}' duration_sec to {:.2}s so it exits before the {:.2}s shot cut.",
+                        clip.id, trimmed_duration, cut_t
+                    )),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use serde_json::json;
+    use solaris_core_ir::{
+        AudioSettings, GfxInstance, MediaAsset, MediaIntelligenceManifest, MediaKind, Transform2D,
+    };
+
+    fn make_media_clip(
+        id: &str,
+        media_id: &str,
+        start_sec: f64,
+        duration_sec: f64,
+        source_in_sec: f64,
+        playback_rate: Option<f64>,
+    ) -> Clip {
+        Clip {
+            id: id.into(),
+            label: id.into(),
+            start_sec,
+            duration_sec,
+            source_in_sec,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: media_id.into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate,
+            speed_ramp: None,
+        }
+    }
+
+    fn make_gfx_clip(id: &str, start_sec: f64, duration_sec: f64, html: &str) -> Clip {
+        Clip {
+            id: id.into(),
+            label: id.into(),
+            start_sec,
+            duration_sec,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: json!({}),
+                    inline_html: Some(html.into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        }
+    }
+
+    #[test]
+    fn overlay_cut_overhang_flags_short_lingering_overlay_and_skips_trimmed_or_long_corner_bugs() {
+        let mut proj = Project::new_default("cut_overhang", AspectPreset::Vertical9x16);
+        proj.media_pool.push(MediaAsset {
+            id: "m1".into(),
+            name: "a.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: "/tmp/a.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 20.0,
+                // Source cut at 6.0s; with source_in=2.0s & rate=2.0 -> timeline cut at 2.0s inside v1-a (0..4)
+                // Source cut at 18.0s; inside v1-b (4..12, source_in=10.0, rate=1.0) -> timeline cut at 12.0s (out of v1-b? 4 + 8 = 12, let's use 16.0 -> timeline 10.0s)
+                scene_cuts: vec![6.0, 16.0],
+                ..MediaIntelligenceManifest::default()
+            },
+        });
+        let v1 = proj.tracks.iter_mut().find(|t| t.id == "v1").unwrap();
+        v1.clips
+            .push(make_media_clip("v1-a", "m1", 0.0, 4.0, 2.0, Some(2.0)));
+        v1.clips
+            .push(make_media_clip("v1-b", "m1", 4.0, 8.0, 10.0, None));
+
+        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        // 1. Lingers 0.60s past mapped scene_cut at 2.0s -> SHOULD flag
+        g1.clips.push(make_gfx_clip(
+            "pill-lingering-scene",
+            0.5,
+            2.1,
+            r#"<div class="clip" data-start="0" data-duration="2.1">Pill</div>"#,
+        ));
+        // 2. Cleanly trimmed to end at V1 cut 4.0s -> should NOT flag
+        g1.clips.push(make_gfx_clip(
+            "pill-clean",
+            2.4,
+            1.6,
+            r#"<div class="clip" data-start="0" data-duration="1.6">Clean</div>"#,
+        ));
+        // 3. Long corner frame (> 5.5s) spanning cuts -> should NOT flag
+        g1.clips.push(make_gfx_clip(
+            "corner-bug",
+            0.0,
+            8.0,
+            r#"<div class="clip" data-start="0" data-duration="8">Bug</div>"#,
+        ));
+        // 4. Short overlay spanning >= 2 cuts (cuts at 2.0s and 4.0s) -> should NOT flag
+        g1.clips.push(make_gfx_clip(
+            "multi-cut-banner",
+            1.2,
+            3.5,
+            r#"<div class="clip" data-start="0" data-duration="3.5">Banner</div>"#,
+        ));
+
+        let t2 = proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap();
+        // 5. T2 title lingering 0.50s past V1 boundary at 4.0s -> SHOULD flag
+        t2.clips.push(make_gfx_clip(
+            "t2-lingering",
+            3.2,
+            1.3,
+            r#"<div class="clip" data-start="0" data-duration="1.3">Title</div>"#,
+        ));
+
+        let mut checks = Vec::new();
+        check_overlay_cut_overhangs(&proj, &[], &mut checks);
+
+        let mut flagged: Vec<&str> = checks
+            .iter()
+            .filter(|c| c.code.as_deref() == Some("overlay-cut-overhang"))
+            .filter_map(|c| c.clip_id.as_deref())
+            .collect();
+        flagged.sort();
+        assert_eq!(flagged, vec!["pill-lingering-scene", "t2-lingering"]);
+        assert!(checks.iter().all(|c| c.severity == QaSeverity::Warning));
+        let pill_check = checks
+            .iter()
+            .find(|c| c.clip_id.as_deref() == Some("pill-lingering-scene"))
+            .unwrap();
+        assert!(pill_check.message.contains("2.00s"));
+        let t2_check = checks
+            .iter()
+            .find(|c| c.clip_id.as_deref() == Some("t2-lingering"))
+            .unwrap();
+        assert!(t2_check.message.contains("4.00s"));
+    }
 }

@@ -23,7 +23,6 @@ import {
   type ProjectSummary,
   type ProjectTemplateInfo,
   type QaReport,
-  type SavedCodeAsset,
   type SwarmRunStatus,
 } from "@solaris/engine-client";
 import { AiSettingsModal } from "./components/AiSettingsModal";
@@ -86,7 +85,6 @@ export function App() {
   const [brands, setBrands] = useState<BrandPlaybook[]>([]);
   const [recentProjects, setRecentProjects] = useState<ProjectSummary[]>([]);
   const [selectedBrandId, setSelectedBrandId] = useState("solaris-default");
-  const [assets, setAssets] = useState<SavedCodeAsset[]>([]);
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [draftProject, setDraftProject] = useState<Project | null>(null);
   const [draftUploading, setDraftUploading] = useState(false);
@@ -211,10 +209,9 @@ export function App() {
         await client.establishSession(true).catch((err) => {
           if (isUnauthorizedError(err)) throw err;
         });
-        const [brandList, assetList, status, tplList, projectList] =
+        const [brandList, status, tplList, projectList] =
           await Promise.all([
             client.listBrands(),
-            client.listAssets(),
             client.getAgentStatus(),
             client.listTemplates(),
             client.listProjects(),
@@ -227,7 +224,6 @@ export function App() {
             brandList.some((b) => b.id === prev) ? prev : brandList[0].id,
           );
         }
-        setAssets(assetList);
         setAgentStatus(status);
         if (status.default_model) {
           setSelectedModelOverride(status.default_model);
@@ -780,7 +776,6 @@ export function App() {
             project={activeProject}
             projects={recentProjects}
             activeBrand={activeBrand}
-            assets={assets}
             events={events}
             logs={logs}
             onClearLogs={async () => {
@@ -802,16 +797,6 @@ export function App() {
             onClearSwarmError={() => setSwarmStartError(null)}
             onQaReportChange={setQaReport}
             onExportJobChange={applyExportJobIfNewer}
-            onAssetCreated={(asset) =>
-              setAssets((prev) => {
-                const idx = prev.findIndex((a) => a.id === asset.id);
-                if (idx === -1) return [...prev, asset];
-                const next = [...prev];
-                next[idx] = asset;
-                return next;
-              })
-            }
-            onAssetsReplaced={setAssets}
             onProjectUpdate={applyProjectIfNewer}
             onSelectProject={handleOpenExistingProject}
             onCreateBlankProject={handleCreateBlankProject}

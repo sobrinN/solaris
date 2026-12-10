@@ -12,11 +12,17 @@
 
 ## 1. What Is Bundled in the Sandbox
 
-Both the Studio iframe preview (`/api/v1/gfx/sandbox/{id}`) and headless Chromium export compile every GFX snippet with strict offline CSP (`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:`) and automatically inject:
+Both the Studio iframe preview (`/api/v1/gfx/sandbox/{id}`) and headless Chromium export compile every GFX snippet (on `G1` or `T2`/`T1`) with strict offline CSP (`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:`) and automatically inject:
 
 - **GSAP 3 UMD (`window.gsap`)**: Available globally inside inline `<script>` tags—zero CDN `<script src>` needed.
-- **Bundled `Sora` variable font** (weights `100–800`) + any `.woff2`/`.ttf` custom fonts uploaded to the active **Brand Playbook** as offline `data:` `@font-face` rules.
-- **Transparent floating overlays vs Opaque full-canvas stage**: `html, body` render transparent for floating `V1`/`V2` overlays; full-canvas programmatic scenes fill `position: fixed; inset: 0; width: 100vw; height: 100vh;` with an **opaque stage ground** (`background: var(--brand-bg, #080404)`) on the root `.clip`/`.world` so summed-opacity `< 1` transitions (`cut-the-curve`, `zoom-through`) never flash white.
+- **5 Bundled Offline Font Faces + Brand Fonts**: Solaris automatically injects offline `data:` `@font-face` rules for:
+  1. **`Sora`** (`normal`, weights `100–800`)
+  2. **`Instrument Serif`** (`normal`, weight `400`)
+  3. **`Instrument Serif`** (`italic`, weight `400` — use `<em>` for editorial italic emphasis)
+  4. **`Inter`** (`normal`, weights `100–900`)
+  5. **`JetBrains Mono`** (`normal`, weights `100–800`)
+  Plus any `.woff2`/`.ttf` custom fonts uploaded to the active **Brand Playbook**. Pair `"Instrument Serif"` + `"Inter"` + `"JetBrains Mono"` freely without `<link>` or `@import`.
+- **Transparent floating overlays vs Opaque full-canvas stage**: `html, body` render transparent for floating `G1`/`T2` overlays over `V1`/`V2`; full-canvas programmatic scenes fill `position: fixed; inset: 0; width: 100vw; height: 100vh;` with an **opaque stage ground** (`background: var(--brand-bg, #080404)`) on the root `.clip`/`.world` so summed-opacity `< 1` transitions (`cut-the-curve`, `zoom-through`) never flash white.
 - **Canonical Logical Design Viewport & HiDPI DPR**: Export scales Chromium via device scale factor so CSS typography stays crisp at `1080p`: `9:16` (`1080×1920`) renders in **`540×960` CSS px @ `2.0×` DPR**; `16:9` (`1920×1080`) in **`960×540` CSS px @ `2.0×` DPR**; `1:1` (`1080×1080`) in **`720×720` CSS px @ `1.5×` DPR** (`18px` CSS = `36px` physical on 1080p).
 - **`--disable-gpu` Chromium Export Reality**: Headless export runs Chromium with `--disable-gpu`, so **NEVER use WebGL or Three.js** inside `G1` HTML. Use HTML/CSS 3D transforms (`perspective` / `preserve-3d`), inline `<svg>`, and `<canvas>` 2D driven by `window.__solarisOnSeek(t, duration)`.
 
@@ -38,10 +44,10 @@ All 7 Brand Playbook design tokens are injected on `:root`:
 
 **Semantic state tokens**: Keep success/up/paid/check states in semantic green (`#2BD67B`) and error/down/alert states in semantic red (`#FF5A5F`) rather than reusing `--brand-accent`.
 
-**Prompt palette precedence**: Default to `--brand-*` color tokens when the user does not request specific colors. When `brand.lock_brand_palette` is `true`, strictly enforce the Brand Playbook's `--brand-*` palette even if the prompt mentions other colors. Otherwise (`lock_brand_palette: false`), when the user prompt explicitly specifies a custom color palette (e.g., `#0A0F1C` navy + `#00E5FF` cyan + `#FF4D4D` red), honor those exact hex colors directly while still binding typography to `var(--brand-font-display, Sora)` and `var(--brand-font-body, Sora)` so fonts stay brand-consistent and lint-clean.
+**Prompt & footage palette precedence**: Default to `--brand-*` color tokens when the user does not request specific colors. When `brand.lock_brand_palette` is `true`, strictly enforce the Brand Playbook's `--brand-*` palette even if the prompt mentions other colors. Otherwise (`lock_brand_palette: false`), honor explicit prompt hex colors or `footage_palette` colors (e.g., warm cream `#F4F1EA`, deep forest slate `#183123`, obsidian `#141915`, subtle `1px` hairlines) rather than stamping dark translucent orange boxes on every beat, while keeping typography bound to `--brand-font-*` or the 5 bundled offline fonts (`Sora`, `Instrument Serif`, `Inter`, `JetBrains Mono`).
 
-### `{{prop}}` Auto-Escaped Interpolation
-Use `{{key}}` or `{{nested.key}}` anywhere in `html_source` when authoring reusable `SavedCodeAsset`s. Solaris automatically HTML-escapes interpolated values and deep-merges `gfx.place` `props` over `default_props`.
+### `{{prop}}` Auto-Escaped Interpolation & Concrete Props Rule
+Use `{{key}}` or `{{nested.key}}` anywhere in `html_source` when authoring reusable `SavedCodeAsset`s. Solaris automatically HTML-escapes interpolated values and deep-merges `gfx.place` `props` over `default_props`. **Whenever calling `gfx.place` with an `asset_id`, always pass concrete, non-empty `props` values matching `props_schema`—never leave literal `{{placeholder}}` braces in visible HTML.**
 
 ---
 
@@ -92,7 +98,7 @@ Enforced across `gfx.lint_html`, `assets.save`, `gfx.place`, and `gfx.update_cli
 3. **SVG rotation origin & symmetric centering**: NEVER animate `rotation` or `scale` on an SVG `<g>`/`<path>` without explicit `svgOrigin: "<cx> <cy>"` matching the `viewBox` center (or CSS `transform-box: fill-box; transform-origin: center;`) — rotating around SVG `(0,0)` swings globes and orbits off-center into pills and edges. Center hero SVG diagrams symmetrically at `(W/2, H/2)` inside their frame/shield, and keep radial orbit radii compact enough that wide labels (e.g. `Domínio WHOIS`) keep `>= 24px` margin from viewport edges.
 4. **No empty placeholder nodes**: Every node circle must contain either a crisp linear SVG icon (`stroke-width: 1.8`) or a solid glowing core dot — never render empty hollow rings with floating orphan labels.
 5. **Direct-child / class-scoped background SVGs & flow-positioned badges (`descendant_svg_trap` is hard-rejected)**: `gfx.place`, `gfx.update_clip`, and Visual QA repair **hard-reject** any descendant selector like `.funnel svg { position: absolute; inset: 0; width: 100%; height: 100%; }` when nested icon `<svg>` elements exist inside that container — GSAP transforms make child cards containing blocks and stretch every icon `<svg>` directly over the card text. Always use `.funnel > svg` or an explicit class (`.funnel-bg`). Similarly, NEVER hang circular seals/badges off giant headlines with `position: absolute` and negative `right`/`top` offsets in 9:16 portrait — place badges in normal Flex/Grid flow, and keep decorative SVG rings behind foreground pills subtle (`opacity <= 0.35`, no accent dots touching pill edges).
-6. **3-Zone Full-Stage CSS Grid Scaffold & Contrast Floor** (when no `T1` captions are active): Build full-canvas scenes with `display: grid; grid-template-rows: auto 1fr auto; row-gap: 2vh; align-items: center; padding: 7vh 5vw 13vh;` inside `position: fixed; inset: 0; width: 100vw; height: 100vh;` so Header, Hero Diagram (`1fr`), and Bottom Takeaway/Legend automatically balance across `7vh..87vh` (strictly inside `6vh..88vh`) with zero bottom-half void and `>= 18px` vertical clearance from `header`/`.sub`. NEVER force `height: 100%` stretch on tall `.hero` cards or apply `scale > 1.0` to a full-height card into adjacent rows. Keep even secondary footers/disclaimers `>= 13px` at `>= 0.70` ink opacity so nothing drops below `360px` phone readability.
+6. **3-Zone Full-Stage CSS Grid Scaffold & Contrast Floor** (when no `T1` captions are active): Build full-canvas scenes with `display: grid; grid-template-rows: auto 1fr auto; row-gap: 2vh; align-items: center; padding: 7vh 5vw 13vh;` inside `position: fixed; inset: 0; width: 100vw; height: 100vh;` so Header, Hero Diagram (`1fr`), and Bottom Takeaway/Legend automatically balance across `7vh..87vh` (strictly inside `6vh..88vh`) with zero bottom-half void and `>= 18px` vertical clearance from `header`/`.sub`. NEVER force `height: 100%` stretch on tall `.hero` cards or apply `scale > 1.0` to a full-height card into adjacent rows. Keep even secondary footers/disclaimers `>= 14px` CSS rendered size (`authored_font_px * scale >= 14px`) at `>= 0.70` ink opacity so nothing drops below `360px` phone readability.
 7. **Continuous living motion (no dead holds `> 2.0s`)**: After the fast entrance (`<= 0.35s` headline, all core + footer elements settled by `<= 45%` of `duration_sec` / `<= 1.8s`), every scene `> 3.0s` MUST include subtle deterministic GSAP mid-scene motion through `data-duration` (e.g., centered `svgOrigin` orbital rotation, animated `stroke-dashoffset` data packets along graph edges, pulsing risk rings, or a `scale: 1.0 -> 1.03` push on compact diagrams) while keeping landed headlines dead still.
 
 ---
@@ -114,7 +120,7 @@ Enforced across `gfx.lint_html`, `assets.save`, `gfx.place`, and `gfx.update_cli
       text-align: center;
     }
     .eyebrow {
-      font-size: 11px;
+      font-size: 15px;
       font-weight: 600;
       letter-spacing: 0.16em;
       text-transform: uppercase;

@@ -546,32 +546,7 @@ impl SolarisBackend for AppState {
         let pid = project_id.to_string();
         Box::pin(async move {
             let project = self.get_project(&pid).await?;
-            let any_visual_solo = project
-                .tracks
-                .iter()
-                .any(|t| matches!(t.kind, TrackKind::ARoll | TrackKind::BRoll) && t.solo);
-            let mut target: Option<(String, f64, String, solaris_core_ir::Transform2D)> = None;
-            for kind in [TrackKind::BRoll, TrackKind::ARoll] {
-                if let Some(track) = project
-                    .tracks
-                    .iter()
-                    .find(|t| t.kind == kind && !t.muted && (!any_visual_solo || t.solo))
-                    && let Some(clip) = track.clips.iter().find(|c| {
-                        time_sec >= c.start_sec && time_sec <= c.start_sec + c.duration_sec
-                    })
-                    && let ClipKind::Media { media_id, .. } = &clip.payload
-                    && let Some(asset) = project.media_pool.iter().find(|m| m.id == *media_id)
-                {
-                    let src_t = (clip.source_in_sec + (time_sec - clip.start_sec)).max(0.0);
-                    target = Some((
-                        asset.path.clone(),
-                        src_t,
-                        asset.name.clone(),
-                        clip.transform.clone(),
-                    ));
-                    break;
-                }
-            }
+            let target = resolve_preview_frame_target(&project, time_sec);
 
             let has_active_overlays = project.tracks.iter().any(|t| {
                 !t.muted
@@ -1446,4 +1421,150 @@ fn extract_pdf_literal_text(bytes: &[u8]) -> String {
     }
 
     out
+}
+
+fn resolve_preview_frame_target(
+    project: &Project,
+    time_sec: f64,
+) -> Option<(String, f64, String, solaris_core_ir::Transform2D)> {
+    let any_visual_solo = project
+        .tracks
+        .iter()
+        .any(|t| matches!(t.kind, TrackKind::ARoll | TrackKind::BRoll) && t.solo);
+    for kind in [TrackKind::BRoll, TrackKind::ARoll] {
+        if let Some(track) = project
+            .tracks
+            .iter()
+            .find(|t| t.kind == kind && !t.muted && (!any_visual_solo || t.solo))
+            && let Some(clip) = track
+                .clips
+                .iter()
+                .find(|c| time_sec >= c.start_sec && time_sec <= c.start_sec + c.duration_sec)
+            && let ClipKind::Media { media_id, .. } = &clip.payload
+            && let Some(asset) = project.media_pool.iter().find(|m| m.id == *media_id)
+            && matches!(asset.kind, MediaKind::Video | MediaKind::Image)
+        {
+            let src_t = if asset.kind == MediaKind::Image {
+                0.0
+            } else {
+                let rate = clip
+                    .playback_rate
+                    .filter(|r| r.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.25, 4.0);
+                let src_in = if clip.source_in_sec.is_finite() {
+                    clip.source_in_sec.max(0.0)
+                } else {
+                    0.0
+                };
+                let raw_t = (src_in + (time_sec - clip.start_sec).max(0.0) * rate).max(0.0);
+                let media_dur = asset.intelligence.duration_sec;
+                if media_dur.is_finite() && media_dur > 0.05 {
+                    raw_t.min((media_dur - 0.04).max(0.0))
+                } else {
+                    raw_t
+                }
+            };
+            return Some((
+                asset.path.clone(),
+                src_t,
+                asset.name.clone(),
+                clip.transform.clone(),
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_preview_frame_target;
+    use chrono::Utc;
+    use solaris_core_ir::{
+        AspectPreset, AudioSettings, Clip, ClipKind, MediaAsset, MediaIntelligenceManifest,
+        MediaKind, Project, TrackKind, Transform2D,
+    };
+
+    #[test]
+    fn preview_frame_target_handles_images_playback_rate_and_eof_clamp() {
+        let mut project = Project::new_default("preview_seek", AspectPreset::Vertical9x16);
+        project.media_pool.push(MediaAsset {
+            id: "m_vid".into(),
+            name: "clip.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: "/tmp/clip.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 10.0,
+                ..Default::default()
+            },
+        });
+        project.media_pool.push(MediaAsset {
+            id: "m_img".into(),
+            name: "still.png".into(),
+            kind: MediaKind::Image,
+            role_hint: "b_roll".into(),
+            path: "/tmp/still.png".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+
+        let v1 = project
+            .tracks
+            .iter_mut()
+            .find(|t| t.kind == TrackKind::ARoll)
+            .unwrap();
+        v1.clips.push(Clip {
+            id: "c_vid".into(),
+            label: "V1".into(),
+            start_sec: 1.0,
+            duration_sec: 4.5,
+            source_in_sec: 1.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m_vid".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: Some(2.0),
+            speed_ramp: None,
+        });
+
+        // At t=2.5, elapsed=1.5 * rate=2.0 + src_in=1.0 -> 4.0
+        let (_, src_t_mid, _, _) = resolve_preview_frame_target(&project, 2.5).unwrap();
+        assert!((src_t_mid - 4.0).abs() < 1e-9);
+
+        // Right-boundary seek at t=5.5 yields raw 1.0 + 4.5*2.0 = 10.0 -> clamped to 9.96
+        let (_, src_t_eof, _, _) = resolve_preview_frame_target(&project, 5.5).unwrap();
+        assert!((src_t_eof - 9.96).abs() < 1e-9);
+
+        // B-Roll still image always seeks to 0.0 regardless of clip timing/rate
+        let v2 = project
+            .tracks
+            .iter_mut()
+            .find(|t| t.kind == TrackKind::BRoll)
+            .unwrap();
+        v2.clips.push(Clip {
+            id: "c_img".into(),
+            label: "Img".into(),
+            start_sec: 0.0,
+            duration_sec: 5.0,
+            source_in_sec: 2.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m_img".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: Some(2.0),
+            speed_ramp: None,
+        });
+        let (_, src_t_img, name_img, _) = resolve_preview_frame_target(&project, 2.5).unwrap();
+        assert_eq!(name_img, "still.png");
+        assert_eq!(src_t_img, 0.0);
+    }
 }

@@ -19,7 +19,7 @@ const CURATED_DIRECTOR_MODELS: &[&str] = &[
     "google/gemini-4-hydrogen",
     "google/gemini-4-neon",
     "xiaomi/mimo-v2.6-pro",
-    "meta/muse-ember",
+    "meta/muse-ember-1.1:free",
     "anthropic/claude-haiku-5.5",
     "moonshotai/kimi-k3.1-pro",
     "tencent/hy4",
@@ -29,7 +29,7 @@ const CURATED_DIRECTOR_MODELS: &[&str] = &[
 /// Curated roster for parallel specialist tool workers, prioritizing low-latency, low-cost
 /// high-reliability tool-callers first while keeping flagship omni-modal models available.
 const CURATED_WORKER_MODELS: &[&str] = &[
-    "meta/muse-ember",
+    "meta/muse-ember-1.1:free",
     "anthropic/claude-haiku-5.5",
     "deepseek/deepseek-v4.1-flash-1017",
     "xiaomi/mimo-v2.6-pro",
@@ -380,10 +380,10 @@ fn default_fallbacks(role: ModelRoleKind) -> Vec<String> {
         ModelRoleKind::DirectorMultimodal => vec![
             "google/gemini-4-hydrogen".to_string(),
             "xiaomi/mimo-v2.6-pro".to_string(),
-            "meta/muse-ember".to_string(),
+            "meta/muse-ember-1.1:free".to_string(),
         ],
         ModelRoleKind::SpecialistToolWorker => vec![
-            "meta/muse-ember".to_string(),
+            "meta/muse-ember-1.1:free".to_string(),
             "anthropic/claude-haiku-5.5".to_string(),
             "deepseek/deepseek-v4.1-flash-1017".to_string(),
         ],
@@ -529,7 +529,7 @@ pub fn rank_models(models: &[OpenRouterModel], role: ModelRoleKind) -> Vec<Model
         };
 
         let is_free = is_free_tier_model(&m.id, prompt_m, completion_m);
-        if !is_free && let Some(rank_idx) = curated_rank(role, &m.id) {
+        if let Some(rank_idx) = curated_rank(role, &m.id) {
             let curated_score = 200.0 - (rank_idx as f64) * 5.0;
             curated_out.push((
                 rank_idx,
@@ -1060,9 +1060,9 @@ mod tests {
                 "0.0000001",
             ),
             mk(
-                "meta/muse-ember",
+                "meta/muse-ember-1.1:free",
                 &["text", "image", "video", "audio"],
-                "0.0000001",
+                "0",
             ),
             mk(
                 "xiaomi/mimo-v2.6-pro",
@@ -1089,7 +1089,7 @@ mod tests {
                 "google/gemini-4-hydrogen",
                 "google/gemini-4-neon",
                 "xiaomi/mimo-v2.6-pro",
-                "meta/muse-ember",
+                "meta/muse-ember-1.1:free",
                 "anthropic/claude-haiku-5.5",
                 "moonshotai/kimi-k3.1-pro",
                 "tencent/hy4",
@@ -1105,7 +1105,7 @@ mod tests {
         assert_eq!(
             worker_ids,
             vec![
-                "meta/muse-ember",
+                "meta/muse-ember-1.1:free",
                 "anthropic/claude-haiku-5.5",
                 "deepseek/deepseek-v4.1-flash-1017",
                 "xiaomi/mimo-v2.6-pro",

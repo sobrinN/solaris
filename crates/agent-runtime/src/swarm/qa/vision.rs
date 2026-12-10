@@ -5,7 +5,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
-use solaris_core_ir::{AgentRole, LogEntry, LogLevel, Project, QaCheckItem, QaSeverity};
+use solaris_core_ir::{
+    AgentRole, Clip, ClipKind, LogEntry, LogLevel, Project, QaCheckItem, QaSeverity, TrackKind,
+};
 use solaris_media_engine::{
     ReviewSheetConfig, ReviewSheetMode, ReviewSheetTile, compose_review_sheet_png, decode_png_rgba,
 };
@@ -19,7 +21,19 @@ use crate::openrouter::{
 use crate::skills::get_skill_resource;
 use crate::swarm::llm::{route_models, strip_json_fence};
 
-const MAX_PROGRAMMATIC_QA_FRAMES: usize = 7;
+const MAX_VISION_FRAMES: usize = 7;
+const MAX_FOOTAGE_GFX_FRAMES: usize = 5;
+
+const FOOTAGE_EDIT_QA_RUBRIC: &str = "\n\n## FOOTAGE EDIT QA RUBRIC (REAL CAMERA FOOTAGE)\n\
+This timeline is a **real camera footage edit** (`V1`/`V2` video/images with optional `T1` spoken captions and compact transparent `G1`/`T2` overlays).\n\
+EVALUATION RULES:\n\
+1. **No Mandatory Overlays on Clean Shots**: Talking-head, performance, and B-roll shots intentionally breathe without overlays on every beat. NEVER report \"missing scene graphics\", \"empty dark screen\", or \"lacks 40% hero graphic\" on clean footage frames.\n\
+2. **Respect Original Source Camera Framing**: NEVER penalize raw source camera edge framing (e.g. a speaker's arm, elbow, shoulder, instrument, or leg near the border of the original footage) as an `Issue`. Only flag framing if an added overlay or aggressive scale crop cuts off eyes/faces.\n\
+3. **Compact Transparent Overlays Only**: NEVER demand `100vw`/`100vh` full-canvas stretch, full-screen glow/grid backdrops, or opaque full-frame backgrounds on floating `G1`/`T2` overlays over footage. Floating overlays MUST keep transparent backgrounds and stay clear of eyes, faces, hands, microphones, and captions.\n\
+4. **Distinguish Burned-In Subtitles vs `T1` Captions vs `G1`/`T2` Overlays**: Check `frame.track_clips` (`v1`, `v2`, `g1`, `t1`, `t2`). If raw baked-in subtitles exist in the source video AND `T1` captions awkwardly double-stack or collide right above them, report that defect with `target_role: \"caps\"`.\n\
+5. **Unresolved Template Placeholders (`{{...}}`)**: If ANY visible text shows literal `{{...}}` template tokens (e.g. `{{title}}`, `{{headline}}`, `{{value}}`), flag it as a critical `Issue` with `target_role: \"gfx\"` and the active `clip_id`.\n\
+6. **Color & Skin Tones**: Flag flat unrecovered Log footage, harsh exposure clipping, or jarring `V1`/`V2` color mismatches with `target_role: \"grade\"`.\n\
+7. **Timeline Gaps & Anti-Chrome**: Flag genuine blank/pitch-black `V1` gaps (`target_role: \"razor\"`) and unsolicited `01/06`/`ETAPA 02` step counters or fake bottom progress bars on `G1`/`T2` overlays (`target_role: \"gfx\"`).";
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub(super) struct VisionClipFix {
@@ -57,14 +71,37 @@ pub(super) struct VisionQaInspection {
     pub captured_by_clip: HashMap<String, CapturedClipFrame>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum VisionQaIssueItem {
+    Text(String),
+    Structured {
+        #[serde(
+            default,
+            alias = "text",
+            alias = "defect",
+            alias = "description",
+            alias = "issue",
+            alias = "warning"
+        )]
+        message: String,
+        #[serde(default)]
+        clip_id: Option<String>,
+        #[serde(default, alias = "role")]
+        target_role: Option<String>,
+        #[serde(default)]
+        fix_hint: Option<String>,
+    },
+}
+
 #[derive(Debug, Deserialize)]
 struct VisionQaResponse {
     #[serde(default)]
     summary: String,
     #[serde(default)]
-    issues: Vec<String>,
+    issues: Vec<VisionQaIssueItem>,
     #[serde(default)]
-    warnings: Vec<String>,
+    warnings: Vec<VisionQaIssueItem>,
     #[serde(default)]
     clip_fixes: Vec<VisionClipFix>,
 }
@@ -155,6 +192,48 @@ fn settled_scene_offset(dur: f64) -> f64 {
     }
 }
 
+fn compute_footage_anchor_timestamps(span_start: f64, span_end: f64) -> Vec<f64> {
+    let span_dur = span_end - span_start;
+    if !span_start.is_finite() || !span_end.is_finite() || span_dur <= 0.05 {
+        return Vec::new();
+    }
+    let eps = (span_dur * 0.05).min(0.05);
+    let max_t = (span_end - eps).max(span_start);
+    let raw_times = [
+        (span_start + (span_dur * 0.2).min(0.5)).clamp(span_start, max_t),
+        (span_start + span_dur * 0.5).clamp(span_start, max_t),
+        (span_start + span_dur * 0.85).clamp(span_start, max_t),
+    ];
+    let mut sample_times: Vec<f64> = Vec::with_capacity(3);
+    for t in raw_times {
+        if sample_times.last().is_none_or(|prev| t > *prev + 0.02) {
+            sample_times.push(t);
+        }
+    }
+    if sample_times.is_empty() {
+        sample_times.push(span_start);
+    }
+    sample_times
+}
+
+fn evenly_sample_indices(len: usize, max_count: usize) -> Vec<usize> {
+    if len <= max_count {
+        return (0..len).collect();
+    }
+    if max_count <= 1 {
+        return vec![0];
+    }
+    let last = len - 1;
+    let mut picked = Vec::with_capacity(max_count);
+    for slot in 0..max_count {
+        let idx = (slot * last) / (max_count - 1);
+        if picked.last().copied() != Some(idx) {
+            picked.push(idx);
+        }
+    }
+    picked
+}
+
 pub(super) fn compute_project_sample_timestamps(
     project: &Project,
     span_start: f64,
@@ -166,33 +245,38 @@ pub(super) fn compute_project_sample_timestamps(
         .filter(|t| (t.id == "v1" || t.id == "v2") && !t.muted)
         .any(|t| t.clips.iter().any(|c| c.duration_sec > 0.0));
 
-    if !has_video_clips && let Some(g1) = project.tracks.iter().find(|t| t.id == "g1" && !t.muted) {
-        let mut scenes: Vec<(f64, f64)> = g1
-            .clips
+    if !has_video_clips {
+        let mut scenes: Vec<(f64, f64)> = project
+            .tracks
             .iter()
+            .filter(|t| t.id == "g1" && !t.muted)
+            .flat_map(|t| t.clips.iter())
             .filter(|c| {
                 c.start_sec.is_finite() && c.duration_sec.is_finite() && c.duration_sec > 0.05
             })
             .map(|c| (c.start_sec.max(0.0), c.duration_sec))
             .collect();
+        if scenes.is_empty() {
+            scenes = project
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Text && !t.muted)
+                .flat_map(|t| t.clips.iter())
+                .filter(|c| {
+                    matches!(c.payload, ClipKind::Gfx { .. })
+                        && c.start_sec.is_finite()
+                        && c.duration_sec.is_finite()
+                        && c.duration_sec > 0.05
+                })
+                .map(|c| (c.start_sec.max(0.0), c.duration_sec))
+                .collect();
+        }
         scenes.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         if !scenes.is_empty() {
             // Sample settled mid-scene hero moments across ALL scenes (up to 7) so defects
             // in intermediate scenes (clipped labels, overlapping badges, slide chrome) are never missed.
-            let indices: Vec<usize> = if scenes.len() <= MAX_PROGRAMMATIC_QA_FRAMES {
-                (0..scenes.len()).collect()
-            } else {
-                let last = scenes.len() - 1;
-                let mut picked = Vec::with_capacity(MAX_PROGRAMMATIC_QA_FRAMES);
-                for slot in 0..MAX_PROGRAMMATIC_QA_FRAMES {
-                    let idx = (slot * last) / (MAX_PROGRAMMATIC_QA_FRAMES - 1);
-                    if picked.last().copied() != Some(idx) {
-                        picked.push(idx);
-                    }
-                }
-                picked
-            };
+            let indices = evenly_sample_indices(scenes.len(), MAX_VISION_FRAMES);
             let mut sample_times = Vec::with_capacity(indices.len());
             for idx in indices {
                 let (s, dur) = scenes[idx];
@@ -206,9 +290,82 @@ pub(super) fn compute_project_sample_timestamps(
                 return sample_times;
             }
         }
+        return compute_sample_timestamps(span_start, span_end);
     }
 
-    compute_sample_timestamps(span_start, span_end)
+    // Footage edit mode: inspect active G1 + T2 GFX/title overlays (up to 5 settled midpoints),
+    // prioritize cut-seam samples where short floating overlays cross shot cuts,
+    // and merge/dedup with key footage anchor timestamps (0.5s, mid, ~85%), capped at MAX_VISION_FRAMES = 7.
+    let mut gfx_overlays: Vec<&Clip> = project
+        .tracks
+        .iter()
+        .filter(|t| (t.id == "g1" || t.id == "t2") && !t.muted)
+        .flat_map(|t| t.clips.iter())
+        .filter(|c| {
+            matches!(c.payload, ClipKind::Gfx { .. })
+                && c.start_sec.is_finite()
+                && c.duration_sec.is_finite()
+                && c.duration_sec > 0.05
+        })
+        .collect();
+    gfx_overlays.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+
+    let mut merged: Vec<f64> = Vec::with_capacity(MAX_VISION_FRAMES);
+    for idx in evenly_sample_indices(gfx_overlays.len(), MAX_FOOTAGE_GFX_FRAMES) {
+        let clip = gfx_overlays[idx];
+        let s = clip.start_sec.max(0.0);
+        let dur = clip.duration_sec;
+        let t = (s + settled_scene_offset(dur)).clamp(s, (s + dur - 0.02).max(s));
+        if merged.iter().all(|&existing| (existing - t).abs() > 0.05) {
+            merged.push(t);
+        }
+    }
+
+    let shot_cuts = super::checks::collect_footage_shot_cuts(project);
+    if !shot_cuts.is_empty() {
+        for clip in &gfx_overlays {
+            if merged.len() >= MAX_VISION_FRAMES {
+                break;
+            }
+            if clip.duration_sec >= 6.0 || super::checks::is_full_canvas_gfx(clip, &[]) {
+                continue;
+            }
+            let s = clip.start_sec.max(0.0);
+            let clip_end = s + clip.duration_sec;
+            for &cut_t in &shot_cuts {
+                if merged.len() >= MAX_VISION_FRAMES {
+                    break;
+                }
+                if s + 0.20 < cut_t && cut_t < clip_end - 0.12 {
+                    let seam_t = (cut_t + 0.15).min(clip_end - 0.05).max(s);
+                    if merged
+                        .iter()
+                        .all(|&existing| (existing - seam_t).abs() > 0.20)
+                    {
+                        merged.push(seam_t);
+                    }
+                }
+            }
+        }
+    }
+
+    for anchor in compute_footage_anchor_timestamps(span_start, span_end) {
+        if merged.len() >= MAX_VISION_FRAMES {
+            break;
+        }
+        if merged
+            .iter()
+            .all(|&existing| (existing - anchor).abs() > 0.20)
+        {
+            merged.push(anchor);
+        }
+    }
+
+    if merged.is_empty() {
+        return compute_sample_timestamps(span_start, span_end);
+    }
+    merged.sort_by(f64::total_cmp);
+    merged
 }
 
 pub(super) fn compute_clip_sample_timestamps(
@@ -218,14 +375,14 @@ pub(super) fn compute_clip_sample_timestamps(
     if clip_ids.is_empty() {
         return Vec::new();
     }
-    let Some(g1) = project.tracks.iter().find(|t| t.id == "g1" && !t.muted) else {
-        return Vec::new();
-    };
-    let mut scenes: Vec<(f64, f64)> = g1
-        .clips
+    let mut scenes: Vec<(f64, f64)> = project
+        .tracks
         .iter()
+        .filter(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && !t.muted)
+        .flat_map(|t| t.clips.iter())
         .filter(|c| {
-            clip_ids.contains(&c.id)
+            matches!(c.payload, ClipKind::Gfx { .. })
+                && clip_ids.contains(&c.id)
                 && c.start_sec.is_finite()
                 && c.duration_sec.is_finite()
                 && c.duration_sec > 0.05
@@ -245,12 +402,49 @@ pub(super) fn compute_clip_sample_timestamps(
     sample_times
 }
 
-fn active_g1_clip_at(project: &Project, ts: f64) -> Option<(String, String, f64, f64)> {
-    let g1 = project.tracks.iter().find(|t| t.id == "g1" && !t.muted)?;
-    g1.clips
+fn active_gfx_clips_at(project: &Project, ts: f64) -> Vec<(String, String, f64, f64)> {
+    let mut overlay_tracks: Vec<_> = project
+        .tracks
         .iter()
-        .find(|c| ts >= c.start_sec - 0.01 && ts <= c.start_sec + c.duration_sec + 0.01)
-        .map(|c| (c.id.clone(), c.label.clone(), c.start_sec, c.duration_sec))
+        .filter(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && !t.muted)
+        .collect();
+    overlay_tracks.sort_by_key(|t| match t.id.as_str() {
+        "g1" => 0,
+        "t2" => 1,
+        "t1" => 2,
+        _ => 3,
+    });
+    let mut out = Vec::new();
+    for track in overlay_tracks {
+        for c in &track.clips {
+            if matches!(c.payload, ClipKind::Gfx { .. })
+                && ts >= c.start_sec - 0.01
+                && ts <= c.start_sec + c.duration_sec + 0.01
+            {
+                out.push((c.id.clone(), c.label.clone(), c.start_sec, c.duration_sec));
+            }
+        }
+    }
+    out
+}
+
+fn active_clip_ids_on_track<'a>(project: &'a Project, track_id: &str, ts: f64) -> Vec<&'a str> {
+    project
+        .tracks
+        .iter()
+        .find(|t| t.id == track_id && !t.muted)
+        .map(|t| {
+            t.clips
+                .iter()
+                .filter(|c| {
+                    c.duration_sec > 0.0
+                        && ts >= c.start_sec - 0.01
+                        && ts <= c.start_sec + c.duration_sec + 0.01
+                })
+                .map(|c| c.id.as_str())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -273,7 +467,7 @@ pub(super) async fn inspect_playback_frames(
     } else {
         let Some((span_start, span_end)) = active_span_for_tracks(project, &["v1", "v2"])
             .or_else(|| active_span_for_tracks(project, &["g1"]))
-            .or_else(|| active_span_for_tracks(project, &["t1"]))
+            .or_else(|| active_span_for_tracks(project, &["t1", "t2"]))
             .or_else(|| active_span_for_tracks(project, &[]))
         else {
             return VisionQaInspection::default();
@@ -292,13 +486,12 @@ pub(super) async fn inspect_playback_frames(
         if cancel.is_cancelled() {
             break;
         }
-        let g1_meta = active_g1_clip_at(project, ts);
+        let active_gfx = active_gfx_clips_at(project, ts);
+        let g1_meta = active_gfx.first();
         let inspect_anchor = g1_meta
-            .as_ref()
             .map(|(cid, _, _, _)| format!("timeline.clip.{cid}"))
             .unwrap_or_else(|| "program.stage".to_string());
         let inspect_label = g1_meta
-            .as_ref()
             .map(|(_, lbl, _, _)| format!("inspect {}", lbl.chars().take(16).collect::<String>()))
             .unwrap_or_else(|| format!("inspect @ {ts:.1}s"));
         let _ = backend
@@ -315,28 +508,38 @@ pub(super) async fn inspect_playback_frames(
             .await;
         if let Ok(frame) = backend.capture_preview_frame(&project.id, ts).await {
             let timeline_time_sec = (ts * 100.0).round() / 100.0;
-            let (local_time_sec, clip_duration_sec) =
-                if let Some((ref cid, _, start_sec, duration_sec)) = g1_meta {
-                    let local_t =
-                        ((ts - start_sec).clamp(0.0, duration_sec) * 100.0).round() / 100.0;
-                    let dur_rounded = (duration_sec * 100.0).round() / 100.0;
-                    captured_by_clip
-                        .entry(cid.clone())
-                        .or_insert_with(|| CapturedClipFrame {
-                            png_base64: frame.png_base64.clone(),
-                            local_time_sec: local_t,
-                        });
-                    (Some(local_t), Some(dur_rounded))
-                } else {
-                    (None, None)
-                };
+            for (cid, _, start_sec, duration_sec) in &active_gfx {
+                let local_t = ((ts - *start_sec).clamp(0.0, *duration_sec) * 100.0).round() / 100.0;
+                captured_by_clip
+                    .entry(cid.clone())
+                    .or_insert_with(|| CapturedClipFrame {
+                        png_base64: frame.png_base64.clone(),
+                        local_time_sec: local_t,
+                    });
+            }
+            let (local_time_sec, clip_duration_sec) = if let Some((_, _, start_sec, duration_sec)) =
+                g1_meta
+            {
+                let local_t = ((ts - *start_sec).clamp(0.0, *duration_sec) * 100.0).round() / 100.0;
+                let dur_rounded = (*duration_sec * 100.0).round() / 100.0;
+                (Some(local_t), Some(dur_rounded))
+            } else {
+                (None, None)
+            };
             frame_manifest.push(json!({
                 "frame_index": captured.len() + 1,
                 "time_sec": timeline_time_sec,
                 "local_time_sec": local_time_sec,
                 "clip_duration_sec": clip_duration_sec,
-                "clip_id": g1_meta.as_ref().map(|(id, _, _, _)| id.as_str()),
-                "label": g1_meta.as_ref().map(|(_, lbl, _, _)| lbl.as_str()),
+                "clip_id": g1_meta.map(|(id, _, _, _)| id.as_str()),
+                "label": g1_meta.map(|(_, lbl, _, _)| lbl.as_str()),
+                "track_clips": {
+                    "v1": active_clip_ids_on_track(project, "v1", ts),
+                    "v2": active_clip_ids_on_track(project, "v2", ts),
+                    "g1": active_clip_ids_on_track(project, "g1", ts),
+                    "t1": active_clip_ids_on_track(project, "t1", ts),
+                    "t2": active_clip_ids_on_track(project, "t2", ts),
+                },
             }));
             captured.push(frame);
         }
@@ -369,6 +572,16 @@ pub(super) async fn inspect_playback_frames(
             auto_fixed: false,
             ..Default::default()
         });
+    } else {
+        checks.push(QaCheckItem {
+            id: "visual-frame-reverify".to_string(),
+            category: "visual".to_string(),
+            severity: QaSeverity::Pass,
+            message: format!("Re-verified {frames_inspected} repaired clip frame(s)."),
+            time_sec: None,
+            auto_fixed: false,
+            ..Default::default()
+        });
     }
 
     let mut multimodal_summary = None;
@@ -387,18 +600,24 @@ pub(super) async fn inspect_playback_frames(
         let gfx_clips: usize = project
             .tracks
             .iter()
-            .find(|t| t.id == "g1" && !t.muted)
-            .map(|t| t.clips.len())
-            .unwrap_or(0);
+            .filter(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && !t.muted)
+            .flat_map(|t| t.clips.iter())
+            .filter(|c| matches!(c.payload, ClipKind::Gfx { .. }))
+            .count();
         let caption_clips: usize = project
             .tracks
             .iter()
-            .find(|t| t.id == "t1" && !t.muted)
-            .map(|t| t.clips.len())
-            .unwrap_or(0);
+            .filter(|t| t.kind == TrackKind::Text && !t.muted)
+            .flat_map(|t| t.clips.iter())
+            .filter(|c| matches!(c.payload, ClipKind::Caption { .. }))
+            .count();
 
         let is_programmatic_zero_asset = video_clips == 0 && gfx_clips > 0;
-        let clip_fixes_schema = "Also populate \"clip_fixes\": [{\"clip_id\": string (exact clip_id from frames), \"severity\": \"issue\" | \"warning\", \"defect\": string, \"fix_instruction\": string}] for EVERY G1 frame that has a visual defect, missing action named in its label, low-contrast non-text shape against backdrop, clipping/overlap, cropped bottom figures, empty lower void, repetitive identical cards, empty placeholder node rings, unsolicited scene/step counter (`01/06`, `ETAPA 02`, `STEP 2`), or useless bottom progress/loading bar so Solaris Inspector can auto-repair that clip's HTML.";
+        let clip_fixes_schema = if is_programmatic_zero_asset {
+            "Also populate \"clip_fixes\": [{\"clip_id\": string (exact clip_id from frames), \"severity\": \"issue\" | \"warning\", \"defect\": string, \"fix_instruction\": string}] for EVERY G1 frame that has a visual defect, missing action named in its label, low-contrast non-text shape against backdrop, clipping/overlap, cropped bottom figures, empty lower void, repetitive identical cards, empty placeholder node rings, unsolicited scene/step counter (`01/06`, `ETAPA 02`, `STEP 2`), or useless bottom progress/loading bar so Solaris Inspector can auto-repair that clip's HTML."
+        } else {
+            "Also populate \"clip_fixes\": [{\"clip_id\": string (exact G1/T2 GFX clip_id from frame.track_clips.g1 or frame.track_clips.t2), \"severity\": \"issue\" | \"warning\", \"defect\": string, \"fix_instruction\": string}] ONLY for G1/T2 GFX overlays that overlap faces/eyes/captions, clip text, paint an opaque full-canvas backdrop over footage, display literal `{{...}}` placeholders, or show unsolicited `01/06` counters / progress bars."
+        };
         let task_prompt = if is_programmatic_zero_asset {
             if caption_clips > 0 {
                 format!(
@@ -421,16 +640,24 @@ pub(super) async fn inspect_playback_frames(
             }
         } else {
             format!(
-                "Review these Solaris timeline playback frames for visual completeness, composition, legibility, contrast, and broadcast polish. Put critical defects (blank/pitch-black background, missing scene graphics, unreadable/clipped text, broken framing, unsolicited `01/06`/`ETAPA 02` counters or useless bottom progress bars) in \"issues\" and minor polish notes in \"warnings\". {clip_fixes_schema} Reply ONLY with JSON: {{\"summary\": string, \"issues\": [string], \"warnings\": [string], \"clip_fixes\": [...]}}."
+                "Review these Solaris footage-edit playback frames (`frame.track_clips` lists active `v1`, `v2`, `g1`, `t1`, `t2` clip IDs on every frame). \
+                 IMPORTANT: Real camera footage is playing on `V1`/`V2` — talking-head and performance shots intentionally breathe without overlays everywhere, so NEVER demand overlays on clean shots, NEVER demand `100vw/100vh` stretch on floating overlays, and do NOT penalize raw source camera edge framing (arms/legs near the original border) as an `Issue`. \
+                 Check: (1) genuine pitch-black gaps (`razor`), (2) unrecovered Log/skin-tone/exposure defects (`grade`), (3) raw burned-in source subtitles vs `T1` caption stacking/collisions (`caps`), (4) `G1`/`T2` overlay legibility, face/caption clearance, opaque backdrops blocking footage, literal `{{...}}` template placeholders, and unsolicited `01/06` counters/progress bars (`gfx`). \
+                 {clip_fixes_schema} \
+                 Reply ONLY with JSON: {{\"summary\": string, \"issues\": [{{\"message\": string, \"clip_id\": string | null, \"target_role\": \"gfx\" | \"caps\" | \"grade\" | \"b_roll\" | \"razor\"}}], \"warnings\": [{{\"message\": string, \"clip_id\": string | null, \"target_role\": \"gfx\" | \"caps\" | \"grade\" | \"b_roll\" | \"razor\"}}], \"clip_fixes\": [...]}}."
             )
         };
-        let qa_rubric = get_skill_resource("skill://director-core/references/critique-and-qa.md")
-            .map(|r| format!("\n\n## {}/{}\n{}", r.skill_name, r.relative_path, r.content))
-            .unwrap_or_default();
+        let qa_rubric = if is_programmatic_zero_asset {
+            get_skill_resource("skill://director-core/references/critique-and-qa.md")
+                .map(|r| format!("\n\n## {}/{}\n{}", r.skill_name, r.relative_path, r.content))
+                .unwrap_or_default()
+        } else {
+            FOOTAGE_EDIT_QA_RUBRIC.to_string()
+        };
         let base_system_prompt = if is_programmatic_zero_asset {
             "You are Solaris Multimodal QA Director reviewing a programmatic motion-graphics video (G1 HTML/SVG/GSAP + optional T1 captions, intentionally 0 camera clips). Never penalize the absence of camera footage; judge graphic craft, legibility, safe-zone separation, anti-chrome hygiene (no unsolicited 01/06 counters or useless bottom loading bars), and composition honestly using the rubric below. Reply ONLY with valid JSON."
         } else {
-            "You are Solaris Multimodal QA Director. Be strict and honest: blank/pitch-black backgrounds, clipped text, overlapping badges, or missing visual graphics are critical issues, not minor warnings. Evaluate every frame using the rubric below. Reply ONLY with valid JSON."
+            "You are Solaris Multimodal QA Director reviewing a real camera footage edit (V1/V2 + optional T1 captions + compact transparent G1/T2 overlays). Do not penalize clean footage without overlays or raw camera edge framing; focus on blank gaps, color/skin-tone fidelity, burned-in subtitle vs T1 collision, overlay transparency/clearance, and literal `{{...}}` placeholders using the rubric below. Reply ONLY with valid JSON."
         };
         let system_prompt = format!("{base_system_prompt}{qa_rubric}");
 
@@ -600,6 +827,64 @@ pub(super) fn parse_vision_qa_output(text: &str) -> (Option<String>, Vec<QaCheck
     (summary, checks)
 }
 
+fn normalize_target_role(raw: Option<&str>) -> Option<&'static str> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "gfx" | "g1" | "t2" => Some("gfx"),
+        "caps" | "cap" | "caption" | "captions" | "t1" => Some("caps"),
+        "grade" | "color" | "fx" => Some("grade"),
+        "b_roll" | "broll" | "b-roll" | "v2" => Some("b_roll"),
+        "razor" | "spine" | "v1" => Some("razor"),
+        _ => None,
+    }
+}
+
+fn build_vision_check_item(
+    id: String,
+    severity: QaSeverity,
+    item: VisionQaIssueItem,
+) -> Option<QaCheckItem> {
+    let (message, clip_id, target_role, fix_hint) = match item {
+        VisionQaIssueItem::Text(msg) => (msg, None, None, None),
+        VisionQaIssueItem::Structured {
+            message,
+            clip_id,
+            target_role,
+            fix_hint,
+        } => (message, clip_id, target_role, fix_hint),
+    };
+    if message.trim().is_empty() {
+        return None;
+    }
+    let norm_role = normalize_target_role(target_role.as_deref());
+    let category = match norm_role {
+        Some("caps") => "captions",
+        Some("grade") => "color",
+        Some("razor" | "b_roll") => "timeline",
+        _ => "visual",
+    };
+    Some(QaCheckItem {
+        id,
+        category: category.to_string(),
+        severity,
+        message,
+        time_sec: None,
+        auto_fixed: false,
+        code: norm_role.map(|r| format!("vision_role_{r}")),
+        clip_id: clip_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        fix_hint: fix_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ..Default::default()
+    })
+}
+
 pub(super) fn parse_vision_qa_detailed(
     text: &str,
 ) -> (Option<String>, Vec<QaCheckItem>, Vec<VisionClipFix>) {
@@ -624,39 +909,33 @@ pub(super) fn parse_vision_qa_detailed(
         } else {
             Some(parsed.summary)
         };
-        for (idx, issue) in parsed
-            .issues
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .take(4)
-            .enumerate()
-        {
-            out.push(QaCheckItem {
-                id: format!("vision-issue-{idx}"),
-                category: "visual".to_string(),
-                severity: QaSeverity::Issue,
-                message: issue,
-                time_sec: None,
-                auto_fixed: false,
-                ..Default::default()
-            });
+        let mut issue_idx = 0usize;
+        for item in parsed.issues {
+            if issue_idx >= 4 {
+                break;
+            }
+            if let Some(chk) = build_vision_check_item(
+                format!("vision-issue-{issue_idx}"),
+                QaSeverity::Issue,
+                item,
+            ) {
+                out.push(chk);
+                issue_idx += 1;
+            }
         }
-        for (idx, w) in parsed
-            .warnings
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .take(4)
-            .enumerate()
-        {
-            out.push(QaCheckItem {
-                id: format!("vision-warn-{idx}"),
-                category: "visual".to_string(),
-                severity: QaSeverity::Warning,
-                message: w,
-                time_sec: None,
-                auto_fixed: false,
-                ..Default::default()
-            });
+        let mut warn_idx = 0usize;
+        for item in parsed.warnings {
+            if warn_idx >= 4 {
+                break;
+            }
+            if let Some(chk) = build_vision_check_item(
+                format!("vision-warn-{warn_idx}"),
+                QaSeverity::Warning,
+                item,
+            ) {
+                out.push(chk);
+                warn_idx += 1;
+            }
         }
         let fixes: Vec<VisionClipFix> = parsed
             .clip_fixes
@@ -721,6 +1000,32 @@ mod tests {
         assert_eq!(times.len(), 2);
         assert!((times[0] - 2.72).abs() < 1e-6, "got {}", times[0]);
         assert!((times[1] - 10.72).abs() < 1e-6, "got {}", times[1]);
+
+        let t2 = proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap();
+        t2.clips.push(Clip {
+            id: "t2-title".into(),
+            label: "t2-title".into(),
+            start_sec: 12.0,
+            duration_sec: 4.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: json!({}),
+                    inline_html: Some("<div/>".into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        let target_t2: HashSet<String> = ["t2-title".to_string()].into_iter().collect();
+        let t2_times = compute_clip_sample_timestamps(&proj, &target_t2);
+        assert_eq!(t2_times.len(), 1);
+        assert!((t2_times[0] - 14.72).abs() < 1e-6, "got {}", t2_times[0]);
     }
 
     #[test]
@@ -730,5 +1035,263 @@ mod tests {
         assert!((settled_scene_offset(3.5) - 2.38).abs() < 1e-6);
         assert!((settled_scene_offset(4.0) - 2.72).abs() < 1e-6);
         assert!((settled_scene_offset(6.0) - 4.08).abs() < 1e-6);
+    }
+
+    #[test]
+    fn footage_project_sample_timestamps_merge_g1_t2_overlays_with_footage_anchors() {
+        use solaris_core_ir::{MediaAsset, MediaIntelligenceManifest, MediaKind};
+
+        let mut proj = Project::new_default("footage_qa_samples", AspectPreset::Vertical9x16);
+        proj.media_pool.push(MediaAsset {
+            id: "v1-m".into(),
+            name: "talk.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: "/tmp/talk.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 20.0,
+                ..MediaIntelligenceManifest::default()
+            },
+        });
+        proj.tracks
+            .iter_mut()
+            .find(|t| t.id == "v1")
+            .unwrap()
+            .clips
+            .push(Clip {
+                id: "v1-c1".into(),
+                label: "Main".into(),
+                start_sec: 0.0,
+                duration_sec: 20.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Media {
+                    media_id: "v1-m".into(),
+                    ken_burns: false,
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        proj.tracks
+            .iter_mut()
+            .find(|t| t.id == "g1")
+            .unwrap()
+            .clips
+            .push(Clip {
+                id: "g1-card".into(),
+                label: "Card".into(),
+                start_sec: 2.0,
+                duration_sec: 3.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Gfx {
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: json!({}),
+                        inline_html: Some("<div/>".into()),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        proj.tracks
+            .iter_mut()
+            .find(|t| t.id == "t2")
+            .unwrap()
+            .clips
+            .push(Clip {
+                id: "t2-title".into(),
+                label: "Title".into(),
+                start_sec: 12.0,
+                duration_sec: 3.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Gfx {
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: json!({}),
+                        inline_html: Some("<div/>".into()),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+
+        let times = compute_project_sample_timestamps(&proj, 0.0, 20.0);
+        // 2 settled overlays (~4.04s, ~14.04s) + 3 footage anchors (0.5s, 10.0s, 17.0s) = 5 timestamps
+        assert_eq!(times.len(), 5, "got {times:?}");
+        assert!(times.iter().any(|t| (*t - 0.5).abs() < 1e-6));
+        assert!(times.iter().any(|t| (*t - 4.04).abs() < 1e-2));
+        assert!(times.iter().any(|t| (*t - 10.0).abs() < 1e-6));
+        assert!(times.iter().any(|t| (*t - 14.04).abs() < 1e-2));
+        assert!(times.iter().any(|t| (*t - 17.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn parse_vision_qa_detailed_supports_structured_target_role_and_clip_id() {
+        let raw = r#"{
+            "summary": "Caption stacks over burned-in subs; literal template token visible",
+            "issues": [
+                {"message": "Duplicate T1 pill collides with raw subtitles", "clip_id": "cap-1", "target_role": "caps"},
+                {"message": "Literal {{title}} rendered", "clip_id": "g1-badge", "target_role": "gfx"}
+            ],
+            "warnings": [
+                {"message": "Slightly flat skin tones", "target_role": "grade"}
+            ],
+            "clip_fixes": []
+        }"#;
+        let (_, checks, _) = parse_vision_qa_detailed(raw);
+        assert_eq!(checks.len(), 3);
+        assert_eq!(checks[0].category, "captions");
+        assert_eq!(checks[0].clip_id.as_deref(), Some("cap-1"));
+        assert_eq!(checks[0].code.as_deref(), Some("vision_role_caps"));
+        assert_eq!(checks[1].category, "visual");
+        assert_eq!(checks[1].clip_id.as_deref(), Some("g1-badge"));
+        assert_eq!(checks[2].category, "color");
+        assert_eq!(checks[2].clip_id, None);
+    }
+
+    #[test]
+    fn footage_project_sample_timestamps_include_cut_seam_when_floating_overlay_spans_shot_cut() {
+        use solaris_core_ir::{MediaAsset, MediaIntelligenceManifest, MediaKind};
+
+        let mut proj = Project::new_default("cut_seam_samples", AspectPreset::Vertical9x16);
+        proj.media_pool.push(MediaAsset {
+            id: "m1".into(),
+            name: "clip.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: "/tmp/clip.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 24.0,
+                // Source cut at 11.0s; with source_in=2.0s & rate=1.5 -> timeline cut at 6.0s inside v1-a
+                scene_cuts: vec![11.0],
+                ..MediaIntelligenceManifest::default()
+            },
+        });
+        let v1 = proj.tracks.iter_mut().find(|t| t.id == "v1").unwrap();
+        v1.clips.push(Clip {
+            id: "v1-a".into(),
+            label: "A1".into(),
+            start_sec: 0.0,
+            duration_sec: 10.0,
+            source_in_sec: 2.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: Some(1.5),
+            speed_ramp: None,
+        });
+        v1.clips.push(Clip {
+            id: "v1-b".into(),
+            label: "A2".into(),
+            start_sec: 10.0,
+            duration_sec: 10.0,
+            source_in_sec: 17.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        // Floating pill (duration 3.0s < 6.0s) spanning mapped scene cut at 6.0s -> expects seam sample at ~6.15s
+        g1.clips.push(Clip {
+            id: "g1-pill".into(),
+            label: "Pill".into(),
+            start_sec: 4.5,
+            duration_sec: 3.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: json!({}),
+                    inline_html: Some("<div class=\"clip\">Pill</div>".into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        // Full-canvas or long (>= 6.0s) overlay must NOT trigger extra cut-seam samples
+        g1.clips.push(Clip {
+            id: "g1-long".into(),
+            label: "Border".into(),
+            start_sec: 1.0,
+            duration_sec: 12.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: json!({}),
+                    inline_html: Some("<div class=\"clip\">Border</div>".into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let t2 = proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap();
+        // Floating title spanning V1 boundary at 10.0s, ending at 10.4s -> seam sample clamped inside 10.35s
+        t2.clips.push(Clip {
+            id: "t2-title".into(),
+            label: "Title".into(),
+            start_sec: 8.8,
+            duration_sec: 1.6,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: json!({}),
+                    inline_html: Some("<div class=\"clip\">Title</div>".into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let times = compute_project_sample_timestamps(&proj, 0.0, 20.0);
+        assert!(times.len() <= MAX_VISION_FRAMES, "got {times:?}");
+        assert!(
+            times.iter().any(|t| (*t - 6.15).abs() < 1e-6),
+            "expected cut-seam sample at 6.15s in {times:?}"
+        );
+        assert!(
+            times.iter().any(|t| (*t - 10.15).abs() < 1e-6),
+            "expected cut-seam sample at 10.15s in {times:?}"
+        );
     }
 }
