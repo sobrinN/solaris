@@ -566,7 +566,7 @@ export function ExportModal({
 
           <SolarField label="File Name">
             {(field) => (
-              <div className="flex h-9 items-center overflow-hidden rounded-xl border border-areia/14 bg-void/75 focus-within:border-laranja-criacao">
+              <div className="solaris-focus-within flex h-9 items-center overflow-hidden rounded-xl border border-areia/14 bg-void/75">
                 <input
                   {...field}
                   type="text"
@@ -655,7 +655,7 @@ export function ExportModal({
                   value={targetLufsInput}
                   onChange={(e) => setTargetLufsInput(e.target.value)}
                   onBlur={() => setTargetLufsInput(String(parseClampedLufs()))}
-                  className="tabular-nums h-9 w-full rounded-xl border border-areia/14 bg-void/75 px-3 text-xs text-areia outline-none focus:border-laranja-criacao disabled:opacity-60"
+                  className="solaris-focus-ring tabular-nums h-9 w-full rounded-xl border border-areia/14 bg-void/75 px-3 text-xs text-areia disabled:opacity-60"
                 />
               )}
             </SolarField>

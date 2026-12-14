@@ -448,7 +448,7 @@ export function PreEditorChat({
               e.preventDefault();
               handleFilesAdded(e.dataTransfer.files);
             }}
-            className="rounded-[24px] border border-areia/14 bg-carbono/82 shadow-[0_24px_64px_-24px_rgba(0,0,0,0.85)] backdrop-blur-xl"
+            className="solaris-focus-within rounded-[24px] border border-areia/14 bg-carbono/82 shadow-[0_24px_64px_-24px_rgba(0,0,0,0.85)] backdrop-blur-xl"
           >
             {/* Integrated Top Mode & Model Context Strip */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-areia/[0.08] px-4 py-2">
