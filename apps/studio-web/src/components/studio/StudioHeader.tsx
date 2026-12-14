@@ -18,6 +18,7 @@ import type {
   ProjectSummary,
 } from "@solaris/engine-client";
 import { SolarisWordmark } from "../SolarisBrand";
+import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { ProjectManagerPopover } from "./ProjectManagerPopover";
 
 interface StudioHeaderProps {
@@ -138,8 +139,8 @@ export function StudioHeader({
           </button>
         </div>
 
-        <button
-          type="button"
+        <SolarToggleButton
+          active={swarmCursorsEnabled}
           onClick={onToggleSwarmCursors}
           title={
             wsConnected
@@ -153,6 +154,7 @@ export function StudioHeader({
           }`}
         >
           <span
+            aria-hidden="true"
             className={`h-1.5 w-1.5 rounded-full ${
               wsConnected ? "bg-amarelo-ideias solar-pulse-dot" : "bg-vermelho-foco"
             }`}
@@ -172,12 +174,12 @@ export function StudioHeader({
               })}
             </span>
           ) : (
-            <Users className="h-3 w-3 text-laranja-criacao" />
+            <Users className="h-3 w-3 text-laranja-criacao" aria-hidden="true" />
           )}
           <span className="font-medium">
             {swarmCursorsEnabled ? "Swarm Live" : "Focus Mode"}
           </span>
-        </button>
+        </SolarToggleButton>
       </div>
 
       {/* Right Zone: Studio Utilities + Primary Export CTA */}
@@ -199,18 +201,21 @@ export function StudioHeader({
             )}
           </button>
 
-          <button
-            type="button"
-            onClick={onOpenAiSettings}
-            className="flex h-7 items-center gap-1.5 rounded-full border border-areia/10 bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
-            title="OpenRouter API Key, Model Advisor & MCP Mode"
-            aria-label="AI Settings"
-          >
-            <Cpu className="h-3 w-3 text-amarelo-ideias" />
-            <span className="hidden xl:inline">
-              {agentStatus?.openrouter_configured ? "AI Ready" : "AI Keys"}
-            </span>
-          </button>
+          {(() => {
+            const aiStatusLabel = agentStatus?.openrouter_configured ? "AI Ready" : "AI Keys";
+            return (
+              <button
+                type="button"
+                onClick={onOpenAiSettings}
+                className="flex h-7 items-center gap-1.5 rounded-full border border-areia/10 bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
+                title="OpenRouter API Key, Model Advisor & MCP Mode"
+                aria-label={`${aiStatusLabel} — AI Settings`}
+              >
+                <Cpu className="h-3 w-3 text-amarelo-ideias" aria-hidden="true" />
+                <span className="hidden xl:inline">{aiStatusLabel}</span>
+              </button>
+            );
+          })()}
 
           <button
             type="button"

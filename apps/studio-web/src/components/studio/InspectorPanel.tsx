@@ -30,6 +30,8 @@ import {
 import type { SelectedClip } from "../../lib/timelineSelection";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
+import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
+import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 interface InspectorPanelProps {
   grade: ColorGrade;
@@ -438,19 +440,16 @@ export function InspectorPanel({
     Math.abs(grade.gain.b) > 0.005;
 
   return (
+    <SolarTabs value={activeTab} onValueChange={setInspectorTab}>
     <aside className="solaris-panel flex h-full flex-col overflow-hidden rounded-xl text-xs">
       {/* Pro Segmented Inspector Tabs (h-9) */}
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-areia/[0.08] px-2.5">
-        <div
-          role="tablist"
-          aria-label="Inspector sections"
+        <SolarTabList
+          label="Inspector sections"
           className="flex items-center gap-0.5 rounded-full border border-areia/10 bg-void/75 p-0.5 text-[10px]"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "color"}
-            onClick={() => setInspectorTab("color")}
+          <SolarTab
+            value="color"
             className={`rounded-full px-2.5 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
               activeTab === "color"
                 ? "bg-laranja-criacao/25 text-areia"
@@ -458,12 +457,9 @@ export function InspectorPanel({
             }`}
           >
             Color
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "captions"}
-            onClick={() => setInspectorTab("captions")}
+          </SolarTab>
+          <SolarTab
+            value="captions"
             className={`rounded-full px-2.5 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
               activeTab === "captions"
                 ? "bg-laranja-criacao/25 text-areia"
@@ -471,24 +467,21 @@ export function InspectorPanel({
             }`}
           >
             Captions
-          </button>
+          </SolarTab>
           {hasClipControls && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "clip"}
-              onClick={() => setInspectorTab("clip")}
+            <SolarTab
+              value="clip"
               className={`flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
                 activeTab === "clip"
                   ? "bg-amarelo-ideias/20 text-amarelo-ideias"
                   : "text-areia/65 hover:text-areia"
               }`}
             >
-              <span className="h-1.5 w-1.5 rounded-full bg-amarelo-ideias" />
+              <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amarelo-ideias" />
               <span>Clip</span>
-            </button>
+            </SolarTab>
           )}
-        </div>
+        </SolarTabList>
         {activeTab !== "color" && (
           <span className="truncate text-[10px] font-medium text-areia/45">
             {activeTab === "clip" && selectedClip ? selectedClip.clip.label : "Word-sync"}
@@ -497,8 +490,7 @@ export function InspectorPanel({
       </div>
 
       <div className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
-      {activeTab === "clip" && (
-        <>
+      <SolarTabPanel value="clip" className="flex flex-col gap-2">
       {/* Contextual Selected GFX Prop Editor */}
       {selectedClip && selectedGfx && (
         <div
@@ -1148,13 +1140,13 @@ export function InspectorPanel({
                 {effectiveRate.toFixed(2)}×
               </span>
             </label>
-            <div className="grid grid-cols-4 gap-1">
+            <SolarToggleGroup label="Playback speed presets" className="grid grid-cols-4 gap-1">
               {SPEED_QUICK_RATES.map((rate) => {
                 const active = Math.abs(effectiveRate - rate) < 0.01;
                 return (
-                  <button
+                  <SolarToggleButton
                     key={rate}
-                    type="button"
+                    active={active}
                     onClick={() => {
                       editingSpeedRef.current = false;
                       setSpeedDraft(rate);
@@ -1167,17 +1159,17 @@ export function InspectorPanel({
                     }`}
                   >
                     {rate}×
-                  </button>
+                  </SolarToggleButton>
                 );
               })}
-            </div>
-            <div className="grid grid-cols-2 gap-1.5">
+            </SolarToggleGroup>
+            <SolarToggleGroup label="Speed ramp presets" className="grid grid-cols-2 gap-1.5">
               {SPEED_RAMPS.map((ramp) => {
                 const active = activeRamp === ramp.id;
                 return (
-                  <button
+                  <SolarToggleButton
                     key={ramp.id}
-                    type="button"
+                    active={active}
                     onClick={() =>
                       onUpdateClipSpeed(
                         selectedClip.trackId,
@@ -1193,21 +1185,22 @@ export function InspectorPanel({
                     }`}
                   >
                     {ramp.label}
-                  </button>
+                  </SolarToggleButton>
                 );
               })}
-            </div>
+            </SolarToggleGroup>
           </div>
         );
       })()}
 
-        </>
-      )}
+      </SolarTabPanel>
 
       {/* Interactive 3-Way Color Wheels + Sliders */}
-      <div
+      <SolarTabPanel
+        value="color"
+        keepMounted
         data-cursor-anchor="color.inspector"
-        className={activeTab === "color" ? "space-y-2.5" : "hidden"}
+        className="space-y-2.5"
       >
         <div className="flex items-center justify-between gap-1.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-areia/60">
           <span>Master Wheels</span>
@@ -1480,13 +1473,13 @@ export function InspectorPanel({
               <span className="text-areia/40">1-click grade</span>
             )}
           </div>
-          <div className="grid grid-cols-2 gap-1.5">
+          <SolarToggleGroup label="Color look presets" className="grid grid-cols-2 gap-1.5">
             {COLOR_LOOK_PRESETS.map((preset) => {
               const active = activeLookId === preset.id;
               return (
-                <button
+                <SolarToggleButton
                   key={preset.id}
-                  type="button"
+                  active={active}
                   title={preset.description}
                   onClick={() => {
                     const next = applyColorLook(grade, preset);
@@ -1507,17 +1500,19 @@ export function InspectorPanel({
                     }}
                   />
                   <span className="truncate text-[10px] font-medium">{preset.label}</span>
-                </button>
+                </SolarToggleButton>
               );
             })}
-          </div>
+          </SolarToggleGroup>
         </div>
-      </div>
+      </SolarTabPanel>
 
       {/* Captions */}
-      <div
+      <SolarTabPanel
+        value="captions"
+        keepMounted
         data-cursor-anchor="captions.inspector"
-        className={activeTab === "captions" ? "space-y-3" : "hidden"}
+        className="space-y-3"
       >
         {onAutoCaptions && (
           <button
@@ -1539,11 +1534,11 @@ export function InspectorPanel({
           <span>Caption Style</span>
           <span className="text-areia/45">word-by-word</span>
         </div>
-        <div className="grid grid-cols-2 gap-1.5">
+        <SolarToggleGroup label="Caption style presets" className="grid grid-cols-2 gap-1.5">
           {CAPTION_PRESETS.map((preset) => (
-            <button
+            <SolarToggleButton
               key={preset.id}
-              type="button"
+              active={captionPreset === preset.id}
               onClick={() => {
                 setCaptionPreset(preset.id);
                 onUpdateCaptionPreset?.(preset.id);
@@ -1555,9 +1550,9 @@ export function InspectorPanel({
               }`}
             >
               {preset.label}
-            </button>
+            </SolarToggleButton>
           ))}
-        </div>
+        </SolarToggleGroup>
 
         {onApplyStyleToAllCaptions && (() => {
           const selectedCaptionFont = resolveSelectedCaptionFont(selectedCaption?.font_family);
@@ -1604,7 +1599,7 @@ export function InspectorPanel({
           </div>
           );
         })()}
-      </div>
+      </SolarTabPanel>
 
       {/* Swarm Telemetry */}
       <div className="mt-auto space-y-1.5 border-t border-areia/[0.08] pt-2.5">
@@ -1645,5 +1640,6 @@ export function InspectorPanel({
         </div>
       </div>
     </aside>
+    </SolarTabs>
   );
 }

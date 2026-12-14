@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Search, Terminal, Trash2, X } from "lucide-react";
 import type { LogEntry } from "@solaris/engine-client";
+import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
+import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 import { DiagnosticLogList } from "./DiagnosticLogList";
 
 interface LogsDrawerProps {
@@ -30,6 +32,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
   const [clearing, setClearing] = useState(false);
   const [clearError, setClearError] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
     return () => {
@@ -78,6 +81,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
     };
     if (!navigator.clipboard?.writeText) {
       setCopyStatus("failed");
+      announce("Failed to copy diagnostic logs", "assertive");
       scheduleReset();
       return;
     }
@@ -85,10 +89,12 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
       .writeText(text)
       .then(() => {
         setCopyStatus("copied");
+        announce("Diagnostic logs copied to clipboard", "polite");
         scheduleReset();
       })
       .catch(() => {
         setCopyStatus("failed");
+        announce("Failed to copy diagnostic logs", "assertive");
         scheduleReset();
       });
   };
@@ -184,7 +190,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-areia/10 bg-void/45 px-4 py-2">
-          <div className="flex items-center gap-1">
+          <SolarToggleGroup label="Log severity filter" className="flex items-center gap-1">
             {(
               [
                 ["all", "All"],
@@ -193,9 +199,9 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
                 ["info", "Info+"],
               ] as const
             ).map(([key, label]) => (
-              <button
+              <SolarToggleButton
                 key={key}
-                type="button"
+                active={filter === key}
                 onClick={() => setFilter(key)}
                 className={`rounded-full px-2.5 py-1 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
                   filter === key
@@ -204,9 +210,9 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
                 }`}
               >
                 {label}
-              </button>
+              </SolarToggleButton>
             ))}
-          </div>
+          </SolarToggleGroup>
           <div className="relative min-w-[200px] flex-1 max-w-xs">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-areia/40" />
             <input
@@ -219,11 +225,12 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
           </div>
         </div>
 
-        {clearError && (
-          <div className="mx-4 mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-1.5 text-[11px] text-areia">
-            {clearError}
-          </div>
-        )}
+        <SolarLiveRegion
+          variant="alert"
+          className="mx-4 mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-1.5 text-[11px] text-areia"
+        >
+          {clearError}
+        </SolarLiveRegion>
 
         <div className="solaris-scroll min-h-0 flex-1 overflow-y-auto p-4">
           <DiagnosticLogList

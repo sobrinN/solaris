@@ -28,7 +28,10 @@ import {
   supportsExportDestinationPicker,
   type ExportDestinationTarget,
 } from "../../lib/exportDelivery";
+import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
+import { SolarProgressBar } from "../ui/SolarProgressBar";
 import { SolarSelect } from "../ui/SolarSelect";
+import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 interface ExportModalProps {
   open: boolean;
@@ -89,12 +92,45 @@ export function ExportModal({
 
   const isDesktop = isDesktopTauri();
   const destinationPickerAvailable = supportsExportDestinationPicker();
+  const { announceProgress } = useLiveAnnouncer();
 
   const isJobActive =
     activeJob !== null &&
     (activeJob.state === "queued" ||
       activeJob.state === "rendering_gfx" ||
       activeJob.state === "compositing");
+
+  useEffect(() => {
+    if (!activeJob) return;
+    const percent = Math.round(Math.max(0, Math.min(1, activeJob.progress)) * 100);
+    const key = `export:${activeJob.id}`;
+    if (activeJob.state === "completed") {
+      announceProgress(key, 100, `Export complete: ${activeJob.stage_label}`, {
+        terminal: true,
+        politeness: "polite",
+      });
+    } else if (activeJob.state === "failed") {
+      announceProgress(
+        key,
+        percent,
+        `Export failed: ${activeJob.error ?? activeJob.stage_label}`,
+        {
+          terminal: true,
+          politeness: "assertive",
+        },
+      );
+    } else if (isJobActive) {
+      announceProgress(key, percent, `Export ${percent}%: ${activeJob.stage_label}`);
+    }
+  }, [
+    activeJob?.id,
+    activeJob?.state,
+    activeJob?.progress,
+    activeJob?.stage_label,
+    activeJob?.error,
+    isJobActive,
+    announceProgress,
+  ]);
 
   useEffect(() => {
     setFileNameInput(sanitizeExportBaseName(projectName));
@@ -429,11 +465,12 @@ export function ExportModal({
         </div>
 
         <div className="mt-4 space-y-3.5 text-xs">
-          {submitError && (
-            <div className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia">
-              {submitError}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia"
+          >
+            {submitError}
+          </SolarLiveRegion>
 
           <div>
             <label className="mb-1.5 block text-[11px] uppercase tracking-[0.14em] text-areia/60">
@@ -515,13 +552,12 @@ export function ExportModal({
                 </div>
               )}
               {destinationPickerAvailable && !isDesktop && (
-                <div
-                  role="group"
-                  aria-label="Web save mode"
+                <SolarToggleGroup
+                  label="Web save mode"
                   className="flex shrink-0 items-center gap-0.5 rounded-full border border-areia/12 bg-carbono p-0.5 text-[10px]"
                 >
-                  <button
-                    type="button"
+                  <SolarToggleButton
+                    active={webSaveMode === "downloads"}
                     disabled={pickingDestination || isJobActive}
                     onClick={() => {
                       setWebSaveMode("downloads");
@@ -534,9 +570,9 @@ export function ExportModal({
                     }`}
                   >
                     Downloads
-                  </button>
-                  <button
-                    type="button"
+                  </SolarToggleButton>
+                  <SolarToggleButton
+                    active={webSaveMode === "save_as"}
                     disabled={pickingDestination || isJobActive}
                     onClick={() => {
                       setWebSaveMode("save_as");
@@ -549,8 +585,8 @@ export function ExportModal({
                     }`}
                   >
                     Save As
-                  </button>
-                </div>
+                  </SolarToggleButton>
+                </SolarToggleGroup>
               )}
             </div>
           </div>
@@ -672,80 +708,98 @@ export function ExportModal({
                 </span>
               </div>
 
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-grafite">
-                <div
-                  className="h-full w-full origin-left rounded-full bg-gradient-to-r from-laranja-criacao to-amarelo-ideias transition-transform duration-300 motion-reduce:transition-none"
-                  style={{ transform: `scaleX(${progressScale})` }}
-                />
-              </div>
+              <SolarProgressBar
+                value={Math.round(progressScale * 100)}
+                label="Export render progress"
+                valueText={`${activeJob.stage_label} (${Math.round(progressScale * 100)}%)`}
+                barClassName="h-full w-full origin-left rounded-full bg-gradient-to-r from-laranja-criacao to-amarelo-ideias transition-transform duration-300 motion-reduce:transition-none"
+              />
 
-              {currentDelivery?.status === "saving" && (
-                <div className="flex items-center gap-1.5 pt-0.5 text-[11px] text-areia/80">
-                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amarelo-ideias motion-reduce:animate-none" />
-                  <span className="truncate">
-                    Saving video to {currentDelivery.location}...
-                  </span>
-                </div>
-              )}
+              <SolarLiveRegion
+                variant="status"
+                className={
+                  currentDelivery?.status === "saved"
+                    ? "flex items-center justify-between gap-2 rounded-lg border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-2.5 py-2 text-[11px] text-areia"
+                    : currentDelivery?.status === "saving"
+                      ? "flex items-center gap-1.5 pt-0.5 text-[11px] text-areia/80"
+                      : "flex items-center justify-between gap-2 pt-0.5"
+                }
+              >
+                {currentDelivery?.status === "saving" && (
+                  <>
+                    <Loader2
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 animate-spin text-amarelo-ideias motion-reduce:animate-none"
+                    />
+                    <span className="truncate">
+                      Saving video to {currentDelivery.location}...
+                    </span>
+                  </>
+                )}
+                {currentDelivery?.status === "saved" && (
+                  <>
+                    <span
+                      className="min-w-0 flex-1 truncate"
+                      title={currentDelivery.location}
+                    >
+                      {currentDelivery.browserDownload ? "Downloaded to" : "Saved to"}{" "}
+                      {currentDelivery.location}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={manualSaving}
+                      onClick={() => void handleManualSave()}
+                      className="shrink-0 rounded-full border border-amarelo-ideias/45 bg-carbono px-2.5 py-0.5 text-[10px] font-medium text-amarelo-ideias hover:bg-accent disabled:opacity-50"
+                    >
+                      {manualSaving ? "Saving..." : "Save Again"}
+                    </button>
+                  </>
+                )}
+                {activeJob.state === "completed" && !currentDelivery && (
+                  <>
+                    <span
+                      className="min-w-0 flex-1 truncate text-[10px] text-areia/65"
+                      title={activeJob.output_path ?? undefined}
+                    >
+                      Ready to download
+                    </span>
+                    <button
+                      type="button"
+                      disabled={manualSaving}
+                      onClick={() => void handleManualSave()}
+                      className="shrink-0 rounded-full border border-amarelo-ideias/45 bg-carbono px-2.5 py-1 text-[10px] font-medium text-amarelo-ideias hover:bg-accent disabled:opacity-50"
+                    >
+                      {manualSaving ? "Saving..." : "Save Video"}
+                    </button>
+                  </>
+                )}
+              </SolarLiveRegion>
 
-              {currentDelivery?.status === "saved" && (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-2.5 py-2 text-[11px] text-areia">
-                  <span
-                    className="min-w-0 flex-1 truncate"
-                    title={currentDelivery.location}
-                  >
-                    {currentDelivery.browserDownload ? "Downloaded to" : "Saved to"}{" "}
-                    {currentDelivery.location}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={manualSaving}
-                    onClick={() => void handleManualSave()}
-                    className="shrink-0 rounded-full border border-amarelo-ideias/45 bg-carbono px-2.5 py-0.5 text-[10px] font-medium text-amarelo-ideias hover:bg-accent disabled:opacity-50"
-                  >
-                    {manualSaving ? "Saving..." : "Save Again"}
-                  </button>
-                </div>
-              )}
+              <SolarLiveRegion
+                variant="alert"
+                className="space-y-1.5 rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 p-2 text-[11px] text-areia"
+              >
+                {currentDelivery?.status === "error" && (
+                  <>
+                    <div className="break-words">{currentDelivery.error}</div>
+                    <button
+                      type="button"
+                      disabled={manualSaving}
+                      onClick={() => void handleManualSave()}
+                      className="rounded-full border border-areia/25 bg-carbono px-2.5 py-0.5 text-[10px] font-medium text-areia hover:bg-accent disabled:opacity-50"
+                    >
+                      {manualSaving ? "Retrying..." : "Retry Download"}
+                    </button>
+                  </>
+                )}
+              </SolarLiveRegion>
 
-              {currentDelivery?.status === "error" && (
-                <div className="space-y-1.5 rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 p-2 text-[11px] text-areia">
-                  <div className="break-words">{currentDelivery.error}</div>
-                  <button
-                    type="button"
-                    disabled={manualSaving}
-                    onClick={() => void handleManualSave()}
-                    className="rounded-full border border-areia/25 bg-carbono px-2.5 py-0.5 text-[10px] font-medium text-areia hover:bg-accent disabled:opacity-50"
-                  >
-                    {manualSaving ? "Retrying..." : "Retry Download"}
-                  </button>
-                </div>
-              )}
-
-              {activeJob.state === "completed" && !currentDelivery && (
-                <div className="flex items-center justify-between gap-2 pt-0.5">
-                  <span
-                    className="min-w-0 flex-1 truncate text-[10px] text-areia/65"
-                    title={activeJob.output_path ?? undefined}
-                  >
-                    Ready to download
-                  </span>
-                  <button
-                    type="button"
-                    disabled={manualSaving}
-                    onClick={() => void handleManualSave()}
-                    className="shrink-0 rounded-full border border-amarelo-ideias/45 bg-carbono px-2.5 py-1 text-[10px] font-medium text-amarelo-ideias hover:bg-accent disabled:opacity-50"
-                  >
-                    {manualSaving ? "Saving..." : "Save Video"}
-                  </button>
-                </div>
-              )}
-
-              {activeJob.error && (
-                <div className="break-words rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 p-2 text-[10px] text-areia">
-                  {activeJob.error}
-                </div>
-              )}
+              <SolarLiveRegion
+                variant="alert"
+                className="break-words rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 p-2 text-[10px] text-areia"
+              >
+                {activeJob.error}
+              </SolarLiveRegion>
             </div>
           )}
         </div>

@@ -18,6 +18,7 @@ import type {
   BrandReferenceKind,
   SolarisEngineClient,
 } from "@solaris/engine-client";
+import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
 
 interface BrandPlaybookDrawerProps {
@@ -61,6 +62,7 @@ export function BrandPlaybookDrawer({
   const [uploading, setUploading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
     if (open) {
@@ -128,14 +130,23 @@ export function BrandPlaybookDrawer({
 
   const handleUploadFiles = async (incoming: FileList | null) => {
     if (!incoming || incoming.length === 0) return;
+    const count = incoming.length;
     setUploading(true);
     setErrorMsg(null);
+    announce(
+      `Uploading and analyzing ${count} reference ${count === 1 ? "file" : "files"}`,
+      "polite",
+    );
     try {
       const updated = await client.uploadBrandMedia(
         draft.id,
         Array.from(incoming),
       );
       mergeServerMediaFields(updated);
+      announce(
+        `Uploaded ${count} reference ${count === 1 ? "file" : "files"}`,
+        "polite",
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to upload reference media");
     } finally {
@@ -222,11 +233,12 @@ export function BrandPlaybookDrawer({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
-          {errorMsg && (
-            <div className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia">
-              {errorMsg}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia"
+          >
+            {errorMsg}
+          </SolarLiveRegion>
 
           <div>
             <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
