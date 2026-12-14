@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Captions, Loader2, Plus, Volume2, VolumeX } from "lucide-react";
+import { AlertTriangle, Captions, Loader2, Lock, Plus, Volume2, VolumeX } from "lucide-react";
 import type {
   AudioSettings,
   CaptionBlock,
@@ -28,6 +28,7 @@ import {
   SLIDER_COMMIT_KEYS,
 } from "../../lib/inspectorConstants";
 import type { SelectedClip } from "../../lib/timelineSelection";
+import { clampClipTimingEdit } from "../../lib/timelineKeyboard";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 
@@ -69,6 +70,17 @@ interface InspectorPanelProps {
     playbackRate: number | null,
     speedRamp: SpeedRampPreset | null,
   ) => void;
+  onTrimOrMoveClip?: (
+    trackId: string,
+    clipId: string,
+    patch: {
+      new_start_sec?: number;
+      new_duration_sec?: number;
+      new_source_in_sec?: number;
+    },
+  ) => void;
+  selectedClipLocked?: boolean;
+  selectedMediaDurationSec?: number | null;
   onUpdateCaptionClip?: (
     trackId: string,
     clipId: string,
@@ -104,6 +116,21 @@ const SPEED_RAMPS: Array<{ id: SpeedRampPreset; label: string }> = [
   { id: "pulse", label: "Pulse" },
 ];
 
+const TIMING_STEP_DELTAS: Array<{ delta: number; label: string }> = [
+  { delta: -1, label: "−1s" },
+  { delta: -0.1, label: "−0.1s" },
+  { delta: 0.1, label: "+0.1s" },
+  { delta: 1, label: "+1s" },
+];
+
+type TimingField = "start" | "duration" | "source_in";
+
+const TIMING_FIELD_LABELS: Record<TimingField, string> = {
+  start: "Start",
+  duration: "Duration",
+  source_in: "Trim In",
+};
+
 export function InspectorPanel({
   grade,
   gradeTargetLabel = "Master Grade",
@@ -121,6 +148,9 @@ export function InspectorPanel({
   onUpdateClipAudio,
   onUpdateClipTransition,
   onUpdateClipSpeed,
+  onTrimOrMoveClip,
+  selectedClipLocked = false,
+  selectedMediaDurationSec = null,
   onUpdateCaptionClip,
   onUpdateCaptionPreset,
   onApplyStyleToAllCaptions,
@@ -141,6 +171,13 @@ export function InspectorPanel({
   const [audioDraft, setAudioDraft] = useState<AudioSettings | null>(null);
   const [transitionDurDraft, setTransitionDurDraft] = useState<number | null>(null);
   const [speedDraft, setSpeedDraft] = useState<number | null>(null);
+  const [timingDrafts, setTimingDrafts] = useState<{
+    start: string;
+    duration: string;
+    source_in: string;
+  }>({ start: "0.00", duration: "0.00", source_in: "0.00" });
+  const [activeTimingField, setActiveTimingField] = useState<TimingField>("start");
+  const editingTimingFieldRef = useRef<TimingField | null>(null);
   const propDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const captionColorDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPropsClipIdRef = useRef<string | null>(null);
@@ -197,6 +234,13 @@ export function InspectorPanel({
       setAudioDraft(selectedClip?.clip.audio ?? null);
       setTransitionDurDraft(selectedClip?.clip.transition_in?.duration_sec ?? null);
       setSpeedDraft(selectedClip?.clip.playback_rate ?? null);
+      editingTimingFieldRef.current = null;
+      setActiveTimingField("start");
+      setTimingDrafts({
+        start: (selectedClip?.clip.start_sec ?? 0).toFixed(2),
+        duration: (selectedClip?.clip.duration_sec ?? 0).toFixed(2),
+        source_in: (selectedClip?.clip.source_in_sec ?? 0).toFixed(2),
+      });
       if (selectedCaption) {
         setCaptionTextDraft(
           selectedCaption.words.map((w) => w.text).join(" ") ||
@@ -229,6 +273,22 @@ export function InspectorPanel({
     if (!editingSpeedRef.current && selectedClip) {
       setSpeedDraft(selectedClip.clip.playback_rate ?? null);
     }
+    if (selectedClip) {
+      setTimingDrafts((prev) => ({
+        start:
+          editingTimingFieldRef.current === "start"
+            ? prev.start
+            : selectedClip.clip.start_sec.toFixed(2),
+        duration:
+          editingTimingFieldRef.current === "duration"
+            ? prev.duration
+            : selectedClip.clip.duration_sec.toFixed(2),
+        source_in:
+          editingTimingFieldRef.current === "source_in"
+            ? prev.source_in
+            : selectedClip.clip.source_in_sec.toFixed(2),
+      }));
+    }
     if (!captionTextareaFocusedRef.current && selectedCaption) {
       setCaptionTextDraft(
         selectedCaption.words.map((w) => w.text).join(" ") ||
@@ -246,6 +306,9 @@ export function InspectorPanel({
   }, [
     selectedClip?.clip.id,
     selectedClip?.clip.label,
+    selectedClip?.clip.start_sec,
+    selectedClip?.clip.duration_sec,
+    selectedClip?.clip.source_in_sec,
     selectedClip?.clip.transform,
     selectedClip?.clip.audio,
     selectedClip?.clip.transition_in,
@@ -349,6 +412,53 @@ export function InspectorPanel({
     onUpdateClipAudio(selectedClip.trackId, selectedClip.clip.id, next);
   };
 
+  const commitTimingField = (field: TimingField, rawValue: string) => {
+    if (!selectedClip || !onTrimOrMoveClip || selectedClipLocked) return;
+    const parsed = parseFloat(rawValue);
+    if (!Number.isFinite(parsed)) {
+      setTimingDrafts({
+        start: selectedClip.clip.start_sec.toFixed(2),
+        duration: selectedClip.clip.duration_sec.toFixed(2),
+        source_in: selectedClip.clip.source_in_sec.toFixed(2),
+      });
+      return;
+    }
+    const patch = clampClipTimingEdit(
+      selectedClip.clip,
+      field,
+      parsed,
+      selectedMediaDurationSec,
+    );
+    if (patch) {
+      onTrimOrMoveClip(selectedClip.trackId, selectedClip.clip.id, patch);
+    } else {
+      setTimingDrafts({
+        start: selectedClip.clip.start_sec.toFixed(2),
+        duration: selectedClip.clip.duration_sec.toFixed(2),
+        source_in: selectedClip.clip.source_in_sec.toFixed(2),
+      });
+    }
+  };
+
+  const stepTimingField = (field: TimingField, deltaSec: number) => {
+    if (!selectedClip || !onTrimOrMoveClip || selectedClipLocked) return;
+    const base =
+      field === "start"
+        ? selectedClip.clip.start_sec
+        : field === "duration"
+          ? selectedClip.clip.duration_sec
+          : selectedClip.clip.source_in_sec;
+    const patch = clampClipTimingEdit(
+      selectedClip.clip,
+      field,
+      base + deltaSec,
+      selectedMediaDurationSec,
+    );
+    if (patch) {
+      onTrimOrMoveClip(selectedClip.trackId, selectedClip.clip.id, patch);
+    }
+  };
+
   const effectiveTransform = transformDraft ?? selectedClip?.clip.transform ?? null;
   const effectiveAudio = audioDraft ?? selectedClip?.clip.audio ?? null;
 
@@ -380,9 +490,13 @@ export function InspectorPanel({
     selectedClip.clip.payload.kind === "media" &&
     selectedMediaKind !== "image";
 
+  const showTimingControls =
+    selectedClip !== null && onTrimOrMoveClip !== undefined;
+
   const hasClipControls = Boolean(
     selectedClip &&
-      (selectedGfx ||
+      (showTimingControls ||
+        selectedGfx ||
         (selectedCaption && onUpdateCaptionClip) ||
         showTransformControls ||
         showAudioControls ||
@@ -499,6 +613,99 @@ export function InspectorPanel({
       <div className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
       {activeTab === "clip" && (
         <>
+      {/* Single-pointer Timing Card */}
+      {showTimingControls && selectedClip && (
+        <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/65">
+              Timing
+            </span>
+            <span className="flex min-w-0 items-center gap-1 truncate text-[10px] font-medium text-amarelo-ideias/90">
+              {selectedClipLocked && <Lock className="h-3 w-3 shrink-0 text-amarelo-ideias" />}
+              <span className="truncate">{selectedClip.clip.label}</span>
+            </span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1.5">
+            {(
+              [
+                ["start", "Start", 0],
+                ["duration", "Duration", 0.15],
+                ["source_in", "Trim In", 0],
+              ] as const
+            ).map(([field, label, minVal]) => {
+              const isActive = activeTimingField === field;
+              return (
+                <label key={field} className="block space-y-1">
+                  <span
+                    className={`block text-[10px] ${
+                      isActive ? "font-medium text-amarelo-ideias" : "text-areia/55"
+                    }`}
+                  >
+                    {label}
+                  </span>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      step="0.1"
+                      min={minVal}
+                      disabled={selectedClipLocked}
+                      aria-label={`${label} seconds`}
+                      value={timingDrafts[field]}
+                      onFocus={() => {
+                        editingTimingFieldRef.current = field;
+                        setActiveTimingField(field);
+                      }}
+                      onChange={(e) =>
+                        setTimingDrafts((prev) => ({ ...prev, [field]: e.target.value }))
+                      }
+                      onBlur={(e) => {
+                        editingTimingFieldRef.current = null;
+                        commitTimingField(field, e.currentTarget.value);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          editingTimingFieldRef.current = null;
+                          commitTimingField(field, e.currentTarget.value);
+                        }
+                      }}
+                      className={`tabular-nums w-full rounded-lg border bg-carbono py-1 pr-4 pl-2 text-[11px] text-areia outline-none transition-colors disabled:opacity-45 motion-reduce:transition-none ${
+                        isActive
+                          ? "border-laranja-criacao/65 focus:border-laranja-criacao"
+                          : "border-areia/12 focus:border-laranja-criacao"
+                      }`}
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2 text-[9px] text-areia/45"
+                    >
+                      s
+                    </span>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-4 gap-1 pt-0.5">
+            {TIMING_STEP_DELTAS.map(({ delta, label }) => (
+              <button
+                key={label}
+                type="button"
+                disabled={selectedClipLocked}
+                onClick={() => stepTimingField(activeTimingField, delta)}
+                aria-label={`Adjust ${TIMING_FIELD_LABELS[activeTimingField]} by ${label}`}
+                title={`Adjust ${TIMING_FIELD_LABELS[activeTimingField]} by ${label}`}
+                className="tabular-nums rounded-lg border border-areia/14 bg-carbono px-1.5 py-1 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/55 hover:bg-accent disabled:opacity-40 motion-reduce:transition-none"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Contextual Selected GFX Prop Editor */}
       {selectedClip && selectedGfx && (
         <div

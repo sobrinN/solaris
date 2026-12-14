@@ -9,6 +9,7 @@ interface StudioStatusBarProps {
   width: number;
   height: number;
   fps: number;
+  singleKeyShortcuts?: boolean;
 }
 
 export function StudioStatusBar({
@@ -20,6 +21,7 @@ export function StudioStatusBar({
   width,
   height,
   fps,
+  singleKeyShortcuts = false,
 }: StudioStatusBarProps) {
   return (
     <footer className="flex h-6 shrink-0 items-center justify-between gap-3 border-t border-areia/[0.08] bg-carbono/90 px-3 text-[10px] text-areia/55">
@@ -46,10 +48,10 @@ export function StudioStatusBar({
         </span>
       </div>
 
-      <div className="hidden items-center gap-3 text-[10px] text-areia/40 xl:flex">
+      <div className="hidden items-center gap-3 text-[10px] text-areia/70 xl:flex">
         <span>Space Play</span>
         <span>·</span>
-        <span>S Split</span>
+        <span>{singleKeyShortcuts ? "S Split" : "Shift+S Split"}</span>
         <span>·</span>
         <span>⌘Z Undo</span>
         <span>·</span>

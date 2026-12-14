@@ -208,16 +208,6 @@ samp {
   background: rgba(240, 90, 0, 0.45);
 }
 
-/* Suppress horizontal OS scrollbar on zoomed timeline while keeping vertical scroll */
-.solaris-scroll-no-x {
-  scrollbar-width: none;
-}
-
-.solaris-scroll-no-x::-webkit-scrollbar:horizontal {
-  height: 0;
-  display: none;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .solar-pulse-dot {
     animation: none;
