@@ -140,6 +140,50 @@ test("lintGfxHtml blocks CSS imports/URLs, new Date, WebSocket, meta refresh, em
   );
 });
 
+test("lintGfxHtml rejects all location aliases, frames, document.URL, bracketed location, and file: URIs while allowing valid GSAP", () => {
+  const navSnippets = [
+    "location = 'https://evil.test';",
+    "location.href = 'https://evil.test';",
+    "document.location = 'https://evil.test';",
+    "self.location.replace('https://evil.test');",
+    "globalThis.location.assign('https://evil.test');",
+    "top.location = 'https://evil.test';",
+    "parent.location = 'https://evil.test';",
+    "frames[0].postMessage('x', '*');",
+    "const u = document.URL;",
+    'window["location"] = "https://evil.test";',
+    "window['location'] = 'https://evil.test';",
+    "globalThis[`location`] = 'https://evil.test';",
+  ];
+  for (const snippet of navSnippets) {
+    const issues = lintGfxHtml(
+      `<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>${snippet}</script></div>`,
+    );
+    assert.ok(
+      issues.some((i) => i.severity === "error" && i.code === "no-window-location"),
+      `expected no-window-location for: ${snippet}`,
+    );
+  }
+
+  const fileUriHtmlCases = [
+    '<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink)"><a href="file:///etc/passwd">x</a></div>',
+    '<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink)" data-src="file:///etc/hosts">x</div>',
+    '<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>const u = "file:///etc/passwd";</script></div>',
+    '<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>const p = \'file:\' + \'//etc/passwd\';</script></div>',
+  ];
+  for (const html of fileUriHtmlCases) {
+    const issues = lintGfxHtml(html);
+    assert.ok(
+      issues.some((i) => i.severity === "error" && i.code === "no-file-uri"),
+      `expected no-file-uri for: ${html}`,
+    );
+  }
+
+  const validGsap =
+    '<div class="clip" data-start="0" data-duration="2.5" style="color:var(--brand-ink)"><div class="card">Solaris</div></div><script>const tl = gsap.timeline({ paused: true }); tl.fromTo(".card", { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.5 }, 0);</script>';
+  assert.deepEqual(lintGfxHtml(validGsap), []);
+});
+
 test("buildSandboxedGfxDoc sanitizes NaN timings, re-seeks on DOMContentLoaded/load, and validates ev.source", () => {
   const tokens = {
     bg: "#080404",
