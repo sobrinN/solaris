@@ -235,7 +235,7 @@ export function BrandPlaybookDrawer({
             <input
               value={draft.name}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-2 text-sm text-areia outline-none focus:border-laranja-criacao"
+              className="solaris-focus-ring w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-2 text-sm text-areia"
             />
           </div>
 
@@ -349,7 +349,7 @@ export function BrandPlaybookDrawer({
                               void handleNoteBlur(savedItem, e.target.value);
                             }
                           }}
-                          className="w-full rounded-lg border border-areia/10 bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-areia/35 outline-none focus:border-laranja-criacao"
+                          className="solaris-focus-ring w-full rounded-lg border border-areia/10 bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-areia/35"
                         />
                       </div>
 
@@ -376,7 +376,7 @@ export function BrandPlaybookDrawer({
               rows={6}
               value={draft.brand_md}
               onChange={(e) => setDraft({ ...draft, brand_md: e.target.value })}
-              className="w-full rounded-xl border border-areia/12 bg-void/70 p-3 text-xs leading-relaxed text-areia outline-none focus:border-laranja-criacao"
+              className="solaris-focus-ring w-full rounded-xl border border-areia/12 bg-void/70 p-3 text-xs leading-relaxed text-areia"
             />
           </div>
 
@@ -387,7 +387,7 @@ export function BrandPlaybookDrawer({
             <input
               value={draft.pacing_rules}
               onChange={(e) => setDraft({ ...draft, pacing_rules: e.target.value })}
-              className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-2 text-xs text-areia outline-none focus:border-laranja-criacao"
+              className="solaris-focus-ring w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-2 text-xs text-areia"
             />
           </div>
 
@@ -464,7 +464,7 @@ export function BrandPlaybookDrawer({
                     })
                   }
                   placeholder="Sora"
-                  className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-1.5 text-xs text-areia outline-none focus:border-laranja-criacao"
+                  className="solaris-focus-ring w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-1.5 text-xs text-areia"
                 />
               </label>
               <label className="block space-y-1">
@@ -480,7 +480,7 @@ export function BrandPlaybookDrawer({
                     })
                   }
                   placeholder="Sora"
-                  className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-1.5 text-xs text-areia outline-none focus:border-laranja-criacao"
+                  className="solaris-focus-ring w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-1.5 text-xs text-areia"
                 />
               </label>
             </div>

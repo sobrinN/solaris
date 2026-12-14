@@ -214,7 +214,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Filter model, tool, error, finish_reason..."
-              className="h-7 w-full rounded-lg border border-areia/12 bg-void/80 pr-2.5 pl-7 text-[11px] text-areia placeholder:text-areia/35 outline-none focus:border-laranja-criacao"
+              className="solaris-focus-ring h-7 w-full rounded-lg border border-areia/12 bg-void/80 pr-2.5 pl-7 text-[11px] text-areia placeholder:text-areia/35"
             />
           </div>
         </div>

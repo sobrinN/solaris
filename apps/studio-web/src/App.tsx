@@ -911,7 +911,7 @@ export function App() {
                   value={authTokenInput}
                   onChange={(e) => setAuthTokenInput(e.target.value)}
                   placeholder="Enter SOLARIS_AUTH_TOKEN"
-                  className="w-full rounded-xl border border-areia/15 bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-areia/35 focus:border-laranja-criacao focus:outline-none"
+                  className="solaris-focus-ring w-full rounded-xl border border-areia/15 bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-areia/35"
                 />
               </div>
             </div>
