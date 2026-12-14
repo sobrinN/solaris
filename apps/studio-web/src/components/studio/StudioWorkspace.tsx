@@ -37,7 +37,18 @@ import {
   resolveTargetCaptionTrackId,
   type StageOverlayClip,
 } from "../../lib/overlayLayers";
+import {
+  computeWorkspaceBoundarySignature,
+  createPlayheadStore,
+} from "../../lib/playheadStore";
 import { computeStudioGridLayout } from "../../lib/studioLayout";
+import {
+  isReducedMotionPreferred,
+  nextSwarmCursorPreference,
+  resolveInitialSwarmCursorsEnabled,
+  shouldAutoEnableSwarmCursors,
+  type SwarmCursorPreference,
+} from "../../lib/swarmCursorPreference";
 import {
   buildBatchDelete,
   buildBatchSplitAtPlayhead,
@@ -143,16 +154,22 @@ export function StudioWorkspace({
   onOpenBrandDrawer,
   onOpenAiSettings,
 }: StudioWorkspaceProps) {
-  const [playheadSec, setPlayheadSec] = useState(0);
+  const [playheadStore] = useState(() => createPlayheadStore(0));
+  const [boundaryVersion, setBoundaryVersion] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [swarmCursorsEnabled, setSwarmCursorsEnabled] = useState(
-    () =>
-      activeSwarmRun !== null &&
-      (activeSwarmRun.state === "queued" ||
-        activeSwarmRun.state === "planning" ||
-        activeSwarmRun.state === "executing_spine" ||
-        activeSwarmRun.state === "executing_specialists" ||
-        activeSwarmRun.state === "running_qa"),
+  const [swarmCursorPreference, setSwarmCursorPreference] =
+    useState<SwarmCursorPreference>("auto");
+  const [swarmCursorsEnabled, setSwarmCursorsEnabled] = useState(() =>
+    resolveInitialSwarmCursorsEnabled({
+      isSwarmActive:
+        activeSwarmRun !== null &&
+        (activeSwarmRun.state === "queued" ||
+          activeSwarmRun.state === "planning" ||
+          activeSwarmRun.state === "executing_spine" ||
+          activeSwarmRun.state === "executing_specialists" ||
+          activeSwarmRun.state === "running_qa"),
+      prefersReducedMotion: isReducedMotionPreferred(),
+    }),
   );
   const wasSwarmActiveRef = useRef(false);
   const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
@@ -181,11 +198,6 @@ export function StudioWorkspace({
   const [qaRunning, setQaRunning] = useState(false);
   const [qaError, setQaError] = useState<string | null>(null);
   const [viewerMode, setViewerMode] = useState<"program" | "source">("program");
-  const [liveAudioMeters, setLiveAudioMeters] = useState<{
-    voicePct: number;
-    musicPct: number;
-    momentaryLufs: number | null;
-  }>({ voicePct: 0, musicPct: 0, momentaryLufs: null });
 
   const studioGridRef = useRef<HTMLDivElement | null>(null);
   const [studioGridSize, setStudioGridSize] = useState<{
@@ -290,9 +302,9 @@ export function StudioWorkspace({
   useEffect(() => {
     if (externalPlayheadSeek !== null && Number.isFinite(externalPlayheadSeek.timeSec)) {
       setIsPlaying(false);
-      setPlayheadSec(Math.max(0, externalPlayheadSeek.timeSec));
+      playheadStore.setTime(Math.max(0, externalPlayheadSeek.timeSec));
     }
-  }, [externalPlayheadSeek]);
+  }, [externalPlayheadSeek, playheadStore]);
 
   // Pause timeline playback & Web Audio whenever previewing raw clips in Source Monitor
   useEffect(() => {
@@ -374,7 +386,18 @@ export function StudioWorkspace({
     return max > 0 ? max : 16;
   }, [project.tracks]);
 
-  // Smooth rAF playback loop
+  const mediaById = useMemo(
+    () => new Map(project.media_pool.map((m) => [m.id, m])),
+    [project.media_pool],
+  );
+
+  // Honor track.solo across visual tracks (`v1`, `v2`, `g1`, `t1`, `t2`) + exclusive end boundary `playheadSec < start + dur`
+  const anyVisualSolo = useMemo(
+    () => hasVisualTrackSolo(project.tracks),
+    [project.tracks],
+  );
+
+  // Smooth rAF playback loop (writes to external PlayheadStore without root React commits)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
@@ -382,50 +405,78 @@ export function StudioWorkspace({
     const step = (now: number) => {
       const dt = Math.min(0.1, (now - lastTime) / 1000);
       lastTime = now;
-      setPlayheadSec((prev) => {
-        const next = prev + dt;
-        return next >= totalDurationSec ? 0 : next;
-      });
+      const next = playheadStore.getTime() + dt;
+      playheadStore.setTime(next >= totalDurationSec ? 0 : next);
       rafId = requestAnimationFrame(step);
     };
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, totalDurationSec]);
+  }, [isPlaying, totalDurationSec, playheadStore]);
 
-  // Sync Web Audio Engine to timeline playhead & active tracks
+  // Subscribe to PlayheadStore: drive Web Audio Engine imperatively and trigger
+  // React workspace updates only when active clip or 3-second preload boundaries change.
   useEffect(() => {
-    audioEngineRef.current?.sync({
-      tracks: project.tracks,
-      mediaPool: project.media_pool,
-      playheadSec,
-      isPlaying,
-      getStreamUrl: (mediaId) => {
-        const found = project.media_pool.find((m) => m.id === mediaId);
-        return found
-          ? mediaStreamUrl(found)
-          : client.getMediaStreamUrl(project.id, mediaId);
-      },
+    const syncAudioAt = (sec: number) => {
+      audioEngineRef.current?.sync({
+        tracks: project.tracks,
+        mediaPool: project.media_pool,
+        playheadSec: sec,
+        isPlaying,
+        getStreamUrl: (mediaId) => {
+          const found = mediaById.get(mediaId);
+          return found
+            ? mediaStreamUrl(found)
+            : client.getMediaStreamUrl(project.id, mediaId);
+        },
+      });
+    };
+
+    const initialSec = playheadStore.getTime();
+    syncAudioAt(initialSec);
+    let lastBoundarySig = computeWorkspaceBoundarySignature(
+      project.tracks,
+      mediaById,
+      initialSec,
+      anyVisualSolo,
+      !isPlaying,
+    );
+
+    return playheadStore.subscribe((sec) => {
+      syncAudioAt(sec);
+      const nextSig = computeWorkspaceBoundarySignature(
+        project.tracks,
+        mediaById,
+        sec,
+        anyVisualSolo,
+        !isPlaying,
+      );
+      if (nextSig !== lastBoundarySig) {
+        lastBoundarySig = nextSig;
+        setBoundaryVersion((v) => v + 1);
+      }
     });
   }, [
     client,
     mediaStreamUrl,
+    mediaById,
     project.id,
     project.tracks,
     project.media_pool,
-    playheadSec,
+    anyVisualSolo,
     isPlaying,
     ticketVersion,
+    playheadStore,
   ]);
 
-  // Sample real Web Audio AnalyserNode levels during playback for BroadcastScopes
+  // Sample real Web Audio AnalyserNode levels during playback and push imperatively to BroadcastScopes
   useEffect(() => {
     if (!isPlaying) {
-      setLiveAudioMeters({ voicePct: 0, musicPct: 0, momentaryLufs: null });
+      scopesRef.current?.setLiveMeters(null);
       return;
     }
     const timer = setInterval(() => {
       const levels = audioEngineRef.current?.getLiveLevels();
-      if (levels) setLiveAudioMeters(levels);
+      if (levels) scopesRef.current?.setLiveMeters(levels);
     }, 90);
     return () => clearInterval(timer);
   }, [isPlaying]);
@@ -500,12 +551,6 @@ export function StudioWorkspace({
     [project.tracks],
   );
 
-  // Honor track.solo across visual tracks (`v1`, `v2`, `g1`, `t1`, `t2`) + exclusive end boundary `playheadSec < start + dur`
-  const anyVisualSolo = useMemo(
-    () => hasVisualTrackSolo(project.tracks),
-    [project.tracks],
-  );
-
   const isVisualTrackActive = useCallback(
     (trackId: string) =>
       isVisualTrackActiveInTracks(project.tracks, trackId, anyVisualSolo),
@@ -513,7 +558,8 @@ export function StudioWorkspace({
   );
 
   const activeGfxClips = useMemo<StageOverlayClip[]>(() => {
-    const next = collectActiveGfxOverlays(project.tracks, playheadSec, anyVisualSolo);
+    const currentSec = playheadStore.getTime();
+    const next = collectActiveGfxOverlays(project.tracks, currentSec, anyVisualSolo);
     const prev = activeGfxCacheRef.current;
     if (
       next.length === prev.length &&
@@ -523,10 +569,11 @@ export function StudioWorkspace({
     }
     activeGfxCacheRef.current = next;
     return next;
-  }, [project.tracks, playheadSec, anyVisualSolo]);
+  }, [project.tracks, anyVisualSolo, boundaryVersion, playheadStore]);
 
   const activeCaptionClips = useMemo<StageOverlayClip[]>(() => {
-    const next = collectActiveCaptionOverlays(project.tracks, playheadSec, anyVisualSolo);
+    const currentSec = playheadStore.getTime();
+    const next = collectActiveCaptionOverlays(project.tracks, currentSec, anyVisualSolo);
     const prev = activeCaptionsCacheRef.current;
     if (
       next.length === prev.length &&
@@ -536,7 +583,7 @@ export function StudioWorkspace({
     }
     activeCaptionsCacheRef.current = next;
     return next;
-  }, [project.tracks, playheadSec, anyVisualSolo]);
+  }, [project.tracks, anyVisualSolo, boundaryVersion, playheadStore]);
 
   const activeCaptionEntry = useMemo(
     () => resolvePrimaryCaptionEntry(activeCaptionClips),
@@ -548,19 +595,20 @@ export function StudioWorkspace({
     [selectedClip, activeCaptionClips],
   );
 
-  // Composite V1 (bottom) and V2 (top); memoize by active clip signature so 60fps playhead ticks keep stable array identity
+  // Composite V1 (bottom) and V2 (top); memoize by active clip signature so boundary commits keep stable array identity
   const activeVisualLayers = useMemo<StageVisualLayer[]>(() => {
+    const currentSec = playheadStore.getTime();
     const layers: StageVisualLayer[] = [];
     const sigParts: string[] = [String(ticketVersion)];
     for (const trackId of ["v1", "v2"] as const) {
       if (!isVisualTrackActive(trackId)) continue;
       const track = project.tracks.find((t) => t.id === trackId);
       const clip = track?.clips.find(
-        (c) => playheadSec >= c.start_sec && playheadSec < c.start_sec + c.duration_sec,
+        (c) => currentSec >= c.start_sec && currentSec < c.start_sec + c.duration_sec,
       );
       if (clip && clip.payload.kind === "media") {
         const mediaId = clip.payload.media_id;
-        const found = project.media_pool.find((m) => m.id === mediaId);
+        const found = mediaById.get(mediaId);
         if (found) {
           const url = found.path ? mediaStreamUrl(found) : null;
           const tr = clip.transform;
@@ -586,14 +634,16 @@ export function StudioWorkspace({
     return layers;
   }, [
     mediaStreamUrl,
+    mediaById,
     project.tracks,
-    project.media_pool,
-    playheadSec,
     isVisualTrackActive,
     ticketVersion,
+    boundaryVersion,
+    playheadStore,
   ]);
 
   const upcomingLayers = useMemo<StageVisualLayer[]>(() => {
+    const currentSec = playheadStore.getTime();
     const layers: StageVisualLayer[] = [];
     const sigParts: string[] = [String(ticketVersion)];
     const seenMediaIds = new Set<string>(
@@ -604,11 +654,11 @@ export function StudioWorkspace({
       const track = project.tracks.find((t) => t.id === trackId);
       if (!track) continue;
       for (const clip of track.clips) {
-        if (clip.start_sec <= playheadSec || clip.start_sec > playheadSec + 3.0) continue;
+        if (clip.start_sec <= currentSec || clip.start_sec > currentSec + 3.0) continue;
         if (clip.payload.kind !== "media") continue;
         const mediaId = clip.payload.media_id;
         if (seenMediaIds.has(mediaId)) continue;
-        const found = project.media_pool.find((m) => m.id === mediaId);
+        const found = mediaById.get(mediaId);
         if (!found || found.kind !== "video" || !found.path) continue;
         seenMediaIds.add(mediaId);
         const url = mediaStreamUrl(found);
@@ -627,25 +677,27 @@ export function StudioWorkspace({
   }, [
     activeVisualLayers,
     mediaStreamUrl,
+    mediaById,
     project.tracks,
-    project.media_pool,
-    playheadSec,
     isVisualTrackActive,
     ticketVersion,
+    boundaryVersion,
+    playheadStore,
   ]);
 
   // Identify active FX adjustment clip (selected FX grade clip takes priority, else playhead-active unmuted FX clip)
   const playheadFxClip = useMemo<Clip | null>(() => {
+    const currentSec = playheadStore.getTime();
     const fx = project.tracks.find((t) => t.id === "fx" && !t.muted);
     return (
       fx?.clips.find(
         (c) =>
-          playheadSec >= c.start_sec &&
-          playheadSec < c.start_sec + c.duration_sec &&
+          currentSec >= c.start_sec &&
+          currentSec < c.start_sec + c.duration_sec &&
           c.payload.kind === "grade",
       ) ?? null
     );
-  }, [project.tracks, playheadSec]);
+  }, [project.tracks, boundaryVersion, playheadStore]);
 
   const activeFxClip = useMemo<Clip | null>(() => {
     if (selectedClip?.trackId === "fx" && selectedClip.clip.payload.kind === "grade") {
@@ -721,28 +773,22 @@ export function StudioWorkspace({
     };
   }, [client, activeBrand?.id, activeBrand?.default_lut, effectiveStageGrade.lut_path]);
 
-  // Drive BroadcastScopes loudness & meters from live Web Audio AnalyserNode during playback,
-  // falling back to active clip levels + measured LUFS when paused.
-  const { integratedLufs, voiceLevelPct, musicLevelPct } = useMemo(() => {
+  // Memoize average integrated LUFS strictly on project.media_pool so playback never rescans media assets
+  const avgLufs = useMemo(() => {
     const lufsValues: number[] = [];
     for (const m of project.media_pool) {
       if (typeof m.intelligence.integrated_lufs === "number") {
         lufsValues.push(m.intelligence.integrated_lufs);
       }
     }
-    const avgLufs =
-      lufsValues.length > 0
-        ? lufsValues.reduce((acc, v) => acc + v, 0) / lufsValues.length
-        : null;
+    return lufsValues.length > 0
+      ? lufsValues.reduce((acc, v) => acc + v, 0) / lufsValues.length
+      : null;
+  }, [project.media_pool]);
 
-    if (isPlaying && (liveAudioMeters.voicePct > 0 || liveAudioMeters.musicPct > 0)) {
-      return {
-        integratedLufs: liveAudioMeters.momentaryLufs ?? avgLufs,
-        voiceLevelPct: liveAudioMeters.voicePct,
-        musicLevelPct: liveAudioMeters.musicPct,
-      };
-    }
-
+  // Fallback clip-level meters when paused (live playback meters are pushed imperatively via scopesRef)
+  const { voiceLevelPct, musicLevelPct } = useMemo(() => {
+    const currentSec = playheadStore.getTime();
     const a1 = project.tracks.find((t) => t.id === "a1");
     const v1 = project.tracks.find((t) => t.id === "v1");
     const v2 = project.tracks.find((t) => t.id === "v2");
@@ -753,24 +799,24 @@ export function StudioWorkspace({
     const voiceClip = audible(a1)
       ? a1?.clips.find(
           (c) =>
-            playheadSec >= c.start_sec &&
-            playheadSec < c.start_sec + c.duration_sec &&
+            currentSec >= c.start_sec &&
+            currentSec < c.start_sec + c.duration_sec &&
             c.audio.gain_db > -80,
         )
       : undefined;
     const v1Clip = audible(v1)
       ? v1?.clips.find(
           (c) =>
-            playheadSec >= c.start_sec &&
-            playheadSec < c.start_sec + c.duration_sec &&
+            currentSec >= c.start_sec &&
+            currentSec < c.start_sec + c.duration_sec &&
             c.audio.gain_db > -80,
         )
       : undefined;
     const musicClip = audible(a2)
       ? a2?.clips.find(
           (c) =>
-            playheadSec >= c.start_sec &&
-            playheadSec < c.start_sec + c.duration_sec &&
+            currentSec >= c.start_sec &&
+            currentSec < c.start_sec + c.duration_sec &&
             c.audio.gain_db > -80,
         )
       : undefined;
@@ -785,8 +831,8 @@ export function StudioWorkspace({
         )
       : 0;
 
-    return { integratedLufs: avgLufs, voiceLevelPct: vPct, musicLevelPct: mPct };
-  }, [project.tracks, project.media_pool, playheadSec, isPlaying, liveAudioMeters]);
+    return { voiceLevelPct: vPct, musicLevelPct: mPct };
+  }, [project.tracks, boundaryVersion, isPlaying, playheadStore]);
 
   const handlePixelFrame = useCallback((frame: SampledPixelFrame | null) => {
     scopesRef.current?.drawPixelFrame(frame);
@@ -796,18 +842,21 @@ export function StudioWorkspace({
     audioEngineRef.current?.unlock();
     setViewerMode("program");
     setIsPlaying((prev) => {
-      if (!prev && playheadSec >= totalDurationSec) {
-        setPlayheadSec(0);
+      if (!prev && playheadStore.getTime() >= totalDurationSec) {
+        playheadStore.setTime(0);
       }
       return !prev;
     });
-  }, [playheadSec, totalDurationSec]);
+  }, [playheadStore, totalDurationSec]);
 
-  const handleSeekPlayhead = useCallback((sec: number) => {
-    audioEngineRef.current?.unlock();
-    setViewerMode("program");
-    setPlayheadSec(Math.max(0, sec));
-  }, []);
+  const handleSeekPlayhead = useCallback(
+    (sec: number) => {
+      audioEngineRef.current?.unlock();
+      setViewerMode("program");
+      playheadStore.setTime(Math.max(0, sec));
+    },
+    [playheadStore],
+  );
 
   const handleUndo = useCallback(async () => {
     try {
@@ -1034,7 +1083,7 @@ export function StudioWorkspace({
           ? "v2"
           : "v1";
     const trackId = targetTrackId ?? defaultTrack;
-    const startSec = Number(Math.max(0, atSec ?? playheadSec).toFixed(2));
+    const startSec = Number(Math.max(0, atSec ?? playheadStore.getTime()).toFixed(2));
     const sourceIn = customRange ? Math.max(0, customRange.sourceIn) : 0;
     const naturalDur =
       item.intelligence.duration_sec > 0.2
@@ -1289,7 +1338,7 @@ export function StudioWorkspace({
     const stamp = Date.now().toString(36);
     const cmd = buildBatchSplitAtPlayhead(
       selectedClips,
-      playheadSec,
+      playheadStore.getTime(),
       () => `clip_r_${stamp}_${seq++}`,
     );
     const skipped = lockedClipCount(selectedClips);
@@ -1300,7 +1349,7 @@ export function StudioWorkspace({
       return;
     }
     await handleApplyBatchCommand(cmd, skipped);
-  }, [handleApplyBatchCommand, playheadSec, selectedClips, showStatusToast]);
+  }, [handleApplyBatchCommand, playheadStore, selectedClips, showStatusToast]);
 
   const handleDeleteSelectedClip = useCallback(async () => {
     if (selectedClips.length === 0) return;
@@ -1482,7 +1531,7 @@ export function StudioWorkspace({
 
   const handleAddFxGradeClip = async () => {
     const clipId = `fx-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const startSec = Number(Math.max(0, playheadSec).toFixed(2));
+    const startSec = Number(Math.max(0, playheadStore.getTime()).toFixed(2));
     const durationSec = Number(
       Math.min(4, Math.max(1, totalDurationSec - startSec)).toFixed(2),
     );
@@ -1653,11 +1702,24 @@ export function StudioWorkspace({
   const isDirectorBusy = isSwarmActive || qaRunning;
 
   useEffect(() => {
-    if (isDirectorBusy && !wasSwarmActiveRef.current) {
+    if (
+      isDirectorBusy &&
+      !wasSwarmActiveRef.current &&
+      shouldAutoEnableSwarmCursors({
+        preference: swarmCursorPreference,
+        prefersReducedMotion: isReducedMotionPreferred(),
+      })
+    ) {
       setSwarmCursorsEnabled(true);
     }
     wasSwarmActiveRef.current = isDirectorBusy;
-  }, [isDirectorBusy]);
+  }, [isDirectorBusy, swarmCursorPreference]);
+
+  const handleToggleSwarmCursors = useCallback(() => {
+    const next = nextSwarmCursorPreference(swarmCursorsEnabled);
+    setSwarmCursorsEnabled(next.enabled);
+    setSwarmCursorPreference(next.preference);
+  }, [swarmCursorsEnabled]);
 
   const handleRunQa = async () => {
     if (qaRunning) return;
@@ -1682,11 +1744,18 @@ export function StudioWorkspace({
 
   const handleInsertSourceRange = (media: MediaAsset, sourceIn: number, duration: number) => {
     setViewerMode("program");
-    void handleAddMediaToTimeline(media, undefined, playheadSec, { sourceIn, duration });
+    void handleAddMediaToTimeline(media, undefined, playheadStore.getTime(), { sourceIn, duration });
   };
 
   return (
     <div className="relative flex min-h-dvh flex-col overflow-y-auto bg-void text-areia lg:h-dvh lg:overflow-hidden">
+      <a
+        href="#studio-main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:border focus:border-amarelo-ideias focus:bg-carbono focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-areia focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-amarelo-ideias"
+      >
+        Skip to main content
+      </a>
+
       <SwarmCursorLayer
         enabled={swarmCursorsEnabled}
         swarmActive={isSwarmActive}
@@ -1763,7 +1832,7 @@ export function StudioWorkspace({
         onRedo={handleRedo}
         wsConnected={wsConnected}
         swarmCursorsEnabled={swarmCursorsEnabled}
-        onToggleSwarmCursors={() => setSwarmCursorsEnabled((v) => !v)}
+        onToggleSwarmCursors={handleToggleSwarmCursors}
         isSwarmActive={isSwarmActive}
         activeRoles={activeSwarmRun?.active_roles ?? EMPTY_ROLES}
         logs={logs}
@@ -1775,8 +1844,19 @@ export function StudioWorkspace({
         onOpenExportModal={() => setExportModalOpen(true)}
       />
 
-      {/* Main Studio Grid — Precision Aspect-Aware NLE Layout */}
-      <div
+      <main
+        id="studio-main-content"
+        tabIndex={-1}
+        className="flex min-h-0 flex-1 flex-col focus:outline-none"
+      >
+        <h1 className="sr-only">
+          {project.name.trim()
+            ? `${project.name.trim()} — Solaris Studio`
+            : "Solaris Studio"}
+        </h1>
+
+        {/* Main Studio Grid — Precision Aspect-Aware NLE Layout */}
+        <div
         ref={studioGridRef}
         style={studioGridStyle}
         className={`grid min-h-0 flex-1 grid-cols-1 gap-2 px-2 pt-2 ${
@@ -1791,7 +1871,7 @@ export function StudioWorkspace({
             projectId={project.id}
             hasTimelineClips={hasTimelineClips}
             selectedClips={selectedClips}
-            playheadSec={playheadSec}
+            playheadStore={playheadStore}
             onRemoveSelectedClip={(clipId) =>
               setSelectedClipIds((prev) => prev.filter((id) => id !== clipId))
             }
@@ -1839,18 +1919,26 @@ export function StudioWorkspace({
         >
           <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5 text-[10px] font-semibold uppercase tracking-[0.14em]">
             {viewerMode === "source" ? (
-              <button
-                type="button"
-                onClick={() => setViewerMode("program")}
-                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-areia/12 bg-void/70 px-2 py-0.5 text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
-              >
-                <span aria-hidden="true">←</span>
-                <span>Preview</span>
-              </button>
+              <div className="flex min-w-0 items-center">
+                <h2 className="sr-only">
+                  Source Monitor{selectedMedia?.name ? `: ${selectedMedia.name}` : ""}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setViewerMode("program")}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-areia/12 bg-void/70 px-2 py-0.5 text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+                >
+                  <span aria-hidden="true">←</span>
+                  <span>Preview</span>
+                </button>
+              </div>
             ) : (
               <div className="flex min-w-0 items-center gap-1.5 text-areia/80">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-laranja-criacao" />
-                <span className="truncate">Preview</span>
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-laranja-criacao"
+                />
+                <h2 className="truncate">Preview</h2>
               </div>
             )}
 
@@ -1904,7 +1992,7 @@ export function StudioWorkspace({
               ticketVersion={ticketVersion}
               width={project.canvas.width}
               height={project.canvas.height}
-              playheadSec={playheadSec}
+              playheadStore={playheadStore}
               isPlaying={isPlaying}
               grade={effectiveStageGrade}
               activeLayers={activeVisualLayers}
@@ -1943,8 +2031,8 @@ export function StudioWorkspace({
             <BroadcastScopes
               scopesRef={scopesRef}
               grade={effectiveStageGrade}
-              playheadSec={playheadSec}
-              integratedLufs={integratedLufs}
+              playheadStore={playheadStore}
+              integratedLufs={avgLufs}
               voiceLevelPct={voiceLevelPct}
               musicLevelPct={musicLevelPct}
             />
@@ -2041,7 +2129,7 @@ export function StudioWorkspace({
           tracks={project.tracks}
           activeTrackIds={activeSwarmTrackIds}
           mediaPool={project.media_pool}
-          playheadSec={playheadSec}
+          playheadStore={playheadStore}
           totalDurationSec={totalDurationSec}
           fps={projectFps}
           heightPx={timelineHeight}
@@ -2071,6 +2159,7 @@ export function StudioWorkspace({
           }
         />
       </div>
+      </main>
 
       <StudioStatusBar
         wsConnected={wsConnected}

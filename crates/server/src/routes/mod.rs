@@ -289,7 +289,7 @@ fn effective_allowed_origins(state: &AppState) -> Vec<String> {
     }
 
     let mut origins = Vec::new();
-    if state.inner.is_loopback || configured.is_empty() {
+    if state.inner.is_loopback {
         for o in DEV_CORS_ORIGINS {
             origins.push((*o).to_string());
         }
@@ -2922,5 +2922,296 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_loopback_gates_dev_cors_origins_while_loopback_and_explicit_work() {
+        let non_loopback_dir = std::env::temp_dir().join(format!(
+            "solaris_srv_non_loopback_cors_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&non_loopback_dir);
+        let non_loopback_state = AppState::initialize(&ServerConfig {
+            host: "0.0.0.0".to_string(),
+            workspace_dir: non_loopback_dir.clone(),
+            auth_token: Some("remote-secret-token".to_string()),
+            cors_origins: Vec::new(),
+            ..ServerConfig::default()
+        })
+        .expect("init non-loopback state");
+        assert!(!non_loopback_state.inner.is_loopback);
+        assert!(effective_allowed_origins(&non_loopback_state).is_empty());
+        let non_loopback_app = build_router(non_loopback_state);
+
+        // 1. Preflight OPTIONS from dev origin emits no Access-Control-Allow-Origin
+        let preflight_res = non_loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/projects")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header("access-control-request-method", "POST")
+                    .header("access-control-request-headers", "content-type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            preflight_res
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "non-loopback preflight must not allow dev origin"
+        );
+
+        // 2. POST /api/v1/projects with dev origin returns 403 Forbidden (before auth check)
+        let post_no_auth = non_loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"blocked"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_no_auth.status(), StatusCode::FORBIDDEN);
+
+        let post_with_auth = non_loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::AUTHORIZATION, "Bearer remote-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"blocked"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_with_auth.status(), StatusCode::FORBIDDEN);
+
+        // 3. GET /api/v1/ws with dev origin returns 403 Forbidden
+        let ws_res = non_loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/ws")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::AUTHORIZATION, "Bearer remote-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_res.status(), StatusCode::FORBIDDEN);
+
+        // 4. POST and DELETE /mcp with dev origin return 403 Forbidden
+        let mcp_post_res = non_loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::AUTHORIZATION, "Bearer remote-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_post_res.status(), StatusCode::FORBIDDEN);
+
+        let mcp_delete_res = non_loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("DELETE")
+                    .uri("/mcp")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::AUTHORIZATION, "Bearer remote-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_delete_res.status(), StatusCode::FORBIDDEN);
+
+        // 5. Same-origin request matching Host header still succeeds on non-loopback
+        let same_origin_res = non_loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::HOST, "studio.example.com")
+                    .header(header::ORIGIN, "https://studio.example.com")
+                    .header(header::AUTHORIZATION, "Bearer remote-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"same_origin_ok"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_origin_res.status(), StatusCode::CREATED);
+
+        // 6. Explicit SOLARIS_CORS_ORIGINS on non-loopback allows only configured origins
+        let explicit_dir =
+            std::env::temp_dir().join(format!("solaris_srv_explicit_cors_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&explicit_dir);
+        let explicit_state = AppState::initialize(&ServerConfig {
+            host: "0.0.0.0".to_string(),
+            workspace_dir: explicit_dir.clone(),
+            auth_token: Some("remote-secret-token".to_string()),
+            cors_origins: vec!["https://studio.example.com".to_string()],
+            ..ServerConfig::default()
+        })
+        .expect("init explicit cors state");
+        assert_eq!(
+            effective_allowed_origins(&explicit_state),
+            vec!["https://studio.example.com".to_string()]
+        );
+        let explicit_app = build_router(explicit_state);
+
+        let explicit_preflight = explicit_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/projects")
+                    .header(header::ORIGIN, "https://studio.example.com")
+                    .header("access-control-request-method", "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            explicit_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://studio.example.com")
+        );
+
+        let explicit_dev_post = explicit_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::AUTHORIZATION, "Bearer remote-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"blocked"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(explicit_dev_post.status(), StatusCode::FORBIDDEN);
+
+        // 7. Loopback ServerConfig still allows DEV_CORS_ORIGINS across preflight, API, WS, and MCP
+        let loopback_dir =
+            std::env::temp_dir().join(format!("solaris_srv_loopback_cors_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&loopback_dir);
+        let loopback_state = AppState::initialize(&ServerConfig {
+            host: "127.0.0.1".to_string(),
+            workspace_dir: loopback_dir.clone(),
+            auth_token: Some("local-secret-token".to_string()),
+            cors_origins: Vec::new(),
+            ..ServerConfig::default()
+        })
+        .expect("init loopback state");
+        assert!(loopback_state.inner.is_loopback);
+        assert!(
+            effective_allowed_origins(&loopback_state)
+                .iter()
+                .any(|o| o == "http://localhost:5173")
+        );
+        let loopback_app = build_router(loopback_state);
+
+        let loopback_preflight = loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/projects")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header("access-control-request-method", "POST")
+                    .header("access-control-request-headers", "content-type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            loopback_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://localhost:5173")
+        );
+
+        let loopback_post = loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::AUTHORIZATION, "Bearer local-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"local_dev_ok"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(loopback_post.status(), StatusCode::CREATED);
+
+        let loopback_ws = loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/ws")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Passes origin guard and reaches auth check (401 rather than 403)
+        assert_eq!(loopback_ws.status(), StatusCode::UNAUTHORIZED);
+
+        let loopback_mcp = loopback_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::AUTHORIZATION, "Bearer local-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(loopback_mcp.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&non_loopback_dir);
+        let _ = std::fs::remove_dir_all(&explicit_dir);
+        let _ = std::fs::remove_dir_all(&loopback_dir);
     }
 }

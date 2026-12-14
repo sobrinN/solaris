@@ -25,6 +25,7 @@ import {
 } from "../../lib/directorHistory";
 import { REFINEMENT_CHIPS } from "../../lib/refinementChips";
 import { resolveSwarmProgress } from "../../lib/swarmProgress";
+import type { PlayheadStore } from "../../lib/playheadStore";
 import type { SelectedClip } from "../../lib/timelineSelection";
 
 export interface ActivityEntry {
@@ -47,7 +48,7 @@ interface SwarmActivityPanelProps {
   projectId: string;
   hasTimelineClips: boolean;
   selectedClips: SelectedClip[];
-  playheadSec: number;
+  playheadStore: PlayheadStore;
   onRemoveSelectedClip?: (clipId: string) => void;
   agentStatus: AgentStatusResponse | null;
   activeModelLabel?: string;
@@ -139,7 +140,7 @@ export function SwarmActivityPanel({
   projectId,
   hasTimelineClips,
   selectedClips,
-  playheadSec,
+  playheadStore,
   onRemoveSelectedClip,
   agentStatus,
   activeModelLabel,
@@ -247,7 +248,7 @@ export function SwarmActivityPanel({
         prompt: trimmed,
         mode: effectiveMode,
         selectedClipIds: activeContextClips.map((entry) => entry.clip.id),
-        playheadSec: Number(playheadSec.toFixed(2)),
+        playheadSec: Number(playheadStore.getTime().toFixed(2)),
         conversationHistory: historyToSend,
       });
       setPrompt("");
