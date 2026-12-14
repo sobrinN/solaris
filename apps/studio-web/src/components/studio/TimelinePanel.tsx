@@ -555,6 +555,7 @@ export function TimelinePanel({
 
   return (
     <section
+      aria-label="Timeline"
       data-cursor-anchor="timeline"
       style={heightPx ? { height: `${heightPx}px` } : undefined}
       className="solaris-panel flex min-h-0 flex-col overflow-hidden rounded-xl"
@@ -804,7 +805,7 @@ export function TimelinePanel({
         {/* Timecode Ruler */}
         <div className="sticky top-0 z-20 flex h-6 shrink-0 items-stretch bg-void/95 backdrop-blur-sm">
           <div className="sticky left-0 z-30 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 px-2.5 text-[10px] font-medium uppercase tracking-[0.12em] text-areia/50 backdrop-blur-sm">
-            <span>Tracks</span>
+            <h2>Tracks</h2>
             <button
               type="button"
               onClick={() => setShowAllTracks((v) => !v)}
