@@ -39,6 +39,13 @@ import {
 } from "../../lib/overlayLayers";
 import { computeStudioGridLayout } from "../../lib/studioLayout";
 import {
+  isReducedMotionPreferred,
+  nextSwarmCursorPreference,
+  resolveInitialSwarmCursorsEnabled,
+  shouldAutoEnableSwarmCursors,
+  type SwarmCursorPreference,
+} from "../../lib/swarmCursorPreference";
+import {
   buildBatchDelete,
   buildBatchSplitAtPlayhead,
   buildGroupMoveBatch,
@@ -145,14 +152,19 @@ export function StudioWorkspace({
 }: StudioWorkspaceProps) {
   const [playheadSec, setPlayheadSec] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [swarmCursorsEnabled, setSwarmCursorsEnabled] = useState(
-    () =>
-      activeSwarmRun !== null &&
-      (activeSwarmRun.state === "queued" ||
-        activeSwarmRun.state === "planning" ||
-        activeSwarmRun.state === "executing_spine" ||
-        activeSwarmRun.state === "executing_specialists" ||
-        activeSwarmRun.state === "running_qa"),
+  const [swarmCursorPreference, setSwarmCursorPreference] =
+    useState<SwarmCursorPreference>("auto");
+  const [swarmCursorsEnabled, setSwarmCursorsEnabled] = useState(() =>
+    resolveInitialSwarmCursorsEnabled({
+      isSwarmActive:
+        activeSwarmRun !== null &&
+        (activeSwarmRun.state === "queued" ||
+          activeSwarmRun.state === "planning" ||
+          activeSwarmRun.state === "executing_spine" ||
+          activeSwarmRun.state === "executing_specialists" ||
+          activeSwarmRun.state === "running_qa"),
+      prefersReducedMotion: isReducedMotionPreferred(),
+    }),
   );
   const wasSwarmActiveRef = useRef(false);
   const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
@@ -1653,11 +1665,24 @@ export function StudioWorkspace({
   const isDirectorBusy = isSwarmActive || qaRunning;
 
   useEffect(() => {
-    if (isDirectorBusy && !wasSwarmActiveRef.current) {
+    if (
+      isDirectorBusy &&
+      !wasSwarmActiveRef.current &&
+      shouldAutoEnableSwarmCursors({
+        preference: swarmCursorPreference,
+        prefersReducedMotion: isReducedMotionPreferred(),
+      })
+    ) {
       setSwarmCursorsEnabled(true);
     }
     wasSwarmActiveRef.current = isDirectorBusy;
-  }, [isDirectorBusy]);
+  }, [isDirectorBusy, swarmCursorPreference]);
+
+  const handleToggleSwarmCursors = useCallback(() => {
+    const next = nextSwarmCursorPreference(swarmCursorsEnabled);
+    setSwarmCursorsEnabled(next.enabled);
+    setSwarmCursorPreference(next.preference);
+  }, [swarmCursorsEnabled]);
 
   const handleRunQa = async () => {
     if (qaRunning) return;
@@ -1687,6 +1712,13 @@ export function StudioWorkspace({
 
   return (
     <div className="relative flex min-h-dvh flex-col overflow-y-auto bg-void text-areia lg:h-dvh lg:overflow-hidden">
+      <a
+        href="#studio-main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:border focus:border-amarelo-ideias focus:bg-carbono focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-areia focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-amarelo-ideias"
+      >
+        Skip to main content
+      </a>
+
       <SwarmCursorLayer
         enabled={swarmCursorsEnabled}
         swarmActive={isSwarmActive}
@@ -1763,7 +1795,7 @@ export function StudioWorkspace({
         onRedo={handleRedo}
         wsConnected={wsConnected}
         swarmCursorsEnabled={swarmCursorsEnabled}
-        onToggleSwarmCursors={() => setSwarmCursorsEnabled((v) => !v)}
+        onToggleSwarmCursors={handleToggleSwarmCursors}
         isSwarmActive={isSwarmActive}
         activeRoles={activeSwarmRun?.active_roles ?? EMPTY_ROLES}
         logs={logs}
@@ -1775,8 +1807,19 @@ export function StudioWorkspace({
         onOpenExportModal={() => setExportModalOpen(true)}
       />
 
-      {/* Main Studio Grid — Precision Aspect-Aware NLE Layout */}
-      <div
+      <main
+        id="studio-main-content"
+        tabIndex={-1}
+        className="flex min-h-0 flex-1 flex-col focus:outline-none"
+      >
+        <h1 className="sr-only">
+          {project.name.trim()
+            ? `${project.name.trim()} — Solaris Studio`
+            : "Solaris Studio"}
+        </h1>
+
+        {/* Main Studio Grid — Precision Aspect-Aware NLE Layout */}
+        <div
         ref={studioGridRef}
         style={studioGridStyle}
         className={`grid min-h-0 flex-1 grid-cols-1 gap-2 px-2 pt-2 ${
@@ -1839,18 +1882,26 @@ export function StudioWorkspace({
         >
           <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5 text-[10px] font-semibold uppercase tracking-[0.14em]">
             {viewerMode === "source" ? (
-              <button
-                type="button"
-                onClick={() => setViewerMode("program")}
-                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-areia/12 bg-void/70 px-2 py-0.5 text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
-              >
-                <span aria-hidden="true">←</span>
-                <span>Preview</span>
-              </button>
+              <div className="flex min-w-0 items-center">
+                <h2 className="sr-only">
+                  Source Monitor{selectedMedia?.name ? `: ${selectedMedia.name}` : ""}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setViewerMode("program")}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-areia/12 bg-void/70 px-2 py-0.5 text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+                >
+                  <span aria-hidden="true">←</span>
+                  <span>Preview</span>
+                </button>
+              </div>
             ) : (
               <div className="flex min-w-0 items-center gap-1.5 text-areia/80">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-laranja-criacao" />
-                <span className="truncate">Preview</span>
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-laranja-criacao"
+                />
+                <h2 className="truncate">Preview</h2>
               </div>
             )}
 
@@ -2071,6 +2122,7 @@ export function StudioWorkspace({
           }
         />
       </div>
+      </main>
 
       <StudioStatusBar
         wsConnected={wsConnected}

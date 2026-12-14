@@ -10,7 +10,7 @@ import type {
   ParsedCubeLut,
   SolarisEngineClient,
 } from "@solaris/engine-client";
-import { buildSandboxedGfxDoc, escapeHtml } from "@solaris/gfx-runtime";
+import { escapeHtml } from "@solaris/gfx-runtime/compile";
 import { computeClipSourceTiming } from "../../lib/clipSpeed";
 import { resolveEffectiveColorGrade } from "../../lib/colorLooks";
 import { resolveCaptionFontFamily } from "../../lib/inspectorConstants";
@@ -712,27 +712,50 @@ export function WebGLProgramStage({
     })
     .join("|");
 
-  const gfxDocByClipId = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const { clip } of normalizedGfxClips) {
-      const gfx = clip.payload.kind === "gfx" ? clip.payload.gfx : null;
-      const html =
-        gfx?.inline_html ??
-        `<div style="padding:12px 18px;border-radius:14px;background:rgba(8,4,4,0.85);border:1px solid var(--brand-accent);font-weight:600;">${escapeHtml(clip.label)}</div>`;
-      const props = { ...(gfx?.props ?? {}) };
-      map.set(
-        clip.id,
-        buildSandboxedGfxDoc({
-          htmlSource: html,
-          props,
-          brandTokens,
-          fontCss: brandFontCss,
-          durationSec: clip.duration_sec,
-          initialTimeSec: 0,
-        }),
-      );
+  const [gfxDocByClipId, setGfxDocByClipId] = useState<Map<string, string>>(
+    () => new Map(),
+  );
+
+  useEffect(() => {
+    if (normalizedGfxClips.length === 0) {
+      setGfxDocByClipId((prev) => (prev.size === 0 ? prev : new Map()));
+      return;
     }
-    return map;
+
+    let cancelled = false;
+    const clipsSnapshot = normalizedGfxClips;
+
+    void import("../../lib/gfxBrowserCompiler")
+      .then(async ({ compileSandboxedGfxDocInBrowser }) => {
+        const entries = await Promise.all(
+          clipsSnapshot.map(async ({ clip }) => {
+            const gfx = clip.payload.kind === "gfx" ? clip.payload.gfx : null;
+            const html =
+              gfx?.inline_html ??
+              `<div style="padding:12px 18px;border-radius:14px;background:rgba(8,4,4,0.85);border:1px solid var(--brand-accent);font-weight:600;">${escapeHtml(clip.label)}</div>`;
+            const props = { ...(gfx?.props ?? {}) };
+            const doc = await compileSandboxedGfxDocInBrowser({
+              htmlSource: html,
+              props,
+              brandTokens,
+              fontCss: brandFontCss,
+              durationSec: clip.duration_sec,
+              initialTimeSec: 0,
+            });
+            return [clip.id, doc] as const;
+          }),
+        );
+        if (!cancelled) {
+          setGfxDocByClipId(new Map(entries));
+        }
+      })
+      .catch(() => {
+        // Ignore transient compilation errors; next render/edit will retry
+      });
+
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gfxKeySignature, brandTokens, brandFontCss]);
 
