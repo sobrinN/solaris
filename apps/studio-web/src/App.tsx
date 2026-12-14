@@ -903,7 +903,7 @@ export function App() {
                 Engine Access Token
               </label>
               <div className="relative">
-                <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-areia/40" />
+                <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-icon-muted" />
                 <input
                   id="solaris-auth-token-input"
                   type="password"
@@ -912,7 +912,7 @@ export function App() {
                   value={authTokenInput}
                   onChange={(e) => setAuthTokenInput(e.target.value)}
                   placeholder="Enter SOLARIS_AUTH_TOKEN"
-                  className="w-full rounded-xl border border-areia/15 bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-areia/35 focus:border-laranja-criacao focus:outline-none"
+                  className="w-full rounded-xl border border-border-control bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-text-muted focus:border-laranja-criacao focus:outline-none"
                 />
               </div>
             </div>

@@ -40,7 +40,7 @@ export function DiagnosticLogList({
 
   if (logs.length === 0) {
     return (
-      <div className="rounded-xl border border-dashed border-areia/12 py-12 text-center text-xs text-areia/45">
+      <div className="rounded-xl border border-dashed border-areia/12 py-12 text-center text-xs text-text-muted">
         {emptyMessage}
       </div>
     );
@@ -73,7 +73,7 @@ export function DiagnosticLogList({
               className="flex w-full items-start gap-2 text-left disabled:cursor-default"
             >
               {hasDetails ? (
-                <span className="mt-0.5 shrink-0 text-areia/45" aria-hidden="true">
+                <span className="mt-0.5 shrink-0 text-icon-muted" aria-hidden="true">
                   {isExpanded ? (
                     <ChevronDown className="h-3 w-3" />
                   ) : (

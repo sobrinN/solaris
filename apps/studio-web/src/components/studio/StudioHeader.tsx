@@ -109,7 +109,7 @@ export function StudioHeader({
           type="button"
           onClick={onBackToChat}
           title="Start a new project with fresh media or prompt"
-          className="hidden h-7 items-center gap-1 rounded-full border border-areia/10 bg-void/70 px-2.5 text-[11px] text-areia/80 transition-colors hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia md:flex motion-reduce:transition-none"
+          className="hidden h-7 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[11px] text-areia/80 transition-colors hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia md:flex motion-reduce:transition-none"
         >
           <Plus className="h-3 w-3 text-laranja-criacao" />
           <span>New</span>
@@ -118,7 +118,7 @@ export function StudioHeader({
 
       {/* Center Zone: History & Multi-Agent Swarm Presence */}
       <div className="hidden items-center gap-2 lg:flex">
-        <div className="flex items-center rounded-full border border-areia/10 bg-void/70 p-0.5">
+        <div className="flex items-center rounded-full border border-border-control bg-void/70 p-0.5">
           <button
             type="button"
             onClick={() => void onUndo()}
@@ -150,7 +150,7 @@ export function StudioHeader({
           className={`flex h-7 items-center gap-2 rounded-full border px-2.5 text-[11px] transition-colors motion-reduce:transition-none ${
             swarmCursorsEnabled
               ? "border-laranja-criacao/55 bg-accent text-areia"
-              : "border-areia/10 bg-void/70 text-areia/75 hover:bg-accent hover:text-areia"
+              : "border-border-control bg-void/70 text-areia/75 hover:bg-accent hover:text-areia"
           }`}
         >
           <span
@@ -188,7 +188,7 @@ export function StudioHeader({
           <button
             type="button"
             onClick={onOpenLogsDrawer}
-            className="flex h-7 items-center gap-1.5 rounded-full border border-areia/10 bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
+            className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
             title="Open Diagnostic Logs (OpenRouter, Swarm, QA & Export)"
             aria-label="Diagnostic Logs"
           >
@@ -207,7 +207,7 @@ export function StudioHeader({
               <button
                 type="button"
                 onClick={onOpenAiSettings}
-                className="flex h-7 items-center gap-1.5 rounded-full border border-areia/10 bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
+                className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
                 title="OpenRouter API Key, Model Advisor & MCP Mode"
                 aria-label={`${aiStatusLabel} — AI Settings`}
               >
@@ -221,7 +221,7 @@ export function StudioHeader({
             type="button"
             data-cursor-anchor="brand.playbook"
             onClick={onOpenBrandDrawer}
-            className="flex h-7 items-center gap-1.5 rounded-full border border-areia/10 bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
+            className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
             title="Open Brand Playbook"
             aria-label="Brand Playbook"
           >
@@ -235,9 +235,9 @@ export function StudioHeader({
         <button
           type="button"
           onClick={onOpenExportModal}
-          className="btn-solar-primary flex h-7 items-center gap-1.5 px-3.5 text-[11px] font-semibold"
+          className="btn-solar-primary flex h-7 items-center gap-1.5 px-3.5 text-[11px] font-semibold text-primary-ink"
         >
-          <Download className="h-3 w-3 text-areia" />
+          <Download className="h-3 w-3 text-primary-ink" />
           <span className="tabular-nums">
             {exportInFlight
               ? `Export · ${Math.round(exportJob.progress * 100)}%`

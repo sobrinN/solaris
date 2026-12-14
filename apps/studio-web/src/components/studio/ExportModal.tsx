@@ -482,7 +482,7 @@ export function ExportModal({
                   className={`h-4 w-4 shrink-0 ${
                     selectedTarget || !isDesktop
                       ? "text-amarelo-ideias"
-                      : "text-areia/45"
+                      : "text-icon-muted"
                   }`}
                 />
                 <div className="min-w-0 flex-1">
