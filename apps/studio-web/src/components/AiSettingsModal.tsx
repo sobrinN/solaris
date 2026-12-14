@@ -22,6 +22,7 @@ import {
   isDesktopTauri,
   saveDesktopOpenRouterKey,
 } from "../lib/engineBridge";
+import { SolarDialog } from "./ui/SolarDialog";
 import { SolarSelect } from "./ui/SolarSelect";
 
 interface AiSettingsModalProps {
@@ -89,14 +90,7 @@ export function AiSettingsModal({
     if (!open) return;
     setErrorMsg(null);
     setSuccessMsg(null);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
-  if (!open) return null;
+  }, [open]);
 
   const copyText = (id: string, text: string) => {
     const fallbackCopy = () => {
@@ -243,14 +237,12 @@ export function AiSettingsModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <SolarDialog
+      open={open}
+      onClose={onClose}
+      variant="modal"
       aria-labelledby="ai-settings-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="fixed inset-0 z-50 grid place-items-center bg-void/80 p-4 backdrop-blur-md"
+      className="bg-void/80 p-4 backdrop-blur-md"
     >
       <div className="flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-areia/14 bg-carbono shadow-2xl">
         {/* Header */}
@@ -545,6 +537,6 @@ export function AiSettingsModal({
           </button>
         </div>
       </div>
-    </div>
+    </SolarDialog>
   );
 }

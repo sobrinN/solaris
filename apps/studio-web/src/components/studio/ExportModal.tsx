@@ -28,6 +28,7 @@ import {
   supportsExportDestinationPicker,
   type ExportDestinationTarget,
 } from "../../lib/exportDelivery";
+import { SolarDialog } from "../ui/SolarDialog";
 import { SolarSelect } from "../ui/SolarSelect";
 
 interface ExportModalProps {
@@ -104,12 +105,7 @@ export function ExportModal({
   useEffect(() => {
     if (!open) return;
     setSubmitError(null);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   // Automatically save/download the finished video to the chosen destination,
   // even if the Export modal was closed while the render ran in the background.
@@ -158,8 +154,6 @@ export function ExportModal({
         });
       });
   }, [activeJob, client, deliveryArmSeq]);
-
-  if (!open) return null;
 
   const parseClampedLufs = (): number => {
     const parsed = parseFloat(targetLufsInput);
@@ -401,14 +395,12 @@ export function ExportModal({
       : selectedTarget?.name;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <SolarDialog
+      open={open}
+      onClose={onClose}
+      variant="modal"
       aria-labelledby="export-modal-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="fixed inset-0 z-50 grid place-items-center bg-void/75 p-4 backdrop-blur-sm"
+      className="bg-void/75 p-4 backdrop-blur-sm"
     >
       <div className="w-full max-w-md rounded-2xl border border-areia/14 bg-carbono p-5 shadow-2xl">
         <div className="flex items-center justify-between border-b border-areia/10 pb-3">
@@ -781,6 +773,6 @@ export function ExportModal({
           </button>
         </div>
       </div>
-    </div>
+    </SolarDialog>
   );
 }

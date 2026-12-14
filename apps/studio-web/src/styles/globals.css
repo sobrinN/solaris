@@ -49,6 +49,28 @@ samp {
   outline-offset: 2px;
 }
 
+/* Native <dialog> reset for SolarDialog modal & drawer overlays */
+dialog.solar-dialog {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  max-width: none;
+  max-height: none;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+}
+
+dialog.solar-dialog:not([open]) {
+  display: none;
+}
+
+dialog.solar-dialog::backdrop {
+  background: transparent;
+}
+
 .text-solar-gradient {
   background: linear-gradient(95deg, #f7f5ef 0%, #f05a00 48%, #f7b733 100%);
   -webkit-background-clip: text;
