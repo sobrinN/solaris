@@ -274,7 +274,7 @@ export function PreEditorChat({
           <button
             type="button"
             onClick={onOpenAiSettings}
-            className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-areia/12 bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-amarelo-ideias/45 hover:bg-accent motion-reduce:transition-none"
+            className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-border-control bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-amarelo-ideias/45 hover:bg-accent motion-reduce:transition-none"
             title="Configure OpenRouter API Key, Model Advisor & External MCP Agent"
           >
             <KeyRound className="h-3.5 w-3.5 text-amarelo-ideias" />
@@ -288,7 +288,7 @@ export function PreEditorChat({
               <button
                 type="button"
                 onClick={() => setRecentOpen((v) => !v)}
-                className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-areia/12 bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
+                className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-border-control bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
               >
                 <Clock className="h-3.5 w-3.5 text-amarelo-ideias" />
                 <span>Recent ({recentProjects.length})</span>
@@ -358,7 +358,7 @@ export function PreEditorChat({
                                     disabled={deletingId !== null}
                                     onClick={() => setConfirmDeleteId(null)}
                                     aria-label="Cancel delete"
-                                    className="grid h-5 w-5 place-items-center rounded-md border border-areia/12 text-areia/65 hover:text-areia"
+                                    className="grid h-5 w-5 place-items-center rounded-md border border-border-control text-areia/65 hover:text-areia"
                                   >
                                     <X className="h-2.5 w-2.5" />
                                   </button>
@@ -373,7 +373,7 @@ export function PreEditorChat({
                                   }}
                                   title={`Delete ${proj.name}`}
                                   aria-label={`Delete ${proj.name}`}
-                                  className="grid h-6 w-6 place-items-center rounded-md text-areia/35 opacity-70 transition-colors hover:bg-vermelho-foco/15 hover:text-vermelho-foco hover:opacity-100 group-hover:opacity-100 disabled:opacity-30 motion-reduce:transition-none"
+                                  className="grid h-6 w-6 place-items-center rounded-md text-icon-muted transition-colors hover:bg-vermelho-foco/15 hover:text-vermelho-foco disabled:opacity-30 motion-reduce:transition-none"
                                 >
                                   <Trash2 className="h-3 w-3" />
                                 </button>
@@ -392,7 +392,7 @@ export function PreEditorChat({
           <button
             type="button"
             onClick={onOpenBrandDrawer}
-            className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-areia/12 bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
+            className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-border-control bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
           >
             <Palette className="h-3.5 w-3.5 text-laranja-criacao" />
             <span className="hidden md:inline">Brand Playbook</span>
@@ -514,7 +514,7 @@ export function PreEditorChat({
                 )}
               </div>
 
-              <div className="inline-flex shrink-0 items-center rounded-full border border-areia/10 bg-void/70 p-0.5 text-[10px]">
+              <div className="inline-flex shrink-0 items-center rounded-full border border-border-control bg-void/70 p-0.5 text-[10px]">
                 <button
                   type="button"
                   onClick={() => setAgentMode("openrouter")}
@@ -554,7 +554,7 @@ export function PreEditorChat({
                       <span className="max-w-[140px] truncate text-areia/90">
                         {file.name}
                       </span>
-                      <span className="tabular-nums text-[10px] text-areia/45">
+                      <span className="tabular-nums text-[10px] text-text-muted">
                         {(file.size / (1024 * 1024)).toFixed(1)} MB
                       </span>
                       <button
@@ -580,7 +580,7 @@ export function PreEditorChat({
                   }
                 }}
                 placeholder="Describe the edit: e.g. 'Turn these 12 S-Log3 clips into a 20s 9:16 hook reel with punch-ins, Neon Glow captions, -14 LUFS mix, and animated stat cards...'"
-                className="w-full resize-none bg-transparent px-1.5 py-1 text-sm leading-relaxed text-areia placeholder:text-areia/40 outline-none"
+                className="w-full resize-none bg-transparent px-1.5 py-1 text-sm leading-relaxed text-areia placeholder:text-text-muted outline-none"
               />
 
               {/* Single-Row Bottom Action Bar (Send always anchored right) */}
@@ -600,7 +600,7 @@ export function PreEditorChat({
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="flex h-9 items-center gap-1.5 whitespace-nowrap rounded-full border border-areia/12 bg-grafite/75 px-3 text-xs text-areia/90 transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
+                    className="flex h-9 items-center gap-1.5 whitespace-nowrap rounded-full border border-border-control bg-grafite/75 px-3 text-xs text-areia/90 transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
                   >
                     <Paperclip className="h-3.5 w-3.5 text-laranja-criacao" />
                     <span>Attach Media</span>
@@ -636,14 +636,14 @@ export function PreEditorChat({
                 </div>
 
                 <div className="ml-auto flex items-center gap-2">
-                  <span className="hidden text-[10px] text-areia/40 sm:inline">
+                  <span className="hidden text-[10px] text-text-muted sm:inline">
                     ⌘↵ to launch
                   </span>
                   <button
                     type="button"
                     disabled={!canSubmit}
                     onClick={() => void handleSubmit()}
-                    className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-primary text-areia shadow-[0_0_20px_-4px_rgba(240,90,0,0.75)] transition-transform duration-150 hover:scale-105 disabled:opacity-35 disabled:hover:scale-100 motion-reduce:transition-none"
+                    className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_0_20px_-4px_rgba(240,90,0,0.75)] transition-transform duration-150 hover:scale-105 disabled:opacity-35 disabled:hover:scale-100 motion-reduce:transition-none"
                     aria-label="Launch Studio"
                   >
                     {submitting ? (
@@ -661,7 +661,7 @@ export function PreEditorChat({
         {/* Starter Templates neatly tucked below the Composer */}
         {templates.length > 0 && (
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-            <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-areia/40">
+            <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-text-muted">
               Templates
             </span>
             {templates.map((tpl) => {
@@ -685,7 +685,7 @@ export function PreEditorChat({
                   className={`flex h-8 items-center gap-2 rounded-full border px-3.5 text-xs transition-colors motion-reduce:transition-none ${
                     active
                       ? "border-laranja-criacao bg-laranja-criacao/20 text-areia"
-                      : "border-areia/12 bg-carbono/65 text-areia/80 hover:border-amarelo-ideias/45 hover:bg-accent"
+                      : "border-border-control bg-carbono/65 text-areia/80 hover:border-amarelo-ideias/45 hover:bg-accent"
                   }`}
                 >
                   <Sparkles className="h-3 w-3 text-amarelo-ideias" />

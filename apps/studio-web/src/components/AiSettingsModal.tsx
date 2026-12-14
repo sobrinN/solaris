@@ -214,7 +214,7 @@ export function AiSettingsModal({
         className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors motion-reduce:transition-none ${
           active
             ? "border-laranja-criacao/65 bg-accent"
-            : "border-areia/10 bg-carbono/65 hover:border-areia/25"
+            : "border-border-control bg-carbono/65 hover:border-areia/50"
         }`}
       >
         <div className="min-w-0">
@@ -264,7 +264,7 @@ export function AiSettingsModal({
           <button
             type="button"
             onClick={onClose}
-            className="grid h-8 w-8 place-items-center rounded-full border border-areia/12 text-areia/75 hover:text-areia"
+            className="grid h-8 w-8 place-items-center rounded-full border border-border-control text-areia/75 hover:text-areia"
             aria-label="Close AI settings"
           >
             <X className="h-4 w-4" />
@@ -338,7 +338,7 @@ export function AiSettingsModal({
                 value={apiKeyInput}
                 onChange={(e) => setApiKeyInput(e.target.value)}
                 placeholder="sk-or-v1-..."
-                className="solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border border-areia/14 bg-carbono px-3 text-xs text-areia placeholder:text-areia/35"
+                className="solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border border-border-control bg-carbono px-3 text-xs text-areia placeholder:text-text-muted"
               />
               <button
                 type="submit"
@@ -384,7 +384,7 @@ export function AiSettingsModal({
                     setRefreshingModels(false);
                   }
                 }}
-                className="flex items-center gap-1 rounded-full border border-areia/14 bg-carbono px-2.5 py-1 text-[10px] text-areia/80 hover:border-amarelo-ideias/50 disabled:opacity-45"
+                className="flex items-center gap-1 rounded-full border border-border-control bg-carbono px-2.5 py-1 text-[10px] text-areia/80 hover:border-amarelo-ideias/50 disabled:opacity-45"
               >
                 <RefreshCw
                   className={`h-3 w-3 text-amarelo-ideias ${
@@ -404,7 +404,7 @@ export function AiSettingsModal({
                   type="button"
                   disabled={savingModel}
                   onClick={() => void handlePickModel("")}
-                  className="rounded-full border border-areia/14 bg-carbono px-2.5 py-0.5 text-[10px] text-amarelo-ideias hover:border-amarelo-ideias/45 disabled:opacity-45"
+                  className="rounded-full border border-border-control bg-carbono px-2.5 py-0.5 text-[10px] text-amarelo-ideias hover:border-amarelo-ideias/45 disabled:opacity-45"
                 >
                   Reset to Auto
                 </button>
@@ -520,7 +520,7 @@ export function AiSettingsModal({
                   <button
                     type="button"
                     onClick={() => copyText(row.id, row.value)}
-                    className="flex shrink-0 items-center gap-1 rounded-full border border-areia/14 bg-void/70 px-2.5 py-1 text-[10px] text-areia/80 hover:border-amarelo-ideias/50"
+                    className="flex shrink-0 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-[10px] text-areia/80 hover:border-amarelo-ideias/50"
                   >
                     {copiedId === row.id ? (
                       <Check className="h-3 w-3 text-amarelo-ideias" />
@@ -539,7 +539,7 @@ export function AiSettingsModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full border border-areia/15 px-4 py-1.5 text-xs text-areia/85 hover:bg-accent"
+            className="rounded-full border border-border-control px-4 py-1.5 text-xs text-areia/85 hover:bg-accent"
           >
             Done
           </button>
