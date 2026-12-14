@@ -92,6 +92,21 @@ pub trait SolarisBackend: Send + Sync {
         time_sec: f64,
     ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>>;
 
+    fn capture_preview_frames(
+        &self,
+        project_id: &str,
+        timestamps_sec: Vec<f64>,
+    ) -> BoxFuture<'_, Result<Vec<Result<CapturedFrame, AgentError>>, AgentError>> {
+        let pid = project_id.to_string();
+        Box::pin(async move {
+            let mut results = Vec::with_capacity(timestamps_sec.len());
+            for ts in timestamps_sec {
+                results.push(self.capture_preview_frame(&pid, ts).await);
+            }
+            Ok(results)
+        })
+    }
+
     fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>>;
 
     fn get_brand(&self, brand_id: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>>;
