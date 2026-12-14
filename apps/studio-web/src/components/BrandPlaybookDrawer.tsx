@@ -190,7 +190,7 @@ export function BrandPlaybookDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="grid h-9 w-9 place-items-center rounded-full border border-areia/12 text-areia/75 hover:border-areia/30 hover:text-areia"
+            className="grid h-9 w-9 place-items-center rounded-full border border-border-control text-areia/75 hover:border-areia/50 hover:text-areia"
             aria-label="Close Brand Playbook"
           >
             <X className="h-4 w-4" />
@@ -215,7 +215,7 @@ export function BrandPlaybookDrawer({
           <button
             type="button"
             onClick={() => void handleCreateNew()}
-            className="flex h-8 items-center gap-1 rounded-full border border-areia/14 bg-void/70 px-3 text-[11px] text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
+            className="flex h-8 items-center gap-1 rounded-full border border-border-control bg-void/70 px-3 text-[11px] text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
           >
             <Plus className="h-3.5 w-3.5 text-amarelo-ideias" />
             <span>New</span>
@@ -235,7 +235,7 @@ export function BrandPlaybookDrawer({
                 {...field}
                 value={draft.name}
                 onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-2 text-sm text-areia outline-none focus:border-laranja-criacao"
+                className="w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-sm text-areia outline-none focus:border-laranja-criacao"
               />
             )}
           </SolarField>
@@ -273,7 +273,7 @@ export function BrandPlaybookDrawer({
                 void handleUploadFiles(e.dataTransfer.files);
               }}
               onClick={() => fileInputRef.current?.click()}
-              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-areia/20 bg-carbono/60 px-3 py-3 text-[11px] text-areia/75 transition-colors hover:border-laranja-criacao/60 hover:bg-accent motion-reduce:transition-none"
+              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-border-control bg-carbono/60 px-3 py-3 text-[11px] text-areia/75 transition-colors hover:border-laranja-criacao/60 hover:bg-accent motion-reduce:transition-none"
             >
               <Upload className="h-3.5 w-3.5 text-laranja-criacao" />
               <span>
@@ -356,7 +356,7 @@ export function BrandPlaybookDrawer({
                                   void handleNoteBlur(savedItem, e.target.value);
                                 }
                               }}
-                              className="w-full rounded-lg border border-areia/10 bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-areia/35 outline-none focus:border-laranja-criacao"
+                              className="w-full rounded-lg border border-border-control bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-text-muted outline-none focus:border-laranja-criacao"
                             />
                           )}
                         </SolarField>
@@ -365,7 +365,7 @@ export function BrandPlaybookDrawer({
                       <button
                         type="button"
                         onClick={() => void handleDeleteRef(item.id)}
-                        className="rounded-lg p-1 text-areia/45 hover:bg-vermelho-foco/20 hover:text-areia"
+                        className="rounded-lg p-1 text-icon-muted hover:bg-vermelho-foco/20 hover:text-areia"
                         aria-label={`Delete ${item.name}`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -384,7 +384,7 @@ export function BrandPlaybookDrawer({
                 rows={6}
                 value={draft.brand_md}
                 onChange={(e) => setDraft({ ...draft, brand_md: e.target.value })}
-                className="w-full rounded-xl border border-areia/12 bg-void/70 p-3 text-xs leading-relaxed text-areia outline-none focus:border-laranja-criacao"
+                className="w-full rounded-xl border border-border-control bg-void/70 p-3 text-xs leading-relaxed text-areia outline-none focus:border-laranja-criacao"
               />
             )}
           </SolarField>
@@ -395,7 +395,7 @@ export function BrandPlaybookDrawer({
                 {...field}
                 value={draft.pacing_rules}
                 onChange={(e) => setDraft({ ...draft, pacing_rules: e.target.value })}
-                className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-2 text-xs text-areia outline-none focus:border-laranja-criacao"
+                className="w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-xs text-areia outline-none focus:border-laranja-criacao"
               />
             )}
           </SolarField>
@@ -473,7 +473,7 @@ export function BrandPlaybookDrawer({
                     })
                   }
                   placeholder="Sora"
-                  className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-1.5 text-xs text-areia outline-none focus:border-laranja-criacao"
+                  className="w-full rounded-xl border border-border-control bg-void/70 px-3 py-1.5 text-xs text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
                 />
               </label>
               <label className="block space-y-1">
@@ -489,7 +489,7 @@ export function BrandPlaybookDrawer({
                     })
                   }
                   placeholder="Sora"
-                  className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-1.5 text-xs text-areia outline-none focus:border-laranja-criacao"
+                  className="w-full rounded-xl border border-border-control bg-void/70 px-3 py-1.5 text-xs text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
                 />
               </label>
             </div>
@@ -565,7 +565,7 @@ export function BrandPlaybookDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full border border-areia/15 px-4 py-2 text-xs text-areia/80 hover:bg-accent"
+            className="rounded-full border border-border-control px-4 py-2 text-xs text-areia/80 hover:bg-accent"
           >
             Cancel
           </button>

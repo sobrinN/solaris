@@ -13,7 +13,8 @@ import type {
   TransitionKind,
   TransitionSpec,
 } from "@solaris/engine-client";
-import { extractPropFields, lintGfxHtml } from "@solaris/gfx-runtime";
+import { extractPropFields } from "@solaris/gfx-runtime/schema";
+import { lintGfxHtml } from "@solaris/gfx-runtime/lint";
 import {
   applyColorLook,
   COLOR_LOOK_PRESETS,
@@ -445,7 +446,7 @@ export function InspectorPanel({
         <div
           role="tablist"
           aria-label="Inspector sections"
-          className="flex items-center gap-0.5 rounded-full border border-areia/10 bg-void/75 p-0.5 text-[10px]"
+          className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/75 p-0.5 text-[10px]"
         >
           <button
             type="button"
@@ -491,7 +492,7 @@ export function InspectorPanel({
           )}
         </div>
         {activeTab !== "color" && (
-          <span className="truncate text-[10px] font-medium text-areia/45">
+          <span className="truncate text-[10px] font-medium text-text-muted">
             {activeTab === "clip" && selectedClip ? selectedClip.clip.label : "Word-sync"}
           </span>
         )}
@@ -525,14 +526,14 @@ export function InspectorPanel({
           )}
 
           {gfxFields.length === 0 ? (
-            <div className="text-[10px] text-areia/45">No editable props</div>
+            <div className="text-[10px] text-text-muted">No editable props</div>
           ) : (
             <div className="space-y-2">
               {gfxFields.map((field) =>
                 field.kind === "boolean" ? (
                   <label
                     key={field.key}
-                    className="flex items-center justify-between rounded-lg border border-areia/12 bg-carbono px-2.5 py-1.5"
+                    className="flex items-center justify-between rounded-lg border border-border-control bg-carbono px-2.5 py-1.5"
                   >
                     <span className="text-[10px] uppercase tracking-[0.1em] text-areia/65">
                       {field.label}
@@ -565,7 +566,7 @@ export function InspectorPanel({
                             : e.target.value;
                         handlePropChange(field.key, nextVal);
                       }}
-                      className="w-full rounded-lg border border-areia/12 bg-carbono px-2.5 py-1 text-[11px] text-areia outline-none focus:border-laranja-criacao"
+                      className="w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1 text-[11px] text-areia outline-none focus:border-laranja-criacao"
                     />
                   </label>
                 ),
@@ -631,7 +632,7 @@ export function InspectorPanel({
                   }
                 }}
                 placeholder="Edit caption words..."
-                className="w-full resize-none rounded-lg border border-areia/12 bg-carbono px-2 py-1 text-[11px] text-areia outline-none focus:border-laranja-criacao"
+                className="w-full resize-none rounded-lg border border-border-control bg-carbono px-2 py-1 text-[11px] text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
               />
             )}
           </SolarField>
@@ -743,7 +744,7 @@ export function InspectorPanel({
                 className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium normal-case transition-colors motion-reduce:transition-none ${
                   effectiveAudio.gain_db <= -80
                     ? "border border-vermelho-foco/50 bg-vermelho-foco/20 text-areia"
-                    : "border border-areia/15 bg-carbono text-areia/75 hover:text-areia"
+                    : "border border-border-control bg-carbono text-areia/75 hover:text-areia"
                 }`}
               >
                 {effectiveAudio.gain_db <= -80 ? (
@@ -1015,7 +1016,7 @@ export function InspectorPanel({
                     duration_sec: nextDur,
                   });
                 }}
-                className="h-6 rounded-lg border border-areia/12 bg-carbono px-2 text-[10px] text-areia outline-none focus:border-laranja-criacao"
+                className="h-6 rounded-lg border border-border-control bg-carbono px-2 text-[10px] text-areia outline-none focus:border-laranja-criacao"
               >
                 <option value="">None</option>
                 {TRANSITION_KINDS.map((kind) => (
@@ -1181,7 +1182,7 @@ export function InspectorPanel({
                     className={`tabular-nums rounded-lg border px-1.5 py-1 text-[10px] transition-colors motion-reduce:transition-none ${
                       active
                         ? "border-amarelo-ideias/55 bg-accent text-areia"
-                        : "border-areia/12 bg-carbono text-areia/75 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
+                        : "border-border-control bg-carbono text-areia/75 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
                     }`}
                   >
                     {rate}×
@@ -1207,7 +1208,7 @@ export function InspectorPanel({
                     className={`rounded-lg border px-2 py-1 text-left text-[10px] transition-colors motion-reduce:transition-none ${
                       active
                         ? "border-amarelo-ideias/55 bg-accent text-areia"
-                        : "border-areia/10 bg-carbono/80 text-areia/70 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
+                        : "border-border-control bg-carbono/80 text-areia/70 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
                     }`}
                   >
                     {ramp.label}
@@ -1495,7 +1496,7 @@ export function InspectorPanel({
                 Clear look
               </button>
             ) : (
-              <span className="text-areia/40">1-click grade</span>
+              <span className="text-text-muted">1-click grade</span>
             )}
           </div>
           <div className="grid grid-cols-2 gap-1.5">
@@ -1514,7 +1515,7 @@ export function InspectorPanel({
                   className={`flex items-center gap-2 rounded-lg border px-2 py-1 text-left transition-colors motion-reduce:transition-none ${
                     active
                       ? "border-amarelo-ideias/55 bg-accent text-areia"
-                      : "border-areia/[0.08] bg-void/65 text-areia/75 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
+                      : "border-border-control bg-void/65 text-areia/75 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
                   }`}
                 >
                   <span
@@ -1555,7 +1556,7 @@ export function InspectorPanel({
 
         <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/60">
           <span>Caption Style</span>
-          <span className="text-areia/45">word-by-word</span>
+          <span className="text-text-muted">word-by-word</span>
         </div>
         <div className="grid grid-cols-2 gap-1.5">
           {CAPTION_PRESETS.map((preset) => (
@@ -1569,7 +1570,7 @@ export function InspectorPanel({
               className={`rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition-colors motion-reduce:transition-none ${
                 captionPreset === preset.id
                   ? "border-amarelo-ideias/60 bg-accent text-areia"
-                  : "border-areia/10 bg-void/60 text-areia/70 hover:bg-accent"
+                  : "border-border-control bg-void/60 text-areia/70 hover:bg-accent"
               }`}
             >
               {preset.label}
@@ -1590,7 +1591,7 @@ export function InspectorPanel({
                 onChange={(e) =>
                   onApplyStyleToAllCaptions({ font_family: e.target.value })
                 }
-                className="h-6 rounded border border-areia/15 bg-carbono px-2 text-[10px] text-areia focus:border-laranja-criacao focus:outline-none"
+                className="h-6 rounded border border-border-control bg-carbono px-2 text-[10px] text-areia focus:border-laranja-criacao focus:outline-none"
               >
                 {captionFontOptions.map((f) => (
                   <option key={f} value={f}>
@@ -1615,7 +1616,7 @@ export function InspectorPanel({
             <button
               type="button"
               onClick={() => onApplyStyleToAllCaptions({ preset: captionPreset })}
-              className="w-full rounded-md border border-areia/15 bg-carbono py-1 text-[10px] font-medium text-areia/85 hover:border-amarelo-ideias/45 hover:text-areia"
+              className="w-full rounded-md border border-border-control bg-carbono py-1 text-[10px] font-medium text-areia/85 hover:border-amarelo-ideias/45 hover:text-areia"
             >
               Apply Preset to All {captionTrackCode} Captions
             </button>
