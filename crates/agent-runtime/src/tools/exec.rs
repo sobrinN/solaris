@@ -2715,6 +2715,7 @@ pub async fn execute_tool(
             })
         }
         "preview.compare_reference" => {
+            const REF_ACCESS_DENIED_ERR: &str = "reference_path is not accessible or not permitted (must be a readable file in the project media pool, brand reference media, or workspace media/exports directories)";
             let pid = req_str(&args, "project_id")?;
             let time_sec = req_f64(&args, "time_sec")?.max(0.0);
             let raw_ref = req_str(&args, "reference_path")?;
@@ -2725,31 +2726,32 @@ pub async fn execute_tool(
                 .unwrap_or(time_sec);
 
             let proj = backend.get_project(pid).await?;
-            let canonical_ref = std::fs::canonicalize(raw_ref).map_err(|e| {
-                AgentError::ToolError(format!("reference_path '{raw_ref}' not accessible: {e}"))
-            })?;
+            let canonical_ref = backend
+                .resolve_readable_path(raw_ref)
+                .await
+                .map_err(|_| AgentError::ToolError(REF_ACCESS_DENIED_ERR.to_string()))?;
 
             // Confinement: must be in project media pool, brand reference_media, or workspace media/exports dirs
-            let in_media_pool = proj.media_pool.iter().any(|m| {
-                std::fs::canonicalize(&m.path)
-                    .map(|p| p == canonical_ref)
-                    .unwrap_or(false)
-            });
-            let in_brand_refs = if in_media_pool {
-                false
-            } else {
-                backend
-                    .get_brand(&proj.brand_playbook_id)
-                    .await
-                    .ok()
-                    .is_some_and(|brand| {
-                        brand.reference_media.iter().any(|r| {
-                            std::fs::canonicalize(&r.path)
-                                .map(|p| p == canonical_ref)
-                                .unwrap_or(false)
-                        })
-                    })
-            };
+            let mut in_media_pool = false;
+            for m in &proj.media_pool {
+                if let Ok(p) = backend.resolve_readable_path(&m.path).await
+                    && p == canonical_ref
+                {
+                    in_media_pool = true;
+                    break;
+                }
+            }
+            let mut in_brand_refs = false;
+            if !in_media_pool && let Ok(brand) = backend.get_brand(&proj.brand_playbook_id).await {
+                for r in &brand.reference_media {
+                    if let Ok(p) = backend.resolve_readable_path(&r.path).await
+                        && p == canonical_ref
+                    {
+                        in_brand_refs = true;
+                        break;
+                    }
+                }
+            }
             let in_allowed_dirs = if in_media_pool || in_brand_refs {
                 false
             } else {
@@ -2760,10 +2762,7 @@ pub async fn execute_tool(
                 })
             };
             if !in_media_pool && !in_brand_refs && !in_allowed_dirs {
-                return Err(AgentError::ToolError(
-                    "reference_path must be in the project media pool, brand reference media, or workspace media/exports directories"
-                        .to_string(),
-                ));
+                return Err(AgentError::ToolError(REF_ACCESS_DENIED_ERR.to_string()));
             }
 
             let captured = backend.capture_preview_frame(pid, time_sec).await?;
@@ -3219,6 +3218,18 @@ mod tests {
             _role: AgentRole,
         ) -> BoxFuture<'_, Result<(), AgentError>> {
             Box::pin(async { Ok(()) })
+        }
+        fn resolve_readable_path(
+            &self,
+            raw_path: &str,
+        ) -> BoxFuture<'_, Result<std::path::PathBuf, AgentError>> {
+            let raw = raw_path.to_string();
+            Box::pin(async move {
+                use solaris_media_engine::AssetStorage as _;
+                solaris_media_engine::LocalFsStorage::new(std::env::temp_dir(), false)
+                    .resolve_readable_path(&raw)
+                    .map_err(|e| AgentError::ToolError(e.to_string()))
+            })
         }
     }
 

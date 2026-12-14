@@ -1,15 +1,11 @@
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::atomic::AtomicU32;
 
-use base64::Engine as _;
 use solaris_core_ir::{
-    AspectPreset, BrandPlaybook, BrandReferenceKind, Clip, ClipKind, ColorGrade, Project,
-    QaCheckItem, QaSeverity, SavedCodeAsset, TimelineCommand, TrackKind,
+    AspectPreset, BrandPlaybook, Clip, ClipKind, ColorGrade, Project, QaCheckItem, QaSeverity,
+    SavedCodeAsset, TimelineCommand, TrackKind,
 };
-use solaris_media_engine::{
-    BrandFontData, MediaError, MediaToolchain, audit_project_gfx_via_chromium,
-};
+use solaris_media_engine::{MediaError, MediaToolchain, audit_project_gfx_via_chromium};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::SolarisBackend;
@@ -1080,49 +1076,8 @@ pub(super) fn check_gfx_lint(
     }
 }
 
-async fn load_brand_fonts_for_audit(brand: Option<&BrandPlaybook>) -> Vec<BrandFontData> {
-    let Some(brand) = brand else {
-        return Vec::new();
-    };
-    let mut fonts = Vec::new();
-    for asset in brand
-        .reference_media
-        .iter()
-        .filter(|r| r.kind == BrandReferenceKind::Font)
-    {
-        let path = Path::new(&asset.path);
-        if let Ok(meta) = tokio::fs::metadata(path).await
-            && meta.is_file()
-            && meta.len() <= 8 * 1024 * 1024
-            && let Ok(bytes) = tokio::fs::read(path).await
-        {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let mime = match ext.as_str() {
-                "woff2" => "font/woff2",
-                "woff" => "font/woff",
-                "otf" => "font/otf",
-                _ => "font/ttf",
-            };
-            let stem = Path::new(&asset.name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&asset.name)
-                .to_string();
-            fonts.push(BrandFontData {
-                family: stem,
-                mime: mime.to_string(),
-                data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-            });
-        }
-    }
-    fonts
-}
-
 pub(super) async fn check_gfx_dom_and_contrast(
+    backend: &dyn SolarisBackend,
     project: &Project,
     brand: Option<&BrandPlaybook>,
     assets: &[SavedCodeAsset],
@@ -1148,7 +1103,11 @@ pub(super) async fn check_gfx_dom_and_contrast(
     let brand_tokens = brand
         .map(|b| b.tokens.clone())
         .unwrap_or_else(|| BrandPlaybook::solaris_default().tokens);
-    let brand_fonts = load_brand_fonts_for_audit(brand).await;
+    let brand_fonts = if let Some(b) = brand {
+        backend.load_brand_fonts(&b.id).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let assets_clone = assets.to_vec();
     let only_ids_clone = only_clip_ids.cloned();
 

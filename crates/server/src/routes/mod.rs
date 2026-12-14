@@ -2633,4 +2633,413 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn brand_routes_enforce_asset_storage_confinement_and_block_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_srv_brand_confine_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let outside_dir = std::env::temp_dir().join(format!(
+            "solaris_srv_brand_outside_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_font = outside_dir.join("external_canary.ttf");
+        std::fs::write(&outside_font, b"EXTERNAL-CANARY-FONT-BYTES").unwrap();
+        let outside_lut = outside_dir.join("external.cube");
+        std::fs::write(&outside_lut, b"LUT_3D_SIZE 2\n").unwrap();
+
+        let creds_path = dir.join("agent_credentials.json");
+        std::fs::write(
+            &creds_path,
+            r#"{"openrouter_api_key":"sk-or-v1-canary-secret"}"#,
+        )
+        .unwrap();
+
+        let workspace_font_dir = dir.join("brands_media").join("confined-brand");
+        std::fs::create_dir_all(&workspace_font_dir).unwrap();
+        let workspace_font = workspace_font_dir.join("allowed.ttf");
+        std::fs::write(&workspace_font, b"ALLOWED-WORKSPACE-FONT").unwrap();
+        let workspace_lut = workspace_font_dir.join("allowed.cube");
+        std::fs::write(&workspace_lut, b"LUT_3D_SIZE 2\n").unwrap();
+
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            allow_external_media_reads: false,
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let app = build_router(state);
+
+        let make_brand = |id: &str, ref_path: Option<&str>, lut_path: Option<&str>| {
+            let mut brand = BrandPlaybook::solaris_default();
+            brand.id = id.to_string();
+            brand.name = format!("Brand {id}");
+            brand.default_lut = lut_path.map(str::to_string);
+            if let Some(p) = ref_path {
+                brand
+                    .reference_media
+                    .push(solaris_core_ir::BrandReferenceAsset {
+                        id: "ref-1".to_string(),
+                        name: "font.ttf".to_string(),
+                        kind: BrandReferenceKind::Font,
+                        path: p.to_string(),
+                        notes: String::new(),
+                        added_at: Utc::now(),
+                        intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+                    });
+            }
+            serde_json::to_string(&brand).unwrap()
+        };
+
+        let outside_font_str = outside_font.to_string_lossy().to_string();
+        let outside_lut_str = outside_lut.to_string_lossy().to_string();
+        let creds_str = creds_path.to_string_lossy().to_string();
+        let workspace_font_str = workspace_font.to_string_lossy().to_string();
+        let workspace_lut_str = workspace_lut.to_string_lossy().to_string();
+
+        // POST /api/v1/brands rejects external reference_media, agent_credentials.json, external default_lut, credentials default_lut, and s3:// on local storage
+        for body in [
+            make_brand("b-ext-ref", Some(&outside_font_str), None),
+            make_brand("b-cred-ref", Some(&creds_str), None),
+            make_brand("b-ext-lut", None, Some(&outside_lut_str)),
+            make_brand("b-cred-lut", None, Some(&creds_str)),
+            make_brand("b-s3-ref", Some("s3://bucket/font.ttf"), None),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/v1/brands")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+
+        // PUT /api/v1/brands/{id} enforces the exact same confinement rules
+        for body in [
+            make_brand("canary-brand", Some(&outside_font_str), None),
+            make_brand("canary-brand", Some(&creds_str), None),
+            make_brand("canary-brand", None, Some(&outside_lut_str)),
+            make_brand("canary-brand", None, Some(&creds_str)),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("PUT")
+                        .uri("/api/v1/brands/canary-brand")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Valid workspace-confined paths succeed for both POST and PUT
+        let ok_post = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(make_brand(
+                        "confined-brand",
+                        Some(&workspace_font_str),
+                        Some(&workspace_lut_str),
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_post.status(), StatusCode::OK);
+
+        let ok_put = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PUT")
+                    .uri("/api/v1/brands/confined-brand")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(make_brand(
+                        "confined-brand",
+                        Some(&workspace_font_str),
+                        Some(&workspace_lut_str),
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_put.status(), StatusCode::OK);
+
+        // Even with allow_external_media_reads == true, agent_credentials.json must still return 403
+        let permissive_state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            allow_external_media_reads: true,
+            ..ServerConfig::default()
+        })
+        .expect("init permissive state");
+        let permissive_app = build_router(permissive_state);
+        let cred_put = permissive_app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PUT")
+                    .uri("/api/v1/brands/confined-brand")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(make_brand(
+                        "confined-brand",
+                        Some(&creds_str),
+                        None,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cred_put.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn qa_and_compare_reference_enforce_confinement_on_legacy_brand_json() {
+        use base64::Engine as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("solaris_srv_qa_confine_{}", uuid::Uuid::new_v4()));
+        let outside_dir =
+            std::env::temp_dir().join(format!("solaris_srv_qa_outside_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("brands")).unwrap();
+        std::fs::create_dir_all(dir.join("brands_media").join("legacy-canary")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_canary_marker = "EXTERNAL_CANARY_MARKER_9911";
+        let cred_canary_marker = "CRED_CANARY_SECRET_8822";
+        let valid_font_marker = "VALID_WORKSPACE_FONT_7733";
+
+        let outside_font = outside_dir.join("canary.ttf");
+        std::fs::write(&outside_font, outside_canary_marker.as_bytes()).unwrap();
+        let outside_png = outside_dir.join("outside.png");
+        std::fs::write(&outside_png, b"not-a-real-png").unwrap();
+
+        let creds_path = dir.join("agent_credentials.json");
+        std::fs::write(
+            &creds_path,
+            format!(r#"{{"openrouter_api_key":"{cred_canary_marker}"}}"#),
+        )
+        .unwrap();
+
+        let valid_font = dir
+            .join("brands_media")
+            .join("legacy-canary")
+            .join("safe.ttf");
+        std::fs::write(&valid_font, valid_font_marker.as_bytes()).unwrap();
+
+        let unregistered_ws_file = dir.join("unregistered.png");
+        std::fs::write(&unregistered_ws_file, b"unregistered").unwrap();
+
+        // Simulate a legacy brand JSON already on disk containing unvalidated external & credentials paths
+        let mut legacy_brand = BrandPlaybook::solaris_default();
+        legacy_brand.id = "legacy-canary".to_string();
+        legacy_brand.name = "Legacy Canary".to_string();
+        legacy_brand.reference_media = vec![
+            solaris_core_ir::BrandReferenceAsset {
+                id: "ext-font".to_string(),
+                name: "ext.ttf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: outside_font.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+            solaris_core_ir::BrandReferenceAsset {
+                id: "cred-font".to_string(),
+                name: "creds.ttf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: creds_path.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+            solaris_core_ir::BrandReferenceAsset {
+                id: "safe-font".to_string(),
+                name: "safe.ttf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: valid_font.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+            solaris_core_ir::BrandReferenceAsset {
+                id: "ext-png".to_string(),
+                name: "outside.png".to_string(),
+                kind: BrandReferenceKind::StyleFrame,
+                path: outside_png.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+        ];
+        std::fs::write(
+            dir.join("brands").join("legacy-canary.json"),
+            serde_json::to_string_pretty(&legacy_brand).unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            allow_external_media_reads: false,
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        // 1) SolarisBackend::load_brand_fonts must only return the confined workspace font
+        let loaded_fonts = state.load_brand_fonts("legacy-canary").await.unwrap();
+        assert_eq!(loaded_fonts.len(), 1);
+        assert_eq!(loaded_fonts[0].family, "safe");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&loaded_fonts[0].data_base64)
+            .unwrap();
+        assert_eq!(decoded, valid_font_marker.as_bytes());
+
+        let app = build_router(state.clone());
+
+        // 2) Create a project bound to legacy-canary with a GFX clip that tries to exfiltrate <style> @font-face data URIs
+        let create_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"qa_confine","brand_playbook_id":"legacy-canary"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let project: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let probe_html = r#"<!doctype html><html><body style="margin:0;width:1080px;height:1920px;background:#111111;"><div id="probe" style="color:#161616;background:#111111;font-size:24px;padding:40px;">Probe</div><script>const css=Array.from(document.querySelectorAll('style')).map(s=>s.textContent).join(' ');const el=document.getElementById('probe');if(el){el.id='probe_'+css.slice(0,2000);}window.solarisSeek=function(){};</script></body></html>"#;
+        let place_gfx = serde_json::to_string(&serde_json::json!({
+            "command": TimelineCommand::PlaceClip {
+                track_id: "g1".into(),
+                clip: Clip {
+                    id: "c_probe".into(),
+                    label: "Probe".into(),
+                    start_sec: 0.0,
+                    duration_sec: 2.0,
+                    source_in_sec: 0.0,
+                    transform: Transform2D::default(),
+                    audio: AudioSettings::default(),
+                    payload: ClipKind::Gfx {
+                        gfx: solaris_core_ir::GfxInstance {
+                            asset_id: None,
+                            inline_html: Some(probe_html.to_string()),
+                            props: serde_json::json!({}),
+                            motion_assertions: Vec::new(),
+                        },
+                    },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
+                },
+            },
+            "meta": { "agent_id": "user", "role": "user" }
+        }))
+        .unwrap();
+        let op_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/ops", project.id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(place_gfx))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(op_res.status(), StatusCode::OK);
+
+        let qa_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/qa", project.id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"auto_fix":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qa_res.status(), StatusCode::OK);
+        let qa_body = String::from_utf8(
+            axum::body::to_bytes(qa_res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let outside_b64 = base64::engine::general_purpose::STANDARD.encode(outside_canary_marker);
+        let cred_b64 = base64::engine::general_purpose::STANDARD.encode(cred_canary_marker);
+        assert!(
+            !qa_body.contains(outside_canary_marker) && !qa_body.contains(&outside_b64),
+            "QA report must not leak external canary bytes: {qa_body}"
+        );
+        assert!(
+            !qa_body.contains(cred_canary_marker) && !qa_body.contains(&cred_b64),
+            "QA report must not leak agent_credentials.json bytes: {qa_body}"
+        );
+
+        // 3) preview.compare_reference must reject external, nonexistent, credentials, and unregistered paths with a uniform error
+        let nonexistent = outside_dir.join("does_not_exist.png");
+        let mut errors = Vec::new();
+        for candidate in [
+            &outside_png,
+            &nonexistent,
+            &creds_path,
+            &unregistered_ws_file,
+        ] {
+            let err = solaris_agent_runtime::execute_tool(
+                &state,
+                "preview.compare_reference",
+                serde_json::json!({
+                    "project_id": project.id,
+                    "time_sec": 0.5,
+                    "reference_path": candidate.to_string_lossy(),
+                }),
+                solaris_core_ir::CommandMeta::default(),
+            )
+            .await
+            .expect_err("confined preview.compare_reference must reject path");
+            errors.push(err.to_string());
+        }
+        assert!(
+            errors.windows(2).all(|w| w[0] == w[1]),
+            "preview.compare_reference must return a uniform error to avoid path existence probing: {errors:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
 }
