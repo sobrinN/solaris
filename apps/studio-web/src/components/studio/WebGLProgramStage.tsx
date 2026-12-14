@@ -916,7 +916,7 @@ export function WebGLProgramStage({
           <span className="text-xs font-medium text-areia/80">
             Solaris Program Stage
           </span>
-          <span className="text-[10px] text-areia/45">
+          <span className="text-[10px] text-text-muted">
             Import media or direct Swarm to program visuals
           </span>
         </div>
