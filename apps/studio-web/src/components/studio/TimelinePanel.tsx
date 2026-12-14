@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -21,6 +21,10 @@ import type {
   TrackKind,
 } from "@solaris/engine-client";
 import {
+  usePlayheadSelector,
+  type PlayheadStore,
+} from "../../lib/playheadStore";
+import {
   computeRulerTicks,
   formatCompactDuration,
   snapTimeSec,
@@ -37,7 +41,7 @@ interface TimelinePanelProps {
   tracks: Track[];
   activeTrackIds?: string[];
   mediaPool?: MediaAsset[];
-  playheadSec: number;
+  playheadStore: PlayheadStore;
   totalDurationSec: number;
   fps?: number;
   canvasLabel?: string;
@@ -109,6 +113,23 @@ function formatTimecode(sec: number, fps: number): string {
   return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}:${String(frames).padStart(2, "0")}`;
 }
 
+function PlayheadTimecode({
+  playheadStore,
+  fps,
+}: {
+  playheadStore: PlayheadStore;
+  fps: number;
+}) {
+  const formatted = usePlayheadSelector(playheadStore, (sec) =>
+    formatTimecode(sec, fps),
+  );
+  return (
+    <span className="tabular-nums text-[13px] font-semibold tracking-tight text-amarelo-ideias">
+      {formatted}
+    </span>
+  );
+}
+
 interface ClipDragPreview {
   trackId: string;
   clipId: string;
@@ -170,7 +191,7 @@ export function TimelinePanel({
   tracks,
   activeTrackIds = [],
   mediaPool = [],
-  playheadSec,
+  playheadStore,
   totalDurationSec,
   fps = 30,
   heightPx,
@@ -230,9 +251,52 @@ export function TimelinePanel({
     [tracks, selectedSet],
   );
 
+  const mediaById = useMemo(
+    () => new Map(mediaPool.map((asset) => [asset.id, asset])),
+    [mediaPool],
+  );
+  const waveformPeaksByClipId = useMemo(() => {
+    const map = new Map<string, number[]>();
+    for (const track of tracks) {
+      if (track.kind !== "a_roll" && track.kind !== "voice" && track.kind !== "music") {
+        continue;
+      }
+      for (const clip of track.clips) {
+        if (clip.payload.kind !== "media") continue;
+        const asset = mediaById.get(clip.payload.media_id);
+        const rawPeaks = asset?.intelligence.waveform_peaks ?? [];
+        if (rawPeaks.length === 0) continue;
+        map.set(
+          clip.id,
+          sliceWaveformPeaks(
+            rawPeaks,
+            asset?.intelligence.duration_sec ?? 0,
+            clip.source_in_sec,
+            clip.duration_sec,
+          ),
+        );
+      }
+    }
+    return map;
+  }, [tracks, mediaById]);
+
   const safeFps = Math.max(1, Math.round(fps));
   const timelineSpan = totalDurationSec > 0 ? Math.max(12, Math.ceil(totalDurationSec + 2)) : 20;
-  const playheadPct = Math.min(100, Math.max(0, (playheadSec / timelineSpan) * 100));
+  const updatePlayheadCss = useCallback(
+    (sec: number) => {
+      const el = tracksContainerRef.current;
+      if (!el) return;
+      const pct = Math.min(100, Math.max(0, (sec / timelineSpan) * 100));
+      el.style.setProperty("--playhead-pct", `${pct}%`);
+    },
+    [timelineSpan],
+  );
+
+  useLayoutEffect(() => {
+    updatePlayheadCss(playheadStore.getTime());
+    return playheadStore.subscribe(updatePlayheadCss);
+  }, [playheadStore, updatePlayheadCss]);
+
   const { ticks: rulerTicks } = useMemo(
     () => computeRulerTicks(timelineSpan, zoom),
     [timelineSpan, zoom],
@@ -353,7 +417,7 @@ export function TimelinePanel({
       let maxDur = Infinity;
       if (clipObj?.payload.kind === "media") {
         const mediaId = clipObj.payload.media_id;
-        const asset = mediaPool.find((m) => m.id === mediaId);
+        const asset = mediaById.get(mediaId);
         if (
           asset &&
           (asset.kind === "video" || asset.kind === "audio") &&
@@ -533,7 +597,7 @@ export function TimelinePanel({
           </button>
           <button
             type="button"
-            onClick={() => onSeek(Math.max(0, playheadSec - 1))}
+            onClick={() => onSeek(Math.max(0, playheadStore.getTime() - 1))}
             className="grid h-6 w-6 place-items-center rounded-full border border-areia/10 text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Step back 1 second"
             title="Step back 1s"
@@ -555,7 +619,7 @@ export function TimelinePanel({
           </button>
           <button
             type="button"
-            onClick={() => onSeek(Math.min(timelineSpan, playheadSec + 1))}
+            onClick={() => onSeek(Math.min(timelineSpan, playheadStore.getTime() + 1))}
             className="grid h-6 w-6 place-items-center rounded-full border border-areia/10 text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Step forward 1 second"
             title="Step forward 1s"
@@ -564,9 +628,7 @@ export function TimelinePanel({
           </button>
 
           <div className="ml-2 flex items-baseline gap-1.5">
-            <span className="tabular-nums text-[13px] font-semibold tracking-tight text-amarelo-ideias">
-              {formatTimecode(playheadSec, safeFps)}
-            </span>
+            <PlayheadTimecode playheadStore={playheadStore} fps={safeFps} />
             <span className="tabular-nums text-[11px] text-areia/40">
               / {formatTimecode(timelineSpan, safeFps)}
             </span>
@@ -757,7 +819,7 @@ export function TimelinePanel({
             {/* Playhead Chevron Cap */}
             <div
               className="pointer-events-none absolute top-0 bottom-0 z-10 -translate-x-1/2"
-              style={{ left: `${playheadPct}%` }}
+              style={{ left: "var(--playhead-pct, 0%)" }}
             >
               <div className="mx-auto flex flex-col items-center">
                 <div className="h-[2px] w-3 rounded-t-sm bg-amarelo-ideias" />
@@ -789,7 +851,7 @@ export function TimelinePanel({
                 const mediaId = e.dataTransfer.getData("application/x-solaris-media-id");
                 if (mediaId) {
                   e.preventDefault();
-                  const item = mediaPool.find((m) => m.id === mediaId);
+                  const item = mediaById.get(mediaId);
                   const target =
                     item?.kind === "audio"
                       ? item.role_hint === "voice" || item.role_hint === "voiceover"
@@ -976,25 +1038,32 @@ export function TimelinePanel({
                   const leftPct = (effectiveStart / timelineSpan) * 100;
                   const widthPct = Math.max(1.8, (effectiveDur / timelineSpan) * 100);
                   const payload = clip.payload;
-                  const mediaAsset =
-                    payload.kind === "media"
-                      ? mediaPool.find((m) => m.id === payload.media_id)
-                      : undefined;
-                  const rawPeaks = mediaAsset?.intelligence.waveform_peaks ?? [];
-                  const slicedPeaks =
-                    rawPeaks.length > 0
-                      ? sliceWaveformPeaks(
+                  const canShowWave =
+                    track.kind === "a_roll" ||
+                    track.kind === "voice" ||
+                    track.kind === "music";
+                  let slicedPeaks: number[] = [];
+                  if (canShowWave && payload.kind === "media") {
+                    if (
+                      isSinglePreview &&
+                      (effectiveSourceIn !== clip.source_in_sec ||
+                        effectiveDur !== clip.duration_sec)
+                    ) {
+                      const mediaAsset = mediaById.get(payload.media_id);
+                      const rawPeaks = mediaAsset?.intelligence.waveform_peaks ?? [];
+                      if (rawPeaks.length > 0) {
+                        slicedPeaks = sliceWaveformPeaks(
                           rawPeaks,
                           mediaAsset?.intelligence.duration_sec ?? 0,
                           effectiveSourceIn,
                           effectiveDur,
-                        )
-                      : [];
-                  const showWave =
-                    slicedPeaks.length > 0 &&
-                    (track.kind === "a_roll" ||
-                      track.kind === "voice" ||
-                      track.kind === "music");
+                        );
+                      }
+                    } else {
+                      slicedPeaks = waveformPeaksByClipId.get(clip.id) ?? [];
+                    }
+                  }
+                  const showWave = slicedPeaks.length > 0;
 
                   return (
                     <div
@@ -1086,7 +1155,7 @@ export function TimelinePanel({
                 {/* Playhead Line */}
                 <div
                   className="pointer-events-none absolute top-0 bottom-0 z-10 w-[1.5px] bg-laranja-criacao shadow-[0_0_8px_rgba(240,90,0,0.85)]"
-                  style={{ left: `${playheadPct}%` }}
+                  style={{ left: "var(--playhead-pct, 0%)" }}
                 />
               </div>
             </div>
