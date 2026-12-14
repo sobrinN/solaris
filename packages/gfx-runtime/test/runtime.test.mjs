@@ -481,6 +481,57 @@ test("buildSandboxedGfxDoc selectively embeds only referenced offline @font-face
   assert.doesNotMatch(soraOnlyDoc, /font-family:\s*"JetBrains Mono"/);
 });
 
+test("lightweight subpath exports work without vendorAssets and match buildSandboxedGfxDoc", async () => {
+  const [compileMod, lintMod, schemaMod, tokensMod] = await Promise.all([
+    import("@solaris/gfx-runtime/compile"),
+    import("@solaris/gfx-runtime/lint"),
+    import("@solaris/gfx-runtime/schema"),
+    import("@solaris/gfx-runtime/tokens"),
+  ]);
+
+  assert.equal(typeof compileMod.escapeHtml, "function");
+  assert.equal(typeof compileMod.buildSandboxedGfxDocCore, "function");
+  assert.equal(typeof compileMod.selectBundledFontIds, "function");
+  assert.equal(typeof compileMod.buildBundledFontsCss, "function");
+  assert.equal(typeof lintMod.lintGfxHtml, "function");
+  assert.equal(typeof schemaMod.extractPropFields, "function");
+  assert.equal(typeof tokensMod.brandTokensToCss, "function");
+
+  const brandTokens = {
+    bg: "#080404",
+    surface: "#1A0E0E",
+    ink: "#F7F5EF",
+    accent: "#F05A00",
+    accent_secondary: "#F7B733",
+    font_display: "Instrument Serif",
+    font_body: "Inter",
+  };
+  const ids = compileMod.selectBundledFontIds(
+    '<div style="font-family:\'JetBrains Mono\'">Hi</div>',
+    brandTokens,
+  );
+  assert.deepEqual(ids, [
+    "sora",
+    "instrument-serif-normal",
+    "instrument-serif-italic",
+    "inter",
+    "jetbrains-mono",
+  ]);
+
+  const coreDoc = compileMod.buildSandboxedGfxDocCore({
+    htmlSource: "<div>{{label}}</div>",
+    props: { label: "Subpath" },
+    brandTokens,
+    durationSec: 2,
+    bundledFontsCss: compileMod.buildBundledFontsCss(["sora"], { sora: "QUFB" }),
+    gsapSource: "window.gsap = { version: 'test' };",
+  });
+  assert.match(coreDoc, /default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:;/);
+  assert.match(coreDoc, /data:font\/woff2;base64,QUFB/);
+  assert.match(coreDoc, /window\.gsap = \{ version: 'test' \};/);
+  assert.match(coreDoc, /<div>Subpath<\/div>/);
+});
+
 function buildSyntheticGfxScene(n) {
   const css = [];
   const html = [];
