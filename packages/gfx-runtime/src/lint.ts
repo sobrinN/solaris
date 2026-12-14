@@ -1755,10 +1755,11 @@ const API_RULES: Array<{
   },
   {
     code: "no-window-location",
-    pattern: /(?:^|[^A-Za-z0-9_])window\s*\.\s*location(?=$|[^A-Za-z0-9_])/,
+    pattern:
+      /(?:^|[^A-Za-z0-9_])(?:(?:window|document|self|globalThis)\s*\.\s*location|location|document\s*\.\s*(?:URL|documentURI))(?=$|[^A-Za-z0-9_])/,
     message:
-      "Navigation API 'window.location' is forbidden in Solaris GFX; overlays must render offline deterministically.",
-    fixHint: "Remove window.location navigation or reads from GFX scripts.",
+      "Navigation and URL APIs ('location', 'window.location', 'document.location', 'self.location', 'globalThis.location', 'document.URL', 'document.documentURI') are forbidden in Solaris GFX; overlays must render offline deterministically.",
+    fixHint: "Remove location and document URL navigation or reads from GFX scripts.",
   },
 ];
 

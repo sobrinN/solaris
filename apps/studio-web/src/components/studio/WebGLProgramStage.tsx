@@ -208,7 +208,6 @@ interface CachedGL {
 
 export function WebGLProgramStage({
   client,
-  ticketVersion = 0,
   width,
   height,
   playheadSec,
@@ -948,7 +947,6 @@ export function WebGLProgramStage({
             >
               <SandboxedGfxFrame
                 client={client}
-                ticketVersion={ticketVersion}
                 doc={doc}
                 title={`GFX ${clip.id}`}
                 iframeRef={(el) => {

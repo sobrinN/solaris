@@ -223,10 +223,7 @@ fn has_dotted_token(source: &str, obj: &str, prop: &str) -> bool {
 
 fn is_external_url(raw: &str) -> bool {
     let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with('#') {
-        return false;
-    }
-    true
+    !(trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with('#'))
 }
 
 /// Parses HTML `srcset` candidates without splitting on the payload comma inside `data:` URIs.
@@ -2568,18 +2565,23 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             None,
         );
     }
-    if clean_js_snippets
-        .iter()
-        .any(|(js, _)| has_dotted_token(js, "window", "location"))
-    {
+    if clean_js_snippets.iter().any(|(js, _)| {
+        has_word_token(js, "location")
+            || has_dotted_token(js, "window", "location")
+            || has_dotted_token(js, "document", "location")
+            || has_dotted_token(js, "self", "location")
+            || has_dotted_token(js, "globalThis", "location")
+            || has_dotted_token(js, "document", "URL")
+            || has_dotted_token(js, "document", "documentURI")
+    }) {
         push_finding(
             &mut errors,
             &mut warnings,
             &mut findings,
             "no-window-location",
             GfxLintSeverity::Error,
-            "Navigation API 'window.location' is forbidden in Solaris GFX.",
-            "Remove window.location navigation or reads from GFX scripts.",
+            "Navigation and URL APIs ('location', 'window.location', 'document.location', 'self.location', 'globalThis.location', 'document.URL', 'document.documentURI') are forbidden in Solaris GFX.",
+            "Remove location and document URL navigation or reads from GFX scripts.",
             None,
             None,
         );
@@ -3658,6 +3660,26 @@ mod tests {
 
         let inline_handler = r#"<div data-start="0" data-duration="2" style="color:var(--brand-ink)" onclick="fetch('https://evil.test')">Click</div>"#;
         assert!(!lint_gfx_html(inline_handler).valid);
+
+        for snippet in [
+            "location.href = 'https://evil.test';",
+            "const q = location.search;",
+            "document.location = 'https://evil.test';",
+            "const u = document.URL;",
+            "const u2 = document.documentURI;",
+            "self.location.assign('https://evil.test');",
+            "globalThis.location.replace('https://evil.test');",
+        ] {
+            let html = format!(
+                r#"<div data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>{snippet}</script></div>"#
+            );
+            let rep = lint_gfx_html(&html);
+            assert!(
+                !rep.valid && rep.findings.iter().any(|f| f.code == "no-window-location"),
+                "expected no-window-location for snippet: {snippet}, got {:?}",
+                rep.errors
+            );
+        }
     }
 
     #[test]
