@@ -89,21 +89,54 @@ const GSAP_CONFIG_KEYS = new Set([
   "clearProps",
 ]);
 
-function lineAtOffset(src: string, offset: number): number {
-  const clamped = Math.min(Math.max(0, offset), src.length);
-  let lines = 1;
-  for (let i = 0; i < clamped; i += 1) {
-    if (src.charCodeAt(i) === 10) lines += 1;
+class LineIndex {
+  private readonly newlines: number[];
+  private readonly len: number;
+
+  constructor(src: string) {
+    this.len = src.length;
+    const newlines: number[] = [];
+    let pos = src.indexOf("\n");
+    while (pos !== -1) {
+      newlines.push(pos);
+      pos = src.indexOf("\n", pos + 1);
+    }
+    this.newlines = newlines;
   }
-  return lines;
+
+  lineAt(offset: number): number {
+    const clamped = Math.min(Math.max(0, offset), this.len);
+    const nl = this.newlines;
+    let lo = 0;
+    let hi = nl.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (nl[mid] < clamped) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo + 1;
+  }
 }
 
 function isWordChar(ch: string): boolean {
-  return /[A-Za-z0-9_]/.test(ch);
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
 }
 
 function isJsIdentChar(ch: string): boolean {
-  return /[A-Za-z0-9_$]/.test(ch);
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c === 95 ||
+    c === 36
+  );
+}
+
+function isAsciiWs(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
 }
 
 function isExternalUrl(raw: string): boolean {
@@ -148,6 +181,7 @@ function hasExternalSrcsetUrl(raw: string): boolean {
 }
 
 function stripCssComments(css: string): string {
+  if (!css.includes("/*")) return css;
   return css.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
 }
 
@@ -268,6 +302,7 @@ function scanHtml(html: string): ScannedHtml {
   const styleBlocks: Array<[string, number]> = [];
   const inlineStyles: Array<[string, number]> = [];
   const inlineScripts: Array<[string, number]> = [];
+  const htmlLines = new LineIndex(html);
   const len = html.length;
   let i = 0;
 
@@ -293,7 +328,7 @@ function scanHtml(html: string): ScannedHtml {
     }
     if (i === nameStart) continue;
     const tagName = html.slice(nameStart, i).toLowerCase();
-    const tagLine = lineAtOffset(html, tagStartOffset);
+    const tagLine = htmlLines.lineAt(tagStartOffset);
     const attrs: Array<[string, string]> = [];
     let selfClosing = false;
 
@@ -347,7 +382,7 @@ function scanHtml(html: string): ScannedHtml {
 
     if (!selfClosing && (tagName === "script" || tagName === "style")) {
       const bodyStart = i;
-      const bodyLine = lineAtOffset(html, bodyStart);
+      const bodyLine = htmlLines.lineAt(bodyStart);
       const closeRe =
         tagName === "script" ? /<\/script(?=[\s/>]|$)/gi : /<\/style(?=[\s/>]|$)/gi;
       closeRe.lastIndex = i;
@@ -463,7 +498,7 @@ interface CssRule {
 }
 
 interface TagStyle {
-  tokens: string[];
+  tagIdx: number;
   decls: Array<[string, string]>;
   line: number;
 }
@@ -544,7 +579,9 @@ function collectCssRulesRecursive(
   baseLine: number,
   rules: CssRule[],
   definedVars: Set<string>,
+  lineIndex?: LineIndex,
 ): void {
+  const cssLines = lineIndex ?? new LineIndex(css);
   let cursor = 0;
   while (cursor < css.length) {
     const open = css.indexOf("{", cursor);
@@ -558,9 +595,9 @@ function collectCssRulesRecursive(
     const close = findMatchingBrace(css, open);
     if (close === -1) break;
     const selectorBlock = preludeSegment.trim();
-    const selectorLine = baseLine + lineAtOffset(css, cursor) - 1;
+    const selectorLine = baseLine + cssLines.lineAt(cursor) - 1;
     const body = css.slice(open + 1, close);
-    const bodyLine = baseLine + lineAtOffset(css, open + 1) - 1;
+    const bodyLine = baseLine + cssLines.lineAt(open + 1) - 1;
     cursor = close + 1;
 
     if (selectorBlock.startsWith("@")) {
@@ -620,6 +657,7 @@ function prevNonWsAllowsRegex(out: string): boolean {
 }
 
 function stripJsCommentsPreservingLines(js: string): string {
+  if (!js.includes("//") && !js.includes("/*")) return js;
   const len = js.length;
   let out = "";
   let i = 0;
@@ -695,6 +733,13 @@ function stripJsCommentsPreservingLines(js: string): string {
 }
 
 function maskJsStringsPreservingLines(jsNoComments: string): string {
+  if (
+    !jsNoComments.includes("'") &&
+    !jsNoComments.includes('"') &&
+    !jsNoComments.includes("`")
+  ) {
+    return jsNoComments;
+  }
   const len = jsNoComments.length;
   let out = "";
   let i = 0;
@@ -1014,23 +1059,26 @@ function collectJsAliasesAndTimelines(js: string): {
       continue;
     }
 
-    const kw = ["const", "let", "var"].find(
-      (k) =>
-        js.startsWith(k, i) &&
-        (i === 0 || !isJsIdentChar(js[i - 1])) &&
-        i + k.length < len &&
-        /\s/.test(js[i + k.length]),
-    );
-    if (kw) {
-      let cursor = i + kw.length;
-      while (cursor < len && /\s/.test(js[cursor])) cursor += 1;
+    let kwLen = 0;
+    if (i === 0 || !isJsIdentChar(js[i - 1])) {
+      if (ch === "c" && js.startsWith("const", i) && i + 5 < len && isAsciiWs(js[i + 5])) {
+        kwLen = 5;
+      } else if (ch === "l" && js.startsWith("let", i) && i + 3 < len && isAsciiWs(js[i + 3])) {
+        kwLen = 3;
+      } else if (ch === "v" && js.startsWith("var", i) && i + 3 < len && isAsciiWs(js[i + 3])) {
+        kwLen = 3;
+      }
+    }
+    if (kwLen > 0) {
+      let cursor = i + kwLen;
+      while (cursor < len && isAsciiWs(js[cursor])) cursor += 1;
       const varStart = cursor;
       while (cursor < len && isJsIdentChar(js[cursor])) cursor += 1;
       const varName = js.slice(varStart, cursor);
-      while (cursor < len && /\s/.test(js[cursor])) cursor += 1;
+      while (cursor < len && isAsciiWs(js[cursor])) cursor += 1;
       if (varName && cursor < len && js[cursor] === "=") {
         cursor += 1;
-        while (cursor < len && /\s/.test(js[cursor])) cursor += 1;
+        while (cursor < len && isAsciiWs(js[cursor])) cursor += 1;
         const rhs = js.slice(cursor);
         const gsapPrefix = rhs.startsWith("window.gsap")
           ? rhs.slice("window.gsap".length)
@@ -1103,8 +1151,10 @@ function parseTimelinePos(
 }
 
 function scanGsapScript(
-  rawJs: string,
+  js: string,
+  masked: string,
   baseLine: number,
+  jsLines: LineIndex,
   definedVars: Set<string>,
 ): {
   calls: GsapCall[];
@@ -1112,7 +1162,6 @@ function scanGsapScript(
   hasInfiniteRepeat: boolean;
   infiniteRepeatLine: number | null;
 } {
-  const js = stripJsCommentsPreservingLines(rawJs);
   const { aliases, tlVars } = collectJsAliasesAndTimelines(js);
   const calls: GsapCall[] = [];
   const tlCursors = new Map<string, TimelineCursor>();
@@ -1120,7 +1169,6 @@ function scanGsapScript(
   let hasInfiniteRepeat = false;
   let infiniteRepeatLine: number | null = null;
 
-  const masked = maskJsStringsPreservingLines(js);
   if (masked.includes("strokeDashoffset")) {
     let pos = 0;
     while (true) {
@@ -1147,7 +1195,7 @@ function scanGsapScript(
     if (m) {
       const kwIdx = masked.indexOf("repeat", m.index);
       hasInfiniteRepeat = true;
-      infiniteRepeatLine = baseLine + lineAtOffset(js, kwIdx) - 1;
+      infiniteRepeatLine = baseLine + jsLines.lineAt(kwIdx) - 1;
     }
   }
 
@@ -1322,7 +1370,7 @@ function scanGsapScript(
             const inLoop = scopeStack.includes("loop");
             const inCallback = scopeStack.includes("callback");
             const isTl = receiverName !== "gsap";
-            const line = baseLine + lineAtOffset(js, callStart) - 1;
+            const line = baseLine + jsLines.lineAt(callStart) - 1;
 
             let parsedCall: {
               targetRaw: string;
@@ -1420,53 +1468,256 @@ function scanGsapScript(
   return { calls, hasStyleStrokeDashoffset, hasInfiniteRepeat, infiniteRepeatLine };
 }
 
-function selectorsOverlap(a: string, b: string, tags: ParsedTag[]): boolean {
-  if (a === b) return true;
-  const tokA = extractSubjectTokens(a);
-  const tokB = extractSubjectTokens(b);
-  if (!tokA || !tokB) return false;
-  if (
-    isNonTagOnlyTokens(tokA) &&
-    isNonTagOnlyTokens(tokB) &&
-    tokA.length === tokB.length &&
-    tokA.every((v, idx) => v === tokB[idx])
-  ) {
-    return true;
-  }
-  for (const tag of tags) {
-    const tTokens = tagTokens(tag);
-    if (subjectTokensMatchTag(tokA, tTokens) && subjectTokensMatchTag(tokB, tTokens)) {
-      return true;
-    }
+interface SelectorInfo {
+  tokens: string[];
+  nonTagKey: string | null;
+  tagBits: Uint32Array;
+}
+
+function bitsetsIntersect(a: Uint32Array, b: Uint32Array): boolean {
+  for (let i = 0; i < a.length; i += 1) {
+    if ((a[i] & b[i]) !== 0) return true;
   }
   return false;
 }
 
-function cssRuleMatchesTarget(rule: CssRule, target: string, tags: ParsedTag[]): boolean {
-  if (rule.selector === target) return true;
-  const tToks = extractSubjectTokens(target);
-  if (!tToks) return false;
-  if (
-    isNonTagOnlyTokens(rule.subjectTokens) &&
-    isNonTagOnlyTokens(tToks) &&
-    rule.subjectTokens.length === tToks.length &&
-    rule.subjectTokens.every((v, idx) => v === tToks[idx])
-  ) {
-    return true;
+function bitsetOrInto(dst: Uint32Array, src: Uint32Array): void {
+  for (let i = 0; i < dst.length; i += 1) {
+    dst[i] |= src[i];
   }
-  for (const tag of tags) {
-    const tagToks = tagTokens(tag);
-    if (subjectTokensMatchTag(rule.subjectTokens, tagToks) && subjectTokensMatchTag(tToks, tagToks)) {
-      return true;
-    }
-  }
-  return false;
 }
 
-function tagStyleMatchesTarget(style: TagStyle, target: string): boolean {
-  const tToks = extractSubjectTokens(target);
-  if (!tToks) return false;
-  return subjectTokensMatchTag(tToks, style.tokens);
+class SelectorIndex {
+  readonly wordCount: number;
+  private readonly emptyBits: Uint32Array;
+  private readonly tokenToTags = new Map<string, Uint32Array>();
+  private readonly selectorCache = new Map<string, SelectorInfo | null>();
+
+  constructor(tags: ParsedTag[]) {
+    this.wordCount = (tags.length + 31) >>> 5;
+    this.emptyBits = new Uint32Array(this.wordCount);
+    for (let tagIdx = 0; tagIdx < tags.length; tagIdx += 1) {
+      const wordIdx = tagIdx >>> 5;
+      const mask = 1 << (tagIdx & 31);
+      for (const tok of tagTokens(tags[tagIdx])) {
+        let bits = this.tokenToTags.get(tok);
+        if (!bits) {
+          bits = new Uint32Array(this.wordCount);
+          this.tokenToTags.set(tok, bits);
+        }
+        bits[wordIdx] |= mask;
+      }
+    }
+  }
+
+  getSelectorInfo(selector: string): SelectorInfo | null {
+    const cached = this.selectorCache.get(selector);
+    if (cached !== undefined) return cached;
+    const tokens = extractSubjectTokens(selector);
+    if (!tokens) {
+      this.selectorCache.set(selector, null);
+      return null;
+    }
+    const info = this.buildInfoFromTokens(tokens);
+    this.selectorCache.set(selector, info);
+    return info;
+  }
+
+  buildInfoFromTokens(tokens: string[]): SelectorInfo {
+    const nonTagKey = isNonTagOnlyTokens(tokens) ? tokens.join("\0") : null;
+    if (this.wordCount === 0 || tokens.length === 0) {
+      return { tokens, nonTagKey, tagBits: this.emptyBits };
+    }
+    const first = this.tokenToTags.get(tokens[0]);
+    if (!first) {
+      return { tokens, nonTagKey, tagBits: this.emptyBits };
+    }
+    if (tokens.length === 1) {
+      return { tokens, nonTagKey, tagBits: first };
+    }
+    const bits = new Uint32Array(first);
+    for (let i = 1; i < tokens.length; i += 1) {
+      const next = this.tokenToTags.get(tokens[i]);
+      if (!next) {
+        return { tokens, nonTagKey, tagBits: this.emptyBits };
+      }
+      let any = 0;
+      for (let w = 0; w < this.wordCount; w += 1) {
+        bits[w] &= next[w];
+        any |= bits[w];
+      }
+      if (any === 0) {
+        return { tokens, nonTagKey, tagBits: this.emptyBits };
+      }
+    }
+    return { tokens, nonTagKey, tagBits: bits };
+  }
+
+  selectorsOverlap(a: string, b: string): boolean {
+    if (a === b) return true;
+    const infoA = this.getSelectorInfo(a);
+    const infoB = this.getSelectorInfo(b);
+    if (!infoA || !infoB) return false;
+    if (infoA.nonTagKey !== null && infoA.nonTagKey === infoB.nonTagKey) return true;
+    return bitsetsIntersect(infoA.tagBits, infoB.tagBits);
+  }
+}
+
+class TargetMatcher {
+  private exactSelectors: Set<string> | null = null;
+  private nonTagKeys: Set<string> | null = null;
+  private matchedTagBits: Uint32Array | null = null;
+  private readonly wordCount: number;
+
+  constructor(wordCount: number) {
+    this.wordCount = wordCount;
+  }
+
+  addSelector(selector: string, index: SelectorIndex): void {
+    if (this.exactSelectors === null) this.exactSelectors = new Set();
+    this.exactSelectors.add(selector);
+    const info = index.getSelectorInfo(selector);
+    if (!info) return;
+    if (info.nonTagKey !== null) {
+      if (this.nonTagKeys === null) this.nonTagKeys = new Set();
+      this.nonTagKeys.add(info.nonTagKey);
+    }
+    if (this.wordCount > 0) {
+      if (this.matchedTagBits === null) this.matchedTagBits = new Uint32Array(this.wordCount);
+      bitsetOrInto(this.matchedTagBits, info.tagBits);
+    }
+  }
+
+  addTagIdx(tagIdx: number): void {
+    if (this.matchedTagBits === null) this.matchedTagBits = new Uint32Array(this.wordCount);
+    this.matchedTagBits[tagIdx >>> 5] |= 1 << (tagIdx & 31);
+  }
+
+  matches(target: string, index: SelectorIndex): boolean {
+    if (this.exactSelectors === null && this.matchedTagBits === null) return false;
+    if (this.exactSelectors !== null && this.exactSelectors.has(target)) return true;
+    const info = index.getSelectorInfo(target);
+    if (!info) return false;
+    if (
+      info.nonTagKey !== null &&
+      this.nonTagKeys !== null &&
+      this.nonTagKeys.has(info.nonTagKey)
+    ) {
+      return true;
+    }
+    return this.matchedTagBits !== null && bitsetsIntersect(info.tagBits, this.matchedTagBits);
+  }
+}
+
+class HiddenTargetMatcher {
+  private readonly base: TargetMatcher;
+  private readonly bareTagNames = new Set<string>();
+  private readonly multiTokenRules: string[][] = [];
+
+  constructor(wordCount: number) {
+    this.base = new TargetMatcher(wordCount);
+  }
+
+  addCssRule(rule: CssRule, index: SelectorIndex): void {
+    this.base.addSelector(rule.selector, index);
+    if (rule.subjectTokens.length === 1) {
+      const tok = rule.subjectTokens[0];
+      if (!tok.startsWith("#") && !tok.startsWith(".")) {
+        this.bareTagNames.add(tok);
+      }
+    } else if (rule.subjectTokens.length >= 2) {
+      this.multiTokenRules.push(rule.subjectTokens);
+    }
+  }
+
+  addTagIdx(tagIdx: number): void {
+    this.base.addTagIdx(tagIdx);
+  }
+
+  addSelector(selector: string, index: SelectorIndex): void {
+    this.base.addSelector(selector, index);
+  }
+
+  matches(target: string, index: SelectorIndex): boolean {
+    if (this.base.matches(target, index)) return true;
+    if (this.bareTagNames.size === 0 && this.multiTokenRules.length === 0) return false;
+    const info = index.getSelectorInfo(target);
+    if (!info) return false;
+    if (info.tokens.length === 1 && this.bareTagNames.has(info.tokens[0])) return true;
+    for (const ruleToks of this.multiTokenRules) {
+      if (subjectTokensMatchTag(info.tokens, ruleToks)) return true;
+    }
+    return false;
+  }
+}
+
+class WriterMinStartTracker {
+  private readonly minByExact = new Map<string, number>();
+  private readonly minByNonTagKey = new Map<string, number>();
+  private readonly minByTagIdx = new Map<number, number>();
+  private readonly writtenTagBits: Uint32Array;
+
+  constructor(wordCount: number) {
+    this.writtenTagBits = new Uint32Array(wordCount);
+  }
+
+  add(selector: string, startSec: number, index: SelectorIndex): void {
+    const prevExact = this.minByExact.get(selector);
+    if (prevExact === undefined || startSec < prevExact) {
+      this.minByExact.set(selector, startSec);
+    }
+    const info = index.getSelectorInfo(selector);
+    if (!info) return;
+    if (info.nonTagKey !== null) {
+      const prevKey = this.minByNonTagKey.get(info.nonTagKey);
+      if (prevKey === undefined || startSec < prevKey) {
+        this.minByNonTagKey.set(info.nonTagKey, startSec);
+      }
+    }
+    const bits = info.tagBits;
+    for (let w = 0; w < bits.length; w += 1) {
+      let word = bits[w];
+      if (word === 0) continue;
+      this.writtenTagBits[w] |= word;
+      const base = w << 5;
+      while (word !== 0) {
+        const lsb = word & -word;
+        const bit = 31 - Math.clz32(lsb);
+        const tagIdx = base + bit;
+        const prevTag = this.minByTagIdx.get(tagIdx);
+        if (prevTag === undefined || startSec < prevTag) {
+          this.minByTagIdx.set(tagIdx, startSec);
+        }
+        word ^= lsb;
+      }
+    }
+  }
+
+  hasEarlierWriter(selector: string, callStartSec: number, index: SelectorIndex): boolean {
+    const exact = this.minByExact.get(selector);
+    if (exact !== undefined && callStartSec > exact + 0.001) return true;
+    const info = index.getSelectorInfo(selector);
+    if (!info) return false;
+    if (info.nonTagKey !== null) {
+      const byKey = this.minByNonTagKey.get(info.nonTagKey);
+      if (byKey !== undefined && callStartSec > byKey + 0.001) return true;
+    }
+    const bits = info.tagBits;
+    const written = this.writtenTagBits;
+    for (let w = 0; w < bits.length; w += 1) {
+      let word = bits[w] & written[w];
+      if (word === 0) continue;
+      const base = w << 5;
+      while (word !== 0) {
+        const lsb = word & -word;
+        const bit = 31 - Math.clz32(lsb);
+        const minStart = this.minByTagIdx.get(base + bit);
+        if (minStart !== undefined && callStartSec > minStart + 0.001) return true;
+        word ^= lsb;
+      }
+    }
+    return false;
+  }
 }
 
 function cssTransformHasTranslateOrScale(val: string): boolean {
@@ -1474,22 +1725,14 @@ function cssTransformHasTranslateOrScale(val: string): boolean {
   return lower.includes("translate") || lower.includes("scale");
 }
 
-function isExemptZeroScaleHide(cssTransform: string, animProps: string[]): boolean {
+function classifyZeroScaleHide(cssTransform: string): "scalex0" | "scaley0" | "scale0" | "always" {
   const lower = cssTransform.toLowerCase();
-  if (lower.includes("translate")) return false;
+  if (lower.includes("translate")) return "always";
   const compact = lower.replace(/\s+/g, "");
-  const hasX = animProps.includes("scaleX");
-  const hasY = animProps.includes("scaleY");
-  const hasS = animProps.includes("scale");
-  const hasXyMove = animProps.some(
-    (p) => p === "x" || p === "y" || p === "xPercent" || p === "yPercent",
-  );
-  if (hasXyMove) return false;
-  return (
-    (compact === "scalex(0)" && hasX && !hasY && !hasS) ||
-    (compact === "scaley(0)" && hasY && !hasX && !hasS) ||
-    (compact === "scale(0)" && hasS && !hasX && !hasY)
-  );
+  if (compact === "scalex(0)") return "scalex0";
+  if (compact === "scaley(0)") return "scaley0";
+  if (compact === "scale(0)") return "scale0";
+  return "always";
 }
 
 function cssDasharrayIsMultiComponent(val: string): boolean {
@@ -1529,8 +1772,10 @@ function checkUndefinedCssVarsInStr(
   definedVars: Set<string>,
   seenUndefined: Set<string>,
   out: Array<[string, number]>,
+  lineIndex?: LineIndex,
 ): void {
   const lower = text.toLowerCase();
+  let lines: LineIndex | null = lineIndex ?? null;
   let pos = 0;
 
   while (true) {
@@ -1566,21 +1811,22 @@ function checkUndefinedCssVarsInStr(
         !seenUndefined.has(varName)
       ) {
         seenUndefined.add(varName);
-        out.push([varName, baseLine + lineAtOffset(text, idx) - 1]);
+        if (lines === null) lines = new LineIndex(text);
+        out.push([varName, baseLine + lines.lineAt(idx) - 1]);
       }
     }
     pos = idx + 4;
   }
 }
 
-function extractJsStringLiterals(jsNoComments: string): Array<[string, number]> {
+function extractJsStringLiterals(jsNoComments: string, jsLines: LineIndex): Array<[string, number]> {
   const out: Array<[string, number]> = [];
   let i = 0;
   while (i < jsNoComments.length) {
     const ch = jsNoComments[i];
     if (ch === "'" || ch === '"' || ch === "`") {
       const q = ch;
-      const startLine = lineAtOffset(jsNoComments, i);
+      const startOffset = i;
       i += 1;
       const start = i;
       while (i < jsNoComments.length) {
@@ -1592,7 +1838,7 @@ function extractJsStringLiterals(jsNoComments: string): Array<[string, number]> 
         i += 1;
       }
       const val = jsNoComments.slice(start, i);
-      if (val.includes("var(")) out.push([val, startLine]);
+      if (val.includes("var(")) out.push([val, jsLines.lineAt(startOffset)]);
       if (i < jsNoComments.length) i += 1;
       continue;
     }
@@ -1630,8 +1876,7 @@ function hasWebglGetContext(jsNoComments: string, masked: string): boolean {
   return false;
 }
 
-function hasWebglOrThreejs(jsNoComments: string): boolean {
-  const masked = maskJsStringsPreservingLines(jsNoComments);
+function hasWebglOrThreejs(jsNoComments: string, masked: string): boolean {
   if (hasWebglGetContext(jsNoComments, masked)) return true;
   if (
     /(?:^|[^A-Za-z0-9_])WebGL2?RenderingContext(?=$|[^A-Za-z0-9_])/.test(masked) ||
@@ -1784,7 +2029,8 @@ function pushIssue(
 
 export function lintGfxHtml(html: string): GfxLintIssue[] {
   const issues: GfxLintIssue[] = [];
-  const { tags, scriptBlocks, styleBlocks, inlineStyles, inlineScripts } = scanHtml(html);
+  const { tags, scriptBlocks, styleBlocks, inlineScripts } = scanHtml(html);
+  const selectorIndex = new SelectorIndex(tags);
 
   let hasExtScript = false;
   let hasExtResource = false;
@@ -1794,14 +2040,17 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
 
   const definedCssVars = new Set<string>(BRAND_CSS_VARS);
   const tagStyles: TagStyle[] = [];
+  const cleanInlineStyles: Array<[string, number]> = [];
 
-  for (const tag of tags) {
+  for (let tagIdx = 0; tagIdx < tags.length; tagIdx += 1) {
+    const tag = tags[tagIdx];
     for (const [k, v] of tag.attrs) {
       if (k === "data-duration") {
         const dur = Number(v.trim());
         if (Number.isFinite(dur) && dur > 0) hasFiniteDataDuration = true;
       } else if (k === "style" && v.trim().length > 0) {
         const cleanInline = stripCssComments(v);
+        cleanInlineStyles.push([cleanInline, tag.line]);
         const decls: Array<[string, string]> = [];
         for (const [prop, val] of splitCssDecls(cleanInline)) {
           const propL = prop.startsWith("--") ? prop : prop.toLowerCase();
@@ -1809,7 +2058,7 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
           decls.push([propL, val]);
         }
         if (decls.length > 0) {
-          tagStyles.push({ tokens: tagTokens(tag), decls, line: tag.line });
+          tagStyles.push({ tagIdx, decls, line: tag.line });
         }
       }
     }
@@ -1853,16 +2102,9 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
   let hasExtCssUrl = false;
   let hasDescendantSvgAbs = false;
   const cssRules: CssRule[] = [];
-  const cleanStyleBlocks: Array<[string, number]> = [];
+  const cleanStyleBlocks: Array<[string, number, LineIndex]> = [];
 
-  for (const [rawCss, cssLine] of styleBlocks) {
-    const clean = stripCssComments(rawCss);
-    collectCssRulesRecursive(clean, cssLine, cssRules, definedCssVars);
-    cleanStyleBlocks.push([clean, cssLine]);
-  }
-
-  for (const [rawCss] of [...styleBlocks, ...inlineStyles]) {
-    const css = stripCssComments(rawCss);
+  const scanCleanCss = (css: string): void => {
     if (!hasCssImport && CSS_IMPORT_RE.test(css)) {
       hasCssImport = true;
     }
@@ -1877,6 +2119,18 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
     if (!hasDescendantSvgAbs && hasDescendantSvgAbsoluteTrap(css)) {
       hasDescendantSvgAbs = true;
     }
+  };
+
+  for (const [rawCss, cssLine] of styleBlocks) {
+    const clean = stripCssComments(rawCss);
+    const cssLines = new LineIndex(clean);
+    collectCssRulesRecursive(clean, cssLine, cssRules, definedCssVars, cssLines);
+    cleanStyleBlocks.push([clean, cssLine, cssLines]);
+    scanCleanCss(clean);
+  }
+
+  for (const [cleanInline] of cleanInlineStyles) {
+    scanCleanCss(cleanInline);
   }
 
   if (hasExtScript) {
@@ -1935,19 +2189,21 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
   }
 
   const allJsSources = [...scriptBlocks, ...inlineScripts];
-  const cleanJsSnippets: Array<[string, number]> = allJsSources.map(([raw, ln]) => [
-    stripJsCommentsPreservingLines(raw),
-    ln,
-  ]);
+  const preparedJsSnippets = allJsSources.map(([raw, line]) => {
+    const clean = stripJsCommentsPreservingLines(raw);
+    const masked = maskJsStringsPreservingLines(clean);
+    const lineIndex = new LineIndex(clean);
+    return { clean, masked, line, lineIndex };
+  });
 
-  if (cleanJsSnippets.length > 0) {
-    const combinedScripts = cleanJsSnippets.map(([s]) => s).join("\n");
+  if (preparedJsSnippets.length > 0) {
+    const combinedScripts = preparedJsSnippets.map((s) => s.clean).join("\n");
     for (const rule of API_RULES) {
       if (rule.pattern.test(combinedScripts)) {
         pushIssue(issues, rule.code, "error", rule.message, rule.fixHint);
       }
     }
-    if (cleanJsSnippets.some(([js]) => hasWebglOrThreejs(js))) {
+    if (preparedJsSnippets.some((s) => hasWebglOrThreejs(s.clean, s.masked))) {
       pushIssue(
         issues,
         "no-webgl-threejs",
@@ -1962,8 +2218,14 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
   const allGsapCalls: GsapCall[] = [];
   let anyStyleStrokeDashoffset = false;
   let anyInfiniteRepeatLine: number | null = null;
-  for (const [rawJs, jsLine] of allJsSources) {
-    const res = scanGsapScript(rawJs, jsLine, definedCssVars);
+  for (const snippet of preparedJsSnippets) {
+    const res = scanGsapScript(
+      snippet.clean,
+      snippet.masked,
+      snippet.line,
+      snippet.lineIndex,
+      definedCssVars,
+    );
     allGsapCalls.push(...res.calls);
     if (res.hasStyleStrokeDashoffset) anyStyleStrokeDashoffset = true;
     if (res.hasInfiniteRepeat && anyInfiniteRepeatLine === null) {
@@ -2054,27 +2316,32 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
   // Rule: undefined-css-var
   const seenUndefinedVars = new Set<string>();
   const undefinedVars: Array<[string, number]> = [];
-  for (const [cleanCss, cssLine] of cleanStyleBlocks) {
-    checkUndefinedCssVarsInStr(cleanCss, cssLine, definedCssVars, seenUndefinedVars, undefinedVars);
+  for (const [cleanCss, cssLine, cssLines] of cleanStyleBlocks) {
+    checkUndefinedCssVarsInStr(
+      cleanCss,
+      cssLine,
+      definedCssVars,
+      seenUndefinedVars,
+      undefinedVars,
+      cssLines,
+    );
   }
-  for (const tag of tags) {
-    for (const [k, v] of tag.attrs) {
-      if (k === "style" && v.includes("var(")) {
-        checkUndefinedCssVarsInStr(
-          stripCssComments(v),
-          tag.line,
-          definedCssVars,
-          seenUndefinedVars,
-          undefinedVars,
-        );
-      }
+  for (const [cleanInline, tagLine] of cleanInlineStyles) {
+    if (cleanInline.includes("var(")) {
+      checkUndefinedCssVarsInStr(
+        cleanInline,
+        tagLine,
+        definedCssVars,
+        seenUndefinedVars,
+        undefinedVars,
+      );
     }
   }
-  for (const [cleanJs, jsLine] of cleanJsSnippets) {
-    for (const [lit, litLine] of extractJsStringLiterals(cleanJs)) {
+  for (const snippet of preparedJsSnippets) {
+    for (const [lit, litLine] of extractJsStringLiterals(snippet.clean, snippet.lineIndex)) {
       checkUndefinedCssVarsInStr(
         lit,
-        jsLine + litLine - 1,
+        snippet.line + litLine - 1,
         definedCssVars,
         seenUndefinedVars,
         undefinedVars,
@@ -2093,33 +2360,55 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
     );
   }
 
-  // Hidden target collections
-  const hiddenOpZeroTargets: Array<[string, string[] | null]> = [];
-  const hiddenAnyTargets: Array<[string, string[] | null]> = [];
+  // Indexed hidden targets and CSS property conflict matchers
+  const wordCount = selectorIndex.wordCount;
+  const hiddenOpZeroTargets = new HiddenTargetMatcher(wordCount);
+  const hiddenAnyTargets = new HiddenTargetMatcher(wordCount);
+  const alwaysConflictTransforms = new TargetMatcher(wordCount);
+  const scaleX0Transforms = new TargetMatcher(wordCount);
+  const scaleY0Transforms = new TargetMatcher(wordCount);
+  const scale0Transforms = new TargetMatcher(wordCount);
+  const multiDasharrayTargets = new TargetMatcher(wordCount);
 
   for (const rule of cssRules) {
     for (const [prop, val] of rule.decls) {
       if (prop === "opacity" && isZeroNumeric(val)) {
-        hiddenOpZeroTargets.push([rule.selector, rule.subjectTokens]);
-        hiddenAnyTargets.push([rule.selector, rule.subjectTokens]);
+        hiddenOpZeroTargets.addCssRule(rule, selectorIndex);
+        hiddenAnyTargets.addCssRule(rule, selectorIndex);
       } else if (
         (prop === "visibility" && val.toLowerCase() === "hidden") ||
         (prop === "display" && val.toLowerCase() === "none")
       ) {
-        hiddenAnyTargets.push([rule.selector, rule.subjectTokens]);
+        hiddenAnyTargets.addCssRule(rule, selectorIndex);
+      } else if (prop === "transform" && cssTransformHasTranslateOrScale(val)) {
+        const kind = classifyZeroScaleHide(val);
+        if (kind === "always") alwaysConflictTransforms.addSelector(rule.selector, selectorIndex);
+        else if (kind === "scalex0") scaleX0Transforms.addSelector(rule.selector, selectorIndex);
+        else if (kind === "scaley0") scaleY0Transforms.addSelector(rule.selector, selectorIndex);
+        else scale0Transforms.addSelector(rule.selector, selectorIndex);
+      } else if (prop === "stroke-dasharray" && cssDasharrayIsMultiComponent(val)) {
+        multiDasharrayTargets.addSelector(rule.selector, selectorIndex);
       }
     }
   }
   for (const ts of tagStyles) {
     for (const [prop, val] of ts.decls) {
       if (prop === "opacity" && isZeroNumeric(val)) {
-        hiddenOpZeroTargets.push(["", ts.tokens]);
-        hiddenAnyTargets.push(["", ts.tokens]);
+        hiddenOpZeroTargets.addTagIdx(ts.tagIdx);
+        hiddenAnyTargets.addTagIdx(ts.tagIdx);
       } else if (
         (prop === "visibility" && val.toLowerCase() === "hidden") ||
         (prop === "display" && val.toLowerCase() === "none")
       ) {
-        hiddenAnyTargets.push(["", ts.tokens]);
+        hiddenAnyTargets.addTagIdx(ts.tagIdx);
+      } else if (prop === "transform" && cssTransformHasTranslateOrScale(val)) {
+        const kind = classifyZeroScaleHide(val);
+        if (kind === "always") alwaysConflictTransforms.addTagIdx(ts.tagIdx);
+        else if (kind === "scalex0") scaleX0Transforms.addTagIdx(ts.tagIdx);
+        else if (kind === "scaley0") scaleY0Transforms.addTagIdx(ts.tagIdx);
+        else scale0Transforms.addTagIdx(ts.tagIdx);
+      } else if (prop === "stroke-dasharray" && cssDasharrayIsMultiComponent(val)) {
+        multiDasharrayTargets.addTagIdx(ts.tagIdx);
       }
     }
   }
@@ -2135,37 +2424,14 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
       );
       for (const t of call.resolvedTargets) {
         if (setsOpZero) {
-          hiddenOpZeroTargets.push([t, null]);
-          hiddenAnyTargets.push([t, null]);
+          hiddenOpZeroTargets.addSelector(t, selectorIndex);
+          hiddenAnyTargets.addSelector(t, selectorIndex);
         } else if (setsVisNone) {
-          hiddenAnyTargets.push([t, null]);
+          hiddenAnyTargets.addSelector(t, selectorIndex);
         }
       }
     }
   }
-
-  const targetInHiddenList = (
-    target: string,
-    list: Array<[string, string[] | null]>,
-  ): boolean =>
-    list.some(([sel, toks]) => {
-      if (sel && selectorsOverlap(sel, target, tags)) return true;
-      if (toks) {
-        const tToks = extractSubjectTokens(target);
-        if (tToks) {
-          if (
-            isNonTagOnlyTokens(toks) &&
-            isNonTagOnlyTokens(tToks) &&
-            toks.length === tToks.length &&
-            toks.every((v, idx) => v === tToks[idx])
-          ) {
-            return true;
-          }
-          if (subjectTokensMatchTag(tToks, toks)) return true;
-        }
-      }
-      return false;
-    });
 
   const seenCssTransformConflicts = new Set<string>();
   const seenDrawonConflicts = new Set<string>();
@@ -2221,7 +2487,7 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
       );
       if (
         fromOpZero &&
-        call.resolvedTargets?.some((t) => targetInHiddenList(t, hiddenOpZeroTargets))
+        call.resolvedTargets?.some((t) => hiddenOpZeroTargets.matches(t, selectorIndex))
       ) {
         pushIssue(
           issues,
@@ -2245,7 +2511,7 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
       if (
         fromVisible &&
         !toHasVisibility &&
-        call.resolvedTargets?.some((t) => targetInHiddenList(t, hiddenAnyTargets))
+        call.resolvedTargets?.some((t) => hiddenAnyTargets.matches(t, selectorIndex))
       ) {
         pushIssue(
           issues,
@@ -2260,39 +2526,26 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
     }
 
     if ((call.method === "to" || call.method === "set") && call.resolvedTargets) {
-      const gsapTransforms = call.toVars.animProps.filter(
-        (p) =>
-          p === "x" ||
-          p === "y" ||
-          p === "xPercent" ||
-          p === "yPercent" ||
-          p === "scale" ||
-          p === "scaleX" ||
-          p === "scaleY",
-      );
-      if (gsapTransforms.length > 0) {
+      let hasX = false;
+      let hasY = false;
+      let hasS = false;
+      let hasXyMove = false;
+      for (const p of call.toVars.animProps) {
+        if (p === "scaleX") hasX = true;
+        else if (p === "scaleY") hasY = true;
+        else if (p === "scale") hasS = true;
+        else if (p === "x" || p === "y" || p === "xPercent" || p === "yPercent") hasXyMove = true;
+      }
+      if (hasX || hasY || hasS || hasXyMove) {
+        const exemptScaleX0 = !hasXyMove && hasX && !hasY && !hasS;
+        const exemptScaleY0 = !hasXyMove && hasY && !hasX && !hasS;
+        const exemptScale0 = !hasXyMove && hasS && !hasX && !hasY;
         for (const t of call.resolvedTargets) {
           const cssConflict =
-            cssRules.some(
-              (r) =>
-                cssRuleMatchesTarget(r, t, tags) &&
-                r.decls.some(
-                  ([p, v]) =>
-                    p === "transform" &&
-                    cssTransformHasTranslateOrScale(v) &&
-                    !isExemptZeroScaleHide(v, gsapTransforms),
-                ),
-            ) ||
-            tagStyles.some(
-              (ts) =>
-                tagStyleMatchesTarget(ts, t) &&
-                ts.decls.some(
-                  ([p, v]) =>
-                    p === "transform" &&
-                    cssTransformHasTranslateOrScale(v) &&
-                    !isExemptZeroScaleHide(v, gsapTransforms),
-                ),
-            );
+            alwaysConflictTransforms.matches(t, selectorIndex) ||
+            (!exemptScaleX0 && scaleX0Transforms.matches(t, selectorIndex)) ||
+            (!exemptScaleY0 && scaleY0Transforms.matches(t, selectorIndex)) ||
+            (!exemptScale0 && scale0Transforms.matches(t, selectorIndex));
           const key = `${t}:${call.line}`;
           if (cssConflict && !seenCssTransformConflicts.has(key)) {
             seenCssTransformConflicts.add(key);
@@ -2321,17 +2574,7 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
     );
     if (writesSingleDasharray && call.resolvedTargets) {
       for (const t of call.resolvedTargets) {
-        const hasMultiCss =
-          cssRules.some(
-            (r) =>
-              cssRuleMatchesTarget(r, t, tags) &&
-              r.decls.some(([p, v]) => p === "stroke-dasharray" && cssDasharrayIsMultiComponent(v)),
-          ) ||
-          tagStyles.some(
-            (ts) =>
-              tagStyleMatchesTarget(ts, t) &&
-              ts.decls.some(([p, v]) => p === "stroke-dasharray" && cssDasharrayIsMultiComponent(v)),
-          );
+        const hasMultiCss = multiDasharrayTargets.matches(t, selectorIndex);
         const key = `${t}:${call.line}`;
         if (hasMultiCss && !seenDrawonConflicts.has(key)) {
           seenDrawonConflicts.add(key);
@@ -2378,123 +2621,245 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
   }
 
   for (const tlCalls of tlGroups.values()) {
+    // 1) gsap-missing-immediate-render (single forward pass with per-property trackers)
     const flaggedImm = new Set<string>();
+    const earlierSetByProp = new Map<string, TargetMatcher>();
+    const earlierFromByProp = new Map<string, TargetMatcher>();
+    const earlierWritersByProp = new Map<string, WriterMinStartTracker>();
+
     for (let idx = 0; idx < tlCalls.length; idx += 1) {
       const call = tlCalls[idx];
-      if (call.method !== "from" && call.method !== "fromTo") continue;
-      if (call.toVars.immediateRender === false) continue;
-      if (!call.resolvedTargets) continue;
-
-      if (call.inLoop) {
-        const firstT = call.resolvedTargets[0];
-        const key = `${call.line}:${firstT}`;
-        if (!flaggedImm.has(key)) {
-          flaggedImm.add(key);
-          pushIssue(
-            issues,
-            "gsap-missing-immediate-render",
-            "warning",
-            `Loop from()/fromTo() on '${firstT}' omits immediateRender: false and will pre-apply its start state at t=0.`,
-            "Add immediateRender: false to exit, repeated, or post-entrance from()/fromTo() tweens (or use tl.to() for exits) so GSAP does not apply their start state at t=0.",
-            firstT,
-            call.line,
-          );
-        }
-        continue;
-      }
-
-      const callProps = new Set(call.fromVars?.animProps ?? call.toVars.animProps);
-
-      for (const t of call.resolvedTargets) {
-        const hasEarlierSetBaseline = tlCalls.slice(0, idx).some(
-          (prev) =>
-            prev.method === "set" &&
-            prev.resolvedTargets?.some((pt) => selectorsOverlap(pt, t, tags)) &&
-            prev.toVars.animProps.some((p) => callProps.has(p)),
-        );
-
-        const sameFromGroupEarlier = tlCalls.slice(0, idx).some((prev) => {
-          if (prev.method !== "from" && prev.method !== "fromTo") return false;
-          if (!prev.resolvedTargets?.some((pt) => selectorsOverlap(pt, t, tags))) return false;
-          const prevProps = prev.fromVars?.animProps ?? prev.toVars.animProps;
-          return prevProps.some((p) => callProps.has(p));
-        });
-
-        const postEntranceAfterWriter = tlCalls.slice(0, idx).some(
-          (prev) =>
-            (prev.method === "to" || prev.method === "from" || prev.method === "fromTo") &&
-            prev.resolvedTargets?.some((pt) => selectorsOverlap(pt, t, tags)) &&
-            prev.toVars.animProps.some((p) => callProps.has(p)) &&
-            prev.startSec !== null &&
-            call.startSec !== null &&
-            call.startSec > prev.startSec + 0.001,
-        );
-
-        if ((sameFromGroupEarlier && !hasEarlierSetBaseline) || postEntranceAfterWriter) {
-          const key = `${call.line}:${t}`;
+      if (
+        (call.method === "from" || call.method === "fromTo") &&
+        call.toVars.immediateRender !== false &&
+        call.resolvedTargets
+      ) {
+        if (call.inLoop) {
+          const firstT = call.resolvedTargets[0];
+          const key = `${call.line}:${firstT}`;
           if (!flaggedImm.has(key)) {
             flaggedImm.add(key);
             pushIssue(
               issues,
               "gsap-missing-immediate-render",
               "warning",
-              `Repeated or post-entrance from()/fromTo() on '${t}' omits immediateRender: false and overwrites initial state at t=0.`,
+              `Loop from()/fromTo() on '${firstT}' omits immediateRender: false and will pre-apply its start state at t=0.`,
               "Add immediateRender: false to exit, repeated, or post-entrance from()/fromTo() tweens (or use tl.to() for exits) so GSAP does not apply their start state at t=0.",
-              t,
+              firstT,
               call.line,
             );
           }
-          break;
-        }
-      }
-    }
-
-    const seenOverlaps = new Set<string>();
-    for (let i = 0; i < tlCalls.length; i += 1) {
-      const a = tlCalls[i];
-      if (a.toVars.overwriteAuto || a.startSec === null || a.endSec === null || !a.resolvedTargets) {
-        continue;
-      }
-      for (let j = i + 1; j < tlCalls.length; j += 1) {
-        const b = tlCalls[j];
-        if (b.toVars.overwriteAuto || b.startSec === null || b.endSec === null || !b.resolvedTargets) {
-          continue;
-        }
-        const sharedProps = a.toVars.animProps.filter((p) => b.toVars.animProps.includes(p));
-        if (sharedProps.length === 0) continue;
-        let overlaps = false;
-        if (a.method !== "set" && b.method !== "set") {
-          overlaps = Math.min(a.endSec, b.endSec) - Math.max(a.startSec, b.startSec) > 0.001;
-        } else if (a.method === "set" && b.method !== "set") {
-          overlaps = a.startSec > b.startSec + 0.001 && a.startSec < b.endSec - 0.001;
-        } else if (a.method !== "set" && b.method === "set") {
-          overlaps = b.startSec > a.startSec + 0.001 && b.startSec < a.endSec - 0.001;
         } else {
-          overlaps = Math.abs(a.startSec - b.startSec) <= 0.001;
-        }
-        if (!overlaps) continue;
+          const callProps = call.fromVars?.animProps ?? call.toVars.animProps;
+          for (const t of call.resolvedTargets) {
+            let hasEarlierSetBaseline = false;
+            let sameFromGroupEarlier = false;
+            let postEntranceAfterWriter = false;
 
-        for (const ta of a.resolvedTargets) {
-          if (b.resolvedTargets.some((tb) => selectorsOverlap(ta, tb, tags))) {
-            const key = `${a.line}:${b.line}:${ta}`;
-            if (!seenOverlaps.has(key)) {
-              seenOverlaps.add(key);
-              const propsStr = sharedProps.join(", ");
-              pushIssue(
-                issues,
-                "gsap-overlapping-tweens",
-                "warning",
-                `Overlapping GSAP tweens on '${ta}' both animate '${propsStr}'.`,
-                `Separate overlapping tweens on '${ta}' (${propsStr}) sequentially, shorten the earlier tween, or add overwrite: "auto".`,
-                ta,
-                b.line,
-              );
+            for (const p of callProps) {
+              if (!hasEarlierSetBaseline && earlierSetByProp.get(p)?.matches(t, selectorIndex)) {
+                hasEarlierSetBaseline = true;
+              }
+              if (!sameFromGroupEarlier && earlierFromByProp.get(p)?.matches(t, selectorIndex)) {
+                sameFromGroupEarlier = true;
+              }
+              if (
+                !postEntranceAfterWriter &&
+                call.startSec !== null &&
+                earlierWritersByProp.get(p)?.hasEarlierWriter(t, call.startSec, selectorIndex)
+              ) {
+                postEntranceAfterWriter = true;
+              }
+            }
+
+            if ((sameFromGroupEarlier && !hasEarlierSetBaseline) || postEntranceAfterWriter) {
+              const key = `${call.line}:${t}`;
+              if (!flaggedImm.has(key)) {
+                flaggedImm.add(key);
+                pushIssue(
+                  issues,
+                  "gsap-missing-immediate-render",
+                  "warning",
+                  `Repeated or post-entrance from()/fromTo() on '${t}' omits immediateRender: false and overwrites initial state at t=0.`,
+                  "Add immediateRender: false to exit, repeated, or post-entrance from()/fromTo() tweens (or use tl.to() for exits) so GSAP does not apply their start state at t=0.",
+                  t,
+                  call.line,
+                );
+              }
               break;
             }
           }
         }
       }
+
+      // Record call into forward-pass trackers for subsequent calls
+      if (call.resolvedTargets) {
+        if (call.method === "set") {
+          for (const p of call.toVars.animProps) {
+            let matcher = earlierSetByProp.get(p);
+            if (!matcher) {
+              matcher = new TargetMatcher(wordCount);
+              earlierSetByProp.set(p, matcher);
+            }
+            for (const pt of call.resolvedTargets) {
+              matcher.addSelector(pt, selectorIndex);
+            }
+          }
+        } else {
+          if (call.method === "from" || call.method === "fromTo") {
+            const fromProps = call.fromVars?.animProps ?? call.toVars.animProps;
+            for (const p of fromProps) {
+              let matcher = earlierFromByProp.get(p);
+              if (!matcher) {
+                matcher = new TargetMatcher(wordCount);
+                earlierFromByProp.set(p, matcher);
+              }
+              for (const pt of call.resolvedTargets) {
+                matcher.addSelector(pt, selectorIndex);
+              }
+            }
+          }
+          if (call.startSec !== null) {
+            for (const p of call.toVars.animProps) {
+              let tracker = earlierWritersByProp.get(p);
+              if (!tracker) {
+                tracker = new WriterMinStartTracker(wordCount);
+                earlierWritersByProp.set(p, tracker);
+              }
+              for (const pt of call.resolvedTargets) {
+                tracker.add(pt, call.startSec, selectorIndex);
+              }
+            }
+          }
+        }
+      }
     }
+
+    // 2) gsap-overlapping-tweens (property-bucketed startSec sweep)
+    const overlapBuckets = new Map<string, number[]>();
+    for (let i = 0; i < tlCalls.length; i += 1) {
+      const c = tlCalls[i];
+      if (c.toVars.overwriteAuto || c.startSec === null || c.endSec === null || !c.resolvedTargets) {
+        continue;
+      }
+      const seenProps = new Set<string>();
+      for (const p of c.toVars.animProps) {
+        if (seenProps.has(p)) continue;
+        seenProps.add(p);
+        let bucket = overlapBuckets.get(p);
+        if (!bucket) {
+          bucket = [];
+          overlapBuckets.set(p, bucket);
+        }
+        bucket.push(i);
+      }
+    }
+
+    const candidatePairKeys = new Set<number>();
+    const candidatePairs: Array<[number, number]> = [];
+    const stride = tlCalls.length;
+    for (const bucket of overlapBuckets.values()) {
+      if (bucket.length < 2) continue;
+      bucket.sort((ia, ib) => {
+        const diff = (tlCalls[ia].startSec as number) - (tlCalls[ib].startSec as number);
+        return diff !== 0 ? diff : ia - ib;
+      });
+      for (let p = 0; p < bucket.length; p += 1) {
+        const idxX = bucket[p];
+        const x = tlCalls[idxX];
+        const xStart = x.startSec as number;
+        const xEnd = x.endSec as number;
+        const maxStart = Math.max(xStart, xEnd) + 0.001;
+        for (let q = p + 1; q < bucket.length; q += 1) {
+          const idxY = bucket[q];
+          const y = tlCalls[idxY];
+          const yStart = y.startSec as number;
+          if (yStart > maxStart) break;
+          const yEnd = y.endSec as number;
+          let overlaps = false;
+          if (x.method !== "set" && y.method !== "set") {
+            overlaps = Math.min(xEnd, yEnd) - Math.max(xStart, yStart) > 0.001;
+          } else if (x.method === "set" && y.method !== "set") {
+            overlaps = xStart > yStart + 0.001 && xStart < yEnd - 0.001;
+          } else if (x.method !== "set" && y.method === "set") {
+            overlaps = yStart > xStart + 0.001 && yStart < xEnd - 0.001;
+          } else {
+            overlaps = Math.abs(xStart - yStart) <= 0.001;
+          }
+          if (!overlaps) continue;
+          const i = idxX < idxY ? idxX : idxY;
+          const j = idxX < idxY ? idxY : idxX;
+          const pairKey = i * stride + j;
+          if (!candidatePairKeys.has(pairKey)) {
+            candidatePairKeys.add(pairKey);
+            candidatePairs.push([i, j]);
+          }
+        }
+      }
+    }
+
+    candidatePairs.sort((p1, p2) => (p1[0] !== p2[0] ? p1[0] - p2[0] : p1[1] - p2[1]));
+    const seenOverlaps = new Set<string>();
+    for (const [i, j] of candidatePairs) {
+      const a = tlCalls[i];
+      const b = tlCalls[j];
+      const sharedProps = a.toVars.animProps.filter((p) => b.toVars.animProps.includes(p));
+      if (sharedProps.length === 0) continue;
+      for (const ta of a.resolvedTargets!) {
+        if (b.resolvedTargets!.some((tb) => selectorIndex.selectorsOverlap(ta, tb))) {
+          const key = `${a.line}:${b.line}:${ta}`;
+          if (!seenOverlaps.has(key)) {
+            seenOverlaps.add(key);
+            const propsStr = sharedProps.join(", ");
+            pushIssue(
+              issues,
+              "gsap-overlapping-tweens",
+              "warning",
+              `Overlapping GSAP tweens on '${ta}' both animate '${propsStr}'.`,
+              `Separate overlapping tweens on '${ta}' (${propsStr}) sequentially, shorten the earlier tween, or add overwrite: "auto".`,
+              ta,
+              b.line,
+            );
+            break;
+          }
+        }
+      }
+    }
+
+    // 3) gsap-relative-second-writer (lazy property-bucketed startSec lookup)
+    let relPropBuckets: Map<string, { indices: number[]; prefixMaxEnd: number[] }> | null = null;
+    const ensureRelBuckets = (): Map<string, { indices: number[]; prefixMaxEnd: number[] }> => {
+      if (relPropBuckets !== null) return relPropBuckets;
+      relPropBuckets = new Map();
+      for (let oi = 0; oi < tlCalls.length; oi += 1) {
+        const other = tlCalls[oi];
+        if (other.startSec === null || other.endSec === null || !other.resolvedTargets) continue;
+        const seenProps = new Set<string>();
+        for (const p of other.toVars.animProps) {
+          if (seenProps.has(p)) continue;
+          seenProps.add(p);
+          let entry = relPropBuckets.get(p);
+          if (!entry) {
+            entry = { indices: [], prefixMaxEnd: [] };
+            relPropBuckets.set(p, entry);
+          }
+          entry.indices.push(oi);
+        }
+      }
+      for (const entry of relPropBuckets.values()) {
+        entry.indices.sort((ia, ib) => {
+          const diff = (tlCalls[ia].startSec as number) - (tlCalls[ib].startSec as number);
+          return diff !== 0 ? diff : ia - ib;
+        });
+        let maxEnd = -Infinity;
+        for (const oi of entry.indices) {
+          const e = tlCalls[oi].endSec as number;
+          if (e > maxEnd) maxEnd = e;
+          entry.prefixMaxEnd.push(maxEnd);
+        }
+      }
+      return relPropBuckets;
+    };
 
     for (let idx = 0; idx < tlCalls.length; idx += 1) {
       const call = tlCalls[idx];
@@ -2506,21 +2871,35 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
         .map(([k]) => k);
       if (relProps.length === 0) continue;
 
+      const buckets = ensureRelBuckets();
       for (const t of call.resolvedTargets) {
         if (/[>+~\s]/.test(t)) continue;
-        const activeShared = relProps.filter((prop) =>
-          tlCalls.some((other, oi) => {
-            if (oi === idx || other.startSec === null || other.endSec === null || !other.resolvedTargets) {
-              return false;
+        const activeShared = relProps.filter((prop) => {
+          const entry = buckets.get(prop);
+          if (!entry) return false;
+          const { indices, prefixMaxEnd } = entry;
+          // Upper bound for startSec <= ws + 1e-6
+          let lo = 0;
+          let hi = indices.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if ((tlCalls[indices[mid]].startSec as number) <= ws + 1e-6) lo = mid + 1;
+            else hi = mid;
+          }
+          for (let k = lo - 1; k >= 0; k -= 1) {
+            if (prefixMaxEnd[k] <= ws + 1e-6) break;
+            const oi = indices[k];
+            if (oi === idx) continue;
+            const other = tlCalls[oi];
+            if (
+              (other.endSec as number) > ws + 1e-6 &&
+              other.resolvedTargets!.some((ot) => selectorIndex.selectorsOverlap(ot, t))
+            ) {
+              return true;
             }
-            return (
-              other.toVars.animProps.includes(prop) &&
-              other.startSec <= ws + 1e-6 &&
-              other.endSec > ws + 1e-6 &&
-              other.resolvedTargets.some((ot) => selectorsOverlap(ot, t, tags))
-            );
-          }),
-        );
+          }
+          return false;
+        });
         if (activeShared.length > 0) {
           const propsStr = activeShared.join(", ");
           pushIssue(
@@ -2571,8 +2950,7 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
   }
   if (
     hasSvgTag &&
-    cleanJsSnippets.some(([js]) => {
-      const masked = maskJsStringsPreservingLines(js);
+    preparedJsSnippets.some(({ masked }) => {
       return (
         /(?:^|[^A-Za-z0-9_])rotation(?=$|[^A-Za-z0-9_])/.test(masked) &&
         !masked.includes("svgOrigin") &&

@@ -100,12 +100,30 @@ const GSAP_CONFIG_KEYS: &[&str] = &[
     "clearProps",
 ];
 
-fn line_at_offset(src: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(src.len());
-    1 + src.as_bytes()[..clamped]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
+struct LineIndex {
+    newlines: Vec<usize>,
+    len: usize,
+}
+
+impl LineIndex {
+    fn new(src: &str) -> Self {
+        let bytes = src.as_bytes();
+        let mut newlines = Vec::new();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                newlines.push(i);
+            }
+        }
+        Self {
+            newlines,
+            len: bytes.len(),
+        }
+    }
+
+    fn line_at(&self, byte_offset: usize) -> usize {
+        let clamped = byte_offset.min(self.len);
+        1 + self.newlines.partition_point(|&nl| nl < clamped)
+    }
 }
 
 /// Matches JS regex `\w` (`[A-Za-z0-9_]`), intentionally excluding `$` so `$fetch()` matches `\bfetch\s*\(`.
@@ -223,10 +241,7 @@ fn has_dotted_token(source: &str, obj: &str, prop: &str) -> bool {
 
 fn is_external_url(raw: &str) -> bool {
     let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with('#') {
-        return false;
-    }
-    true
+    !(trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with('#'))
 }
 
 /// Parses HTML `srcset` candidates without splitting on the payload comma inside `data:` URIs.
@@ -585,6 +600,7 @@ fn find_closing_tag(html: &str, from: usize, tag_name: &str) -> Option<(usize, u
 fn scan_html(html: &str) -> ScannedHtml<'_> {
     let bytes = html.as_bytes();
     let len = bytes.len();
+    let html_lines = LineIndex::new(html);
     let mut i = 0;
     let mut tags = Vec::new();
     let mut script_blocks = Vec::new();
@@ -616,7 +632,7 @@ fn scan_html(html: &str) -> ScannedHtml<'_> {
             continue;
         }
         let tag_name = html[name_start..i].to_ascii_lowercase();
-        let tag_line = line_at_offset(html, tag_start_offset);
+        let tag_line = html_lines.line_at(tag_start_offset);
         let mut attrs = Vec::new();
         let mut self_closing = false;
 
@@ -682,7 +698,7 @@ fn scan_html(html: &str) -> ScannedHtml<'_> {
 
         if !self_closing && (tag_name == "script" || tag_name == "style") {
             let body_start = i;
-            let body_line = line_at_offset(html, body_start);
+            let body_line = html_lines.line_at(body_start);
             let (body_end, next_pos) =
                 find_closing_tag(html, body_start, &tag_name).unwrap_or((len, len));
             let body = &html[body_start..body_end];
@@ -718,7 +734,7 @@ struct CssRule {
 
 #[derive(Debug, Clone)]
 struct TagStyle {
-    tokens: Vec<String>,
+    tag_idx: usize,
     decls: Vec<(String, String)>,
     line: usize,
 }
@@ -838,7 +854,16 @@ fn collect_css_rules_recursive(
     base_line: usize,
     rules: &mut Vec<CssRule>,
     defined_vars: &mut HashSet<String>,
+    line_index: Option<&LineIndex>,
 ) {
+    let owned_lines;
+    let css_lines = match line_index {
+        Some(idx) => idx,
+        None => {
+            owned_lines = LineIndex::new(css);
+            &owned_lines
+        }
+    };
     let mut cursor = 0usize;
     while cursor < css.len() {
         let Some(open_rel) = css[cursor..].find('{') else {
@@ -858,9 +883,9 @@ fn collect_css_rules_recursive(
             break;
         };
         let selector_block = prelude_segment.trim();
-        let selector_line = base_line + line_at_offset(css, cursor) - 1;
+        let selector_line = base_line + css_lines.line_at(cursor) - 1;
         let body = &css[open + 1..close];
-        let body_line = base_line + line_at_offset(css, open + 1) - 1;
+        let body_line = base_line + css_lines.line_at(open + 1) - 1;
         cursor = close + 1;
 
         if selector_block.starts_with('@') {
@@ -880,7 +905,7 @@ fn collect_css_rules_recursive(
                 || lower_sel.starts_with("@container")
                 || lower_sel.starts_with("@scope")
             {
-                collect_css_rules_recursive(body, body_line, rules, defined_vars);
+                collect_css_rules_recursive(body, body_line, rules, defined_vars, None);
             }
             continue;
         }
@@ -1499,12 +1524,13 @@ fn parse_timeline_pos(pos_raw: Option<&str>, state: &TimelineCursor, delay: f64)
 }
 
 fn scan_gsap_script(
-    raw_js: &str,
+    js: &str,
+    masked: &str,
     base_line: usize,
+    js_lines: &LineIndex,
     defined_vars: &mut HashSet<String>,
 ) -> (Vec<GsapCall>, bool, bool, Option<usize>) {
-    let js = strip_js_comments_preserving_lines(raw_js);
-    let (aliases, tl_vars) = collect_js_aliases_and_timelines(&js);
+    let (aliases, tl_vars) = collect_js_aliases_and_timelines(js);
     let mut calls = Vec::new();
     let mut tl_cursors: HashMap<String, TimelineCursor> = HashMap::new();
     let mut has_style_stroke_dashoffset = false;
@@ -1521,7 +1547,6 @@ fn scan_gsap_script(
 
     // Quick scan for style.strokeDashoffset = and setProperty("--...", ...) and repeat: -1
     {
-        let masked = mask_js_strings_preserving_lines(&js);
         if masked.contains("strokeDashoffset") {
             let mut pos = 0usize;
             while let Some(rel) = masked[pos..].find("strokeDashoffset") {
@@ -1557,7 +1582,7 @@ fn scan_gsap_script(
                         if end_ok {
                             has_infinite_repeat = true;
                             infinite_repeat_line
-                                .get_or_insert(base_line + line_at_offset(&js, abs) - 1);
+                                .get_or_insert(base_line + js_lines.line_at(abs) - 1);
                         }
                     }
                 }
@@ -1577,7 +1602,7 @@ fn scan_gsap_script(
                     .find('(')
                     .map(|p| abs + "setProperty".len() + p);
                 if let Some(op) = open_p
-                    && let Some(cl) = find_matching_delim(&js, op, b'(', b')')
+                    && let Some(cl) = find_matching_delim(js, op, b'(', b')')
                 {
                     let args = split_top_level_comma(&js[op + 1..cl]);
                     if let Some(first) = args.first()
@@ -1760,13 +1785,13 @@ fn scan_gsap_script(
                 if let Some(method) = method
                     && p < len
                     && bytes[p] == b'('
-                    && let Some(close_p) = find_matching_delim(&js, p, b'(', b')')
+                    && let Some(close_p) = find_matching_delim(js, p, b'(', b')')
                 {
                     let args = split_top_level_comma(&js[p + 1..close_p]);
                     let in_loop = scope_stack.contains(&ScopeKind::Loop);
                     let in_callback = scope_stack.contains(&ScopeKind::Callback);
                     let is_tl = recv != "gsap";
-                    let line = base_line + line_at_offset(&js, call_start) - 1;
+                    let line = base_line + js_lines.line_at(call_start) - 1;
 
                     let parsed_call = match method {
                         GsapMethod::FromTo if args.len() >= 3 => {
@@ -1869,86 +1894,381 @@ fn scan_gsap_script(
     )
 }
 
-fn selectors_overlap(a: &str, b: &str, tags: &[HtmlTag]) -> bool {
-    if a == b {
-        return true;
+struct SelectorInfo {
+    tokens: Vec<String>,
+    non_tag_key: Option<String>,
+    tag_bits: Vec<u64>,
+}
+
+fn bitsets_intersect(a: &[u64], b: &[u64]) -> bool {
+    a.iter().zip(b.iter()).any(|(&x, &y)| (x & y) != 0)
+}
+
+fn bitset_or_into(dst: &mut [u64], src: &[u64]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d |= s;
     }
-    let Some(tok_a) = extract_subject_tokens(a) else {
-        return false;
-    };
-    let Some(tok_b) = extract_subject_tokens(b) else {
-        return false;
-    };
-    if is_non_tag_only_tokens(&tok_a) && is_non_tag_only_tokens(&tok_b) && tok_a == tok_b {
-        return true;
+}
+
+struct SelectorIndex {
+    word_count: usize,
+    token_to_tags: HashMap<String, Vec<u64>>,
+    selector_cache: HashMap<String, Option<SelectorInfo>>,
+}
+
+impl SelectorIndex {
+    fn new(tags: &[HtmlTag]) -> Self {
+        let word_count = tags.len().div_ceil(64);
+        let mut token_to_tags: HashMap<String, Vec<u64>> = HashMap::new();
+        for (tag_idx, tag) in tags.iter().enumerate() {
+            let word_idx = tag_idx / 64;
+            let mask = 1u64 << (tag_idx % 64);
+            for tok in tag_tokens(tag) {
+                let bits = token_to_tags
+                    .entry(tok)
+                    .or_insert_with(|| vec![0u64; word_count]);
+                bits[word_idx] |= mask;
+            }
+        }
+        Self {
+            word_count,
+            token_to_tags,
+            selector_cache: HashMap::new(),
+        }
     }
-    for tag in tags {
-        let t_tokens = tag_tokens(tag);
-        if subject_tokens_match_tag(&tok_a, &t_tokens)
-            && subject_tokens_match_tag(&tok_b, &t_tokens)
+
+    fn ensure_cached(&mut self, selector: &str) {
+        if self.selector_cache.contains_key(selector) {
+            return;
+        }
+        let info = extract_subject_tokens(selector).map(|tokens| self.build_info(tokens));
+        self.selector_cache.insert(selector.to_string(), info);
+    }
+
+    fn get_selector_info(&mut self, selector: &str) -> Option<&SelectorInfo> {
+        self.ensure_cached(selector);
+        self.selector_cache.get(selector).and_then(|v| v.as_ref())
+    }
+
+    fn build_info(&self, tokens: Vec<String>) -> SelectorInfo {
+        let non_tag_key = if is_non_tag_only_tokens(&tokens) {
+            Some(tokens.join("\0"))
+        } else {
+            None
+        };
+        if self.word_count == 0 || tokens.is_empty() {
+            return SelectorInfo {
+                tokens,
+                non_tag_key,
+                tag_bits: vec![0u64; self.word_count],
+            };
+        }
+        let Some(first) = self.token_to_tags.get(&tokens[0]) else {
+            return SelectorInfo {
+                tokens,
+                non_tag_key,
+                tag_bits: vec![0u64; self.word_count],
+            };
+        };
+        let mut bits = first.clone();
+        for tok in &tokens[1..] {
+            let Some(next) = self.token_to_tags.get(tok) else {
+                bits.fill(0);
+                break;
+            };
+            let mut any = 0u64;
+            for (b, &n) in bits.iter_mut().zip(next.iter()) {
+                *b &= n;
+                any |= *b;
+            }
+            if any == 0 {
+                break;
+            }
+        }
+        SelectorInfo {
+            tokens,
+            non_tag_key,
+            tag_bits: bits,
+        }
+    }
+
+    fn selectors_overlap(&mut self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        self.ensure_cached(a);
+        self.ensure_cached(b);
+        let Some(info_a) = self.selector_cache.get(a).and_then(|v| v.as_ref()) else {
+            return false;
+        };
+        let Some(info_b) = self.selector_cache.get(b).and_then(|v| v.as_ref()) else {
+            return false;
+        };
+        if info_a.non_tag_key.is_some() && info_a.non_tag_key == info_b.non_tag_key {
+            return true;
+        }
+        bitsets_intersect(&info_a.tag_bits, &info_b.tag_bits)
+    }
+}
+
+struct TargetMatcher {
+    exact_selectors: HashSet<String>,
+    non_tag_keys: HashSet<String>,
+    matched_tag_bits: Vec<u64>,
+    word_count: usize,
+    has_any: bool,
+}
+
+impl TargetMatcher {
+    fn new(word_count: usize) -> Self {
+        Self {
+            exact_selectors: HashSet::new(),
+            non_tag_keys: HashSet::new(),
+            matched_tag_bits: Vec::new(),
+            word_count,
+            has_any: false,
+        }
+    }
+
+    fn add_selector(&mut self, selector: &str, index: &mut SelectorIndex) {
+        self.has_any = true;
+        self.exact_selectors.insert(selector.to_string());
+        if let Some(info) = index.get_selector_info(selector) {
+            if let Some(key) = &info.non_tag_key {
+                self.non_tag_keys.insert(key.clone());
+            }
+            if self.word_count > 0 {
+                if self.matched_tag_bits.is_empty() {
+                    self.matched_tag_bits.resize(self.word_count, 0);
+                }
+                bitset_or_into(&mut self.matched_tag_bits, &info.tag_bits);
+            }
+        }
+    }
+
+    fn add_tag_idx(&mut self, tag_idx: usize) {
+        self.has_any = true;
+        if self.matched_tag_bits.is_empty() {
+            self.matched_tag_bits.resize(self.word_count, 0);
+        }
+        self.matched_tag_bits[tag_idx / 64] |= 1u64 << (tag_idx % 64);
+    }
+
+    fn matches(&self, target: &str, index: &mut SelectorIndex) -> bool {
+        if !self.has_any {
+            return false;
+        }
+        if self.exact_selectors.contains(target) {
+            return true;
+        }
+        let Some(info) = index.get_selector_info(target) else {
+            return false;
+        };
+        if let Some(key) = &info.non_tag_key
+            && self.non_tag_keys.contains(key)
         {
             return true;
         }
+        !self.matched_tag_bits.is_empty()
+            && bitsets_intersect(&info.tag_bits, &self.matched_tag_bits)
     }
-    false
 }
 
-fn css_rule_matches_target(rule: &CssRule, target: &str, tags: &[HtmlTag]) -> bool {
-    if rule.selector == target {
-        return true;
+struct HiddenTargetMatcher {
+    base: TargetMatcher,
+    bare_tag_names: HashSet<String>,
+    multi_token_rules: Vec<Vec<String>>,
+}
+
+impl HiddenTargetMatcher {
+    fn new(word_count: usize) -> Self {
+        Self {
+            base: TargetMatcher::new(word_count),
+            bare_tag_names: HashSet::new(),
+            multi_token_rules: Vec::new(),
+        }
     }
-    let Some(t_toks) = extract_subject_tokens(target) else {
-        return false;
-    };
-    if is_non_tag_only_tokens(&rule.subject_tokens)
-        && is_non_tag_only_tokens(&t_toks)
-        && rule.subject_tokens == t_toks
-    {
-        return true;
+
+    fn add_css_rule(&mut self, rule: &CssRule, index: &mut SelectorIndex) {
+        self.base.add_selector(&rule.selector, index);
+        if rule.subject_tokens.len() == 1 {
+            let tok = &rule.subject_tokens[0];
+            if !tok.starts_with('#') && !tok.starts_with('.') {
+                self.bare_tag_names.insert(tok.clone());
+            }
+        } else if rule.subject_tokens.len() >= 2 {
+            self.multi_token_rules.push(rule.subject_tokens.clone());
+        }
     }
-    for tag in tags {
-        let tag_toks = tag_tokens(tag);
-        if subject_tokens_match_tag(&rule.subject_tokens, &tag_toks)
-            && subject_tokens_match_tag(&t_toks, &tag_toks)
+
+    fn add_tag_idx(&mut self, tag_idx: usize) {
+        self.base.add_tag_idx(tag_idx);
+    }
+
+    fn add_selector(&mut self, selector: &str, index: &mut SelectorIndex) {
+        self.base.add_selector(selector, index);
+    }
+
+    fn matches(&self, target: &str, index: &mut SelectorIndex) -> bool {
+        if self.base.matches(target, index) {
+            return true;
+        }
+        if self.bare_tag_names.is_empty() && self.multi_token_rules.is_empty() {
+            return false;
+        }
+        let Some(info) = index.get_selector_info(target) else {
+            return false;
+        };
+        if info.tokens.len() == 1 && self.bare_tag_names.contains(&info.tokens[0]) {
+            return true;
+        }
+        self.multi_token_rules
+            .iter()
+            .any(|rule_toks| subject_tokens_match_tag(&info.tokens, rule_toks))
+    }
+}
+
+struct WriterMinStartTracker {
+    min_by_exact: HashMap<String, f64>,
+    min_by_non_tag_key: HashMap<String, f64>,
+    min_by_tag_idx: HashMap<usize, f64>,
+    written_tag_bits: Vec<u64>,
+    word_count: usize,
+}
+
+impl WriterMinStartTracker {
+    fn new(word_count: usize) -> Self {
+        Self {
+            min_by_exact: HashMap::new(),
+            min_by_non_tag_key: HashMap::new(),
+            min_by_tag_idx: HashMap::new(),
+            written_tag_bits: Vec::new(),
+            word_count,
+        }
+    }
+
+    fn add(&mut self, selector: &str, start_sec: f64, index: &mut SelectorIndex) {
+        self.min_by_exact
+            .entry(selector.to_string())
+            .and_modify(|v| {
+                if start_sec < *v {
+                    *v = start_sec;
+                }
+            })
+            .or_insert(start_sec);
+        let Some(info) = index.get_selector_info(selector) else {
+            return;
+        };
+        if let Some(key) = &info.non_tag_key {
+            self.min_by_non_tag_key
+                .entry(key.clone())
+                .and_modify(|v| {
+                    if start_sec < *v {
+                        *v = start_sec;
+                    }
+                })
+                .or_insert(start_sec);
+        }
+        if self.word_count > 0 {
+            if self.written_tag_bits.is_empty() {
+                self.written_tag_bits.resize(self.word_count, 0);
+            }
+            for (w, &bits_word) in info.tag_bits.iter().enumerate() {
+                if bits_word == 0 {
+                    continue;
+                }
+                self.written_tag_bits[w] |= bits_word;
+                let base = w * 64;
+                let mut word = bits_word;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    let tag_idx = base + bit;
+                    self.min_by_tag_idx
+                        .entry(tag_idx)
+                        .and_modify(|v| {
+                            if start_sec < *v {
+                                *v = start_sec;
+                            }
+                        })
+                        .or_insert(start_sec);
+                    word &= word - 1;
+                }
+            }
+        }
+    }
+
+    fn has_earlier_writer(
+        &self,
+        selector: &str,
+        call_start_sec: f64,
+        index: &mut SelectorIndex,
+    ) -> bool {
+        if let Some(&exact) = self.min_by_exact.get(selector)
+            && call_start_sec > exact + 0.001
         {
             return true;
         }
+        let Some(info) = index.get_selector_info(selector) else {
+            return false;
+        };
+        if let Some(key) = &info.non_tag_key
+            && let Some(&by_key) = self.min_by_non_tag_key.get(key)
+            && call_start_sec > by_key + 0.001
+        {
+            return true;
+        }
+        if !self.written_tag_bits.is_empty() {
+            for (w, (&bits_word, &written_word)) in info
+                .tag_bits
+                .iter()
+                .zip(self.written_tag_bits.iter())
+                .enumerate()
+            {
+                let mut word = bits_word & written_word;
+                if word == 0 {
+                    continue;
+                }
+                let base = w * 64;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    if let Some(&min_start) = self.min_by_tag_idx.get(&(base + bit))
+                        && call_start_sec > min_start + 0.001
+                    {
+                        return true;
+                    }
+                    word &= word - 1;
+                }
+            }
+        }
+        false
     }
-    false
 }
 
-fn tag_style_matches_target(style: &TagStyle, target: &str) -> bool {
-    let Some(t_toks) = extract_subject_tokens(target) else {
-        return false;
-    };
-    subject_tokens_match_tag(&t_toks, &style.tokens)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZeroScaleKind {
+    ScaleX0,
+    ScaleY0,
+    Scale0,
+    Always,
+}
+
+fn classify_zero_scale_hide(css_transform: &str) -> ZeroScaleKind {
+    let lower = css_transform.to_ascii_lowercase();
+    if lower.contains("translate") {
+        return ZeroScaleKind::Always;
+    }
+    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    match compact.as_str() {
+        "scalex(0)" => ZeroScaleKind::ScaleX0,
+        "scaley(0)" => ZeroScaleKind::ScaleY0,
+        "scale(0)" => ZeroScaleKind::Scale0,
+        _ => ZeroScaleKind::Always,
+    }
 }
 
 fn css_transform_has_translate_or_scale(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
     lower.contains("translate") || lower.contains("scale")
-}
-
-/// Exempts pure CSS zero-scale initial hides (`scaleX(0)` + GSAP `scaleX`, `scaleY(0)` + GSAP `scaleY`,
-/// `scale(0)` + GSAP `scale`) when CSS `transform` has no `translate*` so `move-playbook.md` Blueprints 3/4/7 pass.
-fn is_exempt_zero_scale_hide(css_transform: &str, anim_props: &[String]) -> bool {
-    let lower = css_transform.to_ascii_lowercase();
-    if lower.contains("translate") {
-        return false;
-    }
-    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let has_x = anim_props.iter().any(|p| p == "scaleX");
-    let has_y = anim_props.iter().any(|p| p == "scaleY");
-    let has_s = anim_props.iter().any(|p| p == "scale");
-    let has_xy_move = anim_props
-        .iter()
-        .any(|p| matches!(p.as_str(), "x" | "y" | "xPercent" | "yPercent"));
-    if has_xy_move {
-        return false;
-    }
-    (compact == "scalex(0)" && has_x && !has_y && !has_s)
-        || (compact == "scaley(0)" && has_y && !has_x && !has_s)
-        || (compact == "scale(0)" && has_s && !has_x && !has_y)
 }
 
 fn css_value_is_exact_zero(val: &str) -> bool {
@@ -2017,9 +2337,11 @@ fn check_undefined_css_vars_in_str(
     defined_vars: &HashSet<String>,
     seen_undefined: &mut HashSet<String>,
     out: &mut Vec<(String, usize)>,
+    line_index: Option<&LineIndex>,
 ) {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
+    let mut owned_lines: Option<LineIndex> = None;
     let mut pos = 0usize;
 
     while let Some(rel) = lower[pos..].find("var(") {
@@ -2059,7 +2381,11 @@ fn check_undefined_css_vars_in_str(
                 && !defined_vars.contains(var_name)
                 && seen_undefined.insert(var_name.to_string())
             {
-                let line = base_line + line_at_offset(text, idx) - 1;
+                let lines = match line_index {
+                    Some(l) => l,
+                    None => owned_lines.get_or_insert_with(|| LineIndex::new(text)),
+                };
+                let line = base_line + lines.line_at(idx) - 1;
                 out.push((var_name.to_string(), line));
             }
         }
@@ -2067,7 +2393,7 @@ fn check_undefined_css_vars_in_str(
     }
 }
 
-fn extract_js_string_literals(js_no_comments: &str) -> Vec<(String, usize)> {
+fn extract_js_string_literals(js_no_comments: &str, js_lines: &LineIndex) -> Vec<(String, usize)> {
     let bytes = js_no_comments.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();
@@ -2077,7 +2403,7 @@ fn extract_js_string_literals(js_no_comments: &str) -> Vec<(String, usize)> {
         let b = bytes[i];
         if b == b'\'' || b == b'"' || b == b'`' {
             let q = b;
-            let start_line = line_at_offset(js_no_comments, i);
+            let start_offset = i;
             i += 1;
             let content_start = i;
             while i < len {
@@ -2092,7 +2418,7 @@ fn extract_js_string_literals(js_no_comments: &str) -> Vec<(String, usize)> {
             }
             let val = &js_no_comments[content_start..i];
             if val.contains("var(") {
-                out.push((val.to_string(), start_line));
+                out.push((val.to_string(), js_lines.line_at(start_offset)));
             }
             if i < len {
                 i += 1;
@@ -2141,13 +2467,12 @@ fn has_webgl_get_context(js_no_comments: &str, masked: &str) -> bool {
     false
 }
 
-fn has_webgl_or_threejs(js_no_comments: &str) -> bool {
-    let masked = mask_js_strings_preserving_lines(js_no_comments);
-    if has_webgl_get_context(js_no_comments, &masked) {
+fn has_webgl_or_threejs(js_no_comments: &str, masked: &str) -> bool {
+    if has_webgl_get_context(js_no_comments, masked) {
         return true;
     }
-    if has_word_token(&masked, "WebGLRenderingContext")
-        || has_word_token(&masked, "WebGL2RenderingContext")
+    if has_word_token(masked, "WebGLRenderingContext")
+        || has_word_token(masked, "WebGL2RenderingContext")
     {
         return true;
     }
@@ -2211,6 +2536,7 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
     let mut findings = Vec::new();
 
     let scanned = scan_html(html);
+    let mut selector_index = SelectorIndex::new(&scanned.tags);
     let mut has_ext_script = false;
     let mut has_ext_resource = false;
     let mut has_forbidden_media_tag = false;
@@ -2218,13 +2544,13 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
     let mut has_finite_data_duration = false;
 
     let mut js_snippets: Vec<(&str, usize)> = scanned.script_blocks.clone();
-    let mut css_snippets: Vec<(&str, usize)> = scanned.style_blocks.clone();
+    let mut clean_inline_styles: Vec<(String, usize)> = Vec::new();
     let mut tag_styles: Vec<TagStyle> = Vec::new();
 
     let mut defined_css_vars: HashSet<String> =
         BRAND_CSS_VARS.iter().map(|s| (*s).to_string()).collect();
 
-    for tag in &scanned.tags {
+    for (tag_idx, tag) in scanned.tags.iter().enumerate() {
         for (k, v) in &tag.attrs {
             if k == "data-duration"
                 && let Ok(dur) = v.trim().parse::<f64>()
@@ -2236,7 +2562,6 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             if k.starts_with("on") && k.len() > 2 && !v.trim().is_empty() {
                 js_snippets.push((v.as_str(), tag.line));
             } else if k == "style" && !v.trim().is_empty() {
-                css_snippets.push((v.as_str(), tag.line));
                 let clean_inline = strip_css_comments(v);
                 let mut decls = Vec::new();
                 for (prop, val) in split_css_decls(&clean_inline) {
@@ -2252,11 +2577,12 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
                 }
                 if !decls.is_empty() {
                     tag_styles.push(TagStyle {
-                        tokens: tag_tokens(tag),
+                        tag_idx,
                         decls,
                         line: tag.line,
                     });
                 }
+                clean_inline_styles.push((clean_inline, tag.line));
             }
         }
 
@@ -2367,25 +2693,36 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
     let mut has_css_ext_url = false;
     let mut has_descendant_svg_abs = false;
     let mut css_rules: Vec<CssRule> = Vec::new();
-    let mut clean_style_blocks: Vec<(String, usize)> = Vec::new();
+    let mut clean_style_blocks: Vec<(String, usize, LineIndex)> = Vec::new();
+
+    let mut scan_clean_css = |css: &str| {
+        if !has_css_import && css_has_at_import(css) {
+            has_css_import = true;
+        }
+        if !has_css_ext_url && css_has_external_url(css) {
+            has_css_ext_url = true;
+        }
+        if !has_descendant_svg_abs && css_has_descendant_svg_absolute_trap(css) {
+            has_descendant_svg_abs = true;
+        }
+    };
 
     for (raw_css, css_line) in &scanned.style_blocks {
         let clean = strip_css_comments(raw_css);
-        collect_css_rules_recursive(&clean, *css_line, &mut css_rules, &mut defined_css_vars);
-        clean_style_blocks.push((clean, *css_line));
+        let css_lines = LineIndex::new(&clean);
+        collect_css_rules_recursive(
+            &clean,
+            *css_line,
+            &mut css_rules,
+            &mut defined_css_vars,
+            Some(&css_lines),
+        );
+        scan_clean_css(&clean);
+        clean_style_blocks.push((clean, *css_line, css_lines));
     }
 
-    for (raw_css, _) in &css_snippets {
-        let css = strip_css_comments(raw_css);
-        if css_has_at_import(&css) {
-            has_css_import = true;
-        }
-        if css_has_external_url(&css) {
-            has_css_ext_url = true;
-        }
-        if css_has_descendant_svg_absolute_trap(&css) {
-            has_descendant_svg_abs = true;
-        }
+    for (clean_inline, _) in &clean_inline_styles {
+        scan_clean_css(clean_inline);
     }
     if has_css_import {
         push_finding(
@@ -2414,10 +2751,27 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
         );
     }
 
-    // Comment-stripped JS for API & GSAP checks
-    let clean_js_snippets: Vec<(String, usize)> = js_snippets
+    // Comment-stripped & string-masked JS (computed once per script/handler)
+    struct PreparedJsSnippet {
+        clean: String,
+        masked: String,
+        line: usize,
+        line_index: LineIndex,
+    }
+
+    let prepared_js_snippets: Vec<PreparedJsSnippet> = js_snippets
         .iter()
-        .map(|(raw, ln)| (strip_js_comments_preserving_lines(raw), *ln))
+        .map(|(raw, ln)| {
+            let clean = strip_js_comments_preserving_lines(raw);
+            let masked = mask_js_strings_preserving_lines(&clean);
+            let line_index = LineIndex::new(&clean);
+            PreparedJsSnippet {
+                clean,
+                masked,
+                line: *ln,
+                line_index,
+            }
+        })
         .collect();
 
     for (code, api, msg, fix) in [
@@ -2470,9 +2824,9 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             "Remove dynamic import() and use inline code with the bundled window.gsap global.",
         ),
     ] {
-        if clean_js_snippets
+        if prepared_js_snippets
             .iter()
-            .any(|(js, _)| has_call_pattern(js, api))
+            .any(|s| has_call_pattern(&s.clean, api))
         {
             push_finding(
                 &mut errors,
@@ -2488,9 +2842,9 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
         }
     }
 
-    if clean_js_snippets
+    if prepared_js_snippets
         .iter()
-        .any(|(js, _)| has_new_date_call(js))
+        .any(|s| has_new_date_call(&s.clean))
     {
         push_finding(
             &mut errors,
@@ -2504,9 +2858,9 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             None,
         );
     }
-    if clean_js_snippets
+    if prepared_js_snippets
         .iter()
-        .any(|(js, _)| has_word_token(js, "XMLHttpRequest"))
+        .any(|s| has_word_token(&s.clean, "XMLHttpRequest"))
     {
         push_finding(
             &mut errors,
@@ -2520,9 +2874,9 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             None,
         );
     }
-    if clean_js_snippets
+    if prepared_js_snippets
         .iter()
-        .any(|(js, _)| has_word_token(js, "WebSocket"))
+        .any(|s| has_word_token(&s.clean, "WebSocket"))
     {
         push_finding(
             &mut errors,
@@ -2536,9 +2890,9 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             None,
         );
     }
-    if clean_js_snippets
+    if prepared_js_snippets
         .iter()
-        .any(|(js, _)| has_word_token(js, "EventSource"))
+        .any(|s| has_word_token(&s.clean, "EventSource"))
     {
         push_finding(
             &mut errors,
@@ -2552,9 +2906,9 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             None,
         );
     }
-    if clean_js_snippets
+    if prepared_js_snippets
         .iter()
-        .any(|(js, _)| has_dotted_token(js, "navigator", "sendBeacon"))
+        .any(|s| has_dotted_token(&s.clean, "navigator", "sendBeacon"))
     {
         push_finding(
             &mut errors,
@@ -2568,9 +2922,9 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             None,
         );
     }
-    if clean_js_snippets
+    if prepared_js_snippets
         .iter()
-        .any(|(js, _)| has_dotted_token(js, "window", "location"))
+        .any(|s| has_dotted_token(&s.clean, "window", "location"))
     {
         push_finding(
             &mut errors,
@@ -2586,9 +2940,9 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
     }
 
     // Rule: no-webgl-threejs
-    if clean_js_snippets
+    if prepared_js_snippets
         .iter()
-        .any(|(js, _)| has_webgl_or_threejs(js))
+        .any(|s| has_webgl_or_threejs(&s.clean, &s.masked))
     {
         push_finding(
             &mut errors,
@@ -2607,9 +2961,14 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
     let mut all_gsap_calls: Vec<GsapCall> = Vec::new();
     let mut any_style_stroke_dashoffset = false;
     let mut any_infinite_repeat_line: Option<usize> = None;
-    for (raw_js, js_line) in &js_snippets {
-        let (calls, has_sd, has_inf, inf_line) =
-            scan_gsap_script(raw_js, *js_line, &mut defined_css_vars);
+    for snippet in &prepared_js_snippets {
+        let (calls, has_sd, has_inf, inf_line) = scan_gsap_script(
+            &snippet.clean,
+            &snippet.masked,
+            snippet.line,
+            &snippet.line_index,
+            &mut defined_css_vars,
+        );
         all_gsap_calls.extend(calls);
         if has_sd {
             any_style_stroke_dashoffset = true;
@@ -2738,37 +3097,37 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
     // Rule: undefined-css-var
     let mut seen_undefined_vars = HashSet::new();
     let mut undefined_vars: Vec<(String, usize)> = Vec::new();
-    for (clean_css, css_line) in &clean_style_blocks {
+    for (clean_css, css_line, css_lines) in &clean_style_blocks {
         check_undefined_css_vars_in_str(
             clean_css,
             *css_line,
             &defined_css_vars,
             &mut seen_undefined_vars,
             &mut undefined_vars,
+            Some(css_lines),
         );
     }
-    for tag in &scanned.tags {
-        for (k, v) in &tag.attrs {
-            if k == "style" && v.contains("var(") {
-                let clean_inline = strip_css_comments(v);
-                check_undefined_css_vars_in_str(
-                    &clean_inline,
-                    tag.line,
-                    &defined_css_vars,
-                    &mut seen_undefined_vars,
-                    &mut undefined_vars,
-                );
-            }
-        }
-    }
-    for (clean_js, js_line) in &clean_js_snippets {
-        for (lit, lit_line) in extract_js_string_literals(clean_js) {
+    for (clean_inline, tag_line) in &clean_inline_styles {
+        if clean_inline.contains("var(") {
             check_undefined_css_vars_in_str(
-                &lit,
-                *js_line + lit_line - 1,
+                clean_inline,
+                *tag_line,
                 &defined_css_vars,
                 &mut seen_undefined_vars,
                 &mut undefined_vars,
+                None,
+            );
+        }
+    }
+    for snippet in &prepared_js_snippets {
+        for (lit, lit_line) in extract_js_string_literals(&snippet.clean, &snippet.line_index) {
+            check_undefined_css_vars_in_str(
+                &lit,
+                snippet.line + lit_line - 1,
+                &defined_css_vars,
+                &mut seen_undefined_vars,
+                &mut undefined_vars,
+                None,
             );
         }
     }
@@ -2788,32 +3147,63 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
         );
     }
 
-    // Collect hidden selectors (opacity: 0, visibility: hidden, display: none) and exact opacity: 0 selectors
-    let mut hidden_opacity_zero_targets: Vec<(String, Option<Vec<String>>)> = Vec::new();
-    let mut hidden_any_targets: Vec<(String, Option<Vec<String>>)> = Vec::new();
+    // Indexed hidden targets and CSS property conflict matchers
+    let word_count = selector_index.word_count;
+    let mut hidden_opacity_zero_targets = HiddenTargetMatcher::new(word_count);
+    let mut hidden_any_targets = HiddenTargetMatcher::new(word_count);
+    let mut always_conflict_transforms = TargetMatcher::new(word_count);
+    let mut scale_x0_transforms = TargetMatcher::new(word_count);
+    let mut scale_y0_transforms = TargetMatcher::new(word_count);
+    let mut scale_0_transforms = TargetMatcher::new(word_count);
+    let mut multi_dasharray_targets = TargetMatcher::new(word_count);
 
     for rule in &css_rules {
         for (prop, val) in &rule.decls {
             if prop == "opacity" && css_value_is_exact_zero(val) {
-                hidden_opacity_zero_targets
-                    .push((rule.selector.clone(), Some(rule.subject_tokens.clone())));
-                hidden_any_targets.push((rule.selector.clone(), Some(rule.subject_tokens.clone())));
+                hidden_opacity_zero_targets.add_css_rule(rule, &mut selector_index);
+                hidden_any_targets.add_css_rule(rule, &mut selector_index);
             } else if (prop == "visibility" && val.eq_ignore_ascii_case("hidden"))
                 || (prop == "display" && val.eq_ignore_ascii_case("none"))
             {
-                hidden_any_targets.push((rule.selector.clone(), Some(rule.subject_tokens.clone())));
+                hidden_any_targets.add_css_rule(rule, &mut selector_index);
+            } else if prop == "transform" && css_transform_has_translate_or_scale(val) {
+                match classify_zero_scale_hide(val) {
+                    ZeroScaleKind::Always => {
+                        always_conflict_transforms.add_selector(&rule.selector, &mut selector_index)
+                    }
+                    ZeroScaleKind::ScaleX0 => {
+                        scale_x0_transforms.add_selector(&rule.selector, &mut selector_index)
+                    }
+                    ZeroScaleKind::ScaleY0 => {
+                        scale_y0_transforms.add_selector(&rule.selector, &mut selector_index)
+                    }
+                    ZeroScaleKind::Scale0 => {
+                        scale_0_transforms.add_selector(&rule.selector, &mut selector_index)
+                    }
+                }
+            } else if prop == "stroke-dasharray" && css_dasharray_is_multi_component(val) {
+                multi_dasharray_targets.add_selector(&rule.selector, &mut selector_index);
             }
         }
     }
     for ts in &tag_styles {
         for (prop, val) in &ts.decls {
             if prop == "opacity" && css_value_is_exact_zero(val) {
-                hidden_opacity_zero_targets.push((String::new(), Some(ts.tokens.clone())));
-                hidden_any_targets.push((String::new(), Some(ts.tokens.clone())));
+                hidden_opacity_zero_targets.add_tag_idx(ts.tag_idx);
+                hidden_any_targets.add_tag_idx(ts.tag_idx);
             } else if (prop == "visibility" && val.eq_ignore_ascii_case("hidden"))
                 || (prop == "display" && val.eq_ignore_ascii_case("none"))
             {
-                hidden_any_targets.push((String::new(), Some(ts.tokens.clone())));
+                hidden_any_targets.add_tag_idx(ts.tag_idx);
+            } else if prop == "transform" && css_transform_has_translate_or_scale(val) {
+                match classify_zero_scale_hide(val) {
+                    ZeroScaleKind::Always => always_conflict_transforms.add_tag_idx(ts.tag_idx),
+                    ZeroScaleKind::ScaleX0 => scale_x0_transforms.add_tag_idx(ts.tag_idx),
+                    ZeroScaleKind::ScaleY0 => scale_y0_transforms.add_tag_idx(ts.tag_idx),
+                    ZeroScaleKind::Scale0 => scale_0_transforms.add_tag_idx(ts.tag_idx),
+                }
+            } else if prop == "stroke-dasharray" && css_dasharray_is_multi_component(val) {
+                multi_dasharray_targets.add_tag_idx(ts.tag_idx);
             }
         }
     }
@@ -2836,36 +3226,14 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             });
             for t in targets {
                 if sets_op_zero {
-                    hidden_opacity_zero_targets.push((t.clone(), None));
-                    hidden_any_targets.push((t.clone(), None));
+                    hidden_opacity_zero_targets.add_selector(t, &mut selector_index);
+                    hidden_any_targets.add_selector(t, &mut selector_index);
                 } else if sets_vis_none {
-                    hidden_any_targets.push((t.clone(), None));
+                    hidden_any_targets.add_selector(t, &mut selector_index);
                 }
             }
         }
     }
-
-    let target_in_hidden_list = |target: &str, list: &[(String, Option<Vec<String>>)]| -> bool {
-        list.iter().any(|(sel, toks_opt)| {
-            if !sel.is_empty() && selectors_overlap(sel, target, &scanned.tags) {
-                return true;
-            }
-            if let Some(toks) = toks_opt
-                && let Some(t_toks) = extract_subject_tokens(target)
-            {
-                if is_non_tag_only_tokens(toks)
-                    && is_non_tag_only_tokens(&t_toks)
-                    && toks == &t_toks
-                {
-                    return true;
-                }
-                if subject_tokens_match_tag(&t_toks, toks) {
-                    return true;
-                }
-            }
-            false
-        })
-    };
 
     // Per-call GSAP checks
     let mut seen_css_transform_conflicts: HashSet<(String, usize)> = HashSet::new();
@@ -2950,7 +3318,7 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
                 && let Some(targets) = &call.resolved_targets
                 && targets
                     .iter()
-                    .any(|t| target_in_hidden_list(t, &hidden_opacity_zero_targets))
+                    .any(|t| hidden_opacity_zero_targets.matches(t, &mut selector_index))
             {
                 push_finding(
                     &mut errors,
@@ -2988,7 +3356,7 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
                 && let Some(targets) = &call.resolved_targets
                 && targets
                     .iter()
-                    .any(|t| target_in_hidden_list(t, &hidden_any_targets))
+                    .any(|t| hidden_any_targets.matches(t, &mut selector_index))
             {
                 push_finding(
                     &mut errors,
@@ -3010,37 +3378,32 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
 
         // Rule: gsap-css-transform-conflict (to / set only; exempt from / fromTo)
         if matches!(call.method, GsapMethod::To | GsapMethod::Set) {
-            let gsap_transforms: Vec<String> = call
-                .to_vars
-                .anim_props
-                .iter()
-                .filter(|p| {
-                    matches!(
-                        p.as_str(),
-                        "x" | "y" | "xPercent" | "yPercent" | "scale" | "scaleX" | "scaleY"
-                    )
-                })
-                .cloned()
-                .collect();
-            if !gsap_transforms.is_empty()
+            let mut has_x = false;
+            let mut has_y = false;
+            let mut has_s = false;
+            let mut has_xy_move = false;
+            for p in &call.to_vars.anim_props {
+                match p.as_str() {
+                    "scaleX" => has_x = true,
+                    "scaleY" => has_y = true,
+                    "scale" => has_s = true,
+                    "x" | "y" | "xPercent" | "yPercent" => has_xy_move = true,
+                    _ => {}
+                }
+            }
+            if (has_x || has_y || has_s || has_xy_move)
                 && let Some(targets) = &call.resolved_targets
             {
+                let exempt_scale_x0 = !has_xy_move && has_x && !has_y && !has_s;
+                let exempt_scale_y0 = !has_xy_move && has_y && !has_x && !has_s;
+                let exempt_scale_0 = !has_xy_move && has_s && !has_x && !has_y;
                 for t in targets {
-                    let css_conflict = css_rules.iter().any(|r| {
-                        css_rule_matches_target(r, t, &scanned.tags)
-                            && r.decls.iter().any(|(p, v)| {
-                                p == "transform"
-                                    && css_transform_has_translate_or_scale(v)
-                                    && !is_exempt_zero_scale_hide(v, &gsap_transforms)
-                            })
-                    }) || tag_styles.iter().any(|ts| {
-                        tag_style_matches_target(ts, t)
-                            && ts.decls.iter().any(|(p, v)| {
-                                p == "transform"
-                                    && css_transform_has_translate_or_scale(v)
-                                    && !is_exempt_zero_scale_hide(v, &gsap_transforms)
-                            })
-                    });
+                    let css_conflict = always_conflict_transforms.matches(t, &mut selector_index)
+                        || (!exempt_scale_x0
+                            && scale_x0_transforms.matches(t, &mut selector_index))
+                        || (!exempt_scale_y0
+                            && scale_y0_transforms.matches(t, &mut selector_index))
+                        || (!exempt_scale_0 && scale_0_transforms.matches(t, &mut selector_index));
 
                     if css_conflict && seen_css_transform_conflicts.insert((t.clone(), call.line)) {
                         push_finding(
@@ -3080,17 +3443,7 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             });
         if writes_single_dasharray && let Some(targets) = &call.resolved_targets {
             for t in targets {
-                let has_multi_css = css_rules.iter().any(|r| {
-                    css_rule_matches_target(r, t, &scanned.tags)
-                        && r.decls.iter().any(|(p, v)| {
-                            p == "stroke-dasharray" && css_dasharray_is_multi_component(v)
-                        })
-                }) || tag_styles.iter().any(|ts| {
-                    tag_style_matches_target(ts, t)
-                        && ts.decls.iter().any(|(p, v)| {
-                            p == "stroke-dasharray" && css_dasharray_is_multi_component(v)
-                        })
-                });
+                let has_multi_css = multi_dasharray_targets.matches(t, &mut selector_index);
                 if has_multi_css && seen_drawon_conflicts.insert((t.clone(), call.line)) {
                     push_finding(
                         &mut errors,
@@ -3150,99 +3503,20 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
     }
 
     for tl_calls in tl_groups.values() {
-        // 1) gsap-missing-immediate-render
+        // 1) gsap-missing-immediate-render (single forward pass with per-property trackers)
         let mut flagged_imm_lines: HashSet<(usize, String)> = HashSet::new();
-        for (idx, call) in tl_calls.iter().enumerate() {
-            if !matches!(call.method, GsapMethod::From | GsapMethod::FromTo) {
-                continue;
-            }
-            if call.to_vars.immediate_render == Some(false) {
-                continue;
-            }
-            let Some(targets) = &call.resolved_targets else {
-                continue;
-            };
-            // Case (c): static literal selector inside a loop without immediateRender: false
-            if call.in_loop {
-                let first_t = targets[0].clone();
-                if flagged_imm_lines.insert((call.line, first_t.clone())) {
-                    push_finding(
-                        &mut errors,
-                        &mut warnings,
-                        &mut findings,
-                        "gsap-missing-immediate-render",
-                        GfxLintSeverity::Warning,
-                        &format!(
-                            "Loop from()/fromTo() on '{first_t}' omits immediateRender: false and will pre-apply its start state at t=0."
-                        ),
-                        "Add immediateRender: false to exit, repeated, or post-entrance from()/fromTo() tweens (or use tl.to() for exits) so GSAP does not apply their start state at t=0.",
-                        Some(first_t),
-                        Some(call.line),
-                    );
-                }
-                continue;
-            }
+        let mut earlier_set_by_prop: HashMap<&str, TargetMatcher> = HashMap::new();
+        let mut earlier_from_by_prop: HashMap<&str, TargetMatcher> = HashMap::new();
+        let mut earlier_writers_by_prop: HashMap<&str, WriterMinStartTracker> = HashMap::new();
 
-            let call_props: HashSet<&str> = call
-                .from_vars
-                .as_ref()
-                .map(|fv| fv.anim_props.iter().map(String::as_str).collect())
-                .unwrap_or_else(|| call.to_vars.anim_props.iter().map(String::as_str).collect());
-
-            for t in targets {
-                // Check if an earlier tl.set baseline exists at start <= first from/fromTo
-                let has_earlier_set_baseline = tl_calls[..idx].iter().any(|prev| {
-                    prev.method == GsapMethod::Set
-                        && prev.resolved_targets.as_ref().is_some_and(|pts| {
-                            pts.iter().any(|pt| selectors_overlap(pt, t, &scanned.tags))
-                        })
-                        && prev
-                            .to_vars
-                            .anim_props
-                            .iter()
-                            .any(|p| call_props.contains(p.as_str()))
-                });
-
-                // Case (a): >=2 from/fromTo on same target sharing a property without baseline
-                let same_from_group_earlier = tl_calls[..idx].iter().any(|prev| {
-                    matches!(prev.method, GsapMethod::From | GsapMethod::FromTo)
-                        && prev.resolved_targets.as_ref().is_some_and(|pts| {
-                            pts.iter().any(|pt| selectors_overlap(pt, t, &scanned.tags))
-                        })
-                        && {
-                            let prev_props: HashSet<&str> = prev
-                                .from_vars
-                                .as_ref()
-                                .map(|fv| fv.anim_props.iter().map(String::as_str).collect())
-                                .unwrap_or_else(|| {
-                                    prev.to_vars.anim_props.iter().map(String::as_str).collect()
-                                });
-                            prev_props.iter().any(|p| call_props.contains(p))
-                        }
-                });
-
-                // Case (b): post-entrance from/fromTo after an earlier writer (e.g., to/from/fromTo)
-                let post_entrance_after_writer = tl_calls[..idx].iter().any(|prev| {
-                    matches!(
-                        prev.method,
-                        GsapMethod::To | GsapMethod::From | GsapMethod::FromTo
-                    ) && prev.resolved_targets.as_ref().is_some_and(|pts| {
-                        pts.iter().any(|pt| selectors_overlap(pt, t, &scanned.tags))
-                    }) && prev
-                        .to_vars
-                        .anim_props
-                        .iter()
-                        .any(|p| call_props.contains(p.as_str()))
-                        && match (prev.start_sec, call.start_sec) {
-                            (Some(ps), Some(cs)) => cs > ps + 0.001,
-                            _ => false,
-                        }
-                });
-
-                if (same_from_group_earlier && !has_earlier_set_baseline)
-                    || post_entrance_after_writer
-                {
-                    if flagged_imm_lines.insert((call.line, t.clone())) {
+        for call in tl_calls {
+            if matches!(call.method, GsapMethod::From | GsapMethod::FromTo)
+                && call.to_vars.immediate_render != Some(false)
+                && let Some(targets) = &call.resolved_targets
+            {
+                if call.in_loop {
+                    let first_t = targets[0].clone();
+                    if flagged_imm_lines.insert((call.line, first_t.clone())) {
                         push_finding(
                             &mut errors,
                             &mut warnings,
@@ -3250,87 +3524,225 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
                             "gsap-missing-immediate-render",
                             GfxLintSeverity::Warning,
                             &format!(
-                                "Repeated or post-entrance from()/fromTo() on '{t}' omits immediateRender: false and overwrites initial state at t=0."
+                                "Loop from()/fromTo() on '{first_t}' omits immediateRender: false and will pre-apply its start state at t=0."
                             ),
                             "Add immediateRender: false to exit, repeated, or post-entrance from()/fromTo() tweens (or use tl.to() for exits) so GSAP does not apply their start state at t=0.",
-                            Some(t.clone()),
+                            Some(first_t),
                             Some(call.line),
                         );
                     }
+                } else {
+                    let call_props: &[String] = call
+                        .from_vars
+                        .as_ref()
+                        .map(|fv| fv.anim_props.as_slice())
+                        .unwrap_or(call.to_vars.anim_props.as_slice());
+
+                    for t in targets {
+                        let mut has_earlier_set_baseline = false;
+                        let mut same_from_group_earlier = false;
+                        let mut post_entrance_after_writer = false;
+
+                        for p in call_props {
+                            let p_str = p.as_str();
+                            if !has_earlier_set_baseline
+                                && earlier_set_by_prop
+                                    .get(p_str)
+                                    .is_some_and(|m| m.matches(t, &mut selector_index))
+                            {
+                                has_earlier_set_baseline = true;
+                            }
+                            if !same_from_group_earlier
+                                && earlier_from_by_prop
+                                    .get(p_str)
+                                    .is_some_and(|m| m.matches(t, &mut selector_index))
+                            {
+                                same_from_group_earlier = true;
+                            }
+                            if !post_entrance_after_writer
+                                && let Some(cs) = call.start_sec
+                                && earlier_writers_by_prop.get(p_str).is_some_and(|tr| {
+                                    tr.has_earlier_writer(t, cs, &mut selector_index)
+                                })
+                            {
+                                post_entrance_after_writer = true;
+                            }
+                        }
+
+                        if (same_from_group_earlier && !has_earlier_set_baseline)
+                            || post_entrance_after_writer
+                        {
+                            if flagged_imm_lines.insert((call.line, t.clone())) {
+                                push_finding(
+                                    &mut errors,
+                                    &mut warnings,
+                                    &mut findings,
+                                    "gsap-missing-immediate-render",
+                                    GfxLintSeverity::Warning,
+                                    &format!(
+                                        "Repeated or post-entrance from()/fromTo() on '{t}' omits immediateRender: false and overwrites initial state at t=0."
+                                    ),
+                                    "Add immediateRender: false to exit, repeated, or post-entrance from()/fromTo() tweens (or use tl.to() for exits) so GSAP does not apply their start state at t=0.",
+                                    Some(t.clone()),
+                                    Some(call.line),
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Record call into forward-pass trackers for subsequent calls
+            if let Some(targets) = &call.resolved_targets {
+                if call.method == GsapMethod::Set {
+                    for p in &call.to_vars.anim_props {
+                        let matcher = earlier_set_by_prop
+                            .entry(p.as_str())
+                            .or_insert_with(|| TargetMatcher::new(word_count));
+                        for pt in targets {
+                            matcher.add_selector(pt, &mut selector_index);
+                        }
+                    }
+                } else {
+                    if matches!(call.method, GsapMethod::From | GsapMethod::FromTo) {
+                        let from_props: &[String] = call
+                            .from_vars
+                            .as_ref()
+                            .map(|fv| fv.anim_props.as_slice())
+                            .unwrap_or(call.to_vars.anim_props.as_slice());
+                        for p in from_props {
+                            let matcher = earlier_from_by_prop
+                                .entry(p.as_str())
+                                .or_insert_with(|| TargetMatcher::new(word_count));
+                            for pt in targets {
+                                matcher.add_selector(pt, &mut selector_index);
+                            }
+                        }
+                    }
+                    if let Some(ps) = call.start_sec {
+                        for p in &call.to_vars.anim_props {
+                            let tracker = earlier_writers_by_prop
+                                .entry(p.as_str())
+                                .or_insert_with(|| WriterMinStartTracker::new(word_count));
+                            for pt in targets {
+                                tracker.add(pt, ps, &mut selector_index);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) gsap-overlapping-tweens (property-bucketed start_sec sweep)
+        let mut overlap_buckets: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, c) in tl_calls.iter().enumerate() {
+            if c.to_vars.overwrite_auto
+                || c.start_sec.is_none()
+                || c.end_sec.is_none()
+                || c.resolved_targets.is_none()
+            {
+                continue;
+            }
+            let mut seen_props: HashSet<&str> = HashSet::new();
+            for p in &c.to_vars.anim_props {
+                if seen_props.insert(p.as_str()) {
+                    overlap_buckets.entry(p.as_str()).or_default().push(i);
+                }
+            }
+        }
+
+        let mut candidate_pair_set: HashSet<(usize, usize)> = HashSet::new();
+        let mut candidate_pairs: Vec<(usize, usize)> = Vec::new();
+        for mut bucket in overlap_buckets.into_values() {
+            if bucket.len() < 2 {
+                continue;
+            }
+            bucket.sort_by(|&ia, &ib| {
+                let sa = tl_calls[ia].start_sec.unwrap_or(0.0);
+                let sb = tl_calls[ib].start_sec.unwrap_or(0.0);
+                sa.total_cmp(&sb).then_with(|| ia.cmp(&ib))
+            });
+            for p in 0..bucket.len() {
+                let idx_x = bucket[p];
+                let x = tl_calls[idx_x];
+                let x_start = x.start_sec.unwrap();
+                let x_end = x.end_sec.unwrap();
+                let max_start = x_start.max(x_end) + 0.001;
+                for &idx_y in &bucket[p + 1..] {
+                    let y = tl_calls[idx_y];
+                    let y_start = y.start_sec.unwrap();
+                    if y_start > max_start {
+                        break;
+                    }
+                    let y_end = y.end_sec.unwrap();
+                    let overlaps = match (x.method == GsapMethod::Set, y.method == GsapMethod::Set)
+                    {
+                        (false, false) => x_end.min(y_end) - x_start.max(y_start) > 0.001,
+                        (true, false) => x_start > y_start + 0.001 && x_start < y_end - 0.001,
+                        (false, true) => y_start > x_start + 0.001 && y_start < x_end - 0.001,
+                        (true, true) => (x_start - y_start).abs() <= 0.001,
+                    };
+                    if !overlaps {
+                        continue;
+                    }
+                    let pair = if idx_x < idx_y {
+                        (idx_x, idx_y)
+                    } else {
+                        (idx_y, idx_x)
+                    };
+                    if candidate_pair_set.insert(pair) {
+                        candidate_pairs.push(pair);
+                    }
+                }
+            }
+        }
+
+        candidate_pairs.sort_unstable();
+        let mut seen_overlaps: HashSet<(usize, usize, String)> = HashSet::new();
+        for (i, j) in candidate_pairs {
+            let a = tl_calls[i];
+            let b = tl_calls[j];
+            let shared_props: Vec<String> = a
+                .to_vars
+                .anim_props
+                .iter()
+                .filter(|p| b.to_vars.anim_props.contains(*p))
+                .cloned()
+                .collect();
+            if shared_props.is_empty() {
+                continue;
+            }
+            let a_targets = a.resolved_targets.as_ref().unwrap();
+            let b_targets = b.resolved_targets.as_ref().unwrap();
+            for ta in a_targets {
+                if b_targets
+                    .iter()
+                    .any(|tb| selector_index.selectors_overlap(ta, tb))
+                    && seen_overlaps.insert((a.line, b.line, ta.clone()))
+                {
+                    let props_str = shared_props.join(", ");
+                    push_finding(
+                        &mut errors,
+                        &mut warnings,
+                        &mut findings,
+                        "gsap-overlapping-tweens",
+                        GfxLintSeverity::Warning,
+                        &format!("Overlapping GSAP tweens on '{ta}' both animate '{props_str}'."),
+                        &format!(
+                            "Separate overlapping tweens on '{ta}' ({props_str}) sequentially, shorten the earlier tween, or add overwrite: \"auto\"."
+                        ),
+                        Some(ta.clone()),
+                        Some(b.line),
+                    );
                     break;
                 }
             }
         }
 
-        // 2) gsap-overlapping-tweens
-        let mut seen_overlaps: HashSet<(usize, usize, String)> = HashSet::new();
-        for i in 0..tl_calls.len() {
-            let a = tl_calls[i];
-            if a.to_vars.overwrite_auto {
-                continue;
-            }
-            let (Some(a_start), Some(a_end), Some(a_targets)) =
-                (a.start_sec, a.end_sec, &a.resolved_targets)
-            else {
-                continue;
-            };
-            for &b in tl_calls.iter().skip(i + 1) {
-                if b.to_vars.overwrite_auto {
-                    continue;
-                }
-                let (Some(b_start), Some(b_end), Some(b_targets)) =
-                    (b.start_sec, b.end_sec, &b.resolved_targets)
-                else {
-                    continue;
-                };
-                let shared_props: Vec<String> = a
-                    .to_vars
-                    .anim_props
-                    .iter()
-                    .filter(|p| b.to_vars.anim_props.contains(*p))
-                    .cloned()
-                    .collect();
-                if shared_props.is_empty() {
-                    continue;
-                }
-                let overlaps = match (a.method == GsapMethod::Set, b.method == GsapMethod::Set) {
-                    (false, false) => a_end.min(b_end) - a_start.max(b_start) > 0.001,
-                    (true, false) => a_start > b_start + 0.001 && a_start < b_end - 0.001,
-                    (false, true) => b_start > a_start + 0.001 && b_start < a_end - 0.001,
-                    (true, true) => (a_start - b_start).abs() <= 0.001,
-                };
-                if !overlaps {
-                    continue;
-                }
-                for ta in a_targets {
-                    if b_targets
-                        .iter()
-                        .any(|tb| selectors_overlap(ta, tb, &scanned.tags))
-                        && seen_overlaps.insert((a.line, b.line, ta.clone()))
-                    {
-                        let props_str = shared_props.join(", ");
-                        push_finding(
-                            &mut errors,
-                            &mut warnings,
-                            &mut findings,
-                            "gsap-overlapping-tweens",
-                            GfxLintSeverity::Warning,
-                            &format!(
-                                "Overlapping GSAP tweens on '{ta}' both animate '{props_str}'."
-                            ),
-                            &format!(
-                                "Separate overlapping tweens on '{ta}' ({props_str}) sequentially, shorten the earlier tween, or add overwrite: \"auto\"."
-                            ),
-                            Some(ta.clone()),
-                            Some(b.line),
-                        );
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 3) gsap-relative-second-writer (timeline to/set with +=/-= while earlier tween active)
+        // 3) gsap-relative-second-writer (lazy property-bucketed start_sec lookup)
+        type RelPropBuckets<'a> = HashMap<&'a str, (Vec<usize>, Vec<f64>)>;
+        let mut rel_prop_buckets: Option<RelPropBuckets<'_>> = None;
         for (idx, call) in tl_calls.iter().enumerate() {
             if !matches!(call.method, GsapMethod::To | GsapMethod::Set)
                 || call.to_vars.overwrite_auto
@@ -3353,6 +3765,42 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             if rel_props.is_empty() {
                 continue;
             }
+
+            let buckets = rel_prop_buckets.get_or_insert_with(|| {
+                let mut map: HashMap<&str, (Vec<usize>, Vec<f64>)> = HashMap::new();
+                for (oi, other) in tl_calls.iter().enumerate() {
+                    if other.start_sec.is_none()
+                        || other.end_sec.is_none()
+                        || other.resolved_targets.is_none()
+                    {
+                        continue;
+                    }
+                    let mut seen_props: HashSet<&str> = HashSet::new();
+                    for p in &other.to_vars.anim_props {
+                        if seen_props.insert(p.as_str()) {
+                            map.entry(p.as_str()).or_default().0.push(oi);
+                        }
+                    }
+                }
+                for (indices, prefix_max_end) in map.values_mut() {
+                    indices.sort_by(|&ia, &ib| {
+                        let sa = tl_calls[ia].start_sec.unwrap_or(0.0);
+                        let sb = tl_calls[ib].start_sec.unwrap_or(0.0);
+                        sa.total_cmp(&sb).then_with(|| ia.cmp(&ib))
+                    });
+                    let mut max_end = f64::NEG_INFINITY;
+                    prefix_max_end.reserve(indices.len());
+                    for &oi in indices.iter() {
+                        let e = tl_calls[oi].end_sec.unwrap();
+                        if e > max_end {
+                            max_end = e;
+                        }
+                        prefix_max_end.push(max_end);
+                    }
+                }
+                map
+            });
+
             for t in targets {
                 if t.contains('>') || t.contains('+') || t.contains('~') || t.contains(' ') {
                     continue;
@@ -3360,22 +3808,32 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
                 let active_shared: Vec<String> = rel_props
                     .iter()
                     .filter(|prop| {
-                        tl_calls.iter().enumerate().any(|(oi, other)| {
-                            if oi == idx {
-                                return false;
+                        let Some((indices, prefix_max_end)) = buckets.get(prop.as_str()) else {
+                            return false;
+                        };
+                        let upper = indices
+                            .partition_point(|&oi| tl_calls[oi].start_sec.unwrap() <= ws + 1e-6);
+                        for k in (0..upper).rev() {
+                            if prefix_max_end[k] <= ws + 1e-6 {
+                                break;
                             }
-                            let (Some(os), Some(oe), Some(o_targets)) =
-                                (other.start_sec, other.end_sec, &other.resolved_targets)
-                            else {
-                                return false;
-                            };
-                            other.to_vars.anim_props.contains(*prop)
-                                && os <= ws + 1e-6
-                                && oe > ws + 1e-6
-                                && o_targets
+                            let oi = indices[k];
+                            if oi == idx {
+                                continue;
+                            }
+                            let other = tl_calls[oi];
+                            if other.end_sec.unwrap() > ws + 1e-6
+                                && other
+                                    .resolved_targets
+                                    .as_ref()
+                                    .unwrap()
                                     .iter()
-                                    .any(|ot| selectors_overlap(ot, t, &scanned.tags))
-                        })
+                                    .any(|ot| selector_index.selectors_overlap(ot, t))
+                            {
+                                return true;
+                            }
+                        }
+                        false
                     })
                     .cloned()
                     .collect();
@@ -3446,11 +3904,10 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
         );
     }
     let js_rotates_without_origin = has_svg_tag
-        && clean_js_snippets.iter().any(|(js, _)| {
-            let masked = mask_js_strings_preserving_lines(js);
-            has_word_token(&masked, "rotation")
-                && !masked.contains("svgOrigin")
-                && !masked.contains("transformOrigin")
+        && prepared_js_snippets.iter().any(|s| {
+            has_word_token(&s.masked, "rotation")
+                && !s.masked.contains("svgOrigin")
+                && !s.masked.contains("transformOrigin")
         });
     if js_rotates_without_origin {
         push_finding(
@@ -3739,5 +4196,86 @@ mod tests {
                 report.warnings
             );
         }
+    }
+
+    fn build_synthetic_scene(n: usize) -> String {
+        let mut css = Vec::with_capacity(n);
+        let mut html = Vec::with_capacity(n);
+        let mut js = Vec::with_capacity(2 * n + 1);
+        js.push("const tl = gsap.timeline({ paused: true });".to_string());
+        for i in 0..n {
+            css.push(format!(
+                ".card-{i} {{ opacity: 0; transform: translateY(10px); color: var(--brand-ink); }}"
+            ));
+            html.push(format!(
+                "<div id=\"el-{i}\" class=\"item card-{i}\" style=\"color: var(--brand-ink)\">Item {i}</div>"
+            ));
+            let t0 = (i as f64) * 0.1;
+            let t1 = t0 + 0.5;
+            js.push(format!(
+                "tl.fromTo(\".card-{i}\", {{ opacity: 0, y: 20 }}, {{ opacity: 1, y: 0, duration: 0.4 }}, {t0:.2});"
+            ));
+            js.push(format!(
+                "tl.to(\".card-{i}\", {{ opacity: 0, y: -10, duration: 0.3 }}, {t1:.2});"
+            ));
+        }
+        format!(
+            "<style>\n{}\n</style>\n<div class=\"clip\" data-start=\"0\" data-duration=\"15\">\n{}\n</div>\n<script>\n{}\n</script>",
+            css.join("\n"),
+            html.join("\n"),
+            js.join("\n"),
+        )
+    }
+
+    #[test]
+    fn lint_gfx_html_scales_near_linearly_across_synthetic_scenes() {
+        use std::time::Instant;
+
+        let mut timings_ms: Vec<(usize, f64)> = Vec::new();
+        for n in [10usize, 30, 60, 120] {
+            let scene = build_synthetic_scene(n);
+            let warmup = lint_gfx_html(&scene);
+            assert_eq!(
+                warmup.findings.len(),
+                n,
+                "expected {n} css-transform-conflict findings for N={n}, got {}",
+                warmup.findings.len()
+            );
+            assert!(
+                warmup
+                    .findings
+                    .iter()
+                    .all(|f| f.code == "gsap-css-transform-conflict" && f.line.is_some())
+            );
+
+            let iters = 10u32;
+            let start = Instant::now();
+            for _ in 0..iters {
+                let rep = lint_gfx_html(&scene);
+                assert_eq!(rep.findings.len(), n);
+            }
+            let avg_ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+            timings_ms.push((n, avg_ms));
+        }
+
+        let ms_60 = timings_ms
+            .iter()
+            .find(|(n, _)| *n == 60)
+            .map(|(_, ms)| *ms)
+            .unwrap();
+        let ms_120 = timings_ms
+            .iter()
+            .find(|(n, _)| *n == 120)
+            .map(|(_, ms)| *ms)
+            .unwrap();
+        assert!(
+            ms_120 < 50.0,
+            "expected N=120 lint_gfx_html < 50ms, got {ms_120:.2}ms (timings={timings_ms:?})"
+        );
+        let ratio = ms_120 / ms_60.max(0.05);
+        assert!(
+            ratio < 3.5,
+            "expected near-linear scaling from N=60 ({ms_60:.2}ms) to N=120 ({ms_120:.2}ms), got {ratio:.2}x"
+        );
     }
 }
