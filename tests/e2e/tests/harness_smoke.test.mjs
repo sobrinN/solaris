@@ -292,13 +292,27 @@ describe("E2E Harness Smoke Suite", () => {
       assert.equal(multipartImported[0].role_hint, "music");
 
       const analyzedEv = await ws.waitForEvent(
-        "media_analyzed",
-        (p) => p.media_id === mediaId && p.intelligence?.analyzed === true,
+        "op_committed",
+        (p) =>
+          p.project_id === project.id &&
+          p.command_kind === "update_media_intelligence" &&
+          p.delta?.upserted_media?.some(
+            (m) => m.id === mediaId && m.intelligence?.analyzed === true
+          ),
         15000
       );
-      assert.equal(analyzedEv.payload.intelligence.analyzed, true);
-      assert.equal(analyzedEv.payload.intelligence.width, 320);
-      assert.equal(analyzedEv.payload.intelligence.height, 180);
+      const analyzedMedia = analyzedEv.payload.delta.upserted_media.find(
+        (m) => m.id === mediaId
+      );
+      assert.ok(analyzedMedia);
+      assert.equal(analyzedMedia.intelligence.analyzed, true);
+      assert.equal(analyzedMedia.intelligence.width, 320);
+      assert.equal(analyzedMedia.intelligence.height, 180);
+      assert.equal(
+        ws.events.filter((e) => e.payload?.event === "media_analyzed").length,
+        0,
+        "media analysis should not emit duplicate media_analyzed events"
+      );
 
       const beforeClipIdx = ws.events.length;
       await server.applyOp(project.id, {

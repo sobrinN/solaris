@@ -13,8 +13,7 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use solaris_core_ir::{
-    CommandMeta, EngineEvent, MediaAsset, MediaIntelligenceManifest, MediaKind, Project,
-    TimelineCommand,
+    CommandMeta, MediaAsset, MediaIntelligenceManifest, MediaKind, Project, TimelineCommand,
 };
 use solaris_media_engine::{generate_proxy_with_encoders, probe_and_analyze_fast};
 
@@ -385,17 +384,12 @@ pub fn spawn_media_analysis_task(
                 if let Ok((_, op_event)) = engine.apply(
                     TimelineCommand::UpdateMediaIntelligence {
                         media_id: media_id.clone(),
-                        intelligence: merged.clone(),
+                        intelligence: merged,
                     },
                     CommandMeta::default(),
                 ) {
                     let project = engine.project().clone();
                     state_bg.emit(op_event);
-                    state_bg.emit(EngineEvent::MediaAnalyzed {
-                        project_id: project_id.clone(),
-                        media_id: media_id.clone(),
-                        intelligence: merged,
-                    });
                     Some(project)
                 } else {
                     None
@@ -440,17 +434,12 @@ pub fn spawn_media_analysis_task(
                         if let Ok((_, op_event)) = engine.apply(
                             TimelineCommand::UpdateMediaIntelligence {
                                 media_id: media_id.clone(),
-                                intelligence: merged.clone(),
+                                intelligence: merged,
                             },
                             CommandMeta::default(),
                         ) {
                             let project = engine.project().clone();
                             state_bg.emit(op_event);
-                            state_bg.emit(EngineEvent::MediaAnalyzed {
-                                project_id,
-                                media_id,
-                                intelligence: merged,
-                            });
                             Some(project)
                         } else {
                             None
@@ -762,4 +751,152 @@ fn parse_byte_range(header: &str, total_len: u64) -> ByteRangeParse {
         .map(|v| v.min(total_len - 1))
         .unwrap_or(total_len - 1);
     ByteRangeParse::Satisfiable(start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ServerConfig;
+    use solaris_core_ir::{AspectPreset, EngineEvent, ProjectEngine};
+    use std::time::Duration;
+
+    #[test]
+    fn media_routes_do_not_emit_duplicate_media_analyzed_events() {
+        let src = include_str!("media.rs");
+        let prod_section = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section before tests");
+        assert!(
+            !prod_section.contains("EngineEvent::MediaAnalyzed"),
+            "media.rs must not emit duplicate EngineEvent::MediaAnalyzed alongside OpCommitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_analysis_and_proxy_emit_one_event_per_phase() {
+        let dir = std::env::temp_dir().join(format!("solaris_media_single_ev_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let mut project = Project::new_default("Media Single Emit", AspectPreset::Landscape16x9);
+        let pid = project.id.clone();
+        let media_id = "media-test-1".to_string();
+        let media_path = dir.join("uploads").join(&pid).join("sample.mp4");
+        std::fs::create_dir_all(media_path.parent().expect("parent")).expect("mkdir");
+
+        // Generate a tiny 0.5s synthetic MP4 when ffmpeg is available; otherwise test the non-video fast-analysis path.
+        let ffmpeg_bin = state
+            .inner
+            .toolchain
+            .ffmpeg_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new("ffmpeg"));
+        let has_ffmpeg = state.inner.capabilities.ffmpeg_available
+            && std::process::Command::new(ffmpeg_bin)
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=320x180:d=0.5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=stereo",
+                    "-t",
+                    "0.5",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    media_path.to_str().expect("utf8 path"),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+
+        let kind = if has_ffmpeg {
+            MediaKind::Video
+        } else {
+            std::fs::write(&media_path, b"not-a-real-media-file").expect("write dummy");
+            MediaKind::Audio
+        };
+
+        let asset = MediaAsset {
+            id: media_id.clone(),
+            name: "sample.mp4".to_string(),
+            kind,
+            role_hint: "a_roll".to_string(),
+            path: media_path.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        };
+        project.media_pool.push(asset.clone());
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid.clone(), ProjectEngine::new(project));
+
+        let mut rx = state.inner.events_tx.subscribe();
+        spawn_media_analysis_task(state.clone(), pid.clone(), asset, media_path);
+
+        let expected_ops = if has_ffmpeg { 2 } else { 1 };
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while received.len() < expected_ops {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    let decoded = ev.decode_envelope().expect("decode broadcast event");
+                    received.push(decoded.payload);
+                }
+                _ => break,
+            }
+        }
+        // Wait briefly to confirm no trailing duplicate MediaAnalyzed arrives
+        if let Ok(Ok(extra)) = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+            let decoded = extra.decode_envelope().expect("decode extra event");
+            received.push(decoded.payload);
+        }
+
+        assert!(
+            !received
+                .iter()
+                .any(|e| matches!(e, EngineEvent::MediaAnalyzed { .. })),
+            "must not emit any MediaAnalyzed events; got {received:?}"
+        );
+        let op_commits: Vec<_> = received
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    EngineEvent::OpCommitted {
+                        command_kind,
+                        delta,
+                        ..
+                    } if command_kind == "update_media_intelligence"
+                        && delta.upserted_media.len() == 1
+                        && delta.upserted_media[0].id == media_id
+                )
+            })
+            .collect();
+        assert_eq!(
+            op_commits.len(),
+            expected_ops,
+            "expected exactly {expected_ops} OpCommitted delta event(s) (1 fast analysis + optional 1 proxy)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { AgentRole, EngineEventEnvelope } from "@solaris/engine-client";
+import type { AgentRole } from "@solaris/engine-client";
+import type { LightweightStudioEvent } from "../../lib/projectDelta";
 
 export interface ActiveCursorState {
   agentId: string;
@@ -137,7 +138,7 @@ interface SwarmCursorLayerProps {
   enabled: boolean;
   swarmActive?: boolean;
   activeRoles?: AgentRole[];
-  events?: EngineEventEnvelope[];
+  events?: LightweightStudioEvent[];
   totalDurationSec?: number;
 }
 
@@ -153,7 +154,7 @@ export function SwarmCursorLayer({
   const [cursors, setCursors] = useState<Record<string, ActiveCursorState>>({});
   const cursorsRef = useRef<Record<string, ActiveCursorState>>(cursors);
   cursorsRef.current = cursors;
-  const lastProcessedEventRef = useRef<EngineEventEnvelope | null>(null);
+  const lastProcessedEventRef = useRef<LightweightStudioEvent | null>(null);
 
   // Drain EVERY newly arrived op_committed & cursor_pulse event in the batch so all
   // parallel micro-agents update simultaneously instead of dropping sibling events.
@@ -167,7 +168,7 @@ export function SwarmCursorLayer({
     }
 
     const lastSeen = lastProcessedEventRef.current;
-    let newEvents: EngineEventEnvelope[];
+    let newEvents: LightweightStudioEvent[];
     if (lastSeen === null) {
       newEvents = events.slice(-24);
     } else {
@@ -203,32 +204,31 @@ export function SwarmCursorLayer({
       const ev = newEvents[i];
       const ts = Date.parse(ev.timestamp);
       if (Number.isFinite(ts) && now - ts > CURSOR_IDLE_TTL_MS) continue;
-      const p = ev.payload;
-      if (p.event === "op_committed" && p.role !== "user") {
+      if (ev.event === "op_committed" && ev.role !== "user") {
         // Parallel scene micro-agents (gfx-01..07) commit through the shared "gfx-swarm" lock ID
         // and emit their own per-agent cursor_pulse with exact @sec coordinates; skip the lock alias.
-        if (p.agent_id === "gfx-swarm") continue;
+        if (ev.agent_id === "gfx-swarm") continue;
         batchUpdates.push({
-          agentId: p.agent_id,
-          role: p.role,
-          anchor: p.ui_anchor,
-          label: p.summary.slice(0, 26),
+          agentId: ev.agent_id,
+          role: ev.role,
+          anchor: ev.ui_anchor,
+          label: ev.summary.slice(0, 26),
           isCommit: true,
         });
-      } else if (p.event === "cursor_pulse" && p.role !== "user") {
+      } else if (ev.event === "cursor_pulse" && ev.role !== "user") {
         batchUpdates.push({
-          agentId: p.agent_id,
-          role: p.role,
-          anchor: p.ui_anchor,
-          label: p.label.slice(0, 26),
-          isCommit: p.label.startsWith("placed "),
+          agentId: ev.agent_id,
+          role: ev.role,
+          anchor: ev.ui_anchor,
+          label: ev.label.slice(0, 26),
+          isCommit: ev.label.startsWith("placed "),
         });
-      } else if (p.event === "playhead_seek" && p.role !== "user") {
+      } else if (ev.event === "playhead_seek" && ev.role !== "user") {
         pendingSeekUpdate = {
-          agentId: p.agent_id,
-          role: p.role,
+          agentId: ev.agent_id,
+          role: ev.role,
           anchor: "program.stage",
-          label: `inspecting ${p.time_sec.toFixed(1)}s`,
+          label: `inspecting ${ev.time_sec.toFixed(1)}s`,
           isCommit: false,
         };
       }

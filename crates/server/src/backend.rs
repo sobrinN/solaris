@@ -447,18 +447,13 @@ impl SolarisBackend for AppState {
                     updated_intel.transcript = words.clone();
                     if let Ok((_, ev)) = engine.apply(
                         TimelineCommand::UpdateMediaIntelligence {
-                            media_id: mid.clone(),
-                            intelligence: updated_intel.clone(),
+                            media_id: mid,
+                            intelligence: updated_intel,
                         },
                         CommandMeta::default(),
                     ) {
                         let project = engine.project().clone();
                         self.emit(ev);
-                        self.emit(EngineEvent::MediaAnalyzed {
-                            project_id: pid,
-                            media_id: mid,
-                            intelligence: updated_intel,
-                        });
                         Some(project)
                     } else {
                         None
@@ -1566,5 +1561,18 @@ mod tests {
         let (_, src_t_img, name_img, _) = resolve_preview_frame_target(&project, 2.5).unwrap();
         assert_eq!(name_img, "still.png");
         assert_eq!(src_t_img, 0.0);
+    }
+
+    #[test]
+    fn backend_transcription_does_not_emit_duplicate_media_analyzed() {
+        let src = include_str!("backend.rs");
+        let prod_section = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section before tests");
+        assert!(
+            !prod_section.contains("EngineEvent::MediaAnalyzed"),
+            "backend.rs must not emit duplicate EngineEvent::MediaAnalyzed alongside OpCommitted"
+        );
     }
 }

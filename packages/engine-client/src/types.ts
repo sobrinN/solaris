@@ -676,6 +676,19 @@ export interface OpResult {
   ui_anchor: string;
 }
 
+export interface ProjectDelta {
+  base_revision: number;
+  revision: number;
+  updated_at: string;
+  activity_entry: OpLogEntry;
+  updated_tracks?: Track[];
+  upserted_media?: MediaAsset[];
+  removed_media_ids?: string[];
+  active_grade?: ColorGrade;
+  canvas?: CanvasConfig;
+  brand_playbook_id?: string;
+}
+
 export type EngineEvent =
   | {
       event: "op_committed";
@@ -686,7 +699,7 @@ export type EngineEvent =
       command_kind: string;
       summary: string;
       ui_anchor: string;
-      project: Project;
+      delta: ProjectDelta;
     }
   | {
       event: "project_reset";

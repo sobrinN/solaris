@@ -7,7 +7,8 @@ pub mod starter_assets;
 pub mod templates;
 
 pub use commands::{
-    AgentRole, CommandMeta, EngineEvent, EngineEventEnvelope, OpResult, TimelineCommand,
+    AgentRole, CommandMeta, EngineEvent, EngineEventEnvelope, OpResult, ProjectDelta,
+    TimelineCommand,
 };
 pub use engine::{ProjectEngine, TrackLock, load_project, save_project_atomic};
 pub use error::CoreError;

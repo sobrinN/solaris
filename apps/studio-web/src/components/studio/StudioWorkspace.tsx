@@ -10,7 +10,6 @@ import type {
   CaptionPreset,
   Clip,
   ColorGrade,
-  EngineEventEnvelope,
   ExportJobStatus,
   LogEntry,
   MediaAsset,
@@ -28,6 +27,7 @@ import type {
 import { SolarisAudioEngine } from "../../lib/audioEngine";
 import { composeEffectiveGrade } from "../../lib/colorLooks";
 import { resolveCaptionFontForPreset } from "../../lib/inspectorConstants";
+import type { LightweightStudioEvent } from "../../lib/projectDelta";
 import {
   collectActiveCaptionOverlays,
   collectActiveGfxOverlays,
@@ -74,7 +74,7 @@ interface StudioWorkspaceProps {
   project: Project;
   projects: ProjectSummary[];
   activeBrand: BrandPlaybook | null;
-  events: EngineEventEnvelope[];
+  events: LightweightStudioEvent[];
   logs: LogEntry[];
   onClearLogs: () => Promise<void>;
   wsConnected: boolean;
@@ -443,16 +443,16 @@ export function StudioWorkspace({
 
     const fromEvents: ActivityEntry[] = [];
     for (let i = 0; i < events.length; i++) {
-      const env = events[i];
-      if (env.payload.event === "op_committed") {
-        const id = `rev-${env.payload.revision}`;
+      const ev = events[i];
+      if (ev.event === "op_committed") {
+        const id = `rev-${ev.revision}`;
         if (!fromProject.some((p) => p.id === id)) {
           fromEvents.push({
             id,
-            agentId: env.payload.agent_id,
-            role: env.payload.role,
-            summary: env.payload.summary,
-            timecode: env.timestamp.slice(11, 19),
+            agentId: ev.agent_id,
+            role: ev.role,
+            summary: ev.summary,
+            timecode: ev.timestamp.slice(11, 19),
           });
         }
       }
