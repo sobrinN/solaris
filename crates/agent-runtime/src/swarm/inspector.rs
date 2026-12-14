@@ -17,6 +17,7 @@ use crate::openrouter::OpenRouterClient;
 
 use super::TrackLockGuard;
 use super::llm::{emit_swarm_log, run_llm_worker_loop};
+use super::media_prep::collect_document_excerpts;
 use super::progress::{SwarmProgressTracker, lerp_progress};
 use super::qa::{QaPassOptions, qa_meets_contract, run_qa_pass_with_options};
 use super::refine::{refinement_agent_id, refinement_tracks};
@@ -362,12 +363,13 @@ pub(crate) fn build_inspector_fix_targets(
 /// `score >= 80 && issue_count == 0` or the bounded safety cap (`MAX_INSPECTOR_ROUNDS = 4`)
 /// / regression guard / plateau breaker stops cleanly.
 pub async fn run_inspector_qa_loop(opts: InspectorLoopOptions<'_>) -> QaReport {
-    run_inspector_qa_loop_tracked(opts, None).await
+    run_inspector_qa_loop_tracked(opts, None, None).await
 }
 
 pub(crate) async fn run_inspector_qa_loop_tracked(
     opts: InspectorLoopOptions<'_>,
     tracker: Option<&Arc<SwarmProgressTracker>>,
+    prefetched_documents: Option<Arc<[serde_json::Value]>>,
 ) -> QaReport {
     let (p_start, p_end) = opts.progress_range;
     let map_progress = |frac: f32| p_start + (p_end - p_start) * frac.clamp(0.0, 1.0);
@@ -475,6 +477,8 @@ pub(crate) async fn run_inspector_qa_loop_tracked(
         return best_report;
     };
 
+    let mut cached_documents = prefetched_documents;
+
     for round in 2..=MAX_INSPECTOR_ROUNDS {
         if opts.cancel.is_cancelled() || qa_meets_contract(&best_report) {
             break;
@@ -487,6 +491,14 @@ pub(crate) async fn run_inspector_qa_loop_tracked(
         if targets.is_empty() {
             break;
         }
+        if cached_documents.is_none() {
+            match collect_document_excerpts(opts.backend.as_ref(), &project, opts.cancel).await {
+                Ok(docs) => cached_documents = Some(Arc::from(docs)),
+                Err(AgentError::Cancelled) => break,
+                Err(_) => cached_documents = Some(Arc::from(Vec::new())),
+            }
+        }
+        let round_docs = cached_documents.clone();
 
         let mut active_roles = vec![AgentRole::Inspector];
         let mut role_labels = Vec::new();
@@ -521,6 +533,7 @@ pub(crate) async fn run_inspector_qa_loop_tracked(
             let tracks_vec: Vec<&'static str> = tracks.clone();
             let instr = instruction.clone();
             let rid = opts.run_id.unwrap_or("qa-inspector").to_string();
+            let docs = round_docs.clone();
             async move {
                 let agent_id = refinement_agent_id(*role);
                 let anchor = tracks_vec
@@ -587,6 +600,7 @@ pub(crate) async fn run_inspector_qa_loop_tracked(
                     &full_instruction,
                     4,
                     SwarmRunMode::Refine,
+                    docs.as_deref(),
                     opts.cancel,
                     &round_ops,
                 )

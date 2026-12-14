@@ -10,6 +10,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::inspector::{InspectorLoopOptions, run_inspector_qa_loop_tracked};
 use super::llm::{emit_swarm_log, run_llm_worker_loop};
+use super::media_prep::{
+    REFINE_TRANSCRIBE_CONCURRENCY, collect_document_excerpts, transcribe_media_batch,
+};
 use super::progress::{SwarmProgressTracker, lerp_progress};
 use super::qa::QA_PASS_SCORE;
 use super::refine::{
@@ -48,6 +51,7 @@ struct RefineContext<'a> {
     project: &'a Project,
     brand: &'a BrandPlaybook,
     assets: &'a [SavedCodeAsset],
+    attached_documents: &'a [Value],
     prompt: &'a str,
     snapshot: &'a Value,
     max_turns: usize,
@@ -156,15 +160,23 @@ pub(super) async fn run_refinement(
                     speech_ids.len()
                 )),
             );
+            let outcomes = match transcribe_media_batch(
+                backend.as_ref(),
+                &current_project.id,
+                speech_ids,
+                REFINE_TRANSCRIBE_CONCURRENCY,
+                cancel,
+                |_, _| {},
+            )
+            .await
+            {
+                Ok(outcomes) => outcomes,
+                Err(AgentError::Cancelled) => return tracker.finish_cancelled(),
+                Err(err) => return tracker.finish_failed(err.to_string()),
+            };
             let mut any_transcribed = false;
-            for mid in speech_ids {
-                if cancel.is_cancelled() {
-                    return tracker.finish_cancelled();
-                }
-                match backend
-                    .transcribe_media(&current_project.id, &mid, None)
-                    .await
-                {
+            for (mid, tr_res) in outcomes {
+                match tr_res {
                     Ok(words) if !words.is_empty() => {
                         any_transcribed = true;
                         emit_swarm_log(
@@ -279,6 +291,13 @@ pub(super) async fn run_refinement(
         s.phase_label = format!("Refining {role_names}");
     });
 
+    let shared_documents: Arc<[Value]> =
+        match collect_document_excerpts(backend.as_ref(), &current_project, cancel).await {
+            Ok(docs) => Arc::from(docs),
+            Err(AgentError::Cancelled) => return tracker.finish_cancelled(),
+            Err(_) => Arc::from(Vec::new()),
+        };
+
     let ctx = RefineContext {
         backend,
         openrouter,
@@ -287,6 +306,7 @@ pub(super) async fn run_refinement(
         project: &current_project,
         brand,
         assets,
+        attached_documents: &shared_documents,
         prompt: &req.prompt,
         snapshot: &snapshot,
         max_turns: req.max_turns_per_worker.unwrap_or(6).clamp(1, 14),
@@ -361,6 +381,7 @@ pub(super) async fn run_refinement(
                 progress_range: (QA_START, QA_END),
             },
             Some(tracker),
+            Some(shared_documents.clone()),
         )
         .await;
         tracker.update(|s| {
@@ -487,6 +508,7 @@ async fn run_refine_role(
         &instruction,
         ctx.max_turns,
         SwarmRunMode::Refine,
+        Some(ctx.attached_documents),
         ctx.cancel,
         ctx.ops_counter,
     )

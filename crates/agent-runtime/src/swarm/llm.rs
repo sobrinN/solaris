@@ -5,21 +5,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::Utc;
 use serde_json::json;
 use solaris_core_ir::{
-    AgentRole, BrandPlaybook, ClipKind, CommandMeta, LogEntry, LogLevel, MediaKind, Project,
-    SavedCodeAsset, TrackKind,
+    AgentRole, BrandPlaybook, ClipKind, CommandMeta, LogEntry, LogLevel, Project, SavedCodeAsset,
+    TrackKind,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::SolarisBackend;
 use crate::error::AgentError;
 use crate::openrouter::{
-    ChatMessage, ChatRequest, ContentPart, InputAudioPayload, MediaUrlRef, MessageContent,
-    OpenRouterClient, ProviderPreferences, ReasoningConfig, ToolDefinition, truncate_msg,
+    ChatMessage, ChatRequest, ContentPart, MediaUrlRef, MessageContent, OpenRouterClient,
+    ProviderPreferences, ReasoningConfig, ToolDefinition, truncate_msg,
 };
 use crate::planner::CreativePlan;
 use crate::skills::{get_skill_resource, skill_references_for_role, skills_for_role};
+use crate::swarm::media_prep::{collect_document_excerpts, prepare_director_media};
 use crate::swarm::speech::narration_expected;
-use crate::swarm::{DirectorPlan, SceneSpec, SwarmRunMode, has_broll_candidates, is_voice_hint};
+use crate::swarm::{DirectorPlan, SceneSpec, SwarmRunMode, has_broll_candidates};
 use crate::tools::{
     execute_tool, is_mutating_tool, normalize_tool_name, tools_for_refinement, tools_for_role,
 };
@@ -198,38 +199,6 @@ fn validate_worker_tool_scope(
     Ok(())
 }
 
-async fn collect_document_excerpts(
-    backend: &dyn SolarisBackend,
-    project: &Project,
-    cancel: &CancellationToken,
-) -> Result<Vec<serde_json::Value>, AgentError> {
-    let mut attached_documents = Vec::new();
-    for doc in project
-        .media_pool
-        .iter()
-        .filter(|m| m.kind == MediaKind::Document && !m.path.is_empty())
-        .take(3)
-    {
-        if cancel.is_cancelled() {
-            return Err(AgentError::Cancelled);
-        }
-        let excerpt_res = tokio::select! {
-            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-            r = backend.read_document_excerpt(&project.id, &doc.id, 3000) => r,
-        };
-        if let Ok(Some(excerpt)) = excerpt_res
-            && !excerpt.trim().is_empty()
-        {
-            attached_documents.push(json!({
-                "id": doc.id,
-                "name": doc.name,
-                "excerpt": excerpt,
-            }));
-        }
-    }
-    Ok(attached_documents)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_openrouter_director_plan(
     backend: &Arc<dyn SolarisBackend>,
@@ -250,8 +219,9 @@ pub(crate) async fn build_openrouter_director_plan(
     assets: &[SavedCodeAsset],
     prompt: &str,
     approved_plan: Option<&CreativePlan>,
+    prefetched_documents: Option<&[serde_json::Value]>,
     cancel: &CancellationToken,
-) -> Result<DirectorPlan, AgentError> {
+) -> Result<(DirectorPlan, Arc<[serde_json::Value]>), AgentError> {
     if cancel.is_cancelled() {
         return Err(AgentError::Cancelled);
     }
@@ -303,7 +273,17 @@ pub(crate) async fn build_openrouter_director_plan(
         })
         .collect();
 
-    let attached_documents = collect_document_excerpts(backend.as_ref(), project, cancel).await?;
+    let prepared = prepare_director_media(
+        backend.as_ref(),
+        project,
+        supports_native_video,
+        supports_native_audio,
+        MAX_LLM_VIDEO_PROXY_BYTES,
+        prefetched_documents,
+        cancel,
+    )
+    .await?;
+    let shared_documents = prepared.attached_documents;
 
     let asset_names: Vec<String> = assets
         .iter()
@@ -383,107 +363,19 @@ pub(crate) async fn build_openrouter_director_plan(
         "canvas": project.canvas,
         "brand": brand_context_json(brand),
         "media_pool": media_summary,
-        "attached_documents": attached_documents,
+        "attached_documents": shared_documents.as_ref(),
         "saved_gfx_assets": asset_names,
     })
     .to_string();
 
     let mut parts = vec![ContentPart::text(user_json)];
-    let mut attached_native_video = false;
-    let mut attached_native_audio = false;
-
-    for (vid_idx, video_asset) in project
-        .media_pool
-        .iter()
-        .filter(|m| m.kind == MediaKind::Video && !m.path.is_empty())
-        .take(3)
-        .enumerate()
-    {
-        let mut attached_this_video_native = false;
-        if vid_idx == 0 && supports_native_video {
-            let proxy_res = tokio::select! {
-                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                r = backend.prepare_llm_video_proxy(&project.id, &video_asset.id, MAX_LLM_VIDEO_PROXY_BYTES) => r,
-            };
-            if let Ok(Some(video_b64)) = proxy_res {
-                parts.push(ContentPart::VideoUrl {
-                    video_url: MediaUrlRef {
-                        url: format!("data:video/mp4;base64,{video_b64}"),
-                    },
-                });
-                attached_native_video = true;
-                attached_this_video_native = true;
-            }
-        }
-
-        if !attached_this_video_native {
-            let dur = video_asset.intelligence.duration_sec.max(1.0);
-            let ts = vec![
-                0.4,
-                (dur * 0.45).min(dur - 0.1),
-                (dur * 0.85).min(dur - 0.1),
-            ];
-            let kf_res = tokio::select! {
-                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                r = backend.extract_keyframes(&project.id, &video_asset.id, ts) => r,
-            };
-            if let Ok(frames) = kf_res {
-                for kf in frames.into_iter().take(3) {
-                    parts.push(ContentPart::ImageUrl {
-                        image_url: MediaUrlRef {
-                            url: format!("data:image/png;base64,{}", kf.png_base64),
-                        },
-                    });
-                }
-            }
-        }
+    parts.extend(prepared.video_parts);
+    parts.extend(prepared.image_parts);
+    if let Some(audio_part) = prepared.audio_part {
+        parts.push(audio_part);
     }
-
-    // Attach up to 4 compact resized image assets so Faceless Explainers & hybrid edits see still visuals
-    for img in project
-        .media_pool
-        .iter()
-        .filter(|m| m.kind == MediaKind::Image && !m.path.is_empty())
-        .take(4)
-    {
-        if cancel.is_cancelled() {
-            return Err(AgentError::Cancelled);
-        }
-        let img_res = tokio::select! {
-            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-            r = backend.read_media_image_base64(&project.id, &img.id) => r,
-        };
-        if let Ok(Some((mime, b64))) = img_res {
-            parts.push(ContentPart::ImageUrl {
-                image_url: MediaUrlRef {
-                    url: format!("data:{mime};base64,{b64}"),
-                },
-            });
-        }
-    }
-
-    // Attach voiceover audio directly when the selected Director model accepts audio input
-    if supports_native_audio
-        && let Some(voice) = project.media_pool.iter().find(|m| {
-            m.kind == MediaKind::Audio
-                && !m.path.is_empty()
-                && (is_voice_hint(&m.role_hint) || !m.intelligence.transcript.is_empty())
-        })
-    {
-        if cancel.is_cancelled() {
-            return Err(AgentError::Cancelled);
-        }
-        let audio_res = tokio::select! {
-            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-            r = backend.read_media_audio_base64(&project.id, &voice.id, 30.0) => r,
-        };
-        if let Ok(Some((format, data))) = audio_res {
-            parts.push(ContentPart::InputAudio {
-                input_audio: InputAudioPayload { data, format },
-            });
-            attached_native_audio = true;
-        }
-    }
+    let attached_native_video = prepared.attached_native_video;
+    let attached_native_audio = prepared.attached_native_audio;
 
     let user_msg = if parts.len() > 1 {
         ChatMessage::user_parts(parts)
@@ -646,7 +538,7 @@ pub(crate) async fn build_openrouter_director_plan(
                         plan.hook_summary, plan.gfx_notes, plan.captions_notes
                     )),
                 );
-                return Ok(plan);
+                return Ok((plan, shared_documents));
             }
             Err(parse_err) => {
                 let is_truncated = finish_reason == "length";
@@ -909,6 +801,7 @@ pub(crate) async fn run_llm_worker_loop(
     instruction: &str,
     max_turns: usize,
     mode: SwarmRunMode,
+    prefetched_documents: Option<&[serde_json::Value]>,
     cancel: &CancellationToken,
     ops_counter: &Arc<AtomicU32>,
 ) -> Result<u32, AgentError> {
@@ -992,7 +885,10 @@ pub(crate) async fn run_llm_worker_loop(
         })
         .collect();
 
-    let attached_documents = collect_document_excerpts(backend.as_ref(), project, cancel).await?;
+    let attached_documents = match prefetched_documents {
+        Some(docs) => docs.to_vec(),
+        None => collect_document_excerpts(backend.as_ref(), project, cancel).await?,
+    };
 
     let programmatic_role_brief = if programmatic_visuals {
         match role {
