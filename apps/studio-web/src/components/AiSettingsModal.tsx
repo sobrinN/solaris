@@ -338,7 +338,7 @@ export function AiSettingsModal({
                 value={apiKeyInput}
                 onChange={(e) => setApiKeyInput(e.target.value)}
                 placeholder="sk-or-v1-..."
-                className="h-9 min-w-[220px] flex-1 rounded-xl border border-border-control bg-carbono px-3 text-xs text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
+                className="solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border border-border-control bg-carbono px-3 text-xs text-areia placeholder:text-text-muted"
               />
               <button
                 type="submit"

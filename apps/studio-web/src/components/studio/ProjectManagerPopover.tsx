@@ -255,7 +255,7 @@ export function ProjectManagerPopover({
                   value={renameDraft}
                   onChange={(e) => setRenameDraft(e.target.value)}
                   disabled={busyId === "rename"}
-                  className="min-w-0 flex-1 rounded-lg border border-laranja-criacao/60 bg-carbono px-2.5 py-1 text-xs text-areia outline-none"
+                  className="solaris-focus-ring min-w-0 flex-1 rounded-lg border border-laranja-criacao/60 bg-carbono px-2.5 py-1 text-xs text-areia"
                   placeholder="Project name"
                 />
                 <button
@@ -372,7 +372,7 @@ export function ProjectManagerPopover({
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder="Untitled project name..."
-                className="w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1.5 text-xs text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
+                className="solaris-focus-ring w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1.5 text-xs text-areia placeholder:text-text-muted"
               />
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1">
@@ -423,7 +423,7 @@ export function ProjectManagerPopover({
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Filter projects..."
-                  className="w-full rounded-xl border border-border-control bg-void/75 py-1.5 pr-3 pl-8 text-xs text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
+                  className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/75 py-1.5 pr-3 pl-8 text-xs text-areia placeholder:text-text-muted"
                 />
               </div>
             )}

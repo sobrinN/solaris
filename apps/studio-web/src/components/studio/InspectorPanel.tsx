@@ -565,7 +565,7 @@ export function InspectorPanel({
                             : e.target.value;
                         handlePropChange(field.key, nextVal);
                       }}
-                      className="w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1 text-[11px] text-areia outline-none focus:border-laranja-criacao"
+                      className="solaris-focus-ring w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1 text-[11px] text-areia"
                     />
                   </label>
                 ),
@@ -616,7 +616,7 @@ export function InspectorPanel({
               }
             }}
             placeholder="Edit caption words..."
-            className="w-full resize-none rounded-lg border border-border-control bg-carbono px-2 py-1 text-[11px] text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
+            className="solaris-focus-ring w-full resize-none rounded-lg border border-border-control bg-carbono px-2 py-1 text-[11px] text-areia placeholder:text-text-muted"
           />
         </div>
       )}
@@ -998,7 +998,7 @@ export function InspectorPanel({
                     duration_sec: nextDur,
                   });
                 }}
-                className="h-6 rounded-lg border border-border-control bg-carbono px-2 text-[10px] text-areia outline-none focus:border-laranja-criacao"
+                className="solaris-focus-ring h-6 rounded-lg border border-border-control bg-carbono px-2 text-[10px] text-areia"
               >
                 <option value="">None</option>
                 {TRANSITION_KINDS.map((kind) => (
@@ -1573,7 +1573,7 @@ export function InspectorPanel({
                 onChange={(e) =>
                   onApplyStyleToAllCaptions({ font_family: e.target.value })
                 }
-                className="h-6 rounded border border-border-control bg-carbono px-2 text-[10px] text-areia focus:border-laranja-criacao focus:outline-none"
+                className="solaris-focus-ring h-6 rounded border border-border-control bg-carbono px-2 text-[10px] text-areia"
               >
                 {captionFontOptions.map((f) => (
                   <option key={f} value={f}>

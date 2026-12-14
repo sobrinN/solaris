@@ -536,7 +536,7 @@ export function SwarmActivityPanel({
             )}
 
             {/* Multi-line Composer */}
-            <div className="rounded-lg border border-border-control bg-void/85 p-2 focus-within:border-laranja-criacao">
+            <div className="solaris-focus-within rounded-lg border border-border-control bg-void/85 p-2">
               <textarea
                 ref={composerRef}
                 rows={3}
