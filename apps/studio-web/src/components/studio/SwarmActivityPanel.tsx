@@ -26,6 +26,7 @@ import {
 import { REFINEMENT_CHIPS } from "../../lib/refinementChips";
 import { resolveSwarmProgress } from "../../lib/swarmProgress";
 import type { SelectedClip } from "../../lib/timelineSelection";
+import { SolarField } from "../ui/SolarField";
 
 export interface ActivityEntry {
   id: string;
@@ -536,27 +537,32 @@ export function SwarmActivityPanel({
 
             {/* Multi-line Composer */}
             <div className="rounded-lg border border-areia/12 bg-void/85 p-2 focus-within:border-laranja-criacao">
-              <textarea
-                ref={composerRef}
-                rows={3}
-                disabled={isRunning}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isRunning && !busy) {
-                    e.preventDefault();
-                    void handleRun();
-                  }
-                }}
-                placeholder={
-                  effectiveMode === "refine"
-                    ? "Describe what to adjust (⌘/Ctrl+Enter)..."
-                    : agentStatus?.openrouter_configured
-                      ? `Direct swarm (${activeModelLabel ?? "OpenRouter"})...`
-                      : "Direct swarm (Local mode)..."
-                }
-                className="w-full resize-none bg-transparent text-[11px] leading-snug text-areia placeholder:text-areia/35 outline-none disabled:opacity-50"
-              />
+              <SolarField label="Director prompt" labelVisibility="sr-only">
+                {(field) => (
+                  <textarea
+                    {...field}
+                    ref={composerRef}
+                    rows={3}
+                    disabled={isRunning}
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isRunning && !busy) {
+                        e.preventDefault();
+                        void handleRun();
+                      }
+                    }}
+                    placeholder={
+                      effectiveMode === "refine"
+                        ? "Describe what to adjust (⌘/Ctrl+Enter)..."
+                        : agentStatus?.openrouter_configured
+                          ? `Direct swarm (${activeModelLabel ?? "OpenRouter"})...`
+                          : "Direct swarm (Local mode)..."
+                    }
+                    className="w-full resize-none bg-transparent text-[11px] leading-snug text-areia placeholder:text-areia/35 outline-none disabled:opacity-50"
+                  />
+                )}
+              </SolarField>
               <div className="mt-1.5 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   {onAttachFiles && (

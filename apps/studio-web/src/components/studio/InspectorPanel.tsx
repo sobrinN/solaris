@@ -30,6 +30,7 @@ import {
 import type { SelectedClip } from "../../lib/timelineSelection";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
+import { SolarField } from "../ui/SolarField";
 
 interface InspectorPanelProps {
   grade: ColorGrade;
@@ -581,7 +582,7 @@ export function InspectorPanel({
             selectedClip.trackId === "t2" ? "border-track-t2/35" : "border-track-t1/35"
           }`}
         >
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span
               className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${
                 selectedClip.trackId === "t2" ? "text-track-t2" : "text-track-t1"
@@ -589,34 +590,51 @@ export function InspectorPanel({
             >
               Caption Clip · {selectedClip.trackId.toUpperCase()}
             </span>
-            <input
-              type="color"
-              title="Highlight color"
-              value={captionColorDraft}
-              onChange={(e) => handleCaptionColorChange(e.target.value)}
-              className="h-4 w-5 cursor-pointer rounded border-0 bg-transparent p-0"
-            />
+            <SolarField
+              label="Highlight Color"
+              className="flex items-center gap-1.5"
+              labelClassName="mb-0 text-[10px] tracking-[0.1em]"
+            >
+              {(field) => (
+                <input
+                  {...field}
+                  type="color"
+                  title="Highlight color"
+                  value={captionColorDraft}
+                  onChange={(e) => handleCaptionColorChange(e.target.value)}
+                  className="h-4 w-5 cursor-pointer rounded border-0 bg-transparent p-0"
+                />
+              )}
+            </SolarField>
           </div>
-          <textarea
-            rows={2}
-            value={captionTextDraft}
-            onFocus={() => {
-              captionTextareaFocusedRef.current = true;
-            }}
-            onChange={(e) => setCaptionTextDraft(e.target.value)}
-            onBlur={() => {
-              captionTextareaFocusedRef.current = false;
-              commitCaptionText();
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                commitCaptionText();
-              }
-            }}
-            placeholder="Edit caption words..."
-            className="w-full resize-none rounded-lg border border-areia/12 bg-carbono px-2 py-1 text-[11px] text-areia outline-none focus:border-laranja-criacao"
-          />
+          <SolarField
+            label="Caption Text"
+            labelClassName="mb-1 text-[10px] tracking-[0.14em]"
+          >
+            {(field) => (
+              <textarea
+                {...field}
+                rows={2}
+                value={captionTextDraft}
+                onFocus={() => {
+                  captionTextareaFocusedRef.current = true;
+                }}
+                onChange={(e) => setCaptionTextDraft(e.target.value)}
+                onBlur={() => {
+                  captionTextareaFocusedRef.current = false;
+                  commitCaptionText();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    commitCaptionText();
+                  }
+                }}
+                placeholder="Edit caption words..."
+                className="w-full resize-none rounded-lg border border-areia/12 bg-carbono px-2 py-1 text-[11px] text-areia outline-none focus:border-laranja-criacao"
+              />
+            )}
+          </SolarField>
         </div>
       )}
 

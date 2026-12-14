@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   CheckCircle2,
   Download,
@@ -28,6 +28,7 @@ import {
   supportsExportDestinationPicker,
   type ExportDestinationTarget,
 } from "../../lib/exportDelivery";
+import { SolarField } from "../ui/SolarField";
 import { SolarSelect } from "../ui/SolarSelect";
 
 interface ExportModalProps {
@@ -65,6 +66,7 @@ export function ExportModal({
   onExportDelivered,
   onClose,
 }: ExportModalProps) {
+  const destinationLabelId = useId();
   const [format, setFormat] = useState<ExportFormat>("mp4");
   const [quality, setQuality] = useState<ExportQuality>("standard");
   const [targetLufsInput, setTargetLufsInput] = useState("-14");
@@ -436,10 +438,17 @@ export function ExportModal({
           )}
 
           <div>
-            <label className="mb-1.5 block text-[11px] uppercase tracking-[0.14em] text-areia/60">
+            <span
+              id={destinationLabelId}
+              className="mb-1.5 block text-[11px] uppercase tracking-[0.14em] text-areia/60"
+            >
               {isDesktop ? "Output Folder" : "Save Destination"}
-            </label>
-            <div className="flex items-center justify-between gap-2.5 rounded-xl border border-areia/14 bg-void/75 px-3 py-2">
+            </span>
+            <div
+              role="group"
+              aria-labelledby={destinationLabelId}
+              className="flex items-center justify-between gap-2.5 rounded-xl border border-areia/14 bg-void/75 px-3 py-2"
+            >
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <FolderOpen
                   className={`h-4 w-4 shrink-0 ${
@@ -555,101 +564,101 @@ export function ExportModal({
             </div>
           </div>
 
-          <div>
-            <label className="mb-1.5 block text-[11px] uppercase tracking-[0.14em] text-areia/60">
-              File Name
-            </label>
-            <div className="flex h-9 items-center overflow-hidden rounded-xl border border-areia/14 bg-void/75 focus-within:border-laranja-criacao">
-              <input
-                type="text"
+          <SolarField label="File Name">
+            {(field) => (
+              <div className="flex h-9 items-center overflow-hidden rounded-xl border border-areia/14 bg-void/75 focus-within:border-laranja-criacao">
+                <input
+                  {...field}
+                  type="text"
+                  disabled={isJobActive}
+                  value={fileNameInput}
+                  onChange={(e) => {
+                    setFileNameInput(e.target.value);
+                    if (selectedTarget?.kind === "fs_file_handle") {
+                      setSelectedTarget(null);
+                    }
+                  }}
+                  onBlur={() =>
+                    setFileNameInput(sanitizeExportBaseName(fileNameInput || projectName))
+                  }
+                  placeholder="solaris-export"
+                  className="h-full min-w-0 flex-1 bg-transparent px-3 text-xs text-areia outline-none disabled:opacity-60"
+                />
+                <span className="shrink-0 border-l border-areia/10 bg-carbono/60 px-2.5 py-2 text-[11px] font-medium text-areia/65">
+                  .{activeExt}
+                </span>
+              </div>
+            )}
+          </SolarField>
+
+          <SolarField label="Format">
+            {(field) => (
+              <SolarSelect
+                {...field}
+                variant="field"
+                wrapperClassName="w-full"
                 disabled={isJobActive}
-                value={fileNameInput}
+                value={format}
                 onChange={(e) => {
-                  setFileNameInput(e.target.value);
+                  setFormat(e.target.value as ExportFormat);
                   if (selectedTarget?.kind === "fs_file_handle") {
                     setSelectedTarget(null);
                   }
                 }}
-                onBlur={() =>
-                  setFileNameInput(sanitizeExportBaseName(fileNameInput || projectName))
-                }
-                placeholder="solaris-export"
-                className="h-full min-w-0 flex-1 bg-transparent px-3 text-xs text-areia outline-none disabled:opacity-60"
-              />
-              <span className="shrink-0 border-l border-areia/10 bg-carbono/60 px-2.5 py-2 text-[11px] font-medium text-areia/65">
-                .{activeExt}
-              </span>
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1.5 block text-[11px] uppercase tracking-[0.14em] text-areia/60">
-              Format
-            </label>
-            <SolarSelect
-              variant="field"
-              wrapperClassName="w-full"
-              disabled={isJobActive}
-              value={format}
-              onChange={(e) => {
-                setFormat(e.target.value as ExportFormat);
-                if (selectedTarget?.kind === "fs_file_handle") {
-                  setSelectedTarget(null);
-                }
-              }}
-            >
-              <option value="mp4" className="bg-carbono">
-                MP4 · H.264 + AAC (Social / Delivery)
-              </option>
-              <option value="mov_pro_res4444" className="bg-carbono">
-                MOV · ProRes 4444 Alpha (NLE Master)
-              </option>
-              <option value="webm_alpha" className="bg-carbono">
-                WebM · VP9 Alpha (Web Overlay)
-              </option>
-            </SolarSelect>
-          </div>
-
-          <div className="grid grid-cols-2 items-end gap-3">
-            <div>
-              <label className="mb-1.5 block text-[11px] uppercase tracking-[0.14em] text-areia/60">
-                Quality
-              </label>
-              <SolarSelect
-                variant="field"
-                wrapperClassName="w-full"
-                disabled={isJobActive}
-                value={quality}
-                onChange={(e) => setQuality(e.target.value as ExportQuality)}
               >
-                <option value="draft" className="bg-carbono">
-                  Draft (Fast)
+                <option value="mp4" className="bg-carbono">
+                  MP4 · H.264 + AAC (Social / Delivery)
                 </option>
-                <option value="standard" className="bg-carbono">
-                  Standard
+                <option value="mov_pro_res4444" className="bg-carbono">
+                  MOV · ProRes 4444 Alpha (NLE Master)
                 </option>
-                <option value="high" className="bg-carbono">
-                  High Master
+                <option value="webm_alpha" className="bg-carbono">
+                  WebM · VP9 Alpha (Web Overlay)
                 </option>
               </SolarSelect>
-            </div>
+            )}
+          </SolarField>
 
-            <div>
-              <label className="mb-1.5 block text-[11px] uppercase tracking-[0.14em] text-areia/60">
-                Target LUFS
-              </label>
-              <input
-                type="number"
-                step={0.5}
-                min={-24}
-                max={-8}
-                disabled={isJobActive}
-                value={targetLufsInput}
-                onChange={(e) => setTargetLufsInput(e.target.value)}
-                onBlur={() => setTargetLufsInput(String(parseClampedLufs()))}
-                className="tabular-nums h-9 w-full rounded-xl border border-areia/14 bg-void/75 px-3 text-xs text-areia outline-none focus:border-laranja-criacao disabled:opacity-60"
-              />
-            </div>
+          <div className="grid grid-cols-2 items-end gap-3">
+            <SolarField label="Quality">
+              {(field) => (
+                <SolarSelect
+                  {...field}
+                  variant="field"
+                  wrapperClassName="w-full"
+                  disabled={isJobActive}
+                  value={quality}
+                  onChange={(e) => setQuality(e.target.value as ExportQuality)}
+                >
+                  <option value="draft" className="bg-carbono">
+                    Draft (Fast)
+                  </option>
+                  <option value="standard" className="bg-carbono">
+                    Standard
+                  </option>
+                  <option value="high" className="bg-carbono">
+                    High Master
+                  </option>
+                </SolarSelect>
+              )}
+            </SolarField>
+
+            <SolarField label="Target LUFS">
+              {(field) => (
+                <input
+                  {...field}
+                  type="number"
+                  step={0.5}
+                  min={-24}
+                  max={-8}
+                  disabled={isJobActive}
+                  value={targetLufsInput}
+                  onChange={(e) => setTargetLufsInput(e.target.value)}
+                  onBlur={() => setTargetLufsInput(String(parseClampedLufs()))}
+                  className="tabular-nums h-9 w-full rounded-xl border border-areia/14 bg-void/75 px-3 text-xs text-areia outline-none focus:border-laranja-criacao disabled:opacity-60"
+                />
+              )}
+            </SolarField>
           </div>
 
           {activeJob && (

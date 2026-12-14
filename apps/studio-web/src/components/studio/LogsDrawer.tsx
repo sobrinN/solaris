@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Search, Terminal, Trash2, X } from "lucide-react";
 import type { LogEntry } from "@solaris/engine-client";
 import { DiagnosticLogList } from "./DiagnosticLogList";
+import { SolarField } from "../ui/SolarField";
 
 interface LogsDrawerProps {
   open: boolean;
@@ -207,16 +208,28 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
               </button>
             ))}
           </div>
-          <div className="relative min-w-[200px] flex-1 max-w-xs">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-areia/40" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Filter model, tool, error, finish_reason..."
-              className="h-7 w-full rounded-lg border border-areia/12 bg-void/80 pr-2.5 pl-7 text-[11px] text-areia placeholder:text-areia/35 outline-none focus:border-laranja-criacao"
-            />
-          </div>
+          <SolarField
+            label="Filter diagnostic logs"
+            labelVisibility="sr-only"
+            className="relative min-w-[200px] flex-1 max-w-xs"
+          >
+            {(field) => (
+              <>
+                <Search
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-areia/40"
+                />
+                <input
+                  {...field}
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Filter model, tool, error, finish_reason..."
+                  className="h-7 w-full rounded-lg border border-areia/12 bg-void/80 pr-2.5 pl-7 text-[11px] text-areia placeholder:text-areia/35 outline-none focus:border-laranja-criacao"
+                />
+              </>
+            )}
+          </SolarField>
         </div>
 
         {clearError && (
