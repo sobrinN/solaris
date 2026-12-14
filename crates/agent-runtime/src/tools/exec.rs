@@ -2725,39 +2725,76 @@ pub async fn execute_tool(
                 .unwrap_or(time_sec);
 
             let proj = backend.get_project(pid).await?;
-            let canonical_ref = std::fs::canonicalize(raw_ref).map_err(|e| {
-                AgentError::ToolError(format!("reference_path '{raw_ref}' not accessible: {e}"))
-            })?;
-
             // Confinement: must be in project media pool, brand reference_media, or workspace media/exports dirs
-            let in_media_pool = proj.media_pool.iter().any(|m| {
-                std::fs::canonicalize(&m.path)
-                    .map(|p| p == canonical_ref)
-                    .unwrap_or(false)
-            });
+            let raw_ref_owned = raw_ref.to_string();
+            let media_pool_paths: Vec<String> =
+                proj.media_pool.iter().map(|m| m.path.clone()).collect();
+            let (canonical_ref, in_media_pool) = tokio::task::spawn_blocking(move || {
+                let canonical_ref = std::fs::canonicalize(&raw_ref_owned).map_err(|e| {
+                    AgentError::ToolError(format!(
+                        "reference_path '{raw_ref_owned}' not accessible: {e}"
+                    ))
+                })?;
+                let in_media_pool = media_pool_paths.iter().any(|path| {
+                    std::fs::canonicalize(path)
+                        .map(|p| p == canonical_ref)
+                        .unwrap_or(false)
+                });
+                Ok::<_, AgentError>((canonical_ref, in_media_pool))
+            })
+            .await
+            .map_err(|e| {
+                AgentError::ToolError(format!("reference path check task failed: {e}"))
+            })??;
+
             let in_brand_refs = if in_media_pool {
                 false
-            } else {
-                backend
-                    .get_brand(&proj.brand_playbook_id)
-                    .await
-                    .ok()
-                    .is_some_and(|brand| {
-                        brand.reference_media.iter().any(|r| {
-                            std::fs::canonicalize(&r.path)
-                                .map(|p| p == canonical_ref)
+            } else if let Ok(brand) = backend.get_brand(&proj.brand_playbook_id).await {
+                if brand.reference_media.is_empty() {
+                    false
+                } else {
+                    let canonical_ref_clone = canonical_ref.clone();
+                    let brand_ref_paths: Vec<String> =
+                        brand.reference_media.into_iter().map(|r| r.path).collect();
+                    tokio::task::spawn_blocking(move || {
+                        brand_ref_paths.iter().any(|path| {
+                            std::fs::canonicalize(path)
+                                .map(|p| p == canonical_ref_clone)
                                 .unwrap_or(false)
                         })
                     })
+                    .await
+                    .map_err(|e| {
+                        AgentError::ToolError(format!(
+                            "brand reference path check task failed: {e}"
+                        ))
+                    })?
+                }
+            } else {
+                false
             };
             let in_allowed_dirs = if in_media_pool || in_brand_refs {
                 false
             } else {
-                backend.allowed_reference_dirs().iter().any(|dir| {
-                    std::fs::canonicalize(dir)
-                        .map(|canon_dir| canonical_ref.starts_with(&canon_dir))
-                        .unwrap_or(false)
-                })
+                let allowed_dirs = backend.allowed_reference_dirs();
+                if allowed_dirs.is_empty() {
+                    false
+                } else {
+                    let canonical_ref_clone = canonical_ref.clone();
+                    tokio::task::spawn_blocking(move || {
+                        allowed_dirs.iter().any(|dir| {
+                            std::fs::canonicalize(dir)
+                                .map(|canon_dir| canonical_ref_clone.starts_with(&canon_dir))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .await
+                    .map_err(|e| {
+                        AgentError::ToolError(format!(
+                            "allowed reference dir check task failed: {e}"
+                        ))
+                    })?
+                }
             };
             if !in_media_pool && !in_brand_refs && !in_allowed_dirs {
                 return Err(AgentError::ToolError(
@@ -2767,111 +2804,124 @@ pub async fn execute_tool(
             }
 
             let captured = backend.capture_preview_frame(pid, time_sec).await?;
-            let proj_png_bytes = base64::engine::general_purpose::STANDARD
-                .decode(&captured.png_base64)
-                .map_err(|e| {
-                    AgentError::ToolError(format!("failed to decode captured frame: {e}"))
-                })?;
-            let (proj_w, proj_h, proj_rgba) =
-                solaris_media_engine::decode_png_rgba(&proj_png_bytes).map_err(|e| {
-                    AgentError::ToolError(format!("failed to decode captured PNG: {e}"))
-                })?;
 
-            let is_png = canonical_ref
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            enum ReferenceCompareOutcome {
+                Metrics(solaris_media_engine::FrameDiffMetrics),
+                ToolchainUnavailable(String),
+            }
 
-            let (ref_w, ref_h, ref_rgba) = if is_png {
-                let bytes = std::fs::read(&canonical_ref).map_err(|e| {
-                    AgentError::ToolError(format!("failed to read reference PNG: {e}"))
-                })?;
-                solaris_media_engine::decode_png_rgba(&bytes).map_err(|e| {
-                    AgentError::ToolError(format!("failed to decode reference PNG: {e}"))
-                })?
-            } else {
-                let toolchain = solaris_media_engine::MediaToolchain::from_env();
-                let tmp_png = std::env::temp_dir()
-                    .join(format!("solaris_ref_frame_{}.png", uuid::Uuid::new_v4()));
-                let ref_clone = canonical_ref.clone();
-                let tmp_clone = tmp_png.clone();
-                let cap_res = tokio::task::spawn_blocking(move || {
-                    solaris_media_engine::capture_frame_png(
+            let captured_b64 = captured.png_base64.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let proj_png_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&captured_b64)
+                    .map_err(|e| {
+                        AgentError::ToolError(format!("failed to decode captured frame: {e}"))
+                    })?;
+                let (proj_w, proj_h, proj_rgba) =
+                    solaris_media_engine::decode_png_rgba(&proj_png_bytes).map_err(|e| {
+                        AgentError::ToolError(format!("failed to decode captured PNG: {e}"))
+                    })?;
+
+                let is_png = canonical_ref
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+
+                let (ref_w, ref_h, ref_rgba) = if is_png {
+                    let bytes = std::fs::read(&canonical_ref).map_err(|e| {
+                        AgentError::ToolError(format!("failed to read reference PNG: {e}"))
+                    })?;
+                    solaris_media_engine::decode_png_rgba(&bytes).map_err(|e| {
+                        AgentError::ToolError(format!("failed to decode reference PNG: {e}"))
+                    })?
+                } else {
+                    let toolchain = solaris_media_engine::MediaToolchain::from_env();
+                    let tmp_png = std::env::temp_dir()
+                        .join(format!("solaris_ref_frame_{}.png", uuid::Uuid::new_v4()));
+                    match solaris_media_engine::capture_frame_png(
                         &toolchain,
-                        &ref_clone,
+                        &canonical_ref,
                         ref_time_sec,
-                        &tmp_clone,
+                        &tmp_png,
                         Some(proj_w),
-                    )
-                })
-                .await
-                .map_err(|e| {
-                    AgentError::ToolError(format!("reference capture task failed: {e}"))
-                })?;
-                match cap_res {
-                    Ok(out_path) => {
-                        let bytes = std::fs::read(&out_path).map_err(|e| {
-                            AgentError::ToolError(format!("failed to read reference frame: {e}"))
-                        })?;
-                        let _ = std::fs::remove_file(&out_path);
-                        solaris_media_engine::decode_png_rgba(&bytes).map_err(|e| {
-                            AgentError::ToolError(format!(
-                                "failed to decode reference frame PNG: {e}"
-                            ))
-                        })?
+                    ) {
+                        Ok(out_path) => {
+                            let read_res = std::fs::read(&out_path);
+                            let _ = std::fs::remove_file(&out_path);
+                            let bytes = read_res.map_err(|e| {
+                                AgentError::ToolError(format!(
+                                    "failed to read reference frame: {e}"
+                                ))
+                            })?;
+                            solaris_media_engine::decode_png_rgba(&bytes).map_err(|e| {
+                                AgentError::ToolError(format!(
+                                    "failed to decode reference frame PNG: {e}"
+                                ))
+                            })?
+                        }
+                        Err(solaris_media_engine::MediaError::ToolchainUnavailable(msg)) => {
+                            return Ok(ReferenceCompareOutcome::ToolchainUnavailable(msg));
+                        }
+                        Err(e) => {
+                            return Err(AgentError::ToolError(format!(
+                                "failed to capture reference frame: {e}"
+                            )));
+                        }
                     }
-                    Err(solaris_media_engine::MediaError::ToolchainUnavailable(msg)) => {
-                        return Ok(ToolOutput {
-                            text: format!("Reference comparison unavailable: {msg}"),
-                            structured: json!({
-                                "available": false,
-                                "reason": msg,
-                                "time_sec": time_sec,
-                                "reference_time_sec": ref_time_sec,
-                                "reference_path": raw_ref,
-                            }),
-                            image_png_base64: Some(captured.png_base64),
-                            images_png_base64: Vec::new(),
-                        });
-                    }
-                    Err(e) => {
-                        return Err(AgentError::ToolError(format!(
-                            "failed to capture reference frame: {e}"
-                        )));
-                    }
-                }
-            };
+                };
 
-            let resized_ref;
-            let ref_slice = if ref_w == proj_w && ref_h == proj_h {
-                &ref_rgba
-            } else {
-                resized_ref = solaris_media_engine::frames::resize_rgba_area_bilinear(
-                    &ref_rgba, ref_w, ref_h, proj_w, proj_h,
+                let resized_ref;
+                let ref_slice = if ref_w == proj_w && ref_h == proj_h {
+                    &ref_rgba
+                } else {
+                    resized_ref = solaris_media_engine::frames::resize_rgba_area_bilinear(
+                        &ref_rgba, ref_w, ref_h, proj_w, proj_h,
+                    );
+                    &resized_ref
+                };
+                let metrics = solaris_media_engine::compare_rgba_frames(
+                    &proj_rgba, ref_slice, proj_w, proj_h,
                 );
-                &resized_ref
-            };
-            let metrics =
-                solaris_media_engine::compare_rgba_frames(&proj_rgba, ref_slice, proj_w, proj_h);
-            Ok(ToolOutput {
-                text: format!(
-                    "Reference diff at {time_sec:.2}s: SSIM={:.4}, PSNR={:.2} dB, MAD={:.4}",
-                    metrics.ssim, metrics.psnr_db, metrics.mean_abs_diff
-                ),
-                structured: json!({
-                    "available": true,
-                    "time_sec": time_sec,
-                    "reference_time_sec": ref_time_sec,
-                    "reference_path": raw_ref,
-                    "ssim": metrics.ssim,
-                    "psnr_db": metrics.psnr_db,
-                    "mean_abs_diff": metrics.mean_abs_diff,
-                    "width": metrics.width,
-                    "height": metrics.height,
-                }),
-                image_png_base64: Some(captured.png_base64),
-                images_png_base64: Vec::new(),
+                Ok::<_, AgentError>(ReferenceCompareOutcome::Metrics(metrics))
             })
+            .await
+            .map_err(|e| {
+                AgentError::ToolError(format!("reference comparison task failed: {e}"))
+            })??;
+
+            match outcome {
+                ReferenceCompareOutcome::ToolchainUnavailable(msg) => Ok(ToolOutput {
+                    text: format!("Reference comparison unavailable: {msg}"),
+                    structured: json!({
+                        "available": false,
+                        "reason": msg,
+                        "time_sec": time_sec,
+                        "reference_time_sec": ref_time_sec,
+                        "reference_path": raw_ref,
+                    }),
+                    image_png_base64: Some(captured.png_base64),
+                    images_png_base64: Vec::new(),
+                }),
+                ReferenceCompareOutcome::Metrics(metrics) => Ok(ToolOutput {
+                    text: format!(
+                        "Reference diff at {time_sec:.2}s: SSIM={:.4}, PSNR={:.2} dB, MAD={:.4}",
+                        metrics.ssim, metrics.psnr_db, metrics.mean_abs_diff
+                    ),
+                    structured: json!({
+                        "available": true,
+                        "time_sec": time_sec,
+                        "reference_time_sec": ref_time_sec,
+                        "reference_path": raw_ref,
+                        "ssim": metrics.ssim,
+                        "psnr_db": metrics.psnr_db,
+                        "mean_abs_diff": metrics.mean_abs_diff,
+                        "width": metrics.width,
+                        "height": metrics.height,
+                    }),
+                    image_png_base64: Some(captured.png_base64),
+                    images_png_base64: Vec::new(),
+                }),
+            }
         }
         "render.export" => {
             let pid = req_str(&args, "project_id")?;
@@ -4422,6 +4472,255 @@ mod tests {
         assert!(
             rejected.is_err(),
             "unregistered temp_dir file must be rejected by preview.compare_reference"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn preview_compare_reference_does_not_stall_single_worker_runtime() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct FullFrameBackend {
+            inner: ExecMockBackend,
+            width: u32,
+            height: u32,
+            png_base64: String,
+        }
+
+        impl SolarisBackend for FullFrameBackend {
+            fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Value>, AgentError>> {
+                self.inner.list_projects()
+            }
+            fn create_project(
+                &self,
+                name: String,
+                aspect: Option<AspectPreset>,
+                brand: Option<String>,
+                prompt: Option<String>,
+                template: Option<String>,
+            ) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner
+                    .create_project(name, aspect, brand, prompt, template)
+            }
+            fn get_project(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.get_project(id)
+            }
+            fn apply_op(
+                &self,
+                id: &str,
+                cmd: TimelineCommand,
+                meta: CommandMeta,
+            ) -> BoxFuture<'_, Result<(OpResult, Project), AgentError>> {
+                self.inner.apply_op(id, cmd, meta)
+            }
+            fn undo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.undo(id)
+            }
+            fn redo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.redo(id)
+            }
+            fn acquire_track_lock(
+                &self,
+                pid: &str,
+                tid: &str,
+                aid: &str,
+                role: AgentRole,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.acquire_track_lock(pid, tid, aid, role)
+            }
+            fn release_track_lock(
+                &self,
+                pid: &str,
+                tid: &str,
+                aid: &str,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.release_track_lock(pid, tid, aid)
+            }
+            fn import_media_paths(
+                &self,
+                pid: &str,
+                paths: Vec<(String, Option<String>)>,
+            ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
+                self.inner.import_media_paths(pid, paths)
+            }
+            fn transcribe_media(
+                &self,
+                pid: &str,
+                mid: &str,
+                lang: Option<String>,
+            ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
+                self.inner.transcribe_media(pid, mid, lang)
+            }
+            fn extract_keyframes(
+                &self,
+                pid: &str,
+                mid: &str,
+                ts: Vec<f64>,
+            ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
+                self.inner.extract_keyframes(pid, mid, ts)
+            }
+            fn capture_preview_frame(
+                &self,
+                _pid: &str,
+                ts: f64,
+            ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
+                let width = self.width;
+                let height = self.height;
+                let png_base64 = self.png_base64.clone();
+                Box::pin(async move {
+                    Ok(CapturedFrame {
+                        time_sec: ts,
+                        width,
+                        height,
+                        png_base64,
+                        note: "full-frame-mock".to_string(),
+                    })
+                })
+            }
+            fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
+                self.inner.list_brands()
+            }
+            fn get_brand(&self, bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
+                self.inner.get_brand(bid)
+            }
+            fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
+                self.inner.list_assets()
+            }
+            fn save_asset(
+                &self,
+                a: SavedCodeAsset,
+            ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
+                self.inner.save_asset(a)
+            }
+            fn start_export(
+                &self,
+                pid: &str,
+                req: ExportRequest,
+            ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
+                self.inner.start_export(pid, req)
+            }
+            fn emit_cursor_pulse(
+                &self,
+                pid: &str,
+                aid: &str,
+                role: AgentRole,
+                anchor: &str,
+                label: &str,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.emit_cursor_pulse(pid, aid, role, anchor, label)
+            }
+            fn emit_playhead_seek(
+                &self,
+                pid: &str,
+                ts: f64,
+                aid: &str,
+                role: AgentRole,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.emit_playhead_seek(pid, ts, aid, role)
+            }
+        }
+
+        let (proj_w, proj_h) = (1080u32, 1920u32);
+        let (ref_w, ref_h) = (720u32, 1280u32);
+        let mut proj_rgba = vec![0u8; (proj_w * proj_h * 4) as usize];
+        for (i, px) in proj_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i / 7) % 251) as u8;
+            px[2] = ((i / 19) % 251) as u8;
+            px[3] = 255;
+        }
+        let mut ref_rgba = vec![0u8; (ref_w * ref_h * 4) as usize];
+        for (i, px) in ref_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((i + 13) % 251) as u8;
+            px[1] = ((i / 5) % 251) as u8;
+            px[2] = ((i / 17) % 251) as u8;
+            px[3] = 255;
+        }
+
+        let proj_png = solaris_media_engine::encode_png_rgba(proj_w, proj_h, &proj_rgba).unwrap();
+        let ref_png = solaris_media_engine::encode_png_rgba(ref_w, ref_h, &ref_rgba).unwrap();
+        let proj_b64 = base64::engine::general_purpose::STANDARD.encode(&proj_png);
+
+        let ref_path = std::env::temp_dir().join(format!(
+            "solaris_ref_nonblocking_{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&ref_path, &ref_png).unwrap();
+
+        let mut project =
+            Project::new_default("compare_ref_nonblocking", AspectPreset::Vertical9x16);
+        let pid = project.id.clone();
+        project.media_pool.push(MediaAsset {
+            id: "m_ref_hd".to_string(),
+            name: "ref_hd.png".to_string(),
+            path: ref_path.to_string_lossy().to_string(),
+            kind: MediaKind::Image,
+            role_hint: String::new(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+
+        let backend = FullFrameBackend {
+            inner: ExecMockBackend {
+                engine: RwLock::new(ProjectEngine::new(project)),
+                keyframes: Vec::new(),
+                assets: Vec::new(),
+            },
+            width: proj_w,
+            height: proj_h,
+            png_base64: proj_b64,
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_timer = Arc::clone(&stop);
+        let tick = Duration::from_millis(5);
+        let timer_handle = tokio::spawn(async move {
+            let mut max_jitter = Duration::ZERO;
+            let mut ticks = 0usize;
+            while !stop_timer.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                tokio::time::sleep(tick).await;
+                let jitter = start.elapsed().saturating_sub(tick);
+                if jitter > max_jitter {
+                    max_jitter = jitter;
+                }
+                ticks += 1;
+            }
+            (max_jitter, ticks)
+        });
+
+        tokio::task::yield_now().await;
+
+        let out = execute_tool(
+            &backend,
+            "preview.compare_reference",
+            json!({
+                "project_id": pid,
+                "time_sec": 0.5,
+                "reference_path": ref_path.to_string_lossy(),
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        let (max_jitter, ticks) = timer_handle.await.unwrap();
+        let _ = std::fs::remove_file(&ref_path);
+
+        eprintln!(
+            "preview.compare_reference single-worker max timer jitter: {:?} across {ticks} ticks",
+            max_jitter
+        );
+
+        assert_eq!(out.structured["available"], true);
+        assert_eq!(out.structured["width"], proj_w);
+        assert_eq!(out.structured["height"], proj_h);
+        assert!(
+            max_jitter < Duration::from_millis(40),
+            "preview.compare_reference stalled single-worker Tokio runtime by {:?} (expected < 40ms)",
+            max_jitter
         );
     }
 
