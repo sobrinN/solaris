@@ -13,7 +13,8 @@ import type {
   TransitionKind,
   TransitionSpec,
 } from "@solaris/engine-client";
-import { extractPropFields, lintGfxHtml } from "@solaris/gfx-runtime";
+import { extractPropFields } from "@solaris/gfx-runtime/schema";
+import { lintGfxHtml } from "@solaris/gfx-runtime/lint";
 import {
   applyColorLook,
   COLOR_LOOK_PRESETS,
