@@ -2029,7 +2029,7 @@ export function StudioWorkspace({
         onPointerCancel={() => {
           timelineResizeRef.current = null;
         }}
-        className="group flex h-2 shrink-0 cursor-row-resize items-center justify-center select-none"
+        className="group -my-2 flex h-6 shrink-0 cursor-row-resize items-center justify-center select-none"
         title="Drag to resize timeline"
       >
         <span className="h-1 w-12 rounded-full bg-areia/15 transition-colors group-hover:bg-laranja-criacao/75 motion-reduce:transition-none" />

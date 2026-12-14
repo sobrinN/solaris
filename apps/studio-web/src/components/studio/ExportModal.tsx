@@ -15,6 +15,7 @@ import type {
   SolarisEngineClient,
 } from "@solaris/engine-client";
 import { isDesktopTauri } from "../../lib/engineBridge";
+import { CompactTabButton } from "../ui/CompactTabButton";
 import {
   BROWSER_DOWNLOAD_LOCATION,
   buildExportFileName,
@@ -520,36 +521,34 @@ export function ExportModal({
                   aria-label="Web save mode"
                   className="flex shrink-0 items-center gap-0.5 rounded-full border border-areia/12 bg-carbono p-0.5 text-[10px]"
                 >
-                  <button
-                    type="button"
+                  <CompactTabButton
                     disabled={pickingDestination || isJobActive}
                     onClick={() => {
                       setWebSaveMode("downloads");
                       setSubmitError(null);
                     }}
-                    className={`rounded-full px-2 py-0.5 font-medium transition-colors disabled:opacity-50 motion-reduce:transition-none ${
+                    className={`px-2 font-medium disabled:opacity-50 ${
                       webSaveMode === "downloads"
                         ? "bg-laranja-criacao/25 text-areia"
                         : "text-areia/55 hover:text-areia"
                     }`}
                   >
                     Downloads
-                  </button>
-                  <button
-                    type="button"
+                  </CompactTabButton>
+                  <CompactTabButton
                     disabled={pickingDestination || isJobActive}
                     onClick={() => {
                       setWebSaveMode("save_as");
                       setSubmitError(null);
                     }}
-                    className={`rounded-full px-2 py-0.5 font-medium transition-colors disabled:opacity-50 motion-reduce:transition-none ${
+                    className={`px-2 font-medium disabled:opacity-50 ${
                       webSaveMode === "save_as"
                         ? "bg-amarelo-ideias/25 text-amarelo-ideias"
                         : "text-areia/55 hover:text-areia"
                     }`}
                   >
                     Save As
-                  </button>
+                  </CompactTabButton>
                 </div>
               )}
             </div>

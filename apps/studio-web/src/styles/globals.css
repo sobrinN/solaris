@@ -126,18 +126,31 @@ samp {
   will-change: transform;
 }
 
-/* Precision NLE hairline range sliders with optional --slider-track fill */
+/* WCAG 2.2 SC 2.5.8 (Technique C42) minimum 24x24 CSS px pointer target */
+.solaris-target-24 {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+/* Precision NLE hairline range sliders with 24px transparent hit band and --slider-track fill */
 .solaris-slider {
   -webkit-appearance: none;
   appearance: none;
-  height: 4px;
-  border-radius: 9999px;
-  background: var(--slider-track, rgba(247, 245, 239, 0.14));
+  height: 24px;
+  min-height: 24px;
+  border-radius: 6px;
+  background: transparent;
 }
 
 .solaris-slider:focus-visible {
   outline: 2px solid var(--color-laranja-criacao);
-  outline-offset: 4px;
+  outline-offset: -1px;
+}
+
+.solaris-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--slider-track, rgba(247, 245, 239, 0.14));
 }
 
 .solaris-slider::-webkit-slider-thumb {
@@ -145,6 +158,7 @@ samp {
   appearance: none;
   width: 12px;
   height: 12px;
+  margin-top: -4px;
   border-radius: 9999px;
   background: #f05a00;
   border: 1.5px solid #f7f5ef;
@@ -156,6 +170,12 @@ samp {
 .solaris-slider::-webkit-slider-thumb:hover {
   transform: scale(1.15);
   background: #f7b733;
+}
+
+.solaris-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--slider-track, rgba(247, 245, 239, 0.14));
 }
 
 .solaris-slider::-moz-range-thumb {
@@ -182,6 +202,74 @@ samp {
 .solaris-slider--gold::-moz-range-thumb {
   background: #f7b733;
   box-shadow: 0 0 8px rgba(247, 183, 51, 0.55);
+}
+
+/* Compact native checkbox with 24x24 transparent pointer hit area */
+.solaris-checkbox {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.solaris-checkbox::before {
+  content: "";
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  border: 1.5px solid rgba(247, 245, 239, 0.35);
+  background: rgba(26, 14, 14, 0.85);
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.solaris-checkbox:hover::before {
+  border-color: rgba(247, 183, 51, 0.65);
+}
+
+.solaris-checkbox:checked::before {
+  background: var(--color-laranja-criacao);
+  border-color: var(--color-laranja-criacao);
+}
+
+.solaris-checkbox:checked::after {
+  content: "";
+  position: absolute;
+  width: 7px;
+  height: 4px;
+  border-left: 1.75px solid #f7f5ef;
+  border-bottom: 1.75px solid #f7f5ef;
+  transform: translateY(-1px) rotate(-45deg);
+}
+
+.solaris-checkbox:focus-visible {
+  outline: 2px solid var(--color-laranja-criacao);
+  outline-offset: -1px;
+}
+
+/* Clip trim handle with 24px transparent hit zone clamped to 33% on narrow clips */
+.solaris-trim-handle {
+  width: min(24px, 33%);
+}
+
+.solaris-trim-handle::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 50%;
+  width: 100%;
+  transform: translateX(-50%);
 }
 
 /* Subtle dark NLE scrollbars */
@@ -226,7 +314,8 @@ samp {
   .btn-solar-outline,
   .btn-solar-primary,
   .solaris-slider::-webkit-slider-thumb,
-  .solaris-slider::-moz-range-thumb {
+  .solaris-slider::-moz-range-thumb,
+  .solaris-checkbox::before {
     transition: none;
   }
 }

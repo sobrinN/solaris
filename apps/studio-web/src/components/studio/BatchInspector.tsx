@@ -248,7 +248,7 @@ export function BatchInspector({
               {audioClips.length} {audioClips.length === 1 ? "clip" : "clips"}
             </span>
           </div>
-          <div className="space-y-1.5 text-[10px]">
+          <div className="space-y-0 text-[10px]">
             {(
               [
                 ["gain_db", "Gain dB", -48, 12, 0.5, 0],
@@ -335,7 +335,7 @@ export function BatchInspector({
                   );
                 }}
                 onBlur={() => setCaptionColorDraft(null)}
-                className="h-4 w-5 cursor-pointer rounded border-0 bg-transparent p-0"
+                className="solaris-target-24 h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0.5"
               />
             </label>
           </div>

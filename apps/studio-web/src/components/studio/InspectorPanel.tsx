@@ -28,6 +28,7 @@ import {
   SLIDER_COMMIT_KEYS,
 } from "../../lib/inspectorConstants";
 import type { SelectedClip } from "../../lib/timelineSelection";
+import { CompactTabButton } from "../ui/CompactTabButton";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 
@@ -446,39 +447,36 @@ export function InspectorPanel({
           aria-label="Inspector sections"
           className="flex items-center gap-0.5 rounded-full border border-areia/10 bg-void/75 p-0.5 text-[10px]"
         >
-          <button
-            type="button"
+          <CompactTabButton
             role="tab"
             aria-selected={activeTab === "color"}
             onClick={() => setInspectorTab("color")}
-            className={`rounded-full px-2.5 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
+            className={`px-2.5 font-medium ${
               activeTab === "color"
                 ? "bg-laranja-criacao/25 text-areia"
                 : "text-areia/55 hover:text-areia"
             }`}
           >
             Color
-          </button>
-          <button
-            type="button"
+          </CompactTabButton>
+          <CompactTabButton
             role="tab"
             aria-selected={activeTab === "captions"}
             onClick={() => setInspectorTab("captions")}
-            className={`rounded-full px-2.5 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
+            className={`px-2.5 font-medium ${
               activeTab === "captions"
                 ? "bg-laranja-criacao/25 text-areia"
                 : "text-areia/55 hover:text-areia"
             }`}
           >
             Captions
-          </button>
+          </CompactTabButton>
           {hasClipControls && (
-            <button
-              type="button"
+            <CompactTabButton
               role="tab"
               aria-selected={activeTab === "clip"}
               onClick={() => setInspectorTab("clip")}
-              className={`flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
+              className={`gap-1 px-2.5 font-medium ${
                 activeTab === "clip"
                   ? "bg-amarelo-ideias/20 text-amarelo-ideias"
                   : "text-areia/65 hover:text-areia"
@@ -486,7 +484,7 @@ export function InspectorPanel({
             >
               <span className="h-1.5 w-1.5 rounded-full bg-amarelo-ideias" />
               <span>Clip</span>
-            </button>
+            </CompactTabButton>
           )}
         </div>
         {activeTab !== "color" && (
@@ -531,7 +529,7 @@ export function InspectorPanel({
                 field.kind === "boolean" ? (
                   <label
                     key={field.key}
-                    className="flex items-center justify-between rounded-lg border border-areia/12 bg-carbono px-2.5 py-1.5"
+                    className="flex min-h-8 cursor-pointer items-center justify-between rounded-lg border border-areia/12 bg-carbono px-2.5 py-1"
                   >
                     <span className="text-[10px] uppercase tracking-[0.1em] text-areia/65">
                       {field.label}
@@ -540,7 +538,7 @@ export function InspectorPanel({
                       type="checkbox"
                       checked={Boolean(field.value)}
                       onChange={(e) => handlePropChange(field.key, e.target.checked)}
-                      className="h-3.5 w-3.5 accent-laranja-criacao"
+                      className="solaris-checkbox"
                     />
                   </label>
                 ) : (
@@ -591,10 +589,11 @@ export function InspectorPanel({
             </span>
             <input
               type="color"
+              aria-label="Caption highlight color"
               title="Highlight color"
               value={captionColorDraft}
               onChange={(e) => handleCaptionColorChange(e.target.value)}
-              className="h-4 w-5 cursor-pointer rounded border-0 bg-transparent p-0"
+              className="solaris-target-24 h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0.5"
             />
           </div>
           <textarea
@@ -625,8 +624,8 @@ export function InspectorPanel({
         <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
           <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/65">
             <span className="truncate">Transform · {selectedClip.clip.label}</span>
-            <button
-              type="button"
+            <CompactTabButton
+              shape="rounded"
               onClick={() =>
                 commitTransform({
                   ...effectiveTransform,
@@ -637,10 +636,10 @@ export function InspectorPanel({
                   opacity: 1,
                 })
               }
-              className="text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
+              className="px-1.5 text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
             >
               Reset
-            </button>
+            </CompactTabButton>
           </div>
           <div className="grid grid-cols-2 gap-1.5 text-[10px]">
             {(
@@ -709,11 +708,11 @@ export function InspectorPanel({
       {/* Contextual AudioSettings Controls */}
       {showAudioControls && selectedClip && effectiveAudio && (
         <div className="space-y-2 rounded-xl border border-track-a1/30 bg-void/70 p-2.5">
-          <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-track-a1">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-track-a1">
             <span>Audio Mix</span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap items-center gap-1">
+              <CompactTabButton
+                shape="rounded"
                 onClick={() => {
                   const isMuted = effectiveAudio.gain_db <= -80;
                   commitAudio({
@@ -722,7 +721,7 @@ export function InspectorPanel({
                   });
                 }}
                 title={effectiveAudio.gain_db <= -80 ? "Unmute clip audio" : "Mute clip audio"}
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium normal-case transition-colors motion-reduce:transition-none ${
+                className={`gap-1 px-1.5 text-[10px] font-medium normal-case ${
                   effectiveAudio.gain_db <= -80
                     ? "border border-vermelho-foco/50 bg-vermelho-foco/20 text-areia"
                     : "border border-areia/15 bg-carbono text-areia/75 hover:text-areia"
@@ -739,8 +738,8 @@ export function InspectorPanel({
                     <span>Mute</span>
                   </>
                 )}
-              </button>
-              <label className="flex items-center gap-1 text-[10px] font-normal normal-case text-areia/80">
+              </CompactTabButton>
+              <label className="flex min-h-6 cursor-pointer items-center gap-0.5 text-[10px] font-normal normal-case text-areia/80">
                 <input
                   type="checkbox"
                   checked={effectiveAudio.ducking_enabled}
@@ -750,13 +749,13 @@ export function InspectorPanel({
                       ducking_enabled: e.target.checked,
                     })
                   }
-                  className="h-3 w-3 accent-laranja-criacao"
+                  className="solaris-checkbox"
                 />
                 <span>Duck</span>
               </label>
               <label
                 title="Carve 2.5–3.5 kHz presence band when A1 voice is active"
-                className="flex items-center gap-1 text-[10px] font-normal normal-case text-areia/80"
+                className="flex min-h-6 cursor-pointer items-center gap-0.5 text-[10px] font-normal normal-case text-areia/80"
               >
                 <input
                   type="checkbox"
@@ -767,13 +766,13 @@ export function InspectorPanel({
                       carve_against_voice: e.target.checked,
                     })
                   }
-                  className="h-3 w-3 accent-laranja-criacao"
+                  className="solaris-checkbox"
                 />
                 <span>Carve</span>
               </label>
               <label
                 title="Gentle broadcast voice compression"
-                className="flex items-center gap-1 text-[10px] font-normal normal-case text-areia/80"
+                className="flex min-h-6 cursor-pointer items-center gap-0.5 text-[10px] font-normal normal-case text-areia/80"
               >
                 <input
                   type="checkbox"
@@ -784,13 +783,13 @@ export function InspectorPanel({
                       compress: e.target.checked,
                     })
                   }
-                  className="h-3 w-3 accent-laranja-criacao"
+                  className="solaris-checkbox"
                 />
                 <span>Comp</span>
               </label>
             </div>
           </div>
-          <div className="space-y-1.5 text-[10px]">
+          <div className="space-y-0 text-[10px]">
             {(
               [
                 ["gain_db", "Gain dB", -48, 12, 0.5],
@@ -961,17 +960,17 @@ export function InspectorPanel({
             <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/65">
               <span>Transition In</span>
               {trans && (
-                <button
-                  type="button"
+                <CompactTabButton
+                  shape="rounded"
                   onClick={() => {
                     editingTransDurRef.current = false;
                     setTransitionDurDraft(null);
                     onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, null);
                   }}
-                  className="text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
+                  className="px-1.5 text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
                 >
                   Clear
-                </button>
+                </CompactTabButton>
               )}
             </div>
             <label className="flex items-center justify-between gap-2 text-[10px]">
@@ -1083,17 +1082,17 @@ export function InspectorPanel({
             <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/65">
               <span>Speed &amp; Ramp</span>
               {isSpeedModified && (
-                <button
-                  type="button"
+                <CompactTabButton
+                  shape="rounded"
                   onClick={() => {
                     editingSpeedRef.current = false;
                     setSpeedDraft(null);
                     onUpdateClipSpeed(selectedClip.trackId, selectedClip.clip.id, null, null);
                   }}
-                  className="text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
+                  className="px-1.5 text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
                 >
                   Reset
-                </button>
+                </CompactTabButton>
               )}
             </div>
             <label className="flex items-center gap-2 text-[10px]">
@@ -1213,8 +1212,8 @@ export function InspectorPanel({
           <span>Master Wheels</span>
           <div className="flex items-center gap-1.5">
             {isGradeModified && (
-              <button
-                type="button"
+              <CompactTabButton
+                shape="rounded"
                 onClick={() => {
                   const resetGrade: ColorGrade = {
                     ...grade,
@@ -1234,21 +1233,20 @@ export function InspectorPanel({
                   onPreviewGrade(resetGrade);
                   onCommitGrade(resetGrade);
                 }}
-                className="text-[10px] font-medium normal-case tracking-normal text-areia/70 hover:text-amarelo-ideias"
+                className="px-1.5 text-[10px] font-medium normal-case tracking-normal text-areia/70 hover:text-amarelo-ideias"
               >
                 Reset
-              </button>
+              </CompactTabButton>
             )}
             {onAddFxGradeClip && (
-              <button
-                type="button"
+              <CompactTabButton
                 onClick={onAddFxGradeClip}
                 title="Add time-ranged FX adjustment clip on track FX"
-                className="inline-flex items-center gap-0.5 rounded-full border border-track-fx/45 bg-track-fx/15 px-2 py-0.5 text-[9px] font-semibold normal-case tracking-normal text-areia hover:bg-track-fx/30"
+                className="gap-0.5 border border-track-fx/45 bg-track-fx/15 px-2 text-[9px] font-semibold normal-case tracking-normal text-areia hover:bg-track-fx/30"
               >
                 <Plus className="h-2.5 w-2.5" />
                 <span>FX Clip</span>
-              </button>
+              </CompactTabButton>
             )}
             <span
               className={`truncate rounded-full px-2 py-0.5 text-[9px] font-semibold normal-case tracking-normal ${
@@ -1284,7 +1282,7 @@ export function InspectorPanel({
           />
         </div>
 
-        <div className="space-y-1.5 rounded-lg border border-areia/[0.07] bg-void/55 p-2">
+        <div className="space-y-0 rounded-lg border border-areia/[0.07] bg-void/55 px-2 py-1">
           {(
             [
               ["temp", "Temp", -1, 1, 0.02, 0],
@@ -1465,17 +1463,17 @@ export function InspectorPanel({
           <div className="flex items-center justify-between text-[9px] font-semibold uppercase tracking-[0.14em] text-areia/55">
             <span>Look Presets</span>
             {grade.look_preset ? (
-              <button
-                type="button"
+              <CompactTabButton
+                shape="rounded"
                 onClick={() => {
                   const next = { ...grade, look_preset: null };
                   onPreviewGrade(next);
                   onCommitGrade(next);
                 }}
-                className="text-[10px] font-medium normal-case tracking-normal text-amarelo-ideias/85 hover:underline"
+                className="px-1.5 text-[10px] font-medium normal-case tracking-normal text-amarelo-ideias/85 hover:underline"
               >
                 Clear look
-              </button>
+              </CompactTabButton>
             ) : (
               <span className="text-areia/40">1-click grade</span>
             )}
@@ -1493,7 +1491,7 @@ export function InspectorPanel({
                     onPreviewGrade(next);
                     onCommitGrade(next);
                   }}
-                  className={`flex items-center gap-2 rounded-lg border px-2 py-1 text-left transition-colors motion-reduce:transition-none ${
+                  className={`flex min-h-6 items-center gap-2 rounded-lg border px-2 py-1 text-left transition-colors motion-reduce:transition-none ${
                     active
                       ? "border-amarelo-ideias/55 bg-accent text-areia"
                       : "border-areia/[0.08] bg-void/65 text-areia/75 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
@@ -1591,13 +1589,13 @@ export function InspectorPanel({
                   setCaptionColorDraft(e.target.value);
                   onApplyStyleToAllCaptions({ highlight_color: e.target.value });
                 }}
-                className="h-5 w-7 cursor-pointer rounded border-0 bg-transparent p-0"
+                className="solaris-target-24 h-6 w-7 cursor-pointer rounded border-0 bg-transparent p-0.5"
               />
             </div>
             <button
               type="button"
               onClick={() => onApplyStyleToAllCaptions({ preset: captionPreset })}
-              className="w-full rounded-md border border-areia/15 bg-carbono py-1 text-[10px] font-medium text-areia/85 hover:border-amarelo-ideias/45 hover:text-areia"
+              className="solaris-target-24 w-full rounded-md border border-areia/15 bg-carbono py-1 text-[10px] font-medium text-areia/85 hover:border-amarelo-ideias/45 hover:text-areia"
             >
               Apply Preset to All {captionTrackCode} Captions
             </button>

@@ -25,6 +25,8 @@ import {
   formatCompactDuration,
   snapTimeSec,
 } from "../../lib/timelineFormat";
+import { CompactIconButton } from "../ui/CompactIconButton";
+import { CompactTabButton } from "../ui/CompactTabButton";
 import {
   clampGroupDelta,
   marqueeHits,
@@ -621,39 +623,38 @@ export function TimelinePanel({
             <span className="hidden sm:inline">Snap</span>
           </button>
 
-          <div className="flex items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-1.5 py-0.5">
-            <button
-              type="button"
+          <div className="flex items-center gap-0.5 rounded-full border border-areia/12 bg-void/65 px-0.5 py-0">
+            <CompactIconButton
+              shape="pill"
               onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
               disabled={zoom <= 1}
-              className="rounded p-0.5 text-areia/75 hover:text-areia disabled:opacity-35"
+              className="text-areia/75 hover:bg-accent hover:text-areia disabled:opacity-35"
               aria-label="Zoom out timeline"
               title="Zoom out"
             >
               <ZoomOut className="h-3 w-3" />
-            </button>
+            </CompactIconButton>
             <span className="tabular-nums w-8 text-center text-[10px] text-areia/85">
               {zoom.toFixed(1)}×
             </span>
-            <button
-              type="button"
+            <CompactIconButton
+              shape="pill"
               onClick={() => setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(1))))}
               disabled={zoom >= 4}
-              className="rounded p-0.5 text-areia/75 hover:text-areia disabled:opacity-35"
+              className="text-areia/75 hover:bg-accent hover:text-areia disabled:opacity-35"
               aria-label="Zoom in timeline"
               title="Zoom in"
             >
               <ZoomIn className="h-3 w-3" />
-            </button>
+            </CompactIconButton>
             {zoom > 1 && (
-              <button
-                type="button"
+              <CompactTabButton
                 onClick={resetZoomFit}
-                className="ml-0.5 rounded-full border border-areia/15 bg-carbono px-1.5 py-0.5 text-[9px] font-medium text-amarelo-ideias hover:border-amarelo-ideias/50"
+                className="ml-0.5 border border-areia/15 bg-carbono px-2 text-[9px] font-medium text-amarelo-ideias hover:border-amarelo-ideias/50"
                 title="Reset zoom to fit timeline"
               >
                 Fit
-              </button>
+              </CompactTabButton>
             )}
           </div>
         </div>
@@ -829,9 +830,9 @@ export function TimelinePanel({
               className="flex h-[26px] shrink-0 items-stretch"
             >
               {/* Track Header */}
-              <div className="sticky left-0 z-20 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 pr-2 pl-0 backdrop-blur-sm">
+              <div className="sticky left-0 z-20 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 pr-1.5 pl-0 backdrop-blur-sm">
                 <div
-                  className="flex min-w-0 items-center gap-2"
+                  className="flex min-w-0 items-center gap-1.5"
                   title={`${track.code} ${track.name} · ${track.subtitle}`}
                 >
                   <span
@@ -839,7 +840,7 @@ export function TimelinePanel({
                       isPopulated ? "opacity-100" : "opacity-45"
                     } ${getTrackStripColor(track)}`}
                   />
-                  <div className="flex min-w-0 items-center gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1">
                     <span
                       className={`truncate text-[10px] font-semibold tracking-[0.08em] ${
                         isPopulated ? "text-areia" : "text-areia/65"
@@ -854,11 +855,10 @@ export function TimelinePanel({
                     )}
                   </div>
                 </div>
-                <div className="flex items-center gap-0.5">
-                  <button
-                    type="button"
+                <div className="flex shrink-0 items-center gap-0">
+                  <CompactIconButton
                     onClick={() => onToggleTrackFlag(track.id, "solo", !track.solo)}
-                    className={`rounded px-1.5 py-0.5 text-[9px] font-bold transition-colors motion-reduce:transition-none ${
+                    className={`text-[9px] font-bold ${
                       track.solo
                         ? "bg-amarelo-ideias text-void"
                         : "text-areia/40 hover:bg-accent hover:text-areia"
@@ -867,33 +867,31 @@ export function TimelinePanel({
                     title={`Solo ${track.code}`}
                   >
                     S
-                  </button>
-                  <button
-                    type="button"
+                  </CompactIconButton>
+                  <CompactIconButton
                     onClick={() => onToggleTrackFlag(track.id, "muted", !track.muted)}
-                    className={`rounded p-1 transition-colors motion-reduce:transition-none ${
+                    className={
                       track.muted
                         ? "border border-vermelho-foco/55 bg-vermelho-foco/25 text-areia"
                         : "text-areia/40 hover:bg-accent hover:text-areia"
-                    }`}
+                    }
                     aria-label={`Mute ${track.code}`}
                     title={`Mute ${track.code}`}
                   >
                     {track.muted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
-                  </button>
-                  <button
-                    type="button"
+                  </CompactIconButton>
+                  <CompactIconButton
                     onClick={() => onToggleTrackFlag(track.id, "locked", !track.locked)}
-                    className={`rounded p-1 transition-colors motion-reduce:transition-none ${
+                    className={
                       track.locked
                         ? "bg-amarelo-ideias/15 text-amarelo-ideias"
                         : "text-areia/40 hover:bg-accent hover:text-areia"
-                    }`}
+                    }
                     aria-label={`Lock ${track.code}`}
                     title={`Lock ${track.code}`}
                   >
                     <Lock className="h-3 w-3" />
-                  </button>
+                  </CompactIconButton>
                 </div>
               </div>
 
@@ -1016,7 +1014,7 @@ export function TimelinePanel({
                         }
                       }}
                       title={`${clip.label} (${effectiveStart.toFixed(2)}s · ${effectiveDur.toFixed(2)}s)`}
-                      className={`group absolute top-[2px] bottom-[2px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-[10px] text-areia/95 transition-colors motion-reduce:transition-none ${
+                      className={`group absolute top-[1px] bottom-[1px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-[10px] text-areia/95 transition-colors motion-reduce:transition-none ${
                         track.locked
                           ? "cursor-not-allowed opacity-75"
                           : "cursor-grab active:cursor-grabbing"
@@ -1035,24 +1033,26 @@ export function TimelinePanel({
                       />
                       {!track.locked && onTrimOrMoveClip && (
                         <div
+                          data-trim-handle="left"
                           onPointerDown={(e) => beginClipDrag(e, track, clip, "trim-left")}
                           onPointerMove={updateClipDrag}
                           onPointerUp={finishClipDrag}
                           onPointerCancel={finishClipDrag}
                           title="Drag to trim clip start"
-                          className="absolute top-0 bottom-0 left-0 z-10 flex w-2 cursor-ew-resize items-center justify-center"
+                          className="solaris-trim-handle absolute top-0 bottom-0 left-0 z-10 flex cursor-ew-resize items-center justify-start pl-[2.5px]"
                         >
                           <span className="h-3 w-[2.5px] rounded-full bg-amarelo-ideias/0 transition-colors group-hover:bg-amarelo-ideias/75 motion-reduce:transition-none" />
                         </div>
                       )}
                       {!track.locked && onTrimOrMoveClip && (
                         <div
+                          data-trim-handle="right"
                           onPointerDown={(e) => beginClipDrag(e, track, clip, "trim-right")}
                           onPointerMove={updateClipDrag}
                           onPointerUp={finishClipDrag}
                           onPointerCancel={finishClipDrag}
                           title="Drag to trim clip duration"
-                          className="absolute top-0 right-0 bottom-0 z-10 flex w-2 cursor-ew-resize items-center justify-center"
+                          className="solaris-trim-handle absolute top-0 right-0 bottom-0 z-10 flex cursor-ew-resize items-center justify-end pr-[2.5px]"
                         >
                           <span className="h-3 w-[2.5px] rounded-full bg-amarelo-ideias/0 transition-colors group-hover:bg-amarelo-ideias/75 motion-reduce:transition-none" />
                         </div>
