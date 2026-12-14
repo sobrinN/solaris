@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { AgentRole, EngineEventEnvelope } from "@solaris/engine-client";
+import { isReducedMotionPreferred } from "../../lib/swarmCursorPreference";
 
 export interface ActiveCursorState {
   agentId: string;
@@ -143,6 +144,40 @@ interface SwarmCursorLayerProps {
 
 const CURSOR_IDLE_TTL_MS = 5200;
 
+function usePrefersReducedMotion(): boolean {
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(
+    () => isReducedMotionPreferred(),
+  );
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setPrefersReducedMotion(mediaQuery.matches);
+
+    const handleChange = (event: MediaQueryListEvent) => {
+      setPrefersReducedMotion(event.matches);
+    };
+
+    if (typeof mediaQuery.addEventListener === "function") {
+      mediaQuery.addEventListener("change", handleChange);
+      return () => mediaQuery.removeEventListener("change", handleChange);
+    }
+
+    if (typeof mediaQuery.addListener === "function") {
+      mediaQuery.addListener(handleChange);
+      return () => mediaQuery.removeListener(handleChange);
+    }
+    return undefined;
+  }, []);
+
+  return prefersReducedMotion;
+}
+
 export function SwarmCursorLayer({
   enabled,
   swarmActive = false,
@@ -150,6 +185,7 @@ export function SwarmCursorLayer({
   events = [],
   totalDurationSec = 24,
 }: SwarmCursorLayerProps) {
+  const prefersReducedMotion = usePrefersReducedMotion();
   const [cursors, setCursors] = useState<Record<string, ActiveCursorState>>({});
   const cursorsRef = useRef<Record<string, ActiveCursorState>>(cursors);
   cursorsRef.current = cursors;
@@ -239,9 +275,6 @@ export function SwarmCursorLayer({
 
     if (batchUpdates.length === 0) return;
 
-    const reducedMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const resolvedUpdates: ActiveCursorState[] = [];
     for (const upd of batchUpdates) {
       const actorBias =
@@ -251,7 +284,7 @@ export function SwarmCursorLayer({
         upd.anchor,
         actorBias,
         totalDurationSec,
-        !upd.isCommit && !reducedMotion,
+        !upd.isCommit && !prefersReducedMotion,
       );
       if (!coords) continue;
       resolvedUpdates.push({
@@ -276,15 +309,13 @@ export function SwarmCursorLayer({
       }
       return next;
     });
-  }, [enabled, events, totalDurationSec]);
+  }, [enabled, events, totalDurationSec, prefersReducedMotion]);
 
   const activeRolesKey = activeRoles.join(",");
 
   // High-responsiveness scanning micro-motions during real Swarm LLM streaming gaps
   useEffect(() => {
-    if (!enabled || !swarmActive) return;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reduced) return;
+    if (!enabled || !swarmActive || prefersReducedMotion) return;
 
     const roleList = activeRolesKey ? (activeRolesKey.split(",") as AgentRole[]) : [];
 
@@ -393,7 +424,7 @@ export function SwarmCursorLayer({
       clearTimeout(initial);
       clearInterval(interval);
     };
-  }, [enabled, swarmActive, activeRolesKey, totalDurationSec]);
+  }, [enabled, swarmActive, activeRolesKey, totalDurationSec, prefersReducedMotion]);
 
   // Expire idle cursors cleanly after inactivity (tracked via lastRealEventAt)
   useEffect(() => {
