@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { Activity } from "lucide-react";
 import type { ColorGrade } from "@solaris/engine-client";
+import type { LiveAudioLevels } from "../../lib/audioEngine";
+import type { PlayheadStore } from "../../lib/playheadStore";
 import {
   formatLoudnessMeterText,
   formatVectorscopeAriaLabel,
@@ -15,12 +17,13 @@ export interface SampledPixelFrame {
 
 export interface BroadcastScopesHandle {
   drawPixelFrame: (frame: SampledPixelFrame | null) => void;
+  setLiveMeters: (levels: LiveAudioLevels | null) => void;
 }
 
 interface BroadcastScopesProps {
   scopesRef?: Ref<BroadcastScopesHandle>;
   grade: ColorGrade;
-  playheadSec: number;
+  playheadStore: PlayheadStore;
   integratedLufs?: number | null;
   voiceLevelPct?: number;
   musicLevelPct?: number;
@@ -29,7 +32,7 @@ interface BroadcastScopesProps {
 export function BroadcastScopes({
   scopesRef,
   grade,
-  playheadSec,
+  playheadStore,
   integratedLufs,
   voiceLevelPct = 0,
   musicLevelPct = 0,
@@ -37,11 +40,10 @@ export function BroadcastScopes({
   const waveRef = useRef<HTMLCanvasElement | null>(null);
   const vecRef = useRef<HTMLCanvasElement | null>(null);
   const lastFrameRef = useRef<SampledPixelFrame | null>(null);
-  const playheadRef = useRef<number>(playheadSec);
-  playheadRef.current = playheadSec;
   const gradeRef = useRef<ColorGrade>(grade);
   gradeRef.current = grade;
   const [hasLiveFrame, setHasLiveFrame] = useState(false);
+  const [liveMeters, setLiveMeters] = useState<LiveAudioLevels | null>(null);
 
   const drawWaveform = useCallback((frame: SampledPixelFrame | null) => {
     const canvas = waveRef.current;
@@ -106,7 +108,7 @@ export function BroadcastScopes({
 
     // Rich multi-harmonic phosphor distribution cloud when paused without live WebGL video frames
     const activeGrade = gradeRef.current;
-    const tSec = playheadRef.current;
+    const tSec = playheadStore.getTime();
     const liftOffset = (activeGrade.lift.r + activeGrade.lift.g + activeGrade.lift.b) / 3;
     const gainOffset = (activeGrade.gain.r + activeGrade.gain.g + activeGrade.gain.b) / 3;
     for (let x = 0; x < plotW; x += 2) {
@@ -135,7 +137,7 @@ export function BroadcastScopes({
         ctx.fillRect(padL + x, y, 1.5, 1.5);
       }
     }
-  }, []);
+  }, [playheadStore]);
 
   const drawVectorscope = useCallback((frame: SampledPixelFrame | null) => {
     const canvas = vecRef.current;
@@ -230,7 +232,7 @@ export function BroadcastScopes({
     }
 
     const activeGrade = gradeRef.current;
-    const tSec = playheadRef.current;
+    const tSec = playheadStore.getTime();
     const sat = Math.max(0.2, Math.min(2.0, activeGrade.saturation));
     ctx.fillStyle = "rgba(240, 90, 0, 0.48)";
     for (let i = 0; i < 190; i++) {
@@ -240,7 +242,7 @@ export function BroadcastScopes({
       const py = cy - Math.sin(a) * dist - activeGrade.gain.r * 20;
       ctx.fillRect(px, py, 2, 2);
     }
-  }, []);
+  }, [playheadStore]);
 
   useImperativeHandle(
     scopesRef,
@@ -252,6 +254,20 @@ export function BroadcastScopes({
         drawWaveform(frame);
         drawVectorscope(frame);
       },
+      setLiveMeters: (levels: LiveAudioLevels | null) => {
+        setLiveMeters((prev) => {
+          if (prev === levels) return prev;
+          if (!prev || !levels) return levels;
+          if (
+            prev.voicePct === levels.voicePct &&
+            prev.musicPct === levels.musicPct &&
+            prev.momentaryLufs === levels.momentaryLufs
+          ) {
+            return prev;
+          }
+          return levels;
+        });
+      },
     }),
     [drawWaveform, drawVectorscope],
   );
@@ -262,10 +278,19 @@ export function BroadcastScopes({
     drawVectorscope(null);
   }, [grade, drawWaveform, drawVectorscope]);
 
+  const hasLiveMeters = Boolean(
+    liveMeters && (liveMeters.voicePct > 0 || liveMeters.musicPct > 0),
+  );
+  const displayLufs = hasLiveMeters
+    ? (liveMeters?.momentaryLufs ?? integratedLufs)
+    : integratedLufs;
+  const displayVoice = hasLiveMeters ? (liveMeters?.voicePct ?? 0) : voiceLevelPct;
+  const displayMusic = hasLiveMeters ? (liveMeters?.musicPct ?? 0) : musicLevelPct;
+
   const lufsText =
-    typeof integratedLufs === "number" ? `${integratedLufs.toFixed(1)} LUFS` : "-- LUFS";
-  const clampedVoice = Math.max(0, Math.min(100, Math.round(voiceLevelPct)));
-  const clampedMusic = Math.max(0, Math.min(100, Math.round(musicLevelPct)));
+    typeof displayLufs === "number" ? `${displayLufs.toFixed(1)} LUFS` : "-- LUFS";
+  const clampedVoice = Math.max(0, Math.min(100, Math.round(displayVoice)));
+  const clampedMusic = Math.max(0, Math.min(100, Math.round(displayMusic)));
 
   return (
     <div

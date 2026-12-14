@@ -23,12 +23,6 @@ export default defineConfig({
           if (normalized.includes("/node_modules/lucide-react/")) {
             return "lucide-icons";
           }
-          if (
-            normalized.includes("@solaris/gfx-runtime") ||
-            normalized.includes("/packages/gfx-runtime/")
-          ) {
-            return "gfx-runtime";
-          }
           return undefined;
         },
       },
