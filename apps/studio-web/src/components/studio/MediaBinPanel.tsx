@@ -169,15 +169,23 @@ export function MediaBinPanel({
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectMedia(media.id);
+                    }}
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left focus-visible:outline-2 focus-visible:outline-laranja-criacao"
+                  >
                     <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-areia/10 bg-carbono">
                       <KindIcon kind={media.kind} roleHint={media.role_hint} />
                     </span>
-                    <div className="min-w-0">
-                      <div className="truncate text-[11px] font-semibold text-areia">
+                    <span className="min-w-0">
+                      <span className="block truncate text-[11px] font-semibold text-areia">
                         {media.name}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] tabular-nums text-areia/55">
+                      </span>
+                      <span className="flex flex-wrap items-center gap-1.5 text-[10px] tabular-nums text-areia/55">
                         {dims && <span>{dims}</span>}
                         {fpsLabel && <span>· {fpsLabel}</span>}
                         {durLabel && <span>· {durLabel}</span>}
@@ -189,9 +197,9 @@ export function MediaBinPanel({
                             LOG
                           </span>
                         )}
-                      </div>
-                    </div>
-                  </div>
+                      </span>
+                    </span>
+                  </button>
 
                   <button
                     type="button"
@@ -199,10 +207,11 @@ export function MediaBinPanel({
                       e.stopPropagation();
                       void onDeleteMedia(media.id);
                     }}
+                    aria-label={`Remove ${media.name} from project`}
                     title="Remove media from project"
-                    className="rounded-md p-1 text-areia/40 transition-colors hover:bg-vermelho-foco/20 hover:text-areia motion-reduce:transition-none"
+                    className="rounded-md p-1 text-areia/40 transition-colors hover:bg-vermelho-foco/20 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao motion-reduce:transition-none"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                 </div>
 
