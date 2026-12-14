@@ -398,7 +398,7 @@ impl AppState {
             .join(format!("{project_id}.json"))
     }
 
-    pub async fn persist_project_locked(&self, project: &Project) {
+    pub async fn persist_project_locked(&self, project: Arc<Project>) {
         let mut revs = self.inner.persist_revisions.lock().await;
         if let Some(&last_rev) = revs.get(&project.id)
             && project.revision <= last_rev
@@ -406,11 +406,10 @@ impl AppState {
             return;
         }
         let path = self.project_file_path(&project.id);
-        let project_clone = project.clone();
         let project_id = project.id.clone();
         let revision = project.revision;
         let res =
-            tokio::task::spawn_blocking(move || save_project_atomic(&project_clone, &path)).await;
+            tokio::task::spawn_blocking(move || save_project_atomic(project.as_ref(), &path)).await;
         match res {
             Ok(Ok(())) => {
                 revs.insert(project_id, revision);
@@ -424,14 +423,13 @@ impl AppState {
         }
     }
 
-    pub async fn force_persist_project(&self, project: &Project) {
+    pub async fn force_persist_project(&self, project: Arc<Project>) {
         let mut revs = self.inner.persist_revisions.lock().await;
         let path = self.project_file_path(&project.id);
-        let project_clone = project.clone();
         let project_id = project.id.clone();
         let revision = project.revision;
         let res =
-            tokio::task::spawn_blocking(move || save_project_atomic(&project_clone, &path)).await;
+            tokio::task::spawn_blocking(move || save_project_atomic(project.as_ref(), &path)).await;
         match res {
             Ok(Ok(())) => {
                 revs.insert(project_id, revision);

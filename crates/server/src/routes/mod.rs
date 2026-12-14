@@ -2633,4 +2633,201 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn apply_op_response_json_matches_owned_project_schema() {
+        let (app, dir) = test_app("apply_op_wire", None);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"wire_op","aspect_preset":"landscape16x9"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let op_body = serde_json::to_string(&serde_json::json!({
+            "command": TimelineCommand::SetBrandPlaybook {
+                brand_playbook_id: "solaris-wire".to_string(),
+            },
+            "meta": {
+                "agent_id": "user",
+                "role": "user"
+            }
+        }))
+        .unwrap();
+        let op_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/ops", created.id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(op_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(op_res.status(), StatusCode::OK);
+        let raw_bytes = axum::body::to_bytes(op_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let raw_str = String::from_utf8(raw_bytes.to_vec()).unwrap();
+
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OwnedApplyOpResponse {
+            result: solaris_core_ir::OpResult,
+            project: Project,
+        }
+        let parsed: OwnedApplyOpResponse = serde_json::from_str(&raw_str).unwrap();
+        assert_eq!(raw_str, serde_json::to_string(&parsed).unwrap());
+        assert_eq!(parsed.project.brand_playbook_id, "solaris-wire");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn import_media_route_batches_300_files_into_two_chunks_and_two_undo_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_srv_bulk_import_300_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let app = build_router(state.clone());
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"bulk_300","aspect_preset":"landscape16x9"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let files_dir = dir.join("uploads").join("bulk_300_files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let mut items = Vec::with_capacity(300);
+        for i in 0..300 {
+            let p = files_dir.join(format!("frame_{i:03}.png"));
+            std::fs::write(&p, b"png").unwrap();
+            items.push(serde_json::json!({
+                "path": p.to_string_lossy(),
+                "role_hint": "b_roll"
+            }));
+        }
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let body = serde_json::to_string(&serde_json::json!({ "paths": items })).unwrap();
+        let import_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/media/import", created.id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(import_res.status(), StatusCode::OK);
+        let imported: Vec<solaris_core_ir::MediaAsset> = serde_json::from_slice(
+            &axum::body::to_bytes(import_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(imported.len(), 300);
+
+        // Verify exactly 2 OpCommitted batch events (256 + 44)
+        let mut batch_pool_sizes = Vec::new();
+        while let Ok(env) = rx.try_recv() {
+            if let solaris_core_ir::EngineEvent::OpCommitted {
+                command_kind,
+                project,
+                ..
+            } = env.payload
+                && command_kind == "batch"
+            {
+                batch_pool_sizes.push(project.media_pool.len());
+            }
+        }
+        assert_eq!(batch_pool_sizes, vec![256, 300]);
+
+        // First undo reverts the 44-item chunk -> 256 items remain
+        let undo1 = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/undo", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undo1.status(), StatusCode::OK);
+        let after_undo1: Project = serde_json::from_slice(
+            &axum::body::to_bytes(undo1.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_undo1.media_pool.len(), 256);
+
+        // Second undo reverts the 256-item chunk -> 0 items remain
+        let undo2 = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/undo", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undo2.status(), StatusCode::OK);
+        let after_undo2: Project = serde_json::from_slice(
+            &axum::body::to_bytes(undo2.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_undo2.media_pool.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

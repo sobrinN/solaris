@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -12,8 +13,8 @@ use solaris_agent_runtime::{
 };
 use solaris_core_ir::{
     AgentRole, AspectPreset, BrandPlaybook, ClipKind, CommandMeta, EngineEvent, ExportJobStatus,
-    ExportRequest, MediaAsset, MediaIntelligenceManifest, MediaKind, OpResult, Project,
-    ProjectEngine, SavedCodeAsset, TimelineCommand, TrackKind, TranscriptWord,
+    ExportRequest, MAX_BATCH_COMMANDS, MediaAsset, MediaIntelligenceManifest, MediaKind, OpResult,
+    Project, ProjectEngine, SavedCodeAsset, TimelineCommand, TrackKind, TranscriptWord,
     validate_single_asset,
 };
 use solaris_media_engine::{
@@ -98,9 +99,14 @@ impl SolarisBackend for AppState {
                 }
                 project
             };
-            self.persist_project_locked(&project).await;
+            let project_arc = Arc::new(project);
+            self.persist_project_locked(Arc::clone(&project_arc)).await;
             let mut guard = self.inner.projects.write().await;
-            guard.insert(project.id.clone(), ProjectEngine::new(project.clone()));
+            guard.insert(
+                project_arc.id.clone(),
+                ProjectEngine::new((*project_arc).clone()),
+            );
+            let project = Arc::try_unwrap(project_arc).unwrap_or_else(|arc| (*arc).clone());
             Ok(project)
         })
     }
@@ -135,11 +141,14 @@ impl SolarisBackend for AppState {
                 let (result, event) = engine
                     .apply(command, meta)
                     .map_err(|e| AgentError::ToolError(e.to_string()))?;
-                let project = engine.project().clone();
+                let project = event
+                    .project_snapshot()
+                    .expect("apply emits OpCommitted with project snapshot");
                 self.emit(event);
                 (result, project)
             };
-            self.persist_project_locked(&project).await;
+            self.persist_project_locked(Arc::clone(&project)).await;
+            let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok((result, project))
         })
     }
@@ -155,11 +164,14 @@ impl SolarisBackend for AppState {
                 let event = engine
                     .undo()
                     .map_err(|e| AgentError::ToolError(e.to_string()))?;
-                let project = engine.project().clone();
+                let project = event
+                    .project_snapshot()
+                    .expect("undo emits ProjectReset with project snapshot");
                 self.emit(event);
                 project
             };
-            self.persist_project_locked(&project).await;
+            self.persist_project_locked(Arc::clone(&project)).await;
+            let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok(project)
         })
     }
@@ -175,11 +187,14 @@ impl SolarisBackend for AppState {
                 let event = engine
                     .redo()
                     .map_err(|e| AgentError::ToolError(e.to_string()))?;
-                let project = engine.project().clone();
+                let project = event
+                    .project_snapshot()
+                    .expect("redo emits ProjectReset with project snapshot");
                 self.emit(event);
                 project
             };
-            self.persist_project_locked(&project).await;
+            self.persist_project_locked(Arc::clone(&project)).await;
+            let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok(project)
         })
     }
@@ -278,20 +293,34 @@ impl SolarisBackend for AppState {
                 let engine = guard
                     .get_mut(&pid)
                     .ok_or_else(|| AgentError::ToolError(format!("project '{pid}' not found")))?;
-                for asset in &assets {
+                let mut last_snapshot = None;
+                for chunk in assets.chunks(MAX_BATCH_COMMANDS) {
+                    let cmd = if chunk.len() == 1 {
+                        TimelineCommand::AddMedia {
+                            asset: chunk[0].clone(),
+                        }
+                    } else {
+                        TimelineCommand::Batch {
+                            commands: chunk
+                                .iter()
+                                .map(|asset| TimelineCommand::AddMedia {
+                                    asset: asset.clone(),
+                                })
+                                .collect(),
+                            summary: Some(format!("imported {} media files", chunk.len())),
+                        }
+                    };
                     let (_, event) = engine
-                        .apply(
-                            TimelineCommand::AddMedia {
-                                asset: asset.clone(),
-                            },
-                            CommandMeta::default(),
-                        )
+                        .apply(cmd, CommandMeta::default())
                         .map_err(|e| AgentError::ToolError(e.to_string()))?;
+                    last_snapshot = event.project_snapshot();
                     self.emit(event);
                 }
-                engine.project().clone()
+                last_snapshot
             };
-            self.persist_project_locked(&project).await;
+            if let Some(project) = project {
+                self.persist_project_locked(project).await;
+            }
             for (asset, resolved) in resolved_pairs {
                 spawn_media_analysis_task(self.clone(), pid.clone(), asset, resolved);
             }
@@ -452,7 +481,9 @@ impl SolarisBackend for AppState {
                         },
                         CommandMeta::default(),
                     ) {
-                        let project = engine.project().clone();
+                        let project = ev
+                            .project_snapshot()
+                            .expect("apply emits OpCommitted with project snapshot");
                         self.emit(ev);
                         self.emit(EngineEvent::MediaAnalyzed {
                             project_id: pid,
@@ -468,7 +499,7 @@ impl SolarisBackend for AppState {
                 }
             };
             if let Some(project) = snap {
-                self.persist_project_locked(&project).await;
+                self.persist_project_locked(project).await;
             }
 
             Ok(words)
@@ -1566,5 +1597,76 @@ mod tests {
         let (_, src_t_img, name_img, _) = resolve_preview_frame_target(&project, 2.5).unwrap();
         assert_eq!(name_img, "still.png");
         assert_eq!(src_t_img, 0.0);
+    }
+
+    #[tokio::test]
+    async fn import_media_paths_batches_300_files_into_two_chunks_and_two_undo_entries() {
+        use crate::state::{AppState, ServerConfig};
+        use solaris_agent_runtime::SolarisBackend;
+        use solaris_core_ir::EngineEvent;
+
+        let dir =
+            std::env::temp_dir().join(format!("solaris_backend_bulk_300_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let created = state
+            .create_project(
+                "backend_bulk_300".to_string(),
+                Some(AspectPreset::Landscape16x9),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("create project");
+
+        let files_dir = dir.join("uploads").join("backend_300");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let mut paths = Vec::with_capacity(300);
+        for i in 0..300 {
+            let p = files_dir.join(format!("img_{i:03}.png"));
+            std::fs::write(&p, b"png").unwrap();
+            paths.push((p.to_string_lossy().to_string(), Some("b_roll".to_string())));
+        }
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let imported = state
+            .import_media_paths(&created.id, paths)
+            .await
+            .expect("import_media_paths");
+        assert_eq!(imported.len(), 300);
+
+        let mut batch_pool_sizes = Vec::new();
+        while let Ok(env) = rx.try_recv() {
+            if let EngineEvent::OpCommitted {
+                command_kind,
+                project,
+                ..
+            } = env.payload
+                && command_kind == "batch"
+            {
+                batch_pool_sizes.push(project.media_pool.len());
+            }
+        }
+        assert_eq!(batch_pool_sizes, vec![256, 300]);
+
+        let after_undo1 = state.undo(&created.id).await.expect("undo 1");
+        assert_eq!(after_undo1.media_pool.len(), 256);
+
+        let after_undo2 = state.undo(&created.id).await.expect("undo 2");
+        assert_eq!(after_undo2.media_pool.len(), 0);
+
+        let after_redo1 = state.redo(&created.id).await.expect("redo 1");
+        assert_eq!(after_redo1.media_pool.len(), 256);
+
+        let after_redo2 = state.redo(&created.id).await.expect("redo 2");
+        assert_eq!(after_redo2.media_pool.len(), 300);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

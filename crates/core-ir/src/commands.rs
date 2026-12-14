@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -221,13 +223,13 @@ pub enum EngineEvent {
         command_kind: String,
         summary: String,
         ui_anchor: String,
-        project: Box<Project>,
+        project: Arc<Project>,
     },
     ProjectReset {
         project_id: String,
         revision: u64,
         reason: String,
-        project: Box<Project>,
+        project: Arc<Project>,
     },
     MediaAnalyzed {
         project_id: String,
@@ -271,6 +273,17 @@ pub enum EngineEvent {
         #[serde(default)]
         asset_id: Option<String>,
     },
+}
+
+impl EngineEvent {
+    pub fn project_snapshot(&self) -> Option<Arc<Project>> {
+        match self {
+            Self::OpCommitted { project, .. } | Self::ProjectReset { project, .. } => {
+                Some(Arc::clone(project))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

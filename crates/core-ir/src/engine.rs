@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,12 +9,15 @@ use serde::{Deserialize, Serialize};
 use crate::commands::{AgentRole, CommandMeta, EngineEvent, OpResult, TimelineCommand};
 use crate::error::CoreError;
 use crate::model::{
-    AudioSettings, CaptionBlock, Clip, ClipKind, ColorGrade, GfxInstance,
-    MediaIntelligenceManifest, OpLogEntry, Project, SmartReframeBox, Transform2D, TransitionSpec,
+    AudioSettings, CanvasConfig, CaptionBlock, Clip, ClipKind, ColorGrade, GfxInstance, MediaAsset,
+    MediaIntelligenceManifest, MediaKind, OpLogEntry, Project, SmartReframeBox, Track, Transform2D,
+    TransitionSpec,
 };
 use crate::registry::MAX_GFX_HTML_BYTES;
 
 const TRACK_LOCK_TTL_SECS: i64 = 300;
+const MAX_UNDO_ENTRIES: usize = 100;
+pub const MAX_BATCH_COMMANDS: usize = 256;
 
 fn ensure_finite(val: f64, label: &str) -> Result<(), CoreError> {
     if !val.is_finite() {
@@ -289,16 +293,122 @@ pub struct TrackLock {
 }
 
 #[derive(Debug, Clone)]
+struct HistoryMediaAsset {
+    id: String,
+    name: String,
+    kind: MediaKind,
+    role_hint: String,
+    path: String,
+    added_at: DateTime<Utc>,
+}
+
+impl HistoryMediaAsset {
+    fn from_asset(asset: &MediaAsset) -> Self {
+        Self {
+            id: asset.id.clone(),
+            name: asset.name.clone(),
+            kind: asset.kind,
+            role_hint: asset.role_hint.clone(),
+            path: asset.path.clone(),
+            added_at: asset.added_at,
+        }
+    }
+
+    fn into_asset(self, intelligence: MediaIntelligenceManifest) -> MediaAsset {
+        MediaAsset {
+            id: self.id,
+            name: self.name,
+            kind: self.kind,
+            role_hint: self.role_hint,
+            path: self.path,
+            added_at: self.added_at,
+            intelligence,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HistorySnapshot {
+    id: String,
+    name: String,
+    prompt: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    revision: u64,
+    canvas: CanvasConfig,
+    brand_playbook_id: String,
+    media_pool: Vec<HistoryMediaAsset>,
+    tracks: Vec<Track>,
+    active_grade: ColorGrade,
+}
+
+impl HistorySnapshot {
+    fn from_project(project: &Project) -> Self {
+        Self {
+            id: project.id.clone(),
+            name: project.name.clone(),
+            prompt: project.prompt.clone(),
+            created_at: project.created_at,
+            updated_at: project.updated_at,
+            revision: project.revision,
+            canvas: project.canvas.clone(),
+            brand_playbook_id: project.brand_playbook_id.clone(),
+            media_pool: project
+                .media_pool
+                .iter()
+                .map(HistoryMediaAsset::from_asset)
+                .collect(),
+            tracks: project.tracks.clone(),
+            active_grade: project.active_grade.clone(),
+        }
+    }
+
+    fn into_project(
+        self,
+        activity_log: Vec<OpLogEntry>,
+        live_intel: &mut HashMap<String, MediaIntelligenceManifest>,
+        removed_intel: &mut HashMap<String, MediaIntelligenceManifest>,
+    ) -> Project {
+        let media_pool = self
+            .media_pool
+            .into_iter()
+            .map(|asset| {
+                let intelligence = live_intel
+                    .remove(&asset.id)
+                    .or_else(|| removed_intel.remove(&asset.id))
+                    .unwrap_or_default();
+                asset.into_asset(intelligence)
+            })
+            .collect();
+        Project {
+            id: self.id,
+            name: self.name,
+            prompt: self.prompt,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            revision: self.revision,
+            canvas: self.canvas,
+            brand_playbook_id: self.brand_playbook_id,
+            media_pool,
+            tracks: self.tracks,
+            active_grade: self.active_grade,
+            activity_log,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct HistoryEntry {
-    snapshot: Project,
+    snapshot: HistorySnapshot,
     summary: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct ProjectEngine {
     project: Project,
-    undo_stack: Vec<HistoryEntry>,
+    undo_stack: VecDeque<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
+    removed_media_intel: HashMap<String, MediaIntelligenceManifest>,
     track_locks: HashMap<String, TrackLock>,
 }
 
@@ -306,10 +416,26 @@ impl ProjectEngine {
     pub fn new(project: Project) -> Self {
         Self {
             project,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
+            removed_media_intel: HashMap::new(),
             track_locks: HashMap::new(),
         }
+    }
+
+    fn prune_removed_media_intel(&mut self) {
+        if self.removed_media_intel.is_empty() {
+            return;
+        }
+        self.removed_media_intel.retain(|media_id, _| {
+            self.undo_stack
+                .iter()
+                .any(|e| e.snapshot.media_pool.iter().any(|m| m.id == *media_id))
+                || self
+                    .redo_stack
+                    .iter()
+                    .any(|e| e.snapshot.media_pool.iter().any(|m| m.id == *media_id))
+        });
     }
 
     pub fn project(&self) -> &Project {
@@ -356,7 +482,7 @@ impl ProjectEngine {
             project_id: self.project.id.clone(),
             revision: self.project.revision,
             reason: "metadata_updated".to_string(),
-            project: Box::new(self.project.clone()),
+            project: Arc::new(self.project.clone()),
         })
     }
 
@@ -436,10 +562,10 @@ impl ProjectEngine {
                         "batch command must contain at least one sub-command".to_string(),
                     ));
                 }
-                if commands.len() > 256 {
-                    return Err(CoreError::InvalidOperation(
-                        "batch command exceeds maximum of 256 sub-commands".to_string(),
-                    ));
+                if commands.len() > MAX_BATCH_COMMANDS {
+                    return Err(CoreError::InvalidOperation(format!(
+                        "batch command exceeds maximum of {MAX_BATCH_COMMANDS} sub-commands"
+                    )));
                 }
                 for sub in commands {
                     if matches!(sub, TimelineCommand::Batch { .. }) {
@@ -499,19 +625,44 @@ impl ProjectEngine {
         let is_undoable = !matches!(command, TimelineCommand::UpdateMediaIntelligence { .. });
         let command_kind = command.kind_name().to_string();
         let before = if is_undoable {
-            Some(self.project.clone())
+            Some(HistorySnapshot::from_project(&self.project))
         } else {
             None
         };
-        let (summary, ui_anchor) = match self.apply_inner(command) {
+        let mut displaced_intel: HashMap<String, MediaIntelligenceManifest> = HashMap::new();
+        let (summary, ui_anchor) = match self.apply_inner(command, &mut displaced_intel) {
             Ok(res) => res,
             Err(err) => {
                 if let Some(snapshot) = before {
-                    self.project = snapshot;
+                    let log = std::mem::take(&mut self.project.activity_log);
+                    let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
+                        .project
+                        .media_pool
+                        .drain(..)
+                        .map(|m| (m.id, m.intelligence))
+                        .collect();
+                    for (id, intel) in displaced_intel {
+                        live_intel.insert(id, intel);
+                    }
+                    self.project =
+                        snapshot.into_project(log, &mut live_intel, &mut self.removed_media_intel);
                 }
                 return Err(err);
             }
         };
+
+        for (id, intel) in displaced_intel {
+            if self.project.media_pool.iter().any(|m| m.id == id) {
+                self.removed_media_intel.remove(&id);
+            } else {
+                self.removed_media_intel.insert(id, intel);
+            }
+        }
+        if !self.removed_media_intel.is_empty() {
+            for asset in &self.project.media_pool {
+                self.removed_media_intel.remove(&asset.id);
+            }
+        }
 
         self.project.revision += 1;
         self.project.updated_at = Utc::now();
@@ -531,14 +682,20 @@ impl ProjectEngine {
         }
 
         if let Some(snapshot) = before {
-            self.undo_stack.push(HistoryEntry {
+            self.undo_stack.push_back(HistoryEntry {
                 snapshot,
                 summary: summary.clone(),
             });
-            if self.undo_stack.len() > 100 {
-                self.undo_stack.remove(0);
+            let mut evicted = false;
+            if self.undo_stack.len() > MAX_UNDO_ENTRIES {
+                self.undo_stack.pop_front();
+                evicted = true;
             }
+            let cleared_redo = !self.redo_stack.is_empty();
             self.redo_stack.clear();
+            if evicted || cleared_redo {
+                self.prune_removed_media_intel();
+            }
         }
 
         let result = OpResult {
@@ -555,36 +712,36 @@ impl ProjectEngine {
             command_kind,
             summary,
             ui_anchor,
-            project: Box::new(self.project.clone()),
+            project: Arc::new(self.project.clone()),
         };
 
         Ok((result, event))
     }
 
     pub fn undo(&mut self) -> Result<EngineEvent, CoreError> {
-        let entry = self.undo_stack.pop().ok_or(CoreError::NothingToUndo)?;
-        let current = self.project.clone();
-        let live_intel: HashMap<String, MediaIntelligenceManifest> = self
-            .project
-            .media_pool
-            .iter()
-            .map(|m| (m.id.clone(), m.intelligence.clone()))
-            .collect();
+        let entry = self.undo_stack.pop_back().ok_or(CoreError::NothingToUndo)?;
+        let current = HistorySnapshot::from_project(&self.project);
         self.redo_stack.push(HistoryEntry {
             snapshot: current,
             summary: entry.summary.clone(),
         });
         let next_rev = self.project.revision + 1;
         let log = std::mem::take(&mut self.project.activity_log);
-        self.project = entry.snapshot;
-        for asset in &mut self.project.media_pool {
-            if let Some(cur) = live_intel.get(&asset.id) {
-                asset.intelligence = cur.clone();
-            }
+        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
+            .project
+            .media_pool
+            .drain(..)
+            .map(|m| (m.id, m.intelligence))
+            .collect();
+        self.project =
+            entry
+                .snapshot
+                .into_project(log, &mut live_intel, &mut self.removed_media_intel);
+        for (id, intel) in live_intel {
+            self.removed_media_intel.insert(id, intel);
         }
         self.project.revision = next_rev;
         self.project.updated_at = Utc::now();
-        self.project.activity_log = log;
         self.project.activity_log.push(OpLogEntry {
             revision: self.project.revision,
             timestamp: self.project.updated_at,
@@ -603,37 +760,43 @@ impl ProjectEngine {
             project_id: self.project.id.clone(),
             revision: self.project.revision,
             reason: format!("undo: {}", entry.summary),
-            project: Box::new(self.project.clone()),
+            project: Arc::new(self.project.clone()),
         })
     }
 
     pub fn redo(&mut self) -> Result<EngineEvent, CoreError> {
         let entry = self.redo_stack.pop().ok_or(CoreError::NothingToRedo)?;
-        let current = self.project.clone();
-        let live_intel: HashMap<String, MediaIntelligenceManifest> = self
-            .project
-            .media_pool
-            .iter()
-            .map(|m| (m.id.clone(), m.intelligence.clone()))
-            .collect();
-        self.undo_stack.push(HistoryEntry {
+        let current = HistorySnapshot::from_project(&self.project);
+        self.undo_stack.push_back(HistoryEntry {
             snapshot: current,
             summary: entry.summary.clone(),
         });
-        if self.undo_stack.len() > 100 {
-            self.undo_stack.remove(0);
-        }
+        let evicted = if self.undo_stack.len() > MAX_UNDO_ENTRIES {
+            self.undo_stack.pop_front();
+            true
+        } else {
+            false
+        };
         let next_rev = self.project.revision + 1;
         let log = std::mem::take(&mut self.project.activity_log);
-        self.project = entry.snapshot;
-        for asset in &mut self.project.media_pool {
-            if let Some(cur) = live_intel.get(&asset.id) {
-                asset.intelligence = cur.clone();
-            }
+        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
+            .project
+            .media_pool
+            .drain(..)
+            .map(|m| (m.id, m.intelligence))
+            .collect();
+        self.project =
+            entry
+                .snapshot
+                .into_project(log, &mut live_intel, &mut self.removed_media_intel);
+        for (id, intel) in live_intel {
+            self.removed_media_intel.insert(id, intel);
+        }
+        if evicted {
+            self.prune_removed_media_intel();
         }
         self.project.revision = next_rev;
         self.project.updated_at = Utc::now();
-        self.project.activity_log = log;
         self.project.activity_log.push(OpLogEntry {
             revision: self.project.revision,
             timestamp: self.project.updated_at,
@@ -652,11 +815,15 @@ impl ProjectEngine {
             project_id: self.project.id.clone(),
             revision: self.project.revision,
             reason: format!("redo: {}", entry.summary),
-            project: Box::new(self.project.clone()),
+            project: Arc::new(self.project.clone()),
         })
     }
 
-    fn apply_inner(&mut self, command: TimelineCommand) -> Result<(String, String), CoreError> {
+    fn apply_inner(
+        &mut self,
+        command: TimelineCommand,
+        displaced_intel: &mut HashMap<String, MediaIntelligenceManifest>,
+    ) -> Result<(String, String), CoreError> {
         match command {
             TimelineCommand::AddMedia { asset } => {
                 if asset.id.trim().is_empty() {
@@ -672,7 +839,8 @@ impl ProjectEngine {
                     .iter_mut()
                     .find(|m| m.id == asset.id)
                 {
-                    *existing = asset;
+                    let prev = std::mem::replace(existing, asset);
+                    displaced_intel.entry(prev.id).or_insert(prev.intelligence);
                 } else {
                     self.project.media_pool.push(asset);
                 }
@@ -691,6 +859,9 @@ impl ProjectEngine {
                     .position(|m| m.id == media_id)
                     .ok_or_else(|| CoreError::MediaNotFound(media_id.clone()))?;
                 let removed = self.project.media_pool.remove(idx);
+                displaced_intel
+                    .entry(removed.id.clone())
+                    .or_insert(removed.intelligence);
                 let mut removed_clips = 0usize;
                 for track in &mut self.project.tracks {
                     let before = track.clips.len();
@@ -1296,7 +1467,7 @@ impl ProjectEngine {
                 let mut first_summary = String::new();
                 let mut distinct_anchors: Vec<String> = Vec::new();
                 for sub in commands {
-                    let (sub_summary, sub_anchor) = self.apply_inner(sub)?;
+                    let (sub_summary, sub_anchor) = self.apply_inner(sub, displaced_intel)?;
                     if first_summary.is_empty() {
                         first_summary = sub_summary;
                     }
@@ -2984,5 +3155,430 @@ mod tests {
             }
             _ => panic!("expected 2 caption clips and 2 gfx clips on t2"),
         }
+    }
+
+    #[test]
+    fn arc_event_and_atomic_save_json_schema_matches_boxed_wire_format() {
+        #[derive(Serialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum LegacyEvent {
+            OpCommitted {
+                project_id: String,
+                revision: u64,
+                agent_id: String,
+                role: AgentRole,
+                command_kind: String,
+                summary: String,
+                ui_anchor: String,
+                project: Box<Project>,
+            },
+            ProjectReset {
+                project_id: String,
+                revision: u64,
+                reason: String,
+                project: Box<Project>,
+            },
+        }
+
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "wire_test",
+            AspectPreset::Vertical9x16,
+        ));
+        let (op_res, op_event) = engine
+            .apply(
+                TimelineCommand::SetBrandPlaybook {
+                    brand_playbook_id: "brand-x".to_string(),
+                },
+                CommandMeta::default(),
+            )
+            .expect("apply");
+
+        let legacy_op = LegacyEvent::OpCommitted {
+            project_id: engine.project().id.clone(),
+            revision: engine.project().revision,
+            agent_id: "user".to_string(),
+            role: AgentRole::User,
+            command_kind: "set_brand_playbook".to_string(),
+            summary: op_res.summary.clone(),
+            ui_anchor: op_res.ui_anchor.clone(),
+            project: Box::new(engine.project().clone()),
+        };
+        assert_eq!(
+            serde_json::to_string(&op_event).unwrap(),
+            serde_json::to_string(&legacy_op).unwrap()
+        );
+
+        let reset_event = engine.undo().expect("undo");
+        let legacy_reset = LegacyEvent::ProjectReset {
+            project_id: engine.project().id.clone(),
+            revision: engine.project().revision,
+            reason: format!("undo: {}", op_res.summary),
+            project: Box::new(engine.project().clone()),
+        };
+        assert_eq!(
+            serde_json::to_string(&reset_event).unwrap(),
+            serde_json::to_string(&legacy_reset).unwrap()
+        );
+
+        let tmp_path =
+            std::env::temp_dir().join(format!("solaris_wire_atomic_{}.json", uuid::Uuid::new_v4()));
+        save_project_atomic(engine.project(), &tmp_path).expect("save_project_atomic");
+        let saved_bytes = fs::read_to_string(&tmp_path).expect("read saved file");
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!(
+            saved_bytes,
+            serde_json::to_string_pretty(engine.project()).unwrap()
+        );
+    }
+
+    #[test]
+    fn undo_redo_restores_removed_media_intel_and_preserves_live_updates() {
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "intel_undo",
+            AspectPreset::Landscape16x9,
+        ));
+        let meta = CommandMeta::default();
+
+        let asset1 = MediaAsset {
+            id: "m1".to_string(),
+            name: "a_roll.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: "/tmp/a_roll.mp4".to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        };
+        let asset2 = MediaAsset {
+            id: "m2".to_string(),
+            name: "b_roll.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "b_roll".to_string(),
+            path: "/tmp/b_roll.mp4".to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        };
+        engine
+            .apply(
+                TimelineCommand::Batch {
+                    commands: vec![
+                        TimelineCommand::AddMedia { asset: asset1 },
+                        TimelineCommand::AddMedia { asset: asset2 },
+                    ],
+                    summary: Some("import 2 assets".to_string()),
+                },
+                meta.clone(),
+            )
+            .expect("batch add");
+
+        let intel1 = MediaIntelligenceManifest {
+            analyzed: true,
+            duration_sec: 12.5,
+            waveform_peaks: vec![0.1, 0.5, 0.9],
+            transcript: vec![crate::model::TranscriptWord {
+                word: "hello".to_string(),
+                start_sec: 0.0,
+                end_sec: 0.4,
+            }],
+            has_audio: true,
+            ..Default::default()
+        };
+        engine
+            .apply(
+                TimelineCommand::UpdateMediaIntelligence {
+                    media_id: "m1".to_string(),
+                    intelligence: intel1.clone(),
+                },
+                meta.clone(),
+            )
+            .expect("analyze m1");
+
+        // Remove m1: its intelligence should move into removed_media_intel
+        engine
+            .apply(
+                TimelineCommand::RemoveMedia {
+                    media_id: "m1".to_string(),
+                },
+                meta.clone(),
+            )
+            .expect("remove m1");
+        assert_eq!(engine.project().media_pool.len(), 1);
+        assert_eq!(engine.removed_media_intel.get("m1"), Some(&intel1));
+
+        // Update m2 intelligence after m1 was removed
+        let intel2 = MediaIntelligenceManifest {
+            analyzed: true,
+            duration_sec: 8.0,
+            waveform_peaks: vec![0.2, 0.8],
+            has_audio: true,
+            ..Default::default()
+        };
+        engine
+            .apply(
+                TimelineCommand::UpdateMediaIntelligence {
+                    media_id: "m2".to_string(),
+                    intelligence: intel2.clone(),
+                },
+                meta,
+            )
+            .expect("analyze m2");
+
+        // Undo RemoveMedia: m1 returns with exact intel1, m2 keeps live intel2
+        engine.undo().expect("undo remove m1");
+        assert_eq!(engine.project().media_pool.len(), 2);
+        let m1 = engine
+            .project()
+            .media_pool
+            .iter()
+            .find(|m| m.id == "m1")
+            .unwrap();
+        let m2 = engine
+            .project()
+            .media_pool
+            .iter()
+            .find(|m| m.id == "m2")
+            .unwrap();
+        assert_eq!(m1.intelligence, intel1);
+        assert_eq!(m2.intelligence, intel2);
+        assert!(!engine.removed_media_intel.contains_key("m1"));
+
+        // Redo RemoveMedia: m1 is removed again and cached in removed_media_intel, m2 keeps intel2
+        engine.redo().expect("redo remove m1");
+        assert_eq!(engine.project().media_pool.len(), 1);
+        assert_eq!(engine.removed_media_intel.get("m1"), Some(&intel1));
+        assert_eq!(engine.project().media_pool[0].intelligence, intel2);
+
+        // Undo RemoveMedia and then Undo Batch AddMedia -> Redo Batch AddMedia
+        engine.undo().expect("undo remove m1 again");
+        engine.undo().expect("undo batch add");
+        assert!(engine.project().media_pool.is_empty());
+        assert_eq!(engine.removed_media_intel.get("m1"), Some(&intel1));
+        assert_eq!(engine.removed_media_intel.get("m2"), Some(&intel2));
+
+        engine.redo().expect("redo batch add");
+        assert_eq!(engine.project().media_pool.len(), 2);
+        assert_eq!(
+            engine
+                .project()
+                .media_pool
+                .iter()
+                .find(|m| m.id == "m1")
+                .unwrap()
+                .intelligence,
+            intel1
+        );
+        assert_eq!(
+            engine
+                .project()
+                .media_pool
+                .iter()
+                .find(|m| m.id == "m2")
+                .unwrap()
+                .intelligence,
+            intel2
+        );
+    }
+
+    #[test]
+    fn batch_rollback_on_error_restores_removed_and_overwritten_media_intelligence() {
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "batch_rollback",
+            AspectPreset::Landscape16x9,
+        ));
+        let meta = CommandMeta::default();
+
+        let intel1 = MediaIntelligenceManifest {
+            analyzed: true,
+            duration_sec: 5.0,
+            waveform_peaks: vec![0.3, 0.6],
+            ..Default::default()
+        };
+        let intel2 = MediaIntelligenceManifest {
+            analyzed: true,
+            duration_sec: 7.0,
+            waveform_peaks: vec![0.4, 0.7],
+            ..Default::default()
+        };
+
+        engine
+            .apply(
+                TimelineCommand::Batch {
+                    commands: vec![
+                        TimelineCommand::AddMedia {
+                            asset: MediaAsset {
+                                id: "m1".to_string(),
+                                name: "one.mp4".to_string(),
+                                kind: MediaKind::Video,
+                                role_hint: "a_roll".to_string(),
+                                path: "/tmp/one.mp4".to_string(),
+                                added_at: Utc::now(),
+                                intelligence: intel1.clone(),
+                            },
+                        },
+                        TimelineCommand::AddMedia {
+                            asset: MediaAsset {
+                                id: "m2".to_string(),
+                                name: "two.mp4".to_string(),
+                                kind: MediaKind::Video,
+                                role_hint: "b_roll".to_string(),
+                                path: "/tmp/two.mp4".to_string(),
+                                added_at: Utc::now(),
+                                intelligence: intel2.clone(),
+                            },
+                        },
+                    ],
+                    summary: None,
+                },
+                meta.clone(),
+            )
+            .expect("seed media");
+
+        let rev_before = engine.project().revision;
+        let log_len_before = engine.project().activity_log.len();
+        let undo_len_before = engine.undo_stack.len();
+
+        // Failing batch: removes m1, overwrites m2 with empty intel, then fails on missing track
+        let err = engine
+            .apply(
+                TimelineCommand::Batch {
+                    commands: vec![
+                        TimelineCommand::RemoveMedia {
+                            media_id: "m1".to_string(),
+                        },
+                        TimelineCommand::AddMedia {
+                            asset: MediaAsset {
+                                id: "m2".to_string(),
+                                name: "two_replaced.mp4".to_string(),
+                                kind: MediaKind::Video,
+                                role_hint: "b_roll".to_string(),
+                                path: "/tmp/two_replaced.mp4".to_string(),
+                                added_at: Utc::now(),
+                                intelligence: MediaIntelligenceManifest::default(),
+                            },
+                        },
+                        TimelineCommand::PlaceClip {
+                            track_id: "nonexistent_track".to_string(),
+                            clip: Clip {
+                                id: "bad".to_string(),
+                                label: "Bad".to_string(),
+                                start_sec: 0.0,
+                                duration_sec: 1.0,
+                                source_in_sec: 0.0,
+                                transform: Transform2D::default(),
+                                audio: AudioSettings::default(),
+                                payload: ClipKind::Media {
+                                    media_id: "m2".to_string(),
+                                    ken_burns: false,
+                                },
+                                transition_in: None,
+                                playback_rate: None,
+                                speed_ramp: None,
+                            },
+                        },
+                    ],
+                    summary: None,
+                },
+                meta,
+            )
+            .expect_err("batch must fail on missing track");
+        assert!(matches!(err, CoreError::TrackNotFound(_)));
+
+        // Project must be rolled back completely, including m1 & m2 intelligence
+        assert_eq!(engine.project().revision, rev_before);
+        assert_eq!(engine.project().activity_log.len(), log_len_before);
+        assert_eq!(engine.undo_stack.len(), undo_len_before);
+        assert_eq!(engine.project().media_pool.len(), 2);
+        assert_eq!(
+            engine
+                .project()
+                .media_pool
+                .iter()
+                .find(|m| m.id == "m1")
+                .unwrap()
+                .intelligence,
+            intel1
+        );
+        let m2 = engine
+            .project()
+            .media_pool
+            .iter()
+            .find(|m| m.id == "m2")
+            .unwrap();
+        assert_eq!(m2.name, "two.mp4");
+        assert_eq!(m2.intelligence, intel2);
+        assert!(engine.removed_media_intel.is_empty());
+    }
+
+    #[test]
+    fn undo_stack_evicts_at_100_entries_with_vecdeque_and_prunes_removed_intel() {
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "eviction_test",
+            AspectPreset::Landscape16x9,
+        ));
+        let meta = CommandMeta::default();
+
+        let intel = MediaIntelligenceManifest {
+            analyzed: true,
+            duration_sec: 4.0,
+            waveform_peaks: vec![0.1; 100],
+            ..Default::default()
+        };
+        engine
+            .apply(
+                TimelineCommand::AddMedia {
+                    asset: MediaAsset {
+                        id: "m_evict".to_string(),
+                        name: "evict.mp4".to_string(),
+                        kind: MediaKind::Video,
+                        role_hint: "a_roll".to_string(),
+                        path: "/tmp/evict.mp4".to_string(),
+                        added_at: Utc::now(),
+                        intelligence: intel,
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("add media");
+        engine
+            .apply(
+                TimelineCommand::RemoveMedia {
+                    media_id: "m_evict".to_string(),
+                },
+                meta.clone(),
+            )
+            .expect("remove media");
+        assert!(engine.removed_media_intel.contains_key("m_evict"));
+
+        // Perform 105 more undoable edits so the RemoveMedia entry is evicted past the 100-entry cap
+        for i in 0..105 {
+            engine
+                .apply(
+                    TimelineCommand::SetBrandPlaybook {
+                        brand_playbook_id: format!("pb-{i}"),
+                    },
+                    meta.clone(),
+                )
+                .expect("set playbook");
+        }
+
+        assert_eq!(engine.undo_stack.len(), MAX_UNDO_ENTRIES);
+        // Oldest entry in VecDeque should be pb-4 (snapshot right before pb-5 was applied)
+        assert_eq!(
+            engine
+                .undo_stack
+                .front()
+                .unwrap()
+                .snapshot
+                .brand_playbook_id,
+            "pb-4"
+        );
+        // Removed media intelligence must be pruned once no history snapshot references m_evict
+        assert!(engine.removed_media_intel.is_empty());
+
+        // Regression check: HistorySnapshot stores only stripped metadata (no activity_log, no intelligence)
+        assert!(engine.project().activity_log.len() >= 100);
+        assert_eq!(
+            std::mem::size_of::<HistoryMediaAsset>(),
+            std::mem::size_of::<MediaAsset>() - std::mem::size_of::<MediaIntelligenceManifest>()
+        );
     }
 }

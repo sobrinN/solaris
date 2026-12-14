@@ -33,3 +33,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
+
+[[bench]]
+name = "server_perf"
+harness = false
