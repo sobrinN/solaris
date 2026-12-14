@@ -283,7 +283,7 @@ export function SwarmActivityPanel({
           <div
             role="tablist"
             aria-label="Director panel tabs"
-            className="flex items-center gap-0.5 rounded-full border border-areia/10 bg-void/75 p-0.5 text-[10px]"
+            className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/75 p-0.5 text-[10px]"
           >
             {tabs.map((tab) => (
               <button
@@ -311,7 +311,7 @@ export function SwarmActivityPanel({
             disabled={qaRunning}
             onClick={() => void onRunQa()}
             title="Run quality control and repair issues (frames, -14 LUFS & safe zones)"
-            className="flex items-center gap-1 rounded-full border border-areia/12 bg-void/75 px-2 py-0.5 text-[10px] font-medium text-areia/85 transition-colors hover:border-amarelo-ideias/50 hover:bg-accent disabled:opacity-45 motion-reduce:transition-none"
+            className="flex items-center gap-1 rounded-full border border-border-control bg-void/75 px-2 py-0.5 text-[10px] font-medium text-areia/85 transition-colors hover:border-amarelo-ideias/50 hover:bg-accent disabled:opacity-45 motion-reduce:transition-none"
           >
             <ShieldCheck className="h-2.5 w-2.5 text-amarelo-ideias" />
             <span>{qaRunning ? "Repairing..." : "Repair"}</span>
@@ -405,7 +405,7 @@ export function SwarmActivityPanel({
             <button
               type="button"
               onClick={() => setActiveTab("activity")}
-              className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-areia/10 bg-void/65 px-2.5 py-1.5 text-left text-[10px] transition-colors hover:border-amarelo-ideias/40 hover:bg-accent motion-reduce:transition-none"
+              className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-border-control bg-void/65 px-2.5 py-1.5 text-left text-[10px] transition-colors hover:border-amarelo-ideias/40 hover:bg-accent motion-reduce:transition-none"
             >
               <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                 <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -456,7 +456,7 @@ export function SwarmActivityPanel({
                         : "border-areia/[0.07] border-l-2 border-l-amarelo-ideias/70 bg-void/40 text-areia/75"
                     }`}
                   >
-                    <div className="mb-0.5 text-[9px] font-semibold uppercase tracking-[0.12em] text-areia/45">
+                    <div className="mb-0.5 text-[9px] font-semibold uppercase tracking-[0.12em] text-text-muted">
                       {turn.role === "user" ? "You" : "Director"}
                     </div>
                     <p className="break-words">{turn.text}</p>
@@ -466,7 +466,7 @@ export function SwarmActivityPanel({
               </>
             ) : activityLog.length > 0 ? (
               <div className="space-y-1">
-                <div className="px-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-areia/40">
+                <div className="px-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-text-muted">
                   Recent Swarm Ops
                 </div>
                 {activityLog.slice(0, 6).map((entry) => (
@@ -483,7 +483,7 @@ export function SwarmActivityPanel({
                     <span className="min-w-0 flex-1 truncate text-areia/80">
                       {entry.summary}
                     </span>
-                    <span className="tabular-nums shrink-0 text-[9px] text-areia/35">
+                    <span className="tabular-nums shrink-0 text-[9px] text-text-muted">
                       {entry.timecode}
                     </span>
                   </div>
@@ -497,7 +497,7 @@ export function SwarmActivityPanel({
                     ? "Select clips or type a direction to refine this cut"
                     : "Describe the video to direct the Solaris swarm"}
                 </p>
-                <p className="mt-0.5 text-[10px] text-areia/40">
+                <p className="mt-0.5 text-[10px] text-text-muted">
                   {agentStatus?.openrouter_configured
                     ? `Model: ${activeModelLabel ?? "OpenRouter"}`
                     : "Local fallback mode"}
@@ -536,7 +536,7 @@ export function SwarmActivityPanel({
             )}
 
             {/* Multi-line Composer */}
-            <div className="rounded-lg border border-areia/12 bg-void/85 p-2 focus-within:border-laranja-criacao">
+            <div className="rounded-lg border border-border-control bg-void/85 p-2 focus-within:border-laranja-criacao">
               <textarea
                 ref={composerRef}
                 rows={3}
@@ -556,12 +556,12 @@ export function SwarmActivityPanel({
                       ? `Direct swarm (${activeModelLabel ?? "OpenRouter"})...`
                       : "Direct swarm (Local mode)..."
                 }
-                className="w-full resize-none bg-transparent text-[11px] leading-snug text-areia placeholder:text-areia/35 outline-none disabled:opacity-50"
+                className="w-full resize-none bg-transparent text-[11px] leading-snug text-areia placeholder:text-text-muted outline-none disabled:opacity-50"
               />
               <div className="mt-1.5 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   {onAttachFiles && (
-                    <label className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-areia/12 bg-carbono/80 px-2 text-[10px] text-areia/80 transition-colors hover:border-laranja-criacao/45 hover:text-areia motion-reduce:transition-none">
+                    <label className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border-control bg-carbono/80 px-2 text-[10px] text-areia/80 transition-colors hover:border-laranja-criacao/45 hover:text-areia motion-reduce:transition-none">
                       <Paperclip className="h-3 w-3 text-laranja-criacao" />
                       <span>Attach</span>
                       <input
@@ -578,7 +578,7 @@ export function SwarmActivityPanel({
                       />
                     </label>
                   )}
-                  <span className="text-[10px] text-areia/40">⌘/Ctrl+Enter</span>
+                  <span className="text-[10px] text-text-muted">⌘/Ctrl+Enter</span>
                 </div>
                 {isRunning ? (
                   <button
@@ -594,7 +594,7 @@ export function SwarmActivityPanel({
                     type="button"
                     disabled={busy || !prompt.trim()}
                     onClick={() => void handleRun()}
-                    className="flex h-6 items-center gap-1 rounded-md bg-primary px-2.5 text-[10px] font-semibold text-areia transition-opacity disabled:opacity-40 motion-reduce:transition-none"
+                    className="flex h-6 items-center gap-1 rounded-md bg-primary px-2.5 text-[10px] font-semibold text-primary-ink transition-opacity disabled:opacity-40 motion-reduce:transition-none"
                   >
                     <Play className="h-2.5 w-2.5 fill-current" />
                     <span>{effectiveMode === "refine" ? "Refine" : "Direct"}</span>
@@ -615,7 +615,7 @@ export function SwarmActivityPanel({
                       setPrompt(chip.prompt);
                       composerRef.current?.focus();
                     }}
-                    className="rounded-md border border-areia/10 bg-void/65 px-2 py-0.5 text-[10px] text-areia/70 transition-colors hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia disabled:opacity-40 motion-reduce:transition-none"
+                    className="rounded-md border border-border-control bg-void/65 px-2 py-0.5 text-[10px] text-areia/70 transition-colors hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia disabled:opacity-40 motion-reduce:transition-none"
                   >
                     {chip.label}
                   </button>
@@ -699,7 +699,7 @@ export function SwarmActivityPanel({
 
           <div className="space-y-1 text-[11px]">
             {activityLog.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-areia/[0.08] bg-void/30 px-3 py-4 text-center text-[10px] text-areia/40">
+              <div className="rounded-lg border border-dashed border-areia/[0.08] bg-void/30 px-3 py-4 text-center text-[10px] text-text-muted">
                 Waiting for agent or user edits...
               </div>
             ) : (
@@ -711,7 +711,7 @@ export function SwarmActivityPanel({
                   <span
                     className={`h-1.5 w-1.5 shrink-0 rounded-full ${ROLE_DOT_COLORS[entry.role] ?? "bg-areia/40"}`}
                   />
-                  <span className="tabular-nums shrink-0 text-[10px] text-areia/40">
+                  <span className="tabular-nums shrink-0 text-[10px] text-text-muted">
                     {entry.timecode}
                   </span>
                   <span className="shrink-0 rounded bg-grafite px-1.5 py-0.5 text-[10px] font-semibold text-amarelo-ideias">
