@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Sparkles } from "lucide-react";
 import type {
   BrandTokens,
@@ -15,6 +15,7 @@ import { computeClipSourceTiming } from "../../lib/clipSpeed";
 import { resolveEffectiveColorGrade } from "../../lib/colorLooks";
 import { resolveCaptionFontFamily } from "../../lib/inspectorConstants";
 import type { StageOverlayClip } from "../../lib/overlayLayers";
+import { usePlayheadSelector, type PlayheadStore } from "../../lib/playheadStore";
 import type { SampledPixelFrame } from "./BroadcastScopes";
 import { SandboxedGfxFrame } from "./SandboxedGfxFrame";
 
@@ -57,12 +58,23 @@ function computeTransitionPreviewStyle(
   return undefined;
 }
 
+function applyTransitionStyleToCanvas(
+  canvas: HTMLCanvasElement | null,
+  layers: StageVisualLayer[],
+  nowSec: number,
+): void {
+  if (!canvas) return;
+  const style = computeTransitionPreviewStyle(layers, nowSec);
+  canvas.style.opacity = style?.opacity !== undefined ? String(style.opacity) : "";
+  canvas.style.transform = typeof style?.transform === "string" ? style.transform : "";
+}
+
 interface WebGLProgramStageProps {
   client?: SolarisEngineClient;
   ticketVersion?: number;
   width: number;
   height: number;
-  playheadSec: number;
+  playheadStore: PlayheadStore;
   isPlaying: boolean;
   grade: ColorGrade;
   activeLayers: StageVisualLayer[];
@@ -211,7 +223,7 @@ export function WebGLProgramStage({
   ticketVersion = 0,
   width,
   height,
-  playheadSec,
+  playheadStore,
   isPlaying,
   grade,
   activeLayers,
@@ -232,8 +244,8 @@ export function WebGLProgramStage({
   const glStateRef = useRef<CachedGL | null>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastSampleTimeRef = useRef<number>(0);
-  const playheadRef = useRef<number>(playheadSec);
-  playheadRef.current = playheadSec;
+  const playheadRef = useRef<number>(playheadStore.getTime());
+  playheadRef.current = playheadStore.getTime();
   const normalizedGfxClips = useMemo<StageOverlayClip[]>(
     () =>
       activeGfxClips.map((item) =>
@@ -596,9 +608,14 @@ export function WebGLProgramStage({
     drawCurrentFrameRef.current();
   }, [brandLut, glRestoreSeq]);
 
-  // Sync backing video elements cleanly (guard against seek starvation & pre-metadata seeks)
-  useEffect(() => {
-    for (const layer of playableLayers) {
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const hasVisualMediaRef = useRef<boolean>(hasVisualMedia);
+  hasVisualMediaRef.current = hasVisualMedia;
+
+  const syncVideosAt = useCallback((sec: number) => {
+    const playing = isPlayingRef.current;
+    for (const layer of playableLayersRef.current) {
       if (layer.media.kind !== "video") continue;
       const key = `${layer.trackId}:${layer.clip.id}`;
       const vid = videoRefs.current[key];
@@ -606,7 +623,7 @@ export function WebGLProgramStage({
 
       const { sourceSec: rawTarget, instantaneousRate } = computeClipSourceTiming(
         layer.clip,
-        playheadSec,
+        sec,
       );
       const vidDur =
         Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null;
@@ -621,7 +638,7 @@ export function WebGLProgramStage({
         }
       }
 
-      const threshold = isPlaying ? 0.10 : 0.015;
+      const threshold = playing ? 0.10 : 0.015;
       if (vid.readyState < 1) {
         pendingVideoSeekRef.current[key] = targetSec;
       } else if (!vid.seeking && Math.abs(vid.currentTime - targetSec) > threshold) {
@@ -633,15 +650,55 @@ export function WebGLProgramStage({
         }
       }
 
-      if (isPlaying && vidDur !== null && rawTarget >= vidDur) {
+      if (playing && vidDur !== null && rawTarget >= vidDur) {
         if (!vid.paused) vid.pause();
-      } else if (isPlaying && vid.paused) {
+      } else if (playing && vid.paused) {
         void vid.play().catch(() => {});
-      } else if (!isPlaying && !vid.paused) {
+      } else if (!playing && !vid.paused) {
         vid.pause();
       }
     }
-  }, [playheadSec, isPlaying, playableLayers]);
+  }, []);
+
+  const syncGfxIframesAt = useCallback((sec: number) => {
+    for (const { clip } of activeGfxRef.current) {
+      const iframe = iframeRefs.current[clip.id];
+      if (!iframe?.contentWindow) continue;
+      const localTime = Math.max(0, sec - clip.start_sec);
+      iframe.contentWindow.postMessage(
+        { type: "solaris:seek", time: localTime },
+        "*",
+      );
+    }
+  }, []);
+
+  // Subscribe to PlayheadStore for imperative 60Hz video sync, paused redraws, GFX seeks, and transition styles
+  useEffect(() => {
+    const onPlayheadChange = (sec: number) => {
+      playheadRef.current = sec;
+      syncVideosAt(sec);
+      syncGfxIframesAt(sec);
+      applyTransitionStyleToCanvas(canvasRef.current, playableLayersRef.current, sec);
+      if (!isPlayingRef.current && hasVisualMediaRef.current) {
+        drawCurrentFrameRef.current();
+      }
+    };
+    return playheadStore.subscribe(onPlayheadChange);
+  }, [playheadStore, syncVideosAt, syncGfxIframesAt]);
+
+  // Sync backing video elements cleanly when playback state or active layers change
+  useEffect(() => {
+    syncVideosAt(playheadStore.getTime());
+  }, [playheadStore, isPlaying, playableLayers, syncVideosAt]);
+
+  // Apply transition preview style when active layers change
+  useLayoutEffect(() => {
+    applyTransitionStyleToCanvas(
+      canvasRef.current,
+      playableLayers,
+      playheadStore.getTime(),
+    );
+  }, [playheadStore, playableLayers]);
 
   // Redraw when paused/scrubbing or grade/media changes (avoid duplicating rAF uploads while playing)
   useEffect(() => {
@@ -653,7 +710,7 @@ export function WebGLProgramStage({
     if (!isPlaying) {
       drawCurrentFrame();
     }
-  }, [hasVisualMedia, isPlaying, drawCurrentFrame, playheadSec, grade, playableLayers]);
+  }, [hasVisualMedia, isPlaying, drawCurrentFrame, grade, playableLayers]);
 
   // Stable rAF redraw loop ONLY during active playback
   useEffect(() => {
@@ -679,7 +736,7 @@ export function WebGLProgramStage({
           srcWin.postMessage(
             {
               type: "solaris:seek",
-              time: Math.max(0, playheadRef.current - clip.start_sec),
+              time: Math.max(0, playheadStore.getTime() - clip.start_sec),
             },
             "*",
           );
@@ -689,20 +746,12 @@ export function WebGLProgramStage({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, []);
+  }, [playheadStore]);
 
-  // PostMessage seek to sandboxed GFX iframes
+  // PostMessage seek to sandboxed GFX iframes when active GFX clips change
   useEffect(() => {
-    for (const { clip } of normalizedGfxClips) {
-      const iframe = iframeRefs.current[clip.id];
-      if (!iframe?.contentWindow) continue;
-      const localTime = Math.max(0, playheadSec - clip.start_sec);
-      iframe.contentWindow.postMessage(
-        { type: "solaris:seek", time: localTime },
-        "*",
-      );
-    }
-  }, [playheadSec, normalizedGfxClips]);
+    syncGfxIframesAt(playheadStore.getTime());
+  }, [playheadStore, normalizedGfxClips, syncGfxIframesAt]);
 
   // Stable GFX srcDoc generation (includes trackId & start_sec so moved clips re-sync cleanly)
   const gfxKeySignature = normalizedGfxClips
@@ -916,16 +965,11 @@ export function WebGLProgramStage({
           ? Math.min(Math.max(width, 720), Math.max(540, Math.round(fittedDims.w * dpr)))
           : 720;
         const targetH = Math.max(2, Math.round((targetW * height) / Math.max(1, width)));
-        const transitionStyle = computeTransitionPreviewStyle(
-          playableLayers,
-          playheadSec,
-        );
         return (
           <canvas
             ref={canvasRef}
             width={targetW}
             height={targetH}
-            style={transitionStyle}
             className={`h-full w-full object-cover ${
               hasVisualMedia ? "opacity-100" : "pointer-events-none opacity-0"
             }`}
@@ -983,7 +1027,7 @@ export function WebGLProgramStage({
                     win.postMessage(
                       {
                         type: "solaris:seek",
-                        time: Math.max(0, playheadRef.current - clip.start_sec),
+                        time: Math.max(0, playheadStore.getTime() - clip.start_sec),
                       },
                       "*",
                     );
@@ -1005,7 +1049,7 @@ export function WebGLProgramStage({
               key={`cap:${clip.id}`}
               clip={clip}
               caption={clip.payload.caption}
-              playheadSec={playheadSec}
+              playheadStore={playheadStore}
               stageWidth={stageW}
               stageHeight={stageH}
               isPortrait={isPortrait}
@@ -1065,7 +1109,7 @@ const CAPTION_PRESET_BOX_CLASSES: Record<CaptionPreset, string> = {
 function CaptionOverlay({
   clip,
   caption,
-  playheadSec,
+  playheadStore,
   stageWidth,
   stageHeight,
   isPortrait,
@@ -1073,7 +1117,7 @@ function CaptionOverlay({
 }: {
   clip: Clip;
   caption: CaptionBlock;
-  playheadSec: number;
+  playheadStore: PlayheadStore;
   stageWidth: number;
   stageHeight: number;
   isPortrait: boolean;
@@ -1087,10 +1131,36 @@ function CaptionOverlay({
   const topPct = Math.max(12, Math.min(maxTop, 50 + clampedY * 78));
   const leftPct = 50 + clampedX * 100;
 
-  const words =
-    caption.words.length > 0
-      ? caption.words
-      : [{ text: clip.label, start_sec: clip.start_sec, end_sec: clip.start_sec + clip.duration_sec }];
+  const words = useMemo(
+    () =>
+      caption.words.length > 0
+        ? caption.words
+        : [{ text: clip.label, start_sec: clip.start_sec, end_sec: clip.start_sec + clip.duration_sec }],
+    [caption.words, clip.label, clip.start_sec, clip.duration_sec],
+  );
+
+  const wordSlices = useMemo(
+    () =>
+      words.map((w, idx) => {
+        const nextStart =
+          idx + 1 < words.length
+            ? words[idx + 1].start_sec
+            : clip.start_sec + clip.duration_sec;
+        const sliceStart = idx === 0 ? Math.min(clip.start_sec, w.start_sec) : w.start_sec;
+        const sliceEnd = Math.max(w.end_sec, nextStart, sliceStart + 0.05);
+        return { sliceStart, sliceEnd };
+      }),
+    [words, clip.start_sec, clip.duration_sec],
+  );
+
+  const wordStateKey = usePlayheadSelector(playheadStore, (sec) => {
+    let key = "";
+    for (let i = 0; i < wordSlices.length; i += 1) {
+      const { sliceStart, sliceEnd } = wordSlices[i];
+      key += sec >= sliceEnd ? "2" : sec >= sliceStart ? "1" : "0";
+    }
+    return key;
+  });
 
   const rawFontPx = isPortrait ? stageWidth * 0.052 : stageHeight * 0.054;
   const responsiveFontPx = Math.max(11, Math.round(rawFontPx));
@@ -1113,14 +1183,9 @@ function CaptionOverlay({
     >
       <div className={`inline-flex max-w-full flex-wrap justify-center gap-y-0.5 ${presetBoxClass}`}>
         {words.map((w, idx) => {
-          const nextStart =
-            idx + 1 < words.length
-              ? words[idx + 1].start_sec
-              : clip.start_sec + clip.duration_sec;
-          const sliceStart = idx === 0 ? Math.min(clip.start_sec, w.start_sec) : w.start_sec;
-          const sliceEnd = Math.max(w.end_sec, nextStart, sliceStart + 0.05);
-          const isActive = playheadSec >= sliceStart && playheadSec < sliceEnd;
-          const isSpoken = playheadSec >= sliceEnd;
+          const stateCode = wordStateKey[idx];
+          const isActive = stateCode === "1";
+          const isSpoken = stateCode === "2";
           const activeColor = caption.highlight_color || "#F7B733";
 
           const wordStyle: React.CSSProperties = isActive
