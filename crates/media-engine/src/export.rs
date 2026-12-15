@@ -5,12 +5,13 @@ use std::process::{Command, Stdio};
 
 use solaris_core_ir::{
     Clip, ClipKind, ColorGrade, ExportFormat, ExportQuality, ExportRequest, MediaAsset, MediaKind,
-    Project, RgbTriplet, SpeedRampPreset, TrackKind, TransitionKind,
+    Project, RgbTriplet, SpeedRampPreset, TrackKind, Transform2D, TransitionKind,
 };
 use uuid::Uuid;
 
 use crate::error::MediaError;
 use crate::ffmpeg::MediaToolchain;
+use crate::frames::has_any_visual_solo;
 use crate::gfx_render::OverlayImageSpec;
 
 struct TempFileGuard(PathBuf);
@@ -137,10 +138,7 @@ pub fn build_export_plan_with_options(
     let mut b_roll_audio_sources: Vec<(usize, &Clip, bool, f64)> = Vec::new();
 
     // Respect track.solo across visual tracks (V1, V2)
-    let any_visual_solo = project
-        .tracks
-        .iter()
-        .any(|t| matches!(t.kind, TrackKind::ARoll | TrackKind::BRoll) && t.solo);
+    let any_visual_solo = has_any_visual_solo(project);
 
     // Visual tracks: V1 (A-Roll) then V2 (B-Roll)
     for track_kind in [TrackKind::ARoll, TrackKind::BRoll] {
@@ -321,81 +319,16 @@ pub fn build_export_plan_with_options(
             v_idx += 1;
             let clip_tag = format!("vc{v_idx}");
 
-            let scale = sanitize_f64(clip.transform.scale, 1.0, 0.1, 4.0);
-            let scaled_w = ensure_even(((w as f64 * scale).round() as u32).max(2));
-            let scaled_h = ensure_even(((h as f64 * scale).round() as u32).max(2));
-            let ox = if clip.transform.x.is_finite() {
-                (clip.transform.x * w as f64).round() as i32
-            } else {
-                0
-            };
-            let oy = if clip.transform.y.is_finite() {
-                (clip.transform.y * h as f64).round() as i32
-            } else {
-                0
-            };
-
-            let reframe_prefix = if let Some(rf) = &clip.transform.smart_reframe
-                && rf.x.is_finite()
-                && rf.y.is_finite()
-                && rf.width.is_finite()
-                && rf.height.is_finite()
-                && rf.width > 0.05
-                && rf.height > 0.05
-            {
-                let rx = rf.x.clamp(0.0, 0.95);
-                let ry = rf.y.clamp(0.0, 0.95);
-                let rw = rf.width.clamp(0.05, 1.0 - rx);
-                let rh = rf.height.clamp(0.05, 1.0 - ry);
-                format!("crop=iw*{rw:.4}:ih*{rh:.4}:iw*{rx:.4}:ih*{ry:.4},")
-            } else {
-                String::new()
-            };
-
-            let (scale_crop_or_pad, overlay_ox, overlay_oy) = if scale >= 1.0 {
-                let crop_expr = if ox == 0 && oy == 0 {
-                    format!("crop={w}:{h}")
-                } else {
-                    format!(
-                        "crop={w}:{h}:clamp((iw-{w})/2-({ox}),0,iw-{w}):clamp((ih-{h})/2-({oy}),0,ih-{h})"
-                    )
-                };
-                (
-                    format!(
-                        "{reframe_prefix}scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=increase,{crop_expr}"
-                    ),
-                    0,
-                    0,
-                )
-            } else {
-                // Convert to RGBA before transparent padding so PiP clips never paint solid black over V1
-                (
-                    format!(
-                        "{reframe_prefix}scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=decrease,format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0.0"
-                    ),
-                    ox,
-                    oy,
-                )
-            };
-
-            let rotation_suffix = if clip.transform.rotation_deg.is_finite()
-                && clip.transform.rotation_deg.abs() > 0.05
-            {
-                let rad = clip.transform.rotation_deg.to_radians();
-                format!(",format=rgba,rotate={rad:.6}:c=none:ow=rotw({rad:.6}):oh=roth({rad:.6})")
-            } else {
-                String::new()
-            };
-
-            let opacity_suffix =
-                if clip.transform.opacity.is_finite() && clip.transform.opacity < 0.999 {
-                    format!(
-                        ",format=rgba,colorchannelmixer=aa={:.3}",
-                        clip.transform.opacity.clamp(0.0, 1.0)
-                    )
-                } else {
-                    String::new()
-                };
+            let tf = VideoTransformFilters::from_transform(&clip.transform, w, h);
+            let scale = tf.scale;
+            let ox = tf.ox;
+            let oy = tf.oy;
+            let reframe_prefix = tf.reframe_prefix;
+            let scale_crop_or_pad = tf.scale_crop_or_pad;
+            let overlay_ox = tf.overlay_ox;
+            let overlay_oy = tf.overlay_oy;
+            let rotation_suffix = tf.rotation_suffix;
+            let opacity_suffix = tf.opacity_suffix;
 
             let setpts_zero = build_video_setpts_expr(rate, clip.speed_ramp, eff_src_dur, None);
             let tpad_suffix = if pad_pre > 0.001 {
@@ -1236,7 +1169,124 @@ pub fn append_color_grade_filters(
     }
 }
 
-fn ensure_even(n: u32) -> u32 {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VideoTransformFilters {
+    pub scale: f64,
+    pub ox: i32,
+    pub oy: i32,
+    pub reframe_prefix: String,
+    pub scale_crop_or_pad: String,
+    pub overlay_ox: i32,
+    pub overlay_oy: i32,
+    pub has_rotation: bool,
+    pub rotation_suffix: String,
+    pub has_opacity: bool,
+    pub opacity_suffix: String,
+}
+
+impl VideoTransformFilters {
+    pub(crate) fn from_transform(transform: &Transform2D, w: u32, h: u32) -> Self {
+        let scale = sanitize_f64(transform.scale, 1.0, 0.1, 4.0);
+        let scaled_w = ensure_even(((w as f64 * scale).round() as u32).max(2));
+        let scaled_h = ensure_even(((h as f64 * scale).round() as u32).max(2));
+        let ox = if transform.x.is_finite() {
+            (transform.x * w as f64).round() as i32
+        } else {
+            0
+        };
+        let oy = if transform.y.is_finite() {
+            (transform.y * h as f64).round() as i32
+        } else {
+            0
+        };
+
+        let reframe_prefix = if let Some(rf) = &transform.smart_reframe
+            && rf.x.is_finite()
+            && rf.y.is_finite()
+            && rf.width.is_finite()
+            && rf.height.is_finite()
+            && rf.width > 0.05
+            && rf.height > 0.05
+        {
+            let rx = rf.x.clamp(0.0, 0.95);
+            let ry = rf.y.clamp(0.0, 0.95);
+            let rw = rf.width.clamp(0.05, 1.0 - rx);
+            let rh = rf.height.clamp(0.05, 1.0 - ry);
+            format!("crop=iw*{rw:.4}:ih*{rh:.4}:iw*{rx:.4}:ih*{ry:.4},")
+        } else {
+            String::new()
+        };
+
+        let (scale_crop_or_pad, overlay_ox, overlay_oy) = if scale >= 1.0 {
+            let crop_expr = if ox == 0 && oy == 0 {
+                format!("crop={w}:{h}")
+            } else {
+                format!(
+                    "crop={w}:{h}:clamp((iw-{w})/2-({ox}),0,iw-{w}):clamp((ih-{h})/2-({oy}),0,ih-{h})"
+                )
+            };
+            (
+                format!(
+                    "{reframe_prefix}scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=increase,{crop_expr}"
+                ),
+                0,
+                0,
+            )
+        } else {
+            // Convert to RGBA before transparent padding so PiP clips never paint solid black over V1
+            (
+                format!(
+                    "{reframe_prefix}scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=decrease,format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0.0"
+                ),
+                ox,
+                oy,
+            )
+        };
+
+        let has_rotation =
+            transform.rotation_deg.is_finite() && transform.rotation_deg.abs() > 0.05;
+        let rotation_suffix = if has_rotation {
+            let rad = transform.rotation_deg.to_radians();
+            format!(",format=rgba,rotate={rad:.6}:c=none:ow=rotw({rad:.6}):oh=roth({rad:.6})")
+        } else {
+            String::new()
+        };
+
+        let has_opacity = transform.opacity.is_finite() && transform.opacity < 0.999;
+        let opacity_suffix = if has_opacity {
+            format!(
+                ",format=rgba,colorchannelmixer=aa={:.3}",
+                transform.opacity.clamp(0.0, 1.0)
+            )
+        } else {
+            String::new()
+        };
+
+        Self {
+            scale,
+            ox,
+            oy,
+            reframe_prefix,
+            scale_crop_or_pad,
+            overlay_ox,
+            overlay_oy,
+            has_rotation,
+            rotation_suffix,
+            has_opacity,
+            opacity_suffix,
+        }
+    }
+
+    pub(crate) fn is_full_frame_opaque(&self) -> bool {
+        self.scale >= 1.0
+            && !self.has_rotation
+            && !self.has_opacity
+            && self.overlay_ox == 0
+            && self.overlay_oy == 0
+    }
+}
+
+pub(crate) fn ensure_even(n: u32) -> u32 {
     if n <= 2 { 2 } else { n & !1 }
 }
 

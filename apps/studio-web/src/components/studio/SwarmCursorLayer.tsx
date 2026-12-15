@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { AgentRole, EngineEventEnvelope } from "@solaris/engine-client";
+import { isReducedMotionPreferred } from "../../lib/swarmCursorPreference";
 
 export interface ActiveCursorState {
   agentId: string;
@@ -63,13 +64,6 @@ const CHOREOGRAPHY_ACTORS: Array<{
   { agentId: "mix-01", role: "mix", anchors: ["timeline.track.a2", "audio.mixer"], xBias: 0.72, label: "ducking -18 dB" },
 ];
 
-function escapeAttr(val: string): string {
-  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
-    return CSS.escape(val);
-  }
-  return val.replace(/["\\]/g, "\\$&");
-}
-
 function resolveAnchorCoordinates(
   anchor: string,
   xBias = 0.5,
@@ -84,7 +78,7 @@ function resolveAnchorCoordinates(
   // Exact timecode positioning on a timeline track lane (`timeline.track.g1@6.50`)
   if (baseAnchor.startsWith("timeline.track.") && Number.isFinite(parsedSec) && parsedSec >= 0) {
     const trackEl = document.querySelector<HTMLElement>(
-      `[data-cursor-anchor="${escapeAttr(baseAnchor)}"]`,
+      `[data-cursor-anchor="${CSS.escape(baseAnchor)}"]`,
     );
     const laneEl = trackEl?.querySelector<HTMLElement>("[data-timeline-lane]") ?? trackEl;
     if (laneEl) {
@@ -109,8 +103,8 @@ function resolveAnchorCoordinates(
 
   const prefix = baseAnchor.split(".").slice(0, 2).join(".");
   const rawEl =
-    document.querySelector<HTMLElement>(`[data-cursor-anchor="${escapeAttr(baseAnchor)}"]`) ??
-    document.querySelector<HTMLElement>(`[data-cursor-anchor="${escapeAttr(prefix)}"]`) ??
+    document.querySelector<HTMLElement>(`[data-cursor-anchor="${CSS.escape(baseAnchor)}"]`) ??
+    document.querySelector<HTMLElement>(`[data-cursor-anchor="${CSS.escape(prefix)}"]`) ??
     document.querySelector<HTMLElement>(`[data-cursor-anchor="timeline"]`);
   if (!rawEl) return null;
   // Target the timeline lane directly when anchoring to a track row so cursors never cover mute/solo/lock headers
@@ -143,6 +137,40 @@ interface SwarmCursorLayerProps {
 
 const CURSOR_IDLE_TTL_MS = 5200;
 
+function usePrefersReducedMotion(): boolean {
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(
+    () => isReducedMotionPreferred(),
+  );
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setPrefersReducedMotion(mediaQuery.matches);
+
+    const handleChange = (event: MediaQueryListEvent) => {
+      setPrefersReducedMotion(event.matches);
+    };
+
+    if (typeof mediaQuery.addEventListener === "function") {
+      mediaQuery.addEventListener("change", handleChange);
+      return () => mediaQuery.removeEventListener("change", handleChange);
+    }
+
+    if (typeof mediaQuery.addListener === "function") {
+      mediaQuery.addListener(handleChange);
+      return () => mediaQuery.removeListener(handleChange);
+    }
+    return undefined;
+  }, []);
+
+  return prefersReducedMotion;
+}
+
 export function SwarmCursorLayer({
   enabled,
   swarmActive = false,
@@ -150,6 +178,7 @@ export function SwarmCursorLayer({
   events = [],
   totalDurationSec = 24,
 }: SwarmCursorLayerProps) {
+  const prefersReducedMotion = usePrefersReducedMotion();
   const [cursors, setCursors] = useState<Record<string, ActiveCursorState>>({});
   const cursorsRef = useRef<Record<string, ActiveCursorState>>(cursors);
   cursorsRef.current = cursors;
@@ -239,9 +268,6 @@ export function SwarmCursorLayer({
 
     if (batchUpdates.length === 0) return;
 
-    const reducedMotion =
-      typeof window !== "undefined" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const resolvedUpdates: ActiveCursorState[] = [];
     for (const upd of batchUpdates) {
       const actorBias =
@@ -251,7 +277,7 @@ export function SwarmCursorLayer({
         upd.anchor,
         actorBias,
         totalDurationSec,
-        !upd.isCommit && !reducedMotion,
+        !upd.isCommit && !prefersReducedMotion,
       );
       if (!coords) continue;
       resolvedUpdates.push({
@@ -276,15 +302,13 @@ export function SwarmCursorLayer({
       }
       return next;
     });
-  }, [enabled, events, totalDurationSec]);
+  }, [enabled, events, totalDurationSec, prefersReducedMotion]);
 
   const activeRolesKey = activeRoles.join(",");
 
   // High-responsiveness scanning micro-motions during real Swarm LLM streaming gaps
   useEffect(() => {
-    if (!enabled || !swarmActive) return;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reduced) return;
+    if (!enabled || !swarmActive || prefersReducedMotion) return;
 
     const roleList = activeRolesKey ? (activeRolesKey.split(",") as AgentRole[]) : [];
 
@@ -393,7 +417,7 @@ export function SwarmCursorLayer({
       clearTimeout(initial);
       clearInterval(interval);
     };
-  }, [enabled, swarmActive, activeRolesKey, totalDurationSec]);
+  }, [enabled, swarmActive, activeRolesKey, totalDurationSec, prefersReducedMotion]);
 
   // Expire idle cursors cleanly after inactivity (tracked via lastRealEventAt)
   useEffect(() => {

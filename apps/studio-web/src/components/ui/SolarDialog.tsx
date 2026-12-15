@@ -1,0 +1,167 @@
+import {
+  useEffect,
+  useRef,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import {
+  focusFirstInContainer,
+  getFocusableElements,
+  restoreFocus,
+} from "../../lib/focusManagement";
+
+export interface SolarDialogProps {
+  open: boolean;
+  onClose?: () => void;
+  variant?: "modal" | "drawer";
+  "aria-labelledby"?: string;
+  "aria-label"?: string;
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  dismissible?: boolean;
+  className?: string;
+  children: ReactNode;
+}
+
+const VARIANT_CLASSES: Record<NonNullable<SolarDialogProps["variant"]>, string> = {
+  modal: "open:grid open:place-items-center",
+  drawer: "open:flex open:justify-end",
+};
+
+export function SolarDialog({
+  open,
+  onClose,
+  variant = "modal",
+  "aria-labelledby": ariaLabelledBy,
+  "aria-label": ariaLabel,
+  initialFocusRef,
+  dismissible = true,
+  className = "",
+  children,
+}: SolarDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const previousActiveElementRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const pointerDownOnBackdropRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const dismissibleRef = useRef(dismissible);
+  dismissibleRef.current = dismissible;
+  const initialFocusRefHolder = useRef(initialFocusRef);
+  initialFocusRefHolder.current = initialFocusRef;
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    if (open && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      previousActiveElementRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+
+      focusFirstInContainer(dialog, initialFocusRefHolder.current?.current ?? null);
+    } else if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      if (dialog.open) {
+        dialog.close();
+      }
+      const prev = previousActiveElementRef.current;
+      previousActiveElementRef.current = null;
+      restoreFocus(prev);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const handleCancel = (event: Event) => {
+      event.preventDefault();
+      if (dismissibleRef.current) {
+        onCloseRef.current?.();
+      }
+    };
+
+    dialog.addEventListener("cancel", handleCancel);
+    return () => {
+      dialog.removeEventListener("cancel", handleCancel);
+      if (dialog.open) {
+        dialog.close();
+      }
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        const prev = previousActiveElementRef.current;
+        previousActiveElementRef.current = null;
+        restoreFocus(prev);
+      }
+    };
+  }, []);
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDialogElement>) => {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      if (!dismissible) {
+        event.preventDefault();
+      }
+      return;
+    }
+
+    if (event.key === "Tab") {
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusables = getFocusableElements(dialog);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+
+      if (event.shiftKey) {
+        if (active === first || active === dialog || !dialog.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDialogElement>) => {
+    pointerDownOnBackdropRef.current = event.target === dialogRef.current;
+  };
+
+  const handleClick = (event: ReactMouseEvent<HTMLDialogElement>) => {
+    const clickedBackdrop =
+      pointerDownOnBackdropRef.current && event.target === dialogRef.current;
+    pointerDownOnBackdropRef.current = false;
+    if (dismissible && clickedBackdrop) {
+      onClose?.();
+    }
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      tabIndex={-1}
+      aria-labelledby={ariaLabelledBy}
+      aria-label={ariaLabel}
+      onKeyDown={handleKeyDown}
+      onPointerDown={handlePointerDown}
+      onClick={handleClick}
+      className={`solar-dialog fixed inset-0 z-50 ${VARIANT_CLASSES[variant]} ${className}`}
+    >
+      {open ? children : null}
+    </dialog>
+  );
+}

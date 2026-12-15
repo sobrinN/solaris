@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { LogEntry, LogLevel } from "@solaris/engine-client";
+import { SolarToggleButton } from "../ui/SolarToggleGroup";
 
 interface DiagnosticLogListProps {
   logs: LogEntry[];
@@ -39,7 +40,7 @@ export function DiagnosticLogList({
 
   if (logs.length === 0) {
     return (
-      <div className="rounded-xl border border-dashed border-areia/12 py-12 text-center text-xs text-areia/45">
+      <div className="rounded-xl border border-dashed border-areia/12 py-12 text-center text-xs text-text-muted">
         {emptyMessage}
       </div>
     );
@@ -61,8 +62,9 @@ export function DiagnosticLogList({
                   : "border-areia/10 bg-void/65"
             }`}
           >
-            <button
-              type="button"
+            <SolarToggleButton
+              mode="expanded"
+              active={hasDetails ? isExpanded : undefined}
               disabled={!hasDetails}
               onClick={() =>
                 hasDetails &&
@@ -71,7 +73,7 @@ export function DiagnosticLogList({
               className="flex w-full items-start gap-2 text-left disabled:cursor-default"
             >
               {hasDetails ? (
-                <span className="mt-0.5 shrink-0 text-areia/45">
+                <span className="mt-0.5 shrink-0 text-icon-muted" aria-hidden="true">
                   {isExpanded ? (
                     <ChevronDown className="h-3 w-3" />
                   ) : (
@@ -79,7 +81,7 @@ export function DiagnosticLogList({
                   )}
                 </span>
               ) : (
-                <span className="inline-block h-3 w-3 shrink-0" />
+                <span className="inline-block h-3 w-3 shrink-0" aria-hidden="true" />
               )}
               <span className="tabular-nums shrink-0 text-[10px] text-areia/50">
                 {entry.timestamp.slice(11, 19)}
@@ -95,7 +97,7 @@ export function DiagnosticLogList({
               <span className="min-w-0 flex-1 break-words text-areia/90">
                 {entry.message}
               </span>
-            </button>
+            </SolarToggleButton>
             {hasDetails && isExpanded && (
               <pre className="mt-1.5 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-areia/10 bg-void/90 p-2.5 text-[10px] leading-relaxed text-areia/80">
                 {entry.details}

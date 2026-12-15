@@ -97,27 +97,6 @@ pub fn estimate_default_reframe(
     })
 }
 
-pub fn analyze_media_file(
-    toolchain: &MediaToolchain,
-    path: &Path,
-    kind: MediaKind,
-    proxy_output_path: Option<&Path>,
-) -> MediaIntelligenceManifest {
-    let mut manifest = probe_and_analyze_fast(toolchain, path, kind);
-    if !manifest.analyzed {
-        return manifest;
-    }
-
-    if kind == MediaKind::Video
-        && let Some(proxy_out) = proxy_output_path
-        && generate_proxy(toolchain, path, proxy_out, 720).is_ok()
-    {
-        manifest.proxy_path = Some(proxy_out.to_string_lossy().to_string());
-    }
-
-    manifest
-}
-
 pub fn detect_scene_cuts(
     toolchain: &MediaToolchain,
     path: &Path,
@@ -191,43 +170,6 @@ pub fn analyze_silences_and_loudness(
     Ok((silences, lufs))
 }
 
-pub fn detect_silences(
-    toolchain: &MediaToolchain,
-    path: &Path,
-    noise_db: f64,
-    min_duration_sec: f64,
-) -> Result<Vec<TimeSpan>, MediaError> {
-    let ffmpeg = toolchain
-        .ffmpeg_path
-        .as_ref()
-        .ok_or_else(|| MediaError::ToolchainUnavailable("ffmpeg not found".to_string()))?;
-
-    let probed_duration = probe_media(toolchain, path)
-        .ok()
-        .map(|p| p.duration_sec)
-        .filter(|&d| d.is_finite() && d > 0.0);
-
-    let filter = format!("silencedetect=n={noise_db}dB:d={min_duration_sec}");
-    let out = Command::new(ffmpeg)
-        .args(["-hide_banner", "-vn", "-i"])
-        .arg(path)
-        .args(["-af", &filter, "-f", "null", "-"])
-        .output()?;
-
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        return Err(MediaError::ProcessFailed(stderr.to_string()));
-    }
-    Ok(parse_silencedetect_stderr_with_duration(
-        &stderr,
-        probed_duration,
-    ))
-}
-
-pub fn parse_silencedetect_stderr(stderr: &str) -> Vec<TimeSpan> {
-    parse_silencedetect_stderr_with_duration(stderr, None)
-}
-
 pub fn parse_silencedetect_stderr_with_duration(
     stderr: &str,
     total_duration_sec: Option<f64>,
@@ -275,28 +217,6 @@ pub fn parse_silencedetect_stderr_with_duration(
     spans
 }
 
-pub fn measure_loudness(
-    toolchain: &MediaToolchain,
-    path: &Path,
-) -> Result<Option<f64>, MediaError> {
-    let ffmpeg = toolchain
-        .ffmpeg_path
-        .as_ref()
-        .ok_or_else(|| MediaError::ToolchainUnavailable("ffmpeg not found".to_string()))?;
-
-    let out = Command::new(ffmpeg)
-        .args(["-hide_banner", "-vn", "-i"])
-        .arg(path)
-        .args(["-af", "ebur128=framelog=verbose", "-f", "null", "-"])
-        .output()?;
-
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        return Err(MediaError::ProcessFailed(stderr.to_string()));
-    }
-    Ok(parse_ebur128_integrated_lufs(&stderr))
-}
-
 pub fn parse_ebur128_integrated_lufs(stderr: &str) -> Option<f64> {
     let mut last_i: Option<f64> = None;
     for line in stderr.lines() {
@@ -312,15 +232,6 @@ pub fn parse_ebur128_integrated_lufs(stderr: &str) -> Option<f64> {
     last_i
 }
 
-pub fn extract_waveform_peaks(
-    toolchain: &MediaToolchain,
-    path: &Path,
-    bucket_count: usize,
-) -> Result<Vec<f32>, MediaError> {
-    let (peaks, _beats) = extract_waveform_and_beats(toolchain, path, bucket_count)?;
-    Ok(peaks)
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct AudioAnalysisResult {
     pub waveform_peaks: Vec<f32>,
@@ -331,15 +242,6 @@ pub struct AudioAnalysisResult {
     pub energy_sections: Vec<AudioEnergySection>,
     pub sfx_peak_onset_sec: Option<f64>,
     pub sfx_tail_decay_sec: Option<f64>,
-}
-
-pub fn extract_waveform_and_beats(
-    toolchain: &MediaToolchain,
-    path: &Path,
-    bucket_count: usize,
-) -> Result<(Vec<f32>, Vec<f64>), MediaError> {
-    let intel = extract_audio_intelligence(toolchain, path, bucket_count)?;
-    Ok((intel.waveform_peaks, intel.beats))
 }
 
 pub fn extract_audio_intelligence(
@@ -987,16 +889,6 @@ pub fn analyze_audio_samples(
 /// Spectral-flux + DP beat detector running directly on decoded mono PCM samples.
 pub fn detect_beats_from_f32_samples(samples: &[f32], sample_rate: f64) -> Vec<f64> {
     analyze_audio_samples(samples, sample_rate, 0).beats
-}
-
-pub fn generate_proxy(
-    toolchain: &MediaToolchain,
-    input: &Path,
-    output: &Path,
-    max_height: u32,
-) -> Result<(), MediaError> {
-    let caps = toolchain.detect_capabilities();
-    generate_proxy_with_encoders(toolchain, input, output, max_height, &caps.hw_encoders)
 }
 
 pub fn generate_proxy_with_encoders(

@@ -471,24 +471,6 @@ pub fn transcribe_via_whisper_cli(
     parse_whisper_json(&raw)
 }
 
-pub fn transcribe_via_ffmpeg_whisper(
-    toolchain: &MediaToolchain,
-    path: &Path,
-    model_path: &Path,
-    language: Option<&str>,
-    work_dir: &Path,
-) -> Result<Vec<TranscriptWord>, MediaError> {
-    let caps = toolchain.detect_capabilities();
-    transcribe_via_ffmpeg_whisper_checked(
-        toolchain,
-        caps.has_whisper_filter,
-        path,
-        model_path,
-        language,
-        work_dir,
-    )
-}
-
 pub fn transcribe_via_ffmpeg_whisper_checked(
     toolchain: &MediaToolchain,
     has_whisper_filter: bool,
