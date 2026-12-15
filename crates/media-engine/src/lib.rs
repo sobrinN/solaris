@@ -17,11 +17,10 @@ pub use analyze::{
 };
 pub use error::MediaError;
 pub use export::{
-    ExportFfmpegPlan, ExportPlanOptions, LookPresetSpec, NAMED_LOOK_PRESETS,
-    append_color_grade_filters, build_atempo_filters, build_color_grade_core_filters,
-    build_export_plan, build_export_plan_with_options, build_video_setpts_expr,
-    escape_ffmpeg_filter_path, execute_export, execute_export_with_progress,
-    resolve_effective_color_grade, xfade_transition_name,
+    ExportFfmpegPlan, ExportPlanOptions, append_color_grade_filters, build_atempo_filters,
+    build_color_grade_core_filters, build_export_plan, build_export_plan_with_options,
+    build_video_setpts_expr, escape_ffmpeg_filter_path, execute_export,
+    execute_export_with_progress, xfade_transition_name,
 };
 pub use ffmpeg::{MediaToolchain, ToolchainCapabilities, detect_chromium_binary};
 pub use frames::{
@@ -47,6 +46,7 @@ pub use gfx_render::{
 pub use lut::{ParsedCubeLut, parse_cube_file, parse_cube_str};
 pub use probe::{ProbeSummary, parse_ffprobe_json, probe_media};
 pub use s3_storage::{S3Storage, S3StorageConfig};
+pub use solaris_core_ir::{LookPresetSpec, NAMED_LOOK_PRESETS, resolve_effective_color_grade};
 pub use storage::{AssetStorage, LocalFsStorage};
 pub use transcribe::{
     discover_whisper_model, extract_audio_for_stt, parse_whisper_json,
