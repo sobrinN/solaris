@@ -2382,4 +2382,237 @@ mod tests {
             "Captured 7 timeline frame(s) in initial audit and re-verified 5 repaired clip frame(s)."
         );
     }
+
+    #[tokio::test]
+    async fn inspect_playback_frames_uses_batch_capture_and_preserves_error_isolation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct VisionBatchBackend {
+            inner: QaMockBackend,
+            single_calls: AtomicUsize,
+            batch_calls: AtomicUsize,
+            cursor_pulses: AtomicUsize,
+            playhead_seeks: AtomicUsize,
+        }
+
+        impl SolarisBackend for VisionBatchBackend {
+            fn list_projects(&self) -> BoxFuture<'_, Result<Vec<serde_json::Value>, AgentError>> {
+                self.inner.list_projects()
+            }
+            fn create_project(
+                &self,
+                name: String,
+                aspect: Option<AspectPreset>,
+                brand: Option<String>,
+                prompt: Option<String>,
+                template: Option<String>,
+            ) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner
+                    .create_project(name, aspect, brand, prompt, template)
+            }
+            fn get_project(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.get_project(id)
+            }
+            fn apply_op(
+                &self,
+                id: &str,
+                cmd: TimelineCommand,
+                meta: CommandMeta,
+            ) -> BoxFuture<'_, Result<(OpResult, Project), AgentError>> {
+                self.inner.apply_op(id, cmd, meta)
+            }
+            fn undo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.undo(id)
+            }
+            fn redo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.redo(id)
+            }
+            fn acquire_track_lock(
+                &self,
+                pid: &str,
+                tid: &str,
+                aid: &str,
+                role: AgentRole,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.acquire_track_lock(pid, tid, aid, role)
+            }
+            fn release_track_lock(
+                &self,
+                pid: &str,
+                tid: &str,
+                aid: &str,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.release_track_lock(pid, tid, aid)
+            }
+            fn import_media_paths(
+                &self,
+                pid: &str,
+                paths: Vec<(String, Option<String>)>,
+            ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
+                self.inner.import_media_paths(pid, paths)
+            }
+            fn transcribe_media(
+                &self,
+                pid: &str,
+                mid: &str,
+                lang: Option<String>,
+            ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
+                self.inner.transcribe_media(pid, mid, lang)
+            }
+            fn extract_keyframes(
+                &self,
+                pid: &str,
+                mid: &str,
+                ts: Vec<f64>,
+            ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
+                self.inner.extract_keyframes(pid, mid, ts)
+            }
+            fn capture_preview_frame(
+                &self,
+                pid: &str,
+                ts: f64,
+            ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.capture_preview_frame(pid, ts)
+            }
+            fn capture_preview_frames(
+                &self,
+                _pid: &str,
+                timestamps_sec: Vec<f64>,
+            ) -> BoxFuture<'_, Result<Vec<Result<CapturedFrame, AgentError>>, AgentError>>
+            {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let mut out = Vec::with_capacity(timestamps_sec.len());
+                    for (idx, ts) in timestamps_sec.into_iter().enumerate() {
+                        if idx == 1 {
+                            out.push(Err(AgentError::ToolError("simulated frame failure".into())));
+                        } else {
+                            out.push(Ok(CapturedFrame {
+                                time_sec: ts,
+                                width: 1080,
+                                height: 1920,
+                                png_base64: "iVBORw0KGgo=".to_string(),
+                                note: "mock batch frame".to_string(),
+                            }));
+                        }
+                    }
+                    Ok(out)
+                })
+            }
+            fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
+                self.inner.list_brands()
+            }
+            fn get_brand(&self, bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
+                self.inner.get_brand(bid)
+            }
+            fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
+                self.inner.list_assets()
+            }
+            fn save_asset(
+                &self,
+                a: SavedCodeAsset,
+            ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
+                self.inner.save_asset(a)
+            }
+            fn start_export(
+                &self,
+                pid: &str,
+                req: ExportRequest,
+            ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
+                self.inner.start_export(pid, req)
+            }
+            fn emit_cursor_pulse(
+                &self,
+                pid: &str,
+                aid: &str,
+                role: AgentRole,
+                anchor: &str,
+                label: &str,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.cursor_pulses.fetch_add(1, Ordering::SeqCst);
+                self.inner.emit_cursor_pulse(pid, aid, role, anchor, label)
+            }
+            fn emit_playhead_seek(
+                &self,
+                pid: &str,
+                t: f64,
+                aid: &str,
+                role: AgentRole,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.playhead_seeks.fetch_add(1, Ordering::SeqCst);
+                self.inner.emit_playhead_seek(pid, t, aid, role)
+            }
+        }
+
+        let proj = Project::new_default("vision_batch_qa", AspectPreset::Vertical9x16);
+        let mut engine = ProjectEngine::new(proj);
+        for (idx, start) in [0.0, 2.5, 5.0, 7.5].iter().enumerate() {
+            engine
+                .apply(
+                    TimelineCommand::PlaceGfx {
+                        track_id: "g1".into(),
+                        clip_id: format!("g1-scene-{idx}"),
+                        label: format!("Scene {idx}"),
+                        start_sec: *start,
+                        duration_sec: 2.5,
+                        gfx: GfxInstance {
+                            asset_id: None,
+                            props: serde_json::json!({}),
+                            inline_html: Some(format!(r#"<div class="clip">Scene {idx}</div>"#)),
+                            motion_assertions: Vec::new(),
+                        },
+                    },
+                    CommandMeta::default(),
+                )
+                .unwrap();
+        }
+        let proj_snapshot = engine.project().clone();
+        let backend = VisionBatchBackend {
+            inner: QaMockBackend {
+                engine: RwLock::new(engine),
+            },
+            single_calls: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            cursor_pulses: AtomicUsize::new(0),
+            playhead_seeks: AtomicUsize::new(0),
+        };
+        let cancel = CancellationToken::new();
+        let mut checks = Vec::new();
+
+        let inspection = super::vision::inspect_playback_frames(
+            &backend,
+            None,
+            None,
+            false,
+            &proj_snapshot,
+            None,
+            &cancel,
+            &mut checks,
+        )
+        .await;
+
+        assert_eq!(
+            backend.single_calls.load(Ordering::SeqCst),
+            0,
+            "inspect_playback_frames must not call single-frame capture_preview_frame"
+        );
+        assert_eq!(
+            backend.batch_calls.load(Ordering::SeqCst),
+            1,
+            "inspect_playback_frames must call capture_preview_frames exactly once"
+        );
+        let pulses = backend.cursor_pulses.load(Ordering::SeqCst);
+        let seeks = backend.playhead_seeks.load(Ordering::SeqCst);
+        assert!(
+            pulses >= 3,
+            "expected multiple sample timestamps, got {pulses}"
+        );
+        assert_eq!(pulses, seeks);
+        assert_eq!(
+            inspection.frames_inspected,
+            pulses - 1,
+            "one simulated Err slot must be filtered out while remaining Ok frames succeed"
+        );
+    }
 }

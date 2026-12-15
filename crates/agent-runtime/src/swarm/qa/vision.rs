@@ -482,66 +482,76 @@ pub(super) async fn inspect_playback_frames(
     let mut captured_by_clip: HashMap<String, CapturedClipFrame> = HashMap::new();
     let mut frame_manifest = Vec::new();
 
-    for ts in sample_times {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let active_gfx = active_gfx_clips_at(project, ts);
-        let g1_meta = active_gfx.first();
-        let inspect_anchor = g1_meta
-            .map(|(cid, _, _, _)| format!("timeline.clip.{cid}"))
-            .unwrap_or_else(|| "program.stage".to_string());
-        let inspect_label = g1_meta
-            .map(|(_, lbl, _, _)| format!("inspect {}", lbl.chars().take(16).collect::<String>()))
-            .unwrap_or_else(|| format!("inspect @ {ts:.1}s"));
-        let _ = backend
-            .emit_cursor_pulse(
-                &project.id,
-                "inspector-01",
-                AgentRole::Inspector,
-                &inspect_anchor,
-                &inspect_label,
-            )
-            .await;
-        let _ = backend
-            .emit_playhead_seek(&project.id, ts, "inspector-01", AgentRole::Inspector)
-            .await;
-        if let Ok(frame) = backend.capture_preview_frame(&project.id, ts).await {
-            let timeline_time_sec = (ts * 100.0).round() / 100.0;
-            for (cid, _, start_sec, duration_sec) in &active_gfx {
-                let local_t = ((ts - *start_sec).clamp(0.0, *duration_sec) * 100.0).round() / 100.0;
-                captured_by_clip
-                    .entry(cid.clone())
-                    .or_insert_with(|| CapturedClipFrame {
-                        png_base64: frame.png_base64.clone(),
-                        local_time_sec: local_t,
-                    });
+    if !cancel.is_cancelled() {
+        let batch_results = backend
+            .capture_preview_frames(&project.id, sample_times.clone())
+            .await
+            .unwrap_or_default();
+
+        for (ts, frame_res) in sample_times.into_iter().zip(batch_results) {
+            if cancel.is_cancelled() {
+                break;
             }
-            let (local_time_sec, clip_duration_sec) = if let Some((_, _, start_sec, duration_sec)) =
-                g1_meta
-            {
-                let local_t = ((ts - *start_sec).clamp(0.0, *duration_sec) * 100.0).round() / 100.0;
-                let dur_rounded = (*duration_sec * 100.0).round() / 100.0;
-                (Some(local_t), Some(dur_rounded))
-            } else {
-                (None, None)
-            };
-            frame_manifest.push(json!({
-                "frame_index": captured.len() + 1,
-                "time_sec": timeline_time_sec,
-                "local_time_sec": local_time_sec,
-                "clip_duration_sec": clip_duration_sec,
-                "clip_id": g1_meta.map(|(id, _, _, _)| id.as_str()),
-                "label": g1_meta.map(|(_, lbl, _, _)| lbl.as_str()),
-                "track_clips": {
-                    "v1": active_clip_ids_on_track(project, "v1", ts),
-                    "v2": active_clip_ids_on_track(project, "v2", ts),
-                    "g1": active_clip_ids_on_track(project, "g1", ts),
-                    "t1": active_clip_ids_on_track(project, "t1", ts),
-                    "t2": active_clip_ids_on_track(project, "t2", ts),
-                },
-            }));
-            captured.push(frame);
+            let active_gfx = active_gfx_clips_at(project, ts);
+            let g1_meta = active_gfx.first();
+            let inspect_anchor = g1_meta
+                .map(|(cid, _, _, _)| format!("timeline.clip.{cid}"))
+                .unwrap_or_else(|| "program.stage".to_string());
+            let inspect_label = g1_meta
+                .map(|(_, lbl, _, _)| {
+                    format!("inspect {}", lbl.chars().take(16).collect::<String>())
+                })
+                .unwrap_or_else(|| format!("inspect @ {ts:.1}s"));
+            let _ = backend
+                .emit_cursor_pulse(
+                    &project.id,
+                    "inspector-01",
+                    AgentRole::Inspector,
+                    &inspect_anchor,
+                    &inspect_label,
+                )
+                .await;
+            let _ = backend
+                .emit_playhead_seek(&project.id, ts, "inspector-01", AgentRole::Inspector)
+                .await;
+            if let Ok(frame) = frame_res {
+                let timeline_time_sec = (ts * 100.0).round() / 100.0;
+                for (cid, _, start_sec, duration_sec) in &active_gfx {
+                    let local_t =
+                        ((ts - *start_sec).clamp(0.0, *duration_sec) * 100.0).round() / 100.0;
+                    captured_by_clip
+                        .entry(cid.clone())
+                        .or_insert_with(|| CapturedClipFrame {
+                            png_base64: frame.png_base64.clone(),
+                            local_time_sec: local_t,
+                        });
+                }
+                let (local_time_sec, clip_duration_sec) =
+                    if let Some((_, _, start_sec, duration_sec)) = g1_meta {
+                        let local_t =
+                            ((ts - *start_sec).clamp(0.0, *duration_sec) * 100.0).round() / 100.0;
+                        let dur_rounded = (*duration_sec * 100.0).round() / 100.0;
+                        (Some(local_t), Some(dur_rounded))
+                    } else {
+                        (None, None)
+                    };
+                frame_manifest.push(json!({
+                    "frame_index": captured.len() + 1,
+                    "time_sec": timeline_time_sec,
+                    "local_time_sec": local_time_sec,
+                    "clip_duration_sec": clip_duration_sec,
+                    "clip_id": g1_meta.map(|(id, _, _, _)| id.as_str()),
+                    "label": g1_meta.map(|(_, lbl, _, _)| lbl.as_str()),
+                    "track_clips": {
+                        "v1": active_clip_ids_on_track(project, "v1", ts),
+                        "v2": active_clip_ids_on_track(project, "v2", ts),
+                        "g1": active_clip_ids_on_track(project, "g1", ts),
+                        "t1": active_clip_ids_on_track(project, "t1", ts),
+                        "t2": active_clip_ids_on_track(project, "t2", ts),
+                    },
+                }));
+                captured.push(frame);
+            }
         }
     }
 
