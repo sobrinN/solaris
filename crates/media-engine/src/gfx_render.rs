@@ -439,13 +439,20 @@ impl ChromiumCdpSession {
             viewport: (width, height, 1.0),
         };
 
-        // Configure offline network isolation, transparent RGBA background, and exact viewport
+        // Configure offline network isolation, navigation lockdown, transparent RGBA background, and exact viewport
         session.send_command("Page.enable", json!({}))?;
+        session.send_command("Page.setLifecycleEventsEnabled", json!({ "enabled": true }))?;
         session.send_command("Network.enable", json!({}))?;
         session.send_command(
             "Network.setBlockedURLs",
             json!({
-                "urls": ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"]
+                "urls": ["file://*", "http://*/*", "https://*/*", "ws://*/*", "wss://*/*"]
+            }),
+        )?;
+        session.send_command(
+            "Fetch.enable",
+            json!({
+                "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
             }),
         )?;
         session.send_command(
@@ -487,6 +494,79 @@ impl ChromiumCdpSession {
         Ok(())
     }
 
+    fn send_command_no_wait(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<(), MediaError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        self.ws.send_text(&payload)
+    }
+
+    fn handle_cdp_event(&mut self, val: &serde_json::Value) -> Result<(), MediaError> {
+        let Some(method) = val.get("method").and_then(|m| m.as_str()) else {
+            return Ok(());
+        };
+        match method {
+            "Fetch.requestPaused" => {
+                if let Some(params) = val.get("params")
+                    && let Some(request_id) = params.get("requestId").and_then(|v| v.as_str())
+                {
+                    let url = params
+                        .get("request")
+                        .and_then(|r| r.get("url"))
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("");
+                    if is_allowed_overlay_url(url) {
+                        self.send_command_no_wait(
+                            "Fetch.continueRequest",
+                            json!({ "requestId": request_id }),
+                        )?;
+                    } else {
+                        self.send_command_no_wait(
+                            "Fetch.failRequest",
+                            json!({
+                                "requestId": request_id,
+                                "errorReason": "BlockedByClient",
+                            }),
+                        )?;
+                    }
+                }
+            }
+            "Page.frameRequestedNavigation" => {
+                let url = val
+                    .get("params")
+                    .and_then(|p| p.get("url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("");
+                if !url.is_empty() && !is_allowed_overlay_url(url) {
+                    let _ = self.send_command_no_wait("Page.stopLoading", json!({}));
+                }
+            }
+            "Page.frameNavigated" => {
+                if let Some(frame) = val.get("params").and_then(|p| p.get("frame")) {
+                    let is_top_level = frame.get("parentId").is_none();
+                    let url = frame.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                    if is_top_level && !url.is_empty() && !is_allowed_overlay_url(url) {
+                        let _ = self.send_command_no_wait("Page.stopLoading", json!({}));
+                        return Err(MediaError::ProcessFailed(format!(
+                            "blocked forbidden top-level navigation to '{url}'"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn send_command(
         &mut self,
         method: &str,
@@ -518,40 +598,57 @@ impl ChromiumCdpSession {
                     .cloned()
                     .unwrap_or(serde_json::Value::Null));
             }
+            self.handle_cdp_event(&val)?;
         }
         Err(MediaError::ProcessFailed(format!(
             "timed out waiting for CDP response to {method}"
         )))
     }
 
-    fn navigate_and_wait(&mut self, html_path: &Path) -> Result<(), MediaError> {
-        let file_url = path_to_file_uri(html_path).map_err(|e| {
-            MediaError::StorageError(format!(
-                "failed to canonicalize overlay HTML '{}': {e}",
-                html_path.display()
-            ))
-        })?;
-        self.navigate_url_and_wait(&file_url)
-    }
-
-    fn navigate_html_in_memory(
-        &mut self,
-        html: &str,
-        fallback_dir: &Path,
-        clip_idx: usize,
-    ) -> Result<(), MediaError> {
-        let b64 = BASE64_STANDARD.encode(html.as_bytes());
-        if b64.len() <= 1_500_000 {
-            let data_url = format!("data:text/html;charset=utf-8;base64,{b64}");
-            self.navigate_url_and_wait(&data_url)
-        } else {
-            let fallback_path = fallback_dir.join(format!("audit_{clip_idx}.html"));
-            fs::write(&fallback_path, html)?;
-            self.navigate_and_wait(&fallback_path)
+    fn assert_opaque_origin_frame(&mut self) -> Result<(), MediaError> {
+        let tree = self.send_command("Page.getFrameTree", json!({}))?;
+        let url = tree
+            .get("frameTree")
+            .and_then(|t| t.get("frame"))
+            .and_then(|f| f.get("url"))
+            .and_then(|u| u.as_str())
+            .unwrap_or("");
+        if !is_allowed_overlay_url(url) {
+            let _ = self.send_command_no_wait("Page.stopLoading", json!({}));
+            return Err(MediaError::ProcessFailed(format!(
+                "refused non-opaque top-level frame URL '{url}'"
+            )));
         }
+        Ok(())
     }
 
-    fn navigate_url_and_wait(&mut self, url: &str) -> Result<(), MediaError> {
+    fn load_html(&mut self, html: &str) -> Result<(), MediaError> {
+        let frame_id = self.navigate_url_and_wait("about:blank")?;
+        self.send_command(
+            "Page.setDocumentContent",
+            json!({
+                "frameId": frame_id,
+                "html": html,
+            }),
+        )?;
+        // Ensure bundled Sora & brand @font-face fonts have finished decoding before capture
+        let _ = self.evaluate_js(
+            "document.fonts ? document.fonts.ready.then(function(){ return true; }) : true",
+        );
+        self.assert_opaque_origin_frame()?;
+        Ok(())
+    }
+
+    fn navigate_html_in_memory(&mut self, html: &str) -> Result<(), MediaError> {
+        self.load_html(html)
+    }
+
+    fn navigate_url_and_wait(&mut self, url: &str) -> Result<String, MediaError> {
+        if !is_allowed_overlay_url(url) {
+            return Err(MediaError::ProcessFailed(format!(
+                "blocked forbidden CDP navigation URL '{url}'"
+            )));
+        }
         let id = self.next_id;
         self.next_id += 1;
         let payload = json!({
@@ -564,6 +661,7 @@ impl ChromiumCdpSession {
 
         let mut got_reply = false;
         let mut got_load = false;
+        let mut frame_id = String::new();
         let deadline = Instant::now() + CHROMIUM_CAPTURE_TIMEOUT;
         while !(got_reply && got_load) && Instant::now() < deadline {
             let msg = self.ws.read_text_message()?;
@@ -585,9 +683,19 @@ impl ChromiumCdpSession {
                         "CDP Page.navigate errorText: {err_text}"
                     )));
                 }
+                if let Some(fid) = val
+                    .get("result")
+                    .and_then(|r| r.get("frameId"))
+                    .and_then(|s| s.as_str())
+                {
+                    frame_id = fid.to_string();
+                }
                 got_reply = true;
-            } else if val.get("method").and_then(|m| m.as_str()) == Some("Page.loadEventFired") {
-                got_load = true;
+            } else {
+                if val.get("method").and_then(|m| m.as_str()) == Some("Page.loadEventFired") {
+                    got_load = true;
+                }
+                self.handle_cdp_event(&val)?;
             }
         }
         if !(got_reply && got_load) {
@@ -596,11 +704,22 @@ impl ChromiumCdpSession {
             ));
         }
 
-        // Ensure bundled Sora & brand @font-face fonts have finished decoding before capture
-        let _ = self.evaluate_js(
-            "document.fonts ? document.fonts.ready.then(function(){ return true; }) : true",
-        );
-        Ok(())
+        if frame_id.is_empty() {
+            let tree = self.send_command("Page.getFrameTree", json!({}))?;
+            frame_id = tree
+                .get("frameTree")
+                .and_then(|t| t.get("frame"))
+                .and_then(|f| f.get("id"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        if frame_id.is_empty() {
+            return Err(MediaError::ProcessFailed(
+                "CDP Page.navigate did not return a main frameId".to_string(),
+            ));
+        }
+        Ok(frame_id)
     }
 
     fn evaluate_js(&mut self, expression: &str) -> Result<serde_json::Value, MediaError> {
@@ -621,6 +740,7 @@ impl ChromiumCdpSession {
     }
 
     fn capture_png_bytes(&mut self) -> Result<Vec<u8>, MediaError> {
+        self.assert_opaque_origin_frame()?;
         let res = self.send_command(
             "Page.captureScreenshot",
             json!({
@@ -652,6 +772,12 @@ impl ChromiumCdpSession {
         fs::write(png_path, &png_bytes)?;
         Ok(())
     }
+}
+
+fn is_allowed_overlay_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.eq_ignore_ascii_case("about:blank")
+        || (trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:"))
 }
 
 fn parse_devtools_port(line: &str) -> Option<u16> {
@@ -1070,22 +1196,30 @@ fn should_use_chrome_no_sandbox() -> bool {
     false
 }
 
-/// Single-shot CLI screenshot fallback (isolated `--user-data-dir`, proxy block, and RAII `ChildGuard`).
+/// Maximum safe `data:text/html` URI byte length for single-shot CLI arguments
+/// (safely below Linux `MAX_ARG_STRLEN` = 128 KiB and Windows `CreateProcess` 32 KiB limit).
+const MAX_CLI_DATA_URI_BYTES: usize = if cfg!(windows) { 28_000 } else { 100_000 };
+
+/// Single-shot CLI screenshot fallback (opaque `data:` URI, isolated `--user-data-dir`, proxy block, and RAII `ChildGuard`).
+/// Fails closed if the HTML exceeds `MAX_CLI_DATA_URI_BYTES` rather than falling back to `file:///`.
 fn run_chromium_screenshot(
     chrome: &Path,
-    html_path: &Path,
+    html: &str,
     png_path: &Path,
     width: u32,
     height: u32,
     dpr: f64,
     temp_dir: &Path,
 ) -> Result<(), MediaError> {
-    let file_url = path_to_file_uri(html_path).map_err(|e| {
-        MediaError::StorageError(format!(
-            "failed to canonicalize overlay HTML '{}': {e}",
-            html_path.display()
-        ))
-    })?;
+    let b64 = BASE64_STANDARD.encode(html.as_bytes());
+    let data_url = format!("data:text/html;charset=utf-8;base64,{b64}");
+    if data_url.len() > MAX_CLI_DATA_URI_BYTES {
+        return Err(MediaError::ProcessFailed(format!(
+            "overlay HTML data: URI ({} bytes) exceeds safe CLI argument limit ({} bytes) and CDP is unavailable; refusing file:// fallback",
+            data_url.len(),
+            MAX_CLI_DATA_URI_BYTES
+        )));
+    }
     let profile_path = temp_dir.join(format!("chrome-cli-profile-{}", Uuid::new_v4()));
     fs::create_dir_all(&profile_path)?;
     let _profile_guard = TempDirGuard(profile_path.clone());
@@ -1117,7 +1251,7 @@ fn run_chromium_screenshot(
     if should_use_chrome_no_sandbox() {
         cmd.arg("--no-sandbox");
     }
-    cmd.arg(&file_url);
+    cmd.arg(&data_url);
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::piped());
 
@@ -1169,18 +1303,16 @@ fn run_chromium_screenshot(
 
     let Some(exit_status) = status else {
         return Err(MediaError::ProcessFailed(format!(
-            "headless Chromium timed out after {}s rendering '{}': {}",
+            "headless Chromium timed out after {}s rendering overlay: {}",
             CHROMIUM_CAPTURE_TIMEOUT.as_secs(),
-            html_path.display(),
             stderr_text.trim()
         )));
     };
 
     if !exit_status.success() {
         return Err(MediaError::ProcessFailed(format!(
-            "headless Chromium exited {:?} rendering '{}': {}",
+            "headless Chromium exited {:?} rendering overlay: {}",
             exit_status.code(),
-            html_path.display(),
             stderr_text.trim()
         )));
     }
@@ -1198,7 +1330,7 @@ fn run_chromium_screenshot(
     Ok(())
 }
 
-fn merge_json_props(
+pub fn merge_json_props(
     defaults: &serde_json::Value,
     overrides: &serde_json::Value,
 ) -> serde_json::Value {
@@ -1245,7 +1377,17 @@ fn is_valid_prop_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-fn interpolate_props(html_source: &str, props: &serde_json::Value) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropInterpolationOptions {
+    pub escape_html: bool,
+    pub skip_invalid_span: bool,
+}
+
+pub fn interpolate_props(
+    html_source: &str,
+    props: &serde_json::Value,
+    options: PropInterpolationOptions,
+) -> String {
     let mut out = String::with_capacity(html_source.len());
     let mut rest = html_source;
     while let Some(start) = rest.find("{{") {
@@ -1261,12 +1403,21 @@ fn interpolate_props(html_source: &str, props: &serde_json::Value) -> String {
                     _ => None,
                 });
                 if let Some(s) = val {
-                    out.push_str(&escape_html(&s));
+                    if options.escape_html {
+                        out.push_str(&escape_html(&s));
+                    } else {
+                        out.push_str(&s);
+                    }
                 } else {
                     out.push_str("{{");
                     out.push_str(&after[..end]);
                     out.push_str("}}");
                 }
+                rest = &after[end + 2..];
+            } else if options.skip_invalid_span {
+                out.push_str("{{");
+                out.push_str(&after[..end]);
+                out.push_str("}}");
                 rest = &after[end + 2..];
             } else {
                 // Preserve JS object literals like `{{a: 1}}` untouched
@@ -1614,7 +1765,14 @@ fn resolve_gfx_body_html(clip: &Clip, assets: &[SavedCodeAsset]) -> Option<Strin
             escape_html(&clip.label)
         ),
     };
-    let body = interpolate_props(&template, &merged_props);
+    let body = interpolate_props(
+        &template,
+        &merged_props,
+        PropInterpolationOptions {
+            escape_html: true,
+            skip_invalid_span: false,
+        },
+    );
 
     let tx = if clip.transform.x.is_finite() {
         clip.transform.x
@@ -1864,9 +2022,8 @@ where
                 fs::create_dir_all(&seq_dir)?;
 
                 if let Some(session) = cdp.as_mut() {
-                    // Navigate ONCE, then seek + screenshot in-process over CDP
+                    // Load ONCE in opaque origin, then seek + screenshot in-process over CDP
                     session.set_viewport(ctx.gfx_w, ctx.gfx_h, ctx.gfx_dpr)?;
-                    let html_path = seq_dir.join("scene.html");
                     let doc = build_overlay_html(
                         &body_html,
                         ctx.brand_tokens,
@@ -1874,8 +2031,7 @@ where
                         clip.duration_sec,
                         0.0,
                     );
-                    fs::write(&html_path, doc)?;
-                    session.navigate_and_wait(&html_path)?;
+                    session.load_html(&doc)?;
                     let mut hold_tracker = StaticHoldTracker::default();
                     for f in 0..frame_count {
                         let t = if frame_count <= 1 {
@@ -1899,7 +2055,6 @@ where
                         } else {
                             (f as f64 / (frame_count - 1) as f64) * clip.duration_sec
                         };
-                        let html_path = seq_dir.join(format!("frame_{:06}.html", f + 1));
                         let png_path = seq_dir.join(format!("frame_{:06}.png", f + 1));
                         let doc = build_overlay_html(
                             &body_html,
@@ -1908,10 +2063,9 @@ where
                             clip.duration_sec,
                             t,
                         );
-                        fs::write(&html_path, doc)?;
                         run_chromium_screenshot(
                             ctx.chrome,
-                            &html_path,
+                            &doc,
                             &png_path,
                             ctx.gfx_w,
                             ctx.gfx_h,
@@ -1929,7 +2083,6 @@ where
                     effective_fps,
                 ));
             } else {
-                let html_path = ctx.temp_dir.join(format!("overlay_{clip_slot}.html"));
                 let png_path = ctx.temp_dir.join(format!("overlay_{clip_slot}.png"));
                 let mid_sec = (clip.duration_sec * 0.5).max(0.0);
                 let doc = build_overlay_html(
@@ -1939,15 +2092,14 @@ where
                     clip.duration_sec,
                     mid_sec,
                 );
-                fs::write(&html_path, doc)?;
                 if let Some(session) = cdp.as_mut() {
                     session.set_viewport(ctx.gfx_w, ctx.gfx_h, ctx.gfx_dpr)?;
-                    session.navigate_and_wait(&html_path)?;
+                    session.load_html(&doc)?;
                     session.capture_png(&png_path)?;
                 } else {
                     run_chromium_screenshot(
                         ctx.chrome,
-                        &html_path,
+                        &doc,
                         &png_path,
                         ctx.gfx_w,
                         ctx.gfx_h,
@@ -1966,9 +2118,8 @@ where
                     return Ok(Vec::new());
                 }
                 if let Some(session) = cdp.as_mut() {
-                    // Navigate ONCE to caption HTML, then update active word per slice via CDP
+                    // Load ONCE in opaque origin, then update active word per slice via CDP
                     session.set_viewport(ctx.canvas_w, ctx.canvas_h, 1.0)?;
-                    let html_path = ctx.temp_dir.join(format!("caption_clip_{clip_slot}.html"));
                     let body_html = build_caption_overlay_html(
                         clip,
                         caption,
@@ -1983,8 +2134,7 @@ where
                         clip.duration_sec,
                         0.0,
                     );
-                    fs::write(&html_path, doc)?;
-                    session.navigate_and_wait(&html_path)?;
+                    session.load_html(&doc)?;
                     for (slice_idx, (wi, w_start, w_end)) in slices.into_iter().enumerate() {
                         let png_path = ctx
                             .temp_dir
@@ -2003,9 +2153,6 @@ where
                             ctx.canvas_w,
                             ctx.canvas_h,
                         );
-                        let html_path = ctx
-                            .temp_dir
-                            .join(format!("caption_{clip_slot}_{slice_idx}.html"));
                         let png_path = ctx
                             .temp_dir
                             .join(format!("caption_{clip_slot}_{slice_idx}.png"));
@@ -2016,10 +2163,9 @@ where
                             w_end - w_start,
                             0.0,
                         );
-                        fs::write(&html_path, doc)?;
                         run_chromium_screenshot(
                             ctx.chrome,
-                            &html_path,
+                            &doc,
                             &png_path,
                             ctx.canvas_w,
                             ctx.canvas_h,
@@ -2034,7 +2180,6 @@ where
                 let active = (!caption.words.is_empty()).then_some(0);
                 let body_html =
                     build_caption_overlay_html(clip, caption, active, ctx.canvas_w, ctx.canvas_h);
-                let html_path = ctx.temp_dir.join(format!("caption_{clip_slot}.html"));
                 let png_path = ctx.temp_dir.join(format!("caption_{clip_slot}.png"));
                 let doc = build_overlay_html(
                     &body_html,
@@ -2043,15 +2188,14 @@ where
                     clip.duration_sec,
                     0.0,
                 );
-                fs::write(&html_path, doc)?;
                 if let Some(session) = cdp.as_mut() {
                     session.set_viewport(ctx.canvas_w, ctx.canvas_h, 1.0)?;
-                    session.navigate_and_wait(&html_path)?;
+                    session.load_html(&doc)?;
                     session.capture_png(&png_path)?;
                 } else {
                     run_chromium_screenshot(
                         ctx.chrome,
-                        &html_path,
+                        &doc,
                         &png_path,
                         ctx.canvas_w,
                         ctx.canvas_h,
@@ -2466,7 +2610,6 @@ pub fn render_single_frame_overlays_via_chromium(
             _ => continue,
         };
 
-        let html_path = temp_dir.join(format!("qa_overlay_{idx}.html"));
         let png_path = temp_dir.join(format!("qa_overlay_{idx}.png"));
         let doc = build_overlay_html(
             &body_html,
@@ -2475,17 +2618,16 @@ pub fn render_single_frame_overlays_via_chromium(
             clip.duration_sec,
             local_t,
         );
-        fs::write(&html_path, doc)?;
 
         if let Some(session) = cdp.as_mut() {
             session.set_viewport(vp_w, vp_h, vp_dpr)?;
-            session.navigate_and_wait(&html_path)?;
+            session.load_html(&doc)?;
             session.evaluate_js(&format!(
                 "window.__solarisSeek({local_t:.6}); void document.body.offsetHeight;"
             ))?;
             session.capture_png(&png_path)?;
         } else {
-            run_chromium_screenshot(chrome, &html_path, &png_path, vp_w, vp_h, vp_dpr, temp_dir)?;
+            run_chromium_screenshot(chrome, &doc, &png_path, vp_w, vp_h, vp_dpr, temp_dir)?;
         }
         pngs.push(png_path);
     }
@@ -3873,7 +4015,8 @@ fn audit_clip_with_session(
         clip.duration_sec,
         0.0,
     );
-    session.navigate_html_in_memory(&doc, profile_root, clip_idx)?;
+    let _ = (profile_root, clip_idx);
+    session.navigate_html_in_memory(&doc)?;
     session.evaluate_js(GFX_AUDIT_PROBE_JS)?;
 
     let (sample_times, contrast_indices) =
@@ -5162,7 +5305,6 @@ mod tests {
 
         let mut session = ChromiumCdpSession::launch(chrome, 320, 480, &dir)
             .expect("persistent CDP Chromium session must connect cleanly on keep-alive HTTP");
-        let html_path = dir.join("scene.html");
         let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
         let doc = build_overlay_html(
             r#"<div class="clip" data-start="0" data-duration="2"><h1 id="t">SOLARIS</h1><script>window.__timelines={};const tl=gsap.timeline({paused:true});tl.fromTo('#t',{opacity:0},{opacity:1,duration:1},0);window.__timelines.main=tl;</script></div>"#,
@@ -5171,8 +5313,7 @@ mod tests {
             2.0,
             0.0,
         );
-        fs::write(&html_path, doc).unwrap();
-        session.navigate_and_wait(&html_path).unwrap();
+        session.load_html(&doc).unwrap();
         session
             .evaluate_js("window.__solarisSeek(1.0); void document.body.offsetHeight;")
             .unwrap();
@@ -5180,6 +5321,148 @@ mod tests {
         session.capture_png(&png_path).unwrap();
         let meta = fs::metadata(&png_path).unwrap();
         assert!(meta.len() > 200, "expected non-empty PNG from CDP");
+    }
+
+    #[test]
+    fn cli_screenshot_fallback_fails_closed_for_large_html_without_file_uri() {
+        let dir = std::env::temp_dir().join(format!("solaris_cli_limit_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let huge_html = format!("<div>{}</div>", "A".repeat(MAX_CLI_DATA_URI_BYTES + 1024));
+        let png_path = dir.join("out.png");
+        let err = run_chromium_screenshot(
+            Path::new("/nonexistent/chrome"),
+            &huge_html,
+            &png_path,
+            320,
+            480,
+            1.0,
+            &dir,
+        )
+        .expect_err("oversized CLI screenshot HTML must fail closed");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("refusing file:// fallback"),
+            "expected fail-closed message, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn cdp_session_loads_opaque_origin_blocks_file_navigation_and_handles_large_html() {
+        let toolchain = MediaToolchain::from_env();
+        let Some(chrome) = toolchain.chromium_path.as_ref() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("solaris_cdp_sec_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        // Create a local secret file on disk that an untrusted overlay will attempt to read via file:// navigation.
+        let secret_file = dir.join("host_secret.txt");
+        let secret_marker = "SOLARIS_LOCAL_HOST_SECRET_DO_NOT_DISCLOSE_98765";
+        fs::write(&secret_file, secret_marker).unwrap();
+        let secret_uri = path_to_file_uri(&secret_file).unwrap();
+
+        let mut session = ChromiumCdpSession::launch(chrome, 320, 240, &dir)
+            .expect("persistent CDP Chromium session must launch");
+
+        // 1. Direct navigation to file:// via navigate_url_and_wait must be rejected immediately.
+        let direct_err = session
+            .navigate_url_and_wait(&secret_uri)
+            .expect_err("direct CDP navigation to file:// must be blocked");
+        assert!(
+            format!("{direct_err}").contains("blocked forbidden CDP navigation URL"),
+            "unexpected error: {direct_err}"
+        );
+
+        // 2. Load an untrusted overlay attempting runtime file:// navigation & subresource access.
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let evil_body = format!(
+            r#"<div class="clip" data-start="0" data-duration="2" style="width:100%;height:100%;background:#112233;color:#F7F5EF;">SAFE_OVERLAY_MARKER</div>
+<script>
+try {{ location.href = "{secret_uri}"; }} catch (_) {{}}
+try {{ window["location"] = "{secret_uri}"; }} catch (_) {{}}
+</script>"#
+        );
+        let evil_doc = build_overlay_html(&evil_body, &tokens, &[], 2.0, 0.0);
+        session
+            .load_html(&evil_doc)
+            .expect("opaque-origin load_html should succeed while blocking file:// navigation");
+
+        // Verify origin is opaque ("null") and URL remained about:blank, with no secret text in DOM.
+        let origin_res = session.evaluate_js("window.origin").unwrap();
+        assert_eq!(
+            origin_res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_str()),
+            Some("null"),
+            "overlay must execute in opaque origin"
+        );
+        let href_res = session.evaluate_js("window.location.href").unwrap();
+        assert_eq!(
+            href_res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_str()),
+            Some("about:blank"),
+            "frame URL must remain about:blank"
+        );
+        let text_res = session
+            .evaluate_js("document.body ? document.body.innerText : ''")
+            .unwrap();
+        let body_text = text_res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            !body_text.contains(secret_marker),
+            "local file content leaked into DOM: {body_text}"
+        );
+        assert!(
+            body_text.contains("SAFE_OVERLAY_MARKER"),
+            "expected overlay DOM to remain intact, got: {body_text}"
+        );
+
+        // Capture PNG and verify it is a valid non-empty PNG representing the overlay (not a white file:// text page).
+        let png_bytes = session
+            .capture_png_bytes()
+            .expect("screenshot capture must succeed on opaque-origin frame");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png_bytes.len() > 200);
+        // Decode bottom-right background pixel (300, 220) to verify the dark #112233 overlay rendered instead of a white file:// text view.
+        let (w, h, rgba) = decode_png_rgba(&png_bytes).expect("captured PNG must decode as RGBA");
+        let idx = (((h - 20) * w + (w - 20)) * 4) as usize;
+        let px = &rgba[idx..idx + 4];
+        assert!(
+            px[0] < 40 && px[1] < 50 && px[2] < 70 && px[3] > 200,
+            "expected dark #112233 overlay pixel, got {:?}",
+            px
+        );
+
+        // 3. Verify large HTML (> 1.6 MB) loads cleanly via Page.setDocumentContent without file:// fallback.
+        let large_padding = "X".repeat(1_600_000);
+        let large_body = format!(
+            r#"<div class="clip" data-start="0" data-duration="1" data-pad="{large_padding}">LARGE_OK</div>"#
+        );
+        let large_doc = build_overlay_html(&large_body, &tokens, &[], 1.0, 0.0);
+        assert!(large_doc.len() > 1_600_000);
+        session
+            .navigate_html_in_memory(&large_doc)
+            .expect("large HTML (>1.6MB) must load in memory without file:// fallback");
+        let large_text = session
+            .evaluate_js("document.body ? document.body.innerText : ''")
+            .unwrap();
+        assert_eq!(
+            large_text
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_str()),
+            Some("LARGE_OK")
+        );
     }
 
     #[test]
@@ -6467,5 +6750,114 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             "matching props must clear unreplaced_placeholder: {:?}",
             audits[1].report.findings
         );
+    }
+
+    #[test]
+    fn merge_json_props_merges_nested_objects_and_respects_null_overrides() {
+        let defaults = serde_json::json!({
+            "title": "Default Title",
+            "theme": {
+                "accent": "#F05A00",
+                "bg": "#080404",
+                "badge": { "label": "NEW", "visible": true }
+            },
+            "count": 10
+        });
+        let overrides = serde_json::json!({
+            "title": "Custom Title",
+            "theme": {
+                "accent": "#F7B733",
+                "badge": { "label": "LIVE" }
+            },
+            "extra": "added"
+        });
+        let merged = merge_json_props(&defaults, &overrides);
+        assert_eq!(
+            merged,
+            serde_json::json!({
+                "title": "Custom Title",
+                "theme": {
+                    "accent": "#F7B733",
+                    "bg": "#080404",
+                    "badge": { "label": "LIVE", "visible": true }
+                },
+                "count": 10,
+                "extra": "added"
+            })
+        );
+
+        assert_eq!(
+            merge_json_props(&defaults, &serde_json::Value::Null),
+            defaults
+        );
+        assert_eq!(
+            merge_json_props(&defaults, &serde_json::json!("scalar")),
+            serde_json::json!("scalar")
+        );
+    }
+
+    #[test]
+    fn interpolate_props_supports_dotted_keys_escaping_raw_mode_and_cursor_options() {
+        let props = serde_json::json!({
+            "headline": "<script>alert(\"x\")</script> & 'ok'",
+            "stats": {
+                "count": 42,
+                "active": true
+            },
+            "flat.key": "direct",
+            "nested": { "obj": { "inner": 1 } }
+        });
+
+        let template = "<h1>{{headline}}</h1><p>{{ stats.count }} / {{stats.active}} / {{flat.key}} / {{missing}} / {{nested.obj}}</p>";
+        let escaped = interpolate_props(
+            template,
+            &props,
+            PropInterpolationOptions {
+                escape_html: true,
+                skip_invalid_span: false,
+            },
+        );
+        assert_eq!(
+            escaped,
+            "<h1>&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;ok&#39;</h1><p>42 / true / direct / {{missing}} / {{nested.obj}}</p>"
+        );
+
+        let raw = interpolate_props(
+            template,
+            &props,
+            PropInterpolationOptions {
+                escape_html: false,
+                skip_invalid_span: true,
+            },
+        );
+        assert_eq!(
+            raw,
+            "<h1><script>alert(\"x\")</script> & 'ok'</h1><p>42 / true / direct / {{missing}} / {{nested.obj}}</p>"
+        );
+
+        // Invalid-key cursor behavior:
+        // - JS object literal `{{a: 1}}` is preserved in both modes.
+        // - Nested `{{bad {{stats.count}}}}` resolves inner `{{stats.count}}` when `skip_invalid_span: false`,
+        //   but skips past the first `}}` when `skip_invalid_span: true`.
+        let nested_template = "const obj = {{a: 1}}; {{bad {{stats.count}}}}";
+        let render_mode = interpolate_props(
+            nested_template,
+            &props,
+            PropInterpolationOptions {
+                escape_html: true,
+                skip_invalid_span: false,
+            },
+        );
+        assert_eq!(render_mode, "const obj = {{a: 1}}; {{bad 42}}");
+
+        let qa_mode = interpolate_props(
+            nested_template,
+            &props,
+            PropInterpolationOptions {
+                escape_html: false,
+                skip_invalid_span: true,
+            },
+        );
+        assert_eq!(qa_mode, "const obj = {{a: 1}}; {{bad {{stats.count}}}}");
     }
 }
