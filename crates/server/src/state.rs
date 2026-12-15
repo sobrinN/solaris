@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use axum::extract::ws::Utf8Bytes;
 use axum::http::StatusCode;
@@ -1347,15 +1347,14 @@ pub fn validate_bind_auth(host: &str, auth_token: Option<&str>) -> Result<(), st
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    static CT_KEY: OnceLock<ring::hmac::Key> = OnceLock::new();
-    let key = CT_KEY.get_or_init(|| {
+    static CT_KEY: LazyLock<ring::hmac::Key> = LazyLock::new(|| {
         let rng = SystemRandom::new();
         ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &rng).unwrap_or_else(|_| {
             ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"solaris-constant-time-key")
         })
     });
-    let tag_a = ring::hmac::sign(key, a);
-    ring::hmac::verify(key, b, tag_a.as_ref()).is_ok()
+    let tag_a = ring::hmac::sign(&CT_KEY, a);
+    ring::hmac::verify(&CT_KEY, b, tag_a.as_ref()).is_ok()
 }
 
 pub fn validate_safe_id(id: &str) -> Result<(), (StatusCode, String)> {

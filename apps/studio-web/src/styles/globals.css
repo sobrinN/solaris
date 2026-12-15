@@ -9,8 +9,14 @@
   --color-laranja-criacao: #f05a00;
   --color-amarelo-ideias: #f7b733;
 
-  --color-primary: color-mix(in srgb, #f05a00 76%, #c31818);
+  --color-primary: #f05a00;
+  --color-primary-ink: #080404;
   --color-accent: color-mix(in srgb, #f05a00 16%, #1a0e0e);
+
+  --color-text-muted: #968f86;
+  --color-border-control: #756d66;
+  --color-icon-muted: #857d75;
+  --color-slider-track: #6e6660;
 
   --color-track-t2: #fdba74;
   --color-track-t1: #f7b733;
@@ -44,9 +50,33 @@ samp {
   font-variant-numeric: tabular-nums;
 }
 
-:focus-visible {
-  outline: 2px solid var(--color-laranja-criacao);
-  outline-offset: 2px;
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--color-laranja-criacao);
+    outline-offset: 2px;
+  }
+}
+
+@utility solaris-focus-ring {
+  &:focus-visible {
+    outline: 2px solid var(--color-laranja-criacao);
+    outline-offset: 2px;
+  }
+}
+
+@utility solaris-focus-within {
+  &:has(:focus-visible) {
+    outline: 2px solid var(--color-laranja-criacao);
+    outline-offset: 2px;
+  }
+}
+
+@utility solaris-focus-inset {
+  &:focus-visible {
+    outline: 2px solid var(--color-areia);
+    outline-offset: -2px;
+    box-shadow: inset 0 0 0 4px var(--color-void);
+  }
 }
 
 .text-solar-gradient {
@@ -67,7 +97,7 @@ samp {
   position: relative;
   border-radius: 9999px;
   background: linear-gradient(180deg, rgba(26, 14, 14, 0.92), rgba(8, 4, 4, 0.96));
-  border: 1px solid rgba(247, 245, 239, 0.18);
+  border: 1px solid var(--color-border-control);
   box-shadow: 0 0 0 1px rgba(240, 90, 0, 0.14) inset;
   transition: border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
     transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
@@ -82,12 +112,12 @@ samp {
 .btn-solar-primary {
   position: relative;
   border-radius: 9999px;
-  background: linear-gradient(135deg, #f05a00 0%, #d9380c 58%, #c31818 100%);
-  border: 1px solid rgba(247, 183, 51, 0.45);
-  color: #f7f5ef;
+  background: linear-gradient(135deg, #f46d14 0%, #f05a00 100%);
+  border: 1px solid rgba(247, 183, 51, 0.55);
+  color: var(--color-primary-ink);
   box-shadow:
     0 0 18px -6px rgba(240, 90, 0, 0.65),
-    inset 0 1px 0 rgba(247, 245, 239, 0.25);
+    inset 0 1px 0 rgba(247, 245, 239, 0.3);
   transition:
     transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
     box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1),
@@ -132,7 +162,7 @@ samp {
   appearance: none;
   height: 4px;
   border-radius: 9999px;
-  background: var(--slider-track, rgba(247, 245, 239, 0.14));
+  background: var(--slider-track, var(--color-slider-track));
 }
 
 .solaris-slider:focus-visible {

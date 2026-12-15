@@ -18,6 +18,8 @@ import type {
   BrandReferenceKind,
   SolarisEngineClient,
 } from "@solaris/engine-client";
+import { SolarField } from "./ui/SolarField";
+import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
 
 interface BrandPlaybookDrawerProps {
@@ -61,6 +63,7 @@ export function BrandPlaybookDrawer({
   const [uploading, setUploading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
     if (open) {
@@ -128,14 +131,23 @@ export function BrandPlaybookDrawer({
 
   const handleUploadFiles = async (incoming: FileList | null) => {
     if (!incoming || incoming.length === 0) return;
+    const count = incoming.length;
     setUploading(true);
     setErrorMsg(null);
+    announce(
+      `Uploading and analyzing ${count} reference ${count === 1 ? "file" : "files"}`,
+      "polite",
+    );
     try {
       const updated = await client.uploadBrandMedia(
         draft.id,
         Array.from(incoming),
       );
       mergeServerMediaFields(updated);
+      announce(
+        `Uploaded ${count} reference ${count === 1 ? "file" : "files"}`,
+        "polite",
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to upload reference media");
     } finally {
@@ -189,7 +201,7 @@ export function BrandPlaybookDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="grid h-9 w-9 place-items-center rounded-full border border-areia/12 text-areia/75 hover:border-areia/30 hover:text-areia"
+            className="grid h-9 w-9 place-items-center rounded-full border border-border-control text-areia/75 hover:border-areia/50 hover:text-areia"
             aria-label="Close Brand Playbook"
           >
             <X className="h-4 w-4" />
@@ -214,7 +226,7 @@ export function BrandPlaybookDrawer({
           <button
             type="button"
             onClick={() => void handleCreateNew()}
-            className="flex h-8 items-center gap-1 rounded-full border border-areia/14 bg-void/70 px-3 text-[11px] text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
+            className="flex h-8 items-center gap-1 rounded-full border border-border-control bg-void/70 px-3 text-[11px] text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
           >
             <Plus className="h-3.5 w-3.5 text-amarelo-ideias" />
             <span>New</span>
@@ -222,22 +234,23 @@ export function BrandPlaybookDrawer({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
-          {errorMsg && (
-            <div className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia">
-              {errorMsg}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia"
+          >
+            {errorMsg}
+          </SolarLiveRegion>
 
-          <div>
-            <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
-              Playbook Name
-            </label>
-            <input
-              value={draft.name}
-              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-2 text-sm text-areia outline-none focus:border-laranja-criacao"
-            />
-          </div>
+          <SolarField label="Playbook Name">
+            {(field) => (
+              <input
+                {...field}
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-sm text-areia"
+              />
+            )}
+          </SolarField>
 
           {/* Brand Reference Media & Visual Identity */}
           <div className="space-y-2.5 rounded-2xl border border-areia/12 bg-void/50 p-3.5">
@@ -272,7 +285,7 @@ export function BrandPlaybookDrawer({
                 void handleUploadFiles(e.dataTransfer.files);
               }}
               onClick={() => fileInputRef.current?.click()}
-              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-areia/20 bg-carbono/60 px-3 py-3 text-[11px] text-areia/75 transition-colors hover:border-laranja-criacao/60 hover:bg-accent motion-reduce:transition-none"
+              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-border-control bg-carbono/60 px-3 py-3 text-[11px] text-areia/75 transition-colors hover:border-laranja-criacao/60 hover:bg-accent motion-reduce:transition-none"
             >
               <Upload className="h-3.5 w-3.5 text-laranja-criacao" />
               <span>
@@ -325,38 +338,46 @@ export function BrandPlaybookDrawer({
                           </div>
                         )}
 
-                        <input
-                          value={item.notes}
-                          placeholder="Tell the LLM what to learn from this asset (e.g. 'use this caption bounce & warm highlights')..."
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setDraft((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    reference_media: prev.reference_media.map((r) =>
-                                      r.id === item.id ? { ...r, notes: val } : r,
-                                    ),
-                                  }
-                                : prev,
-                            );
-                          }}
-                          onBlur={(e) => {
-                            const savedItem = brand?.reference_media.find(
-                              (r) => r.id === item.id,
-                            );
-                            if (savedItem && savedItem.notes !== e.target.value) {
-                              void handleNoteBlur(savedItem, e.target.value);
-                            }
-                          }}
-                          className="w-full rounded-lg border border-areia/10 bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-areia/35 outline-none focus:border-laranja-criacao"
-                        />
+                        <SolarField
+                          label="Asset Notes"
+                          labelClassName="mb-1 text-[10px] tracking-[0.12em]"
+                        >
+                          {(field) => (
+                            <input
+                              {...field}
+                              value={item.notes}
+                              placeholder="Tell the LLM what to learn from this asset (e.g. 'use this caption bounce & warm highlights')..."
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setDraft((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        reference_media: prev.reference_media.map((r) =>
+                                          r.id === item.id ? { ...r, notes: val } : r,
+                                        ),
+                                      }
+                                    : prev,
+                                );
+                              }}
+                              onBlur={(e) => {
+                                const savedItem = brand?.reference_media.find(
+                                  (r) => r.id === item.id,
+                                );
+                                if (savedItem && savedItem.notes !== e.target.value) {
+                                  void handleNoteBlur(savedItem, e.target.value);
+                                }
+                              }}
+                              className="solaris-focus-ring w-full rounded-lg border border-border-control bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-text-muted"
+                            />
+                          )}
+                        </SolarField>
                       </div>
 
                       <button
                         type="button"
                         onClick={() => void handleDeleteRef(item.id)}
-                        className="rounded-lg p-1 text-areia/45 hover:bg-vermelho-foco/20 hover:text-areia"
+                        className="rounded-lg p-1 text-icon-muted hover:bg-vermelho-foco/20 hover:text-areia"
                         aria-label={`Delete ${item.name}`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -368,28 +389,28 @@ export function BrandPlaybookDrawer({
             )}
           </div>
 
-          <div>
-            <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
-              BRAND.md Directing Rules
-            </label>
-            <textarea
-              rows={6}
-              value={draft.brand_md}
-              onChange={(e) => setDraft({ ...draft, brand_md: e.target.value })}
-              className="w-full rounded-xl border border-areia/12 bg-void/70 p-3 text-xs leading-relaxed text-areia outline-none focus:border-laranja-criacao"
-            />
-          </div>
+          <SolarField label="BRAND.md Directing Rules">
+            {(field) => (
+              <textarea
+                {...field}
+                rows={6}
+                value={draft.brand_md}
+                onChange={(e) => setDraft({ ...draft, brand_md: e.target.value })}
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 p-3 text-xs leading-relaxed text-areia"
+              />
+            )}
+          </SolarField>
 
-          <div>
-            <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
-              Pacing Cadence
-            </label>
-            <input
-              value={draft.pacing_rules}
-              onChange={(e) => setDraft({ ...draft, pacing_rules: e.target.value })}
-              className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-2 text-xs text-areia outline-none focus:border-laranja-criacao"
-            />
-          </div>
+          <SolarField label="Pacing Cadence">
+            {(field) => (
+              <input
+                {...field}
+                value={draft.pacing_rules}
+                onChange={(e) => setDraft({ ...draft, pacing_rules: e.target.value })}
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-xs text-areia"
+              />
+            )}
+          </SolarField>
 
           <div>
             <span className="mb-2 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
@@ -464,7 +485,7 @@ export function BrandPlaybookDrawer({
                     })
                   }
                   placeholder="Sora"
-                  className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-1.5 text-xs text-areia outline-none focus:border-laranja-criacao"
+                  className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-1.5 text-xs text-areia placeholder:text-text-muted"
                 />
               </label>
               <label className="block space-y-1">
@@ -480,7 +501,7 @@ export function BrandPlaybookDrawer({
                     })
                   }
                   placeholder="Sora"
-                  className="w-full rounded-xl border border-areia/12 bg-void/70 px-3 py-1.5 text-xs text-areia outline-none focus:border-laranja-criacao"
+                  className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-1.5 text-xs text-areia placeholder:text-text-muted"
                 />
               </label>
             </div>
@@ -556,7 +577,7 @@ export function BrandPlaybookDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full border border-areia/15 px-4 py-2 text-xs text-areia/80 hover:bg-accent"
+            className="rounded-full border border-border-control px-4 py-2 text-xs text-areia/80 hover:bg-accent"
           >
             Cancel
           </button>

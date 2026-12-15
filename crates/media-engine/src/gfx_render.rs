@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -867,8 +867,7 @@ struct BundledFontFaces {
 }
 
 fn bundled_font_faces() -> &'static BundledFontFaces {
-    static FACES: OnceLock<BundledFontFaces> = OnceLock::new();
-    FACES.get_or_init(|| {
+    static FACES: LazyLock<BundledFontFaces> = LazyLock::new(|| {
         let face = |family: &str, style: &str, weight: &str, bytes: &[u8]| {
             let b64 = BASE64_STANDARD.encode(bytes);
             format!(
@@ -900,7 +899,8 @@ fn bundled_font_faces() -> &'static BundledFontFaces {
                 JETBRAINS_MONO_WOFF2_BYTES,
             ),
         }
-    })
+    });
+    &FACES
 }
 
 fn bundled_fonts_css_for(body_html: &str, brand_tokens: &BrandTokens) -> String {
@@ -924,8 +924,8 @@ fn bundled_fonts_css_for(body_html: &str, brand_tokens: &BrandTokens) -> String 
 }
 
 fn safe_gsap_script() -> &'static str {
-    static SAFE: OnceLock<String> = OnceLock::new();
-    SAFE.get_or_init(|| GSAP_MIN_JS.replace("</script", "<\\/script"))
+    static SAFE: LazyLock<String> = LazyLock::new(|| GSAP_MIN_JS.replace("</script", "<\\/script"));
+    SAFE.as_str()
 }
 
 fn escape_html(raw: &str) -> String {
