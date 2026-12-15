@@ -1,10 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use serde_json::json;
 use solaris_core_ir::{
-    AgentRole, AspectPreset, BrandPlaybook, CommandMeta, ExportJobStatus, ExportRequest,
+    AgentRole, AspectPreset, BrandPlaybook, CommandMeta, ExportJobStatus, ExportRequest, LogEntry,
     MediaAsset, OpResult, Project, ProjectEngine, SavedCodeAsset, TimelineCommand, TranscriptWord,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,6 +24,41 @@ pub(crate) struct InMemBackend {
     pub(crate) assets: Vec<SavedCodeAsset>,
     pub(crate) brand: BrandPlaybook,
     pub(crate) transcribed: Mutex<Vec<String>>,
+    pub(crate) logs: Mutex<Vec<LogEntry>>,
+    pub(crate) transcribe_delay: Duration,
+    pub(crate) transcribe_delays_by_id: Mutex<HashMap<String, Duration>>,
+    pub(crate) transcribe_failures: Mutex<HashSet<String>>,
+    pub(crate) transcribe_words: Mutex<HashMap<String, Vec<TranscriptWord>>>,
+    pub(crate) transcribe_in_flight: AtomicUsize,
+    pub(crate) transcribe_max_in_flight: AtomicUsize,
+    pub(crate) media_prep_delay: Duration,
+    pub(crate) media_prep_in_flight: AtomicUsize,
+    pub(crate) media_prep_max_in_flight: AtomicUsize,
+    pub(crate) doc_read_counts: Mutex<HashMap<String, usize>>,
+    pub(crate) doc_excerpts: Mutex<HashMap<String, String>>,
+    pub(crate) video_proxies: Mutex<HashMap<String, Option<String>>>,
+    pub(crate) video_proxy_failures: Mutex<HashSet<String>>,
+    pub(crate) keyframes_by_id: Mutex<HashMap<String, Vec<KeyframeResult>>>,
+    pub(crate) images_by_id: Mutex<HashMap<String, (String, String)>>,
+    pub(crate) audio_by_id: Mutex<HashMap<String, (String, String)>>,
+}
+
+struct InFlightGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn enter(counter: &'a AtomicUsize, max_counter: &AtomicUsize) -> Self {
+        let now = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        max_counter.fetch_max(now, Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl InMemBackend {
@@ -31,6 +68,54 @@ impl InMemBackend {
             assets,
             brand: BrandPlaybook::solaris_default(),
             transcribed: Mutex::new(Vec::new()),
+            logs: Mutex::new(Vec::new()),
+            transcribe_delay: Duration::ZERO,
+            transcribe_delays_by_id: Mutex::new(HashMap::new()),
+            transcribe_failures: Mutex::new(HashSet::new()),
+            transcribe_words: Mutex::new(HashMap::new()),
+            transcribe_in_flight: AtomicUsize::new(0),
+            transcribe_max_in_flight: AtomicUsize::new(0),
+            media_prep_delay: Duration::ZERO,
+            media_prep_in_flight: AtomicUsize::new(0),
+            media_prep_max_in_flight: AtomicUsize::new(0),
+            doc_read_counts: Mutex::new(HashMap::new()),
+            doc_excerpts: Mutex::new(HashMap::new()),
+            video_proxies: Mutex::new(HashMap::new()),
+            video_proxy_failures: Mutex::new(HashSet::new()),
+            keyframes_by_id: Mutex::new(HashMap::new()),
+            images_by_id: Mutex::new(HashMap::new()),
+            audio_by_id: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub(crate) fn with_delays(
+        project: Project,
+        assets: Vec<SavedCodeAsset>,
+        transcribe_delay: Duration,
+        media_prep_delay: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            engine: RwLock::new(ProjectEngine::new(project)),
+            assets,
+            brand: BrandPlaybook::solaris_default(),
+            transcribed: Mutex::new(Vec::new()),
+            logs: Mutex::new(Vec::new()),
+            transcribe_delay,
+            transcribe_delays_by_id: Mutex::new(HashMap::new()),
+            transcribe_failures: Mutex::new(HashSet::new()),
+            transcribe_words: Mutex::new(HashMap::new()),
+            transcribe_in_flight: AtomicUsize::new(0),
+            transcribe_max_in_flight: AtomicUsize::new(0),
+            media_prep_delay,
+            media_prep_in_flight: AtomicUsize::new(0),
+            media_prep_max_in_flight: AtomicUsize::new(0),
+            doc_read_counts: Mutex::new(HashMap::new()),
+            doc_excerpts: Mutex::new(HashMap::new()),
+            video_proxies: Mutex::new(HashMap::new()),
+            video_proxy_failures: Mutex::new(HashSet::new()),
+            keyframes_by_id: Mutex::new(HashMap::new()),
+            images_by_id: Mutex::new(HashMap::new()),
+            audio_by_id: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -118,20 +203,61 @@ impl SolarisBackend for InMemBackend {
     ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
         let mid = mid.to_string();
         Box::pin(async move {
+            let _guard =
+                InFlightGuard::enter(&self.transcribe_in_flight, &self.transcribe_max_in_flight);
+            let delay = self
+                .transcribe_delays_by_id
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&mid).copied())
+                .unwrap_or(self.transcribe_delay);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             self.transcribed
                 .lock()
                 .map_err(|_| AgentError::Backend("transcript log poisoned".into()))?
-                .push(mid);
-            Ok(vec![])
+                .push(mid.clone());
+            if self
+                .transcribe_failures
+                .lock()
+                .map_err(|_| AgentError::Backend("failure set poisoned".into()))?
+                .contains(&mid)
+            {
+                return Err(AgentError::Backend(format!("stt failed for {mid}")));
+            }
+            let words = self
+                .transcribe_words
+                .lock()
+                .map_err(|_| AgentError::Backend("words map poisoned".into()))?
+                .get(&mid)
+                .cloned()
+                .unwrap_or_default();
+            Ok(words)
         })
     }
     fn extract_keyframes(
         &self,
         _pid: &str,
-        _mid: &str,
+        mid: &str,
         _ts: Vec<f64>,
     ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
-        Box::pin(async { Ok(vec![]) })
+        let mid = mid.to_string();
+        Box::pin(async move {
+            let _guard =
+                InFlightGuard::enter(&self.media_prep_in_flight, &self.media_prep_max_in_flight);
+            if !self.media_prep_delay.is_zero() {
+                tokio::time::sleep(self.media_prep_delay).await;
+            }
+            let frames = self
+                .keyframes_by_id
+                .lock()
+                .map_err(|_| AgentError::Backend("keyframes poisoned".into()))?
+                .get(&mid)
+                .cloned()
+                .unwrap_or_default();
+            Ok(frames)
+        })
     }
     fn capture_preview_frame(
         &self,
@@ -177,6 +303,109 @@ impl SolarisBackend for InMemBackend {
         _role: AgentRole,
     ) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async { Ok(()) })
+    }
+    fn read_document_excerpt(
+        &self,
+        _pid: &str,
+        mid: &str,
+        _max_chars: usize,
+    ) -> BoxFuture<'_, Result<Option<String>, AgentError>> {
+        let mid = mid.to_string();
+        Box::pin(async move {
+            let _guard =
+                InFlightGuard::enter(&self.media_prep_in_flight, &self.media_prep_max_in_flight);
+            if !self.media_prep_delay.is_zero() {
+                tokio::time::sleep(self.media_prep_delay).await;
+            }
+            *self
+                .doc_read_counts
+                .lock()
+                .map_err(|_| AgentError::Backend("doc counts poisoned".into()))?
+                .entry(mid.clone())
+                .or_insert(0) += 1;
+            Ok(self
+                .doc_excerpts
+                .lock()
+                .map_err(|_| AgentError::Backend("doc excerpts poisoned".into()))?
+                .get(&mid)
+                .cloned())
+        })
+    }
+    fn prepare_llm_video_proxy(
+        &self,
+        _pid: &str,
+        mid: &str,
+        _max_bytes: usize,
+    ) -> BoxFuture<'_, Result<Option<String>, AgentError>> {
+        let mid = mid.to_string();
+        Box::pin(async move {
+            let _guard =
+                InFlightGuard::enter(&self.media_prep_in_flight, &self.media_prep_max_in_flight);
+            if !self.media_prep_delay.is_zero() {
+                tokio::time::sleep(self.media_prep_delay).await;
+            }
+            if self
+                .video_proxy_failures
+                .lock()
+                .map_err(|_| AgentError::Backend("proxy failures poisoned".into()))?
+                .contains(&mid)
+            {
+                return Err(AgentError::Backend(format!("proxy failed for {mid}")));
+            }
+            Ok(self
+                .video_proxies
+                .lock()
+                .map_err(|_| AgentError::Backend("proxies poisoned".into()))?
+                .get(&mid)
+                .cloned()
+                .flatten())
+        })
+    }
+    fn read_media_image_base64(
+        &self,
+        _pid: &str,
+        mid: &str,
+    ) -> BoxFuture<'_, Result<Option<(String, String)>, AgentError>> {
+        let mid = mid.to_string();
+        Box::pin(async move {
+            let _guard =
+                InFlightGuard::enter(&self.media_prep_in_flight, &self.media_prep_max_in_flight);
+            if !self.media_prep_delay.is_zero() {
+                tokio::time::sleep(self.media_prep_delay).await;
+            }
+            Ok(self
+                .images_by_id
+                .lock()
+                .map_err(|_| AgentError::Backend("images poisoned".into()))?
+                .get(&mid)
+                .cloned())
+        })
+    }
+    fn read_media_audio_base64(
+        &self,
+        _pid: &str,
+        mid: &str,
+        _max_sec: f64,
+    ) -> BoxFuture<'_, Result<Option<(String, String)>, AgentError>> {
+        let mid = mid.to_string();
+        Box::pin(async move {
+            let _guard =
+                InFlightGuard::enter(&self.media_prep_in_flight, &self.media_prep_max_in_flight);
+            if !self.media_prep_delay.is_zero() {
+                tokio::time::sleep(self.media_prep_delay).await;
+            }
+            Ok(self
+                .audio_by_id
+                .lock()
+                .map_err(|_| AgentError::Backend("audio poisoned".into()))?
+                .get(&mid)
+                .cloned())
+        })
+    }
+    fn emit_log(&self, entry: LogEntry) {
+        if let Ok(mut logs) = self.logs.lock() {
+            logs.push(entry);
+        }
     }
 }
 
@@ -231,6 +460,12 @@ pub(crate) fn chat_reply(content: &str) -> StubReply {
 /// Serves `POST` chat requests from `replies` in arrival order (the last reply repeats).
 /// `GET` catalog requests get an empty model list and never consume a reply.
 pub(crate) async fn spawn_openrouter_stub(replies: Vec<StubReply>) -> String {
+    spawn_openrouter_stub_recording(replies).await.0
+}
+
+pub(crate) async fn spawn_openrouter_stub_recording(
+    replies: Vec<StubReply>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     assert!(!replies.is_empty(), "stub needs at least one reply");
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -238,21 +473,36 @@ pub(crate) async fn spawn_openrouter_stub(replies: Vec<StubReply>) -> String {
     let addr = listener.local_addr().expect("stub address");
     let replies = Arc::new(replies);
     let chat_calls = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_out = Arc::clone(&recorded);
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let replies = Arc::clone(&replies);
             let chat_calls = Arc::clone(&chat_calls);
-            tokio::spawn(async move { serve_connection(socket, &replies, &chat_calls).await });
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                serve_connection(socket, &replies, &chat_calls, &recorded).await
+            });
         }
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), recorded_out)
 }
 
-async fn serve_connection(mut socket: TcpStream, replies: &[StubReply], chat_calls: &AtomicUsize) {
+async fn serve_connection(
+    mut socket: TcpStream,
+    replies: &[StubReply],
+    chat_calls: &AtomicUsize,
+    recorded: &Mutex<Vec<String>>,
+) {
     let request = read_request(&mut socket).await;
     if request.starts_with("GET ") {
         write_response(&mut socket, r#"{"data":[]}"#).await;
         return;
+    }
+    if let Some(pos) = request.find("\r\n\r\n")
+        && let Ok(mut bodies) = recorded.lock()
+    {
+        bodies.push(request[pos + 4..].to_string());
     }
     let index = chat_calls
         .fetch_add(1, Ordering::SeqCst)
