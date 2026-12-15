@@ -27,6 +27,9 @@ import { REFINEMENT_CHIPS } from "../../lib/refinementChips";
 import { resolveSwarmProgress } from "../../lib/swarmProgress";
 import type { PlayheadStore } from "../../lib/playheadStore";
 import type { SelectedClip } from "../../lib/timelineSelection";
+import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
+import { SolarProgressBar } from "../ui/SolarProgressBar";
+import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 
 export interface ActivityEntry {
   id: string;
@@ -231,6 +234,42 @@ export function SwarmActivityPanel({
       activeSwarmRun.state === "running_qa");
 
   const swarmProgress = activeSwarmRun ? resolveSwarmProgress(activeSwarmRun) : null;
+  const { announceProgress } = useLiveAnnouncer();
+
+  useEffect(() => {
+    if (!activeSwarmRun || !swarmProgress) return;
+    const isTerminal =
+      activeSwarmRun.state === "completed" ||
+      activeSwarmRun.state === "failed" ||
+      activeSwarmRun.state === "cancelled";
+    const key = `swarm:${activeSwarmRun.run_id}`;
+    if (isTerminal) {
+      const msg =
+        activeSwarmRun.state === "failed"
+          ? `Video build failed: ${activeSwarmRun.error ?? activeSwarmRun.phase_label}`
+          : activeSwarmRun.state === "cancelled"
+            ? "Video build cancelled"
+            : `Video build complete: ${activeSwarmRun.phase_label}`;
+      announceProgress(key, swarmProgress.percent, msg, {
+        terminal: true,
+        politeness: activeSwarmRun.state === "failed" ? "assertive" : "polite",
+      });
+    } else if (isRunning) {
+      announceProgress(
+        key,
+        swarmProgress.percent,
+        `Video build ${swarmProgress.percent}%: ${activeSwarmRun.phase_label}`,
+      );
+    }
+  }, [
+    activeSwarmRun?.run_id,
+    activeSwarmRun?.state,
+    activeSwarmRun?.phase_label,
+    activeSwarmRun?.error,
+    isRunning,
+    swarmProgress?.percent,
+    announceProgress,
+  ]);
 
   const effectiveMode: SwarmRunMode = hasTimelineClips ? "refine" : "generate";
 
@@ -271,27 +310,24 @@ export function SwarmActivityPanel({
   }, [activityLog.length, mediaTabContent, mediaCount]);
 
   return (
+    <SolarTabs value={activeTab} onValueChange={setActiveTab}>
     <div className="@container solaris-panel flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl">
       {/* Unified Single-Row NLE Panel Header (h-9) */}
       <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5">
         <div className="flex min-w-0 items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/75">
-          <Sparkles className="h-3 w-3 shrink-0 text-amarelo-ideias" />
+          <Sparkles className="h-3 w-3 shrink-0 text-amarelo-ideias" aria-hidden="true" />
           <span className="hidden truncate @[345px]:inline">Director</span>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <div
-            role="tablist"
-            aria-label="Director panel tabs"
+          <SolarTabList
+            label="Director panel tabs"
             className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/75 p-0.5 text-[10px]"
           >
             {tabs.map((tab) => (
-              <button
+              <SolarTab
                 key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={activeTab === tab.id}
-                onClick={() => setActiveTab(tab.id)}
+                value={tab.id}
                 className={`flex items-center gap-1 rounded-full px-2 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
                   activeTab === tab.id
                     ? "bg-laranja-criacao/25 text-areia"
@@ -302,9 +338,9 @@ export function SwarmActivityPanel({
                 {tab.count !== undefined && tab.count > 0 && (
                   <span className="tabular-nums text-areia/65">{tab.count}</span>
                 )}
-              </button>
+              </SolarTab>
             ))}
-          </div>
+          </SolarTabList>
 
           <button
             type="button"
@@ -323,10 +359,13 @@ export function SwarmActivityPanel({
       {/* Live Swarm Status Banner */}
       {activeSwarmRun && (
         <div className="mb-2 shrink-0 overflow-hidden rounded-lg border border-laranja-criacao/30 bg-void/80 px-2.5 py-1.5 text-[10px]">
-          <div className="flex items-center justify-between gap-2">
+          <SolarLiveRegion variant="status" className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-1.5">
               {isRunning && (
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-laranja-criacao solar-pulse-dot" />
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-laranja-criacao solar-pulse-dot"
+                />
               )}
               <span
                 className="truncate font-medium text-amarelo-ideias"
@@ -343,63 +382,62 @@ export function SwarmActivityPanel({
               )}
               <span className="text-areia/60">{activeSwarmRun.ops_committed} ops</span>
             </div>
-          </div>
+          </SolarLiveRegion>
           {isRunning && swarmProgress && (
             <div className="mt-1.5 flex items-center gap-1.5">
-              <div
-                role="progressbar"
-                aria-label="Video build progress"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={swarmProgress.percent}
+              <SolarProgressBar
+                value={swarmProgress.percent}
+                label="Video build progress"
+                valueText={`${activeSwarmRun.phase_label} (${swarmProgress.percent}%)`}
                 className="h-1.5 flex-1 overflow-hidden rounded-full bg-grafite"
-              >
-                <div
-                  className="h-full w-full origin-left rounded-full bg-gradient-to-r from-laranja-criacao to-amarelo-ideias transition-transform duration-300 ease-out motion-reduce:transition-none"
-                  style={{ transform: `scaleX(${swarmProgress.ratio})` }}
-                />
-              </div>
+              />
               {activeSwarmRun.active_roles.slice(0, 6).map((role) => (
                 <span
                   key={role}
                   className="inline-flex items-center gap-1 rounded bg-grafite px-1.5 py-0.5 text-[8px] font-semibold uppercase tracking-wider text-areia/80"
                 >
-                  <span className={`h-1.5 w-1.5 rounded-full ${ROLE_DOT_COLORS[role]}`} />
+                  <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${ROLE_DOT_COLORS[role]}`} />
                   {role}
                 </span>
               ))}
             </div>
           )}
-          {activeSwarmRun.error && (
-            <div className="mt-1.5 rounded border border-vermelho-foco/40 bg-vermelho-foco/15 px-2 py-1 text-areia">
-              <div className="break-words">{activeSwarmRun.error}</div>
-              <button
-                type="button"
-                onClick={onOpenLogsDrawer}
-                className="mt-1 inline-flex items-center gap-1 rounded bg-vermelho-foco/35 px-1.5 py-0.5 text-[10px] font-medium text-areia hover:bg-vermelho-foco/55"
-              >
-                <Terminal className="h-2.5 w-2.5" />
-                <span>Inspect in Logs</span>
-              </button>
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="mt-1.5 rounded border border-vermelho-foco/40 bg-vermelho-foco/15 px-2 py-1 text-areia"
+          >
+            {activeSwarmRun.error && (
+              <>
+                <div className="break-words">{activeSwarmRun.error}</div>
+                <button
+                  type="button"
+                  onClick={onOpenLogsDrawer}
+                  className="mt-1 inline-flex items-center gap-1 rounded bg-vermelho-foco/35 px-1.5 py-0.5 text-[10px] font-medium text-areia hover:bg-vermelho-foco/55"
+                >
+                  <Terminal className="h-2.5 w-2.5" aria-hidden="true" />
+                  <span>Inspect in Logs</span>
+                </button>
+              </>
+            )}
+          </SolarLiveRegion>
         </div>
       )}
 
-      {(errorMsg || swarmError) && (
-        <div className="mb-1.5 shrink-0 rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 px-2 py-1 text-[10px] text-areia">
-          {errorMsg ?? swarmError}
-        </div>
-      )}
-      {qaError && (
-        <div className="mb-1.5 shrink-0 rounded-lg border border-laranja-criacao/40 bg-laranja-criacao/15 px-2 py-1 text-[10px] text-areia">
-          QA: {qaError}
-        </div>
-      )}
+      <SolarLiveRegion
+        variant="alert"
+        className="mb-1.5 shrink-0 rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 px-2 py-1 text-[10px] text-areia"
+      >
+        {errorMsg ?? swarmError}
+      </SolarLiveRegion>
+      <SolarLiveRegion
+        variant="alert"
+        className="mb-1.5 shrink-0 rounded-lg border border-laranja-criacao/40 bg-laranja-criacao/15 px-2 py-1 text-[10px] text-areia"
+      >
+        {qaError ? `QA: ${qaError}` : null}
+      </SolarLiveRegion>
 
       {/* TAB 1: PROMPT & REFINEMENT CO-PILOT */}
-      {activeTab === "prompt" && (
-        <div className="flex min-h-0 flex-1 flex-col gap-2">
+      <SolarTabPanel value="prompt" className="flex min-h-0 flex-1 flex-col gap-2">
           {/* Compact QA Health Strip (click to inspect full breakdown in Activity) */}
           {latestQaReport && qaCounts && (
             <button
@@ -444,7 +482,11 @@ export function SwarmActivityPanel({
           )}
 
           {/* Living Director Feed (fills middle height cleanly instead of empty void) */}
-          <div className="solaris-scroll min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+          <SolarLiveRegion
+            variant="log"
+            aria-label="Director conversation feed"
+            className="solaris-scroll min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5"
+          >
             {history.length > 0 ? (
               <>
                 {history.map((turn, idx) => (
@@ -504,7 +546,7 @@ export function SwarmActivityPanel({
                 </p>
               </div>
             )}
-          </div>
+          </SolarLiveRegion>
 
           {/* Bottom-Pinned Co-Pilot Composer */}
           <div className="shrink-0 space-y-1.5 border-t border-areia/[0.08] pt-2">
@@ -623,12 +665,13 @@ export function SwarmActivityPanel({
               </div>
             )}
           </div>
-        </div>
-      )}
+      </SolarTabPanel>
 
       {/* TAB 2: ACTIVITY & QA */}
-      {activeTab === "activity" && (
-        <div className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-0.5">
+      <SolarTabPanel
+        value="activity"
+        className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-0.5"
+      >
           {latestQaReport && (
             <div className="rounded-lg border border-areia/12 bg-void/75 px-2.5 py-2 text-[10px]">
               <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
@@ -697,7 +740,11 @@ export function SwarmActivityPanel({
             </div>
           )}
 
-          <div className="space-y-1 text-[11px]">
+          <SolarLiveRegion
+            variant="log"
+            aria-label="Swarm activity log"
+            className="space-y-1 text-[11px]"
+          >
             {activityLog.length === 0 ? (
               <div className="rounded-lg border border-dashed border-areia/[0.08] bg-void/30 px-3 py-4 text-center text-[10px] text-text-muted">
                 Waiting for agent or user edits...
@@ -709,6 +756,7 @@ export function SwarmActivityPanel({
                   className="flex items-center gap-2 rounded-lg border border-areia/[0.06] bg-void/55 px-2 py-1.5"
                 >
                   <span
+                    aria-hidden="true"
                     className={`h-1.5 w-1.5 shrink-0 rounded-full ${ROLE_DOT_COLORS[entry.role] ?? "bg-areia/40"}`}
                   />
                   <span className="tabular-nums shrink-0 text-[10px] text-text-muted">
@@ -721,17 +769,17 @@ export function SwarmActivityPanel({
                 </div>
               ))
             )}
-          </div>
-        </div>
-      )}
+          </SolarLiveRegion>
+      </SolarTabPanel>
 
       {/* TAB 3: MEDIA BIN */}
-      {activeTab === "media" && mediaTabContent && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {mediaTabContent && (
+        <SolarTabPanel value="media" className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {mediaTabContent}
-        </div>
+        </SolarTabPanel>
       )}
       </div>
     </div>
+    </SolarTabs>
   );
 }
