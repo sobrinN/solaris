@@ -1,10 +1,20 @@
-import type { SelectHTMLAttributes } from "react";
+import { useId, type ReactNode, type SelectHTMLAttributes } from "react";
 import { ChevronDown } from "lucide-react";
 
-interface SolarSelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
+type AccessibleSelectName =
+  | { label: ReactNode; "aria-label"?: string; "aria-labelledby"?: string; id?: string }
+  | { label?: ReactNode; "aria-label": string; "aria-labelledby"?: string; id?: string }
+  | { label?: ReactNode; "aria-label"?: string; "aria-labelledby": string; id?: string }
+  | { label?: ReactNode; "aria-label"?: string; "aria-labelledby"?: string; id: string };
+
+interface SolarSelectBaseProps
+  extends Omit<SelectHTMLAttributes<HTMLSelectElement>, "id" | "aria-label" | "aria-labelledby"> {
   variant?: "pill" | "field" | "ghost";
   wrapperClassName?: string;
+  labelClassName?: string;
 }
+
+export type SolarSelectProps = SolarSelectBaseProps & AccessibleSelectName;
 
 const VARIANT_CLASSES: Record<NonNullable<SolarSelectProps["variant"]>, string> = {
   pill: "h-9 rounded-full border border-border-control bg-grafite/75 pl-3 pr-7 text-xs text-areia hover:border-areia/50",
@@ -18,13 +28,24 @@ export function SolarSelect({
   variant = "pill",
   className = "",
   wrapperClassName = "",
+  label,
+  labelClassName,
+  id,
   children,
   ...rest
 }: SolarSelectProps) {
-  return (
-    <div className={`relative inline-flex items-center ${wrapperClassName}`}>
+  const generatedId = useId();
+  const selectId = id ?? (label !== undefined ? generatedId : undefined);
+
+  const selectControl = (
+    <div
+      className={`relative ${
+        label !== undefined ? "flex w-full items-center" : `inline-flex items-center ${wrapperClassName}`
+      }`.trim()}
+    >
       <select
         {...rest}
+        id={selectId}
         className={`solaris-focus-ring appearance-none truncate transition-colors motion-reduce:transition-none disabled:opacity-45 ${VARIANT_CLASSES[variant]} ${className}`}
       >
         {children}
@@ -37,4 +58,22 @@ export function SolarSelect({
       />
     </div>
   );
+
+  if (label !== undefined) {
+    return (
+      <div className={wrapperClassName || undefined}>
+        <label
+          htmlFor={selectId}
+          className={`block font-medium uppercase text-areia/60 ${
+            labelClassName ?? "mb-1.5 text-[11px] tracking-[0.14em]"
+          }`.trim()}
+        >
+          {label}
+        </label>
+        {selectControl}
+      </div>
+    );
+  }
+
+  return selectControl;
 }

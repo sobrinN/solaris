@@ -243,5 +243,26 @@
     "expected_valid": true,
     "expected_error_codes": [],
     "expected_warning_codes": []
+  },
+  {
+    "name": "bare-location-and-file-uri-script-parity",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><script>location.href = 'file:///etc/passwd';</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["no-file-uri", "no-window-location"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "bracketed-location-and-frames-parity",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><script>globalThis['location'] = 'https://evil.test'; frames[0]; document.URL;</script></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["no-window-location"],
+    "expected_warning_codes": []
+  },
+  {
+    "name": "file-uri-html-attribute-parity",
+    "html": "<div class=\"clip\" data-start=\"0\" data-duration=\"2.0\" style=\"color:var(--brand-ink);\"><a href=\"file:///etc/hosts\">hosts</a></div>",
+    "expected_valid": false,
+    "expected_error_codes": ["no-file-uri"],
+    "expected_warning_codes": []
   }
 ]

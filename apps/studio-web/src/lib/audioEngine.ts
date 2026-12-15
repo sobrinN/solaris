@@ -96,10 +96,7 @@ export class SolarisAudioEngine {
       }
       return true;
     }
-    const Ctor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext;
+    const Ctor = window.AudioContext;
     if (!Ctor) return false;
 
     try {

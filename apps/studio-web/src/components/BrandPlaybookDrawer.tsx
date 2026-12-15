@@ -18,6 +18,9 @@ import type {
   BrandReferenceKind,
   SolarisEngineClient,
 } from "@solaris/engine-client";
+import { SolarDialog } from "./ui/SolarDialog";
+import { SolarField } from "./ui/SolarField";
+import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
 
 interface BrandPlaybookDrawerProps {
@@ -61,6 +64,7 @@ export function BrandPlaybookDrawer({
   const [uploading, setUploading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
     if (open) {
@@ -68,17 +72,6 @@ export function BrandPlaybookDrawer({
       setErrorMsg(null);
     }
   }, [open, brand?.id]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
-  if (!open || !draft) return null;
 
   const mergeServerMediaFields = (serverBrand: BrandPlaybook) => {
     setDraft((prev) =>
@@ -95,6 +88,7 @@ export function BrandPlaybookDrawer({
   };
 
   const handleSave = async () => {
+    if (!draft) return;
     setSaving(true);
     setErrorMsg(null);
     try {
@@ -108,6 +102,7 @@ export function BrandPlaybookDrawer({
   };
 
   const handleCreateNew = async () => {
+    if (!draft) return;
     setErrorMsg(null);
     try {
       const id = `brand-${Date.now()}`;
@@ -127,15 +122,24 @@ export function BrandPlaybookDrawer({
   };
 
   const handleUploadFiles = async (incoming: FileList | null) => {
-    if (!incoming || incoming.length === 0) return;
+    if (!draft || !incoming || incoming.length === 0) return;
+    const count = incoming.length;
     setUploading(true);
     setErrorMsg(null);
+    announce(
+      `Uploading and analyzing ${count} reference ${count === 1 ? "file" : "files"}`,
+      "polite",
+    );
     try {
       const updated = await client.uploadBrandMedia(
         draft.id,
         Array.from(incoming),
       );
       mergeServerMediaFields(updated);
+      announce(
+        `Uploaded ${count} reference ${count === 1 ? "file" : "files"}`,
+        "polite",
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to upload reference media");
     } finally {
@@ -144,6 +148,7 @@ export function BrandPlaybookDrawer({
   };
 
   const handleDeleteRef = async (assetId: string) => {
+    if (!draft) return;
     setErrorMsg(null);
     try {
       const updated = await client.deleteBrandMedia(draft.id, assetId);
@@ -154,7 +159,7 @@ export function BrandPlaybookDrawer({
   };
 
   const handleNoteBlur = async (item: BrandReferenceAsset, notes: string) => {
-    if (item.notes === notes) return;
+    if (!draft || item.notes === notes) return;
     setErrorMsg(null);
     try {
       const updated = await client.updateBrandMedia(draft.id, item.id, { notes });
@@ -165,16 +170,15 @@ export function BrandPlaybookDrawer({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <SolarDialog
+      open={open && Boolean(draft)}
+      onClose={onClose}
+      variant="drawer"
       aria-labelledby="brand-drawer-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="fixed inset-0 z-50 flex justify-end bg-void/70 backdrop-blur-sm"
+      className="bg-void/70 backdrop-blur-sm"
     >
-      <div className="flex h-full w-full max-w-lg flex-col border-l border-areia/12 bg-carbono shadow-2xl">
+      {draft && (
+        <div className="flex h-full w-full max-w-lg flex-col border-l border-areia/12 bg-carbono shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-areia/10 px-5 py-4">
           <div className="flex items-center gap-2.5">
@@ -222,22 +226,23 @@ export function BrandPlaybookDrawer({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
-          {errorMsg && (
-            <div className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia">
-              {errorMsg}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia"
+          >
+            {errorMsg}
+          </SolarLiveRegion>
 
-          <div>
-            <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
-              Playbook Name
-            </label>
-            <input
-              value={draft.name}
-              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-sm text-areia"
-            />
-          </div>
+          <SolarField label="Playbook Name">
+            {(field) => (
+              <input
+                {...field}
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-sm text-areia"
+              />
+            )}
+          </SolarField>
 
           {/* Brand Reference Media & Visual Identity */}
           <div className="space-y-2.5 rounded-2xl border border-areia/12 bg-void/50 p-3.5">
@@ -325,32 +330,40 @@ export function BrandPlaybookDrawer({
                           </div>
                         )}
 
-                        <input
-                          value={item.notes}
-                          placeholder="Tell the LLM what to learn from this asset (e.g. 'use this caption bounce & warm highlights')..."
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setDraft((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    reference_media: prev.reference_media.map((r) =>
-                                      r.id === item.id ? { ...r, notes: val } : r,
-                                    ),
-                                  }
-                                : prev,
-                            );
-                          }}
-                          onBlur={(e) => {
-                            const savedItem = brand?.reference_media.find(
-                              (r) => r.id === item.id,
-                            );
-                            if (savedItem && savedItem.notes !== e.target.value) {
-                              void handleNoteBlur(savedItem, e.target.value);
-                            }
-                          }}
-                          className="solaris-focus-ring w-full rounded-lg border border-border-control bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-text-muted"
-                        />
+                        <SolarField
+                          label="Asset Notes"
+                          labelClassName="mb-1 text-[10px] tracking-[0.12em]"
+                        >
+                          {(field) => (
+                            <input
+                              {...field}
+                              value={item.notes}
+                              placeholder="Tell the LLM what to learn from this asset (e.g. 'use this caption bounce & warm highlights')..."
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setDraft((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        reference_media: prev.reference_media.map((r) =>
+                                          r.id === item.id ? { ...r, notes: val } : r,
+                                        ),
+                                      }
+                                    : prev,
+                                );
+                              }}
+                              onBlur={(e) => {
+                                const savedItem = brand?.reference_media.find(
+                                  (r) => r.id === item.id,
+                                );
+                                if (savedItem && savedItem.notes !== e.target.value) {
+                                  void handleNoteBlur(savedItem, e.target.value);
+                                }
+                              }}
+                              className="solaris-focus-ring w-full rounded-lg border border-border-control bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-text-muted"
+                            />
+                          )}
+                        </SolarField>
                       </div>
 
                       <button
@@ -368,28 +381,28 @@ export function BrandPlaybookDrawer({
             )}
           </div>
 
-          <div>
-            <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
-              BRAND.md Directing Rules
-            </label>
-            <textarea
-              rows={6}
-              value={draft.brand_md}
-              onChange={(e) => setDraft({ ...draft, brand_md: e.target.value })}
-              className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 p-3 text-xs leading-relaxed text-areia"
-            />
-          </div>
+          <SolarField label="BRAND.md Directing Rules">
+            {(field) => (
+              <textarea
+                {...field}
+                rows={6}
+                value={draft.brand_md}
+                onChange={(e) => setDraft({ ...draft, brand_md: e.target.value })}
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 p-3 text-xs leading-relaxed text-areia"
+              />
+            )}
+          </SolarField>
 
-          <div>
-            <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
-              Pacing Cadence
-            </label>
-            <input
-              value={draft.pacing_rules}
-              onChange={(e) => setDraft({ ...draft, pacing_rules: e.target.value })}
-              className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-xs text-areia"
-            />
-          </div>
+          <SolarField label="Pacing Cadence">
+            {(field) => (
+              <input
+                {...field}
+                value={draft.pacing_rules}
+                onChange={(e) => setDraft({ ...draft, pacing_rules: e.target.value })}
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-xs text-areia"
+              />
+            )}
+          </SolarField>
 
           <div>
             <span className="mb-2 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
@@ -570,8 +583,9 @@ export function BrandPlaybookDrawer({
             {saving ? "Saving..." : "Save Playbook"}
           </button>
         </div>
-      </div>
-    </div>
+        </div>
+      )}
+    </SolarDialog>
   );
 }
 
