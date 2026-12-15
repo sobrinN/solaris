@@ -1,0 +1,65 @@
+import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from "react";
+
+export interface SolarToggleGroupProps extends HTMLAttributes<HTMLDivElement> {
+  label: string;
+  children: ReactNode;
+}
+
+/**
+ * Accessible toggle/filter/preset group container (`role="group"` with `aria-label`).
+ */
+export function SolarToggleGroup({
+  label,
+  className = "",
+  children,
+  ...rest
+}: SolarToggleGroupProps) {
+  return (
+    <div {...rest} role="group" aria-label={label} className={className}>
+      {children}
+    </div>
+  );
+}
+
+export type SolarToggleMode = "pressed" | "expanded" | "current";
+export type SolarAriaCurrent = "page" | "step" | "location" | "date" | "time" | "true";
+
+export interface SolarToggleButtonProps
+  extends Omit<
+    ButtonHTMLAttributes<HTMLButtonElement>,
+    "aria-pressed" | "aria-expanded" | "aria-current"
+  > {
+  /** Which ARIA state attribute to expose (defaults to `"pressed"`). */
+  mode?: SolarToggleMode;
+  /** Active state of the toggle, disclosure, or current selection. Pass `undefined` to omit when non-interactive. */
+  active?: boolean;
+  /** Value for `aria-current` when `mode="current"` and `active` is true (defaults to `"true"`). */
+  currentValue?: SolarAriaCurrent;
+  children: ReactNode;
+}
+
+/**
+ * Accessible toggle/disclosure/selection button enforcing `aria-pressed`,
+ * `aria-expanded`, or `aria-current` per WCAG 2.2 SC 4.1.2 / G108.
+ */
+export function SolarToggleButton({
+  mode = "pressed",
+  active,
+  currentValue = "true",
+  type = "button",
+  children,
+  ...rest
+}: SolarToggleButtonProps) {
+  const ariaStateProps =
+    mode === "expanded"
+      ? { "aria-expanded": active }
+      : mode === "current"
+        ? { "aria-current": active ? currentValue : undefined }
+        : { "aria-pressed": active ?? false };
+
+  return (
+    <button {...rest} {...ariaStateProps} type={type}>
+      {children}
+    </button>
+  );
+}

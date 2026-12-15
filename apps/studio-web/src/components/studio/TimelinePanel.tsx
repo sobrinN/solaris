@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -23,6 +23,10 @@ import type {
   TrackKind,
 } from "@solaris/engine-client";
 import {
+  usePlayheadSelector,
+  type PlayheadStore,
+} from "../../lib/playheadStore";
+import {
   computeRulerTicks,
   formatCompactDuration,
   snapTimeSec,
@@ -44,7 +48,7 @@ interface TimelinePanelProps {
   tracks: Track[];
   activeTrackIds?: string[];
   mediaPool?: MediaAsset[];
-  playheadSec: number;
+  playheadStore: PlayheadStore;
   totalDurationSec: number;
   fps?: number;
   canvasLabel?: string;
@@ -120,6 +124,23 @@ function formatTimecode(sec: number, fps: number): string {
   return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}:${String(frames).padStart(2, "0")}`;
 }
 
+function PlayheadTimecode({
+  playheadStore,
+  fps,
+}: {
+  playheadStore: PlayheadStore;
+  fps: number;
+}) {
+  const formatted = usePlayheadSelector(playheadStore, (sec) =>
+    formatTimecode(sec, fps),
+  );
+  return (
+    <span className="tabular-nums text-[13px] font-semibold tracking-tight text-amarelo-ideias">
+      {formatted}
+    </span>
+  );
+}
+
 interface ClipDragPreview {
   trackId: string;
   clipId: string;
@@ -181,7 +202,7 @@ export function TimelinePanel({
   tracks,
   activeTrackIds = [],
   mediaPool = [],
-  playheadSec,
+  playheadStore,
   totalDurationSec,
   fps = 30,
   heightPx,
@@ -270,9 +291,62 @@ export function TimelinePanel({
     [tracks, selectedSet],
   );
 
+  const mediaById = useMemo(
+    () => new Map(mediaPool.map((asset) => [asset.id, asset])),
+    [mediaPool],
+  );
+  const waveformPeaksByClipId = useMemo(() => {
+    const map = new Map<string, number[]>();
+    for (const track of tracks) {
+      if (track.kind !== "a_roll" && track.kind !== "voice" && track.kind !== "music") {
+        continue;
+      }
+      for (const clip of track.clips) {
+        if (clip.payload.kind !== "media") continue;
+        const asset = mediaById.get(clip.payload.media_id);
+        const rawPeaks = asset?.intelligence.waveform_peaks ?? [];
+        if (rawPeaks.length === 0) continue;
+        map.set(
+          clip.id,
+          sliceWaveformPeaks(
+            rawPeaks,
+            asset?.intelligence.duration_sec ?? 0,
+            clip.source_in_sec,
+            clip.duration_sec,
+          ),
+        );
+      }
+    }
+    return map;
+  }, [tracks, mediaById]);
+
+  const playheadSliderRef = useRef<HTMLDivElement | null>(null);
   const safeFps = Math.max(1, Math.round(fps));
   const timelineSpan = totalDurationSec > 0 ? Math.max(12, Math.ceil(totalDurationSec + 2)) : 20;
-  const playheadPct = Math.min(100, Math.max(0, (playheadSec / timelineSpan) * 100));
+  const updatePlayheadCss = useCallback(
+    (sec: number) => {
+      const el = tracksContainerRef.current;
+      if (el) {
+        const pct = Math.min(100, Math.max(0, (sec / timelineSpan) * 100));
+        el.style.setProperty("--playhead-pct", `${pct}%`);
+      }
+      const slider = playheadSliderRef.current;
+      if (slider) {
+        slider.setAttribute("aria-valuenow", String(Number(sec.toFixed(2))));
+        slider.setAttribute(
+          "aria-valuetext",
+          `${formatTimecode(sec, safeFps)} of ${formatTimecode(timelineSpan, safeFps)}`,
+        );
+      }
+    },
+    [timelineSpan, safeFps],
+  );
+
+  useLayoutEffect(() => {
+    updatePlayheadCss(playheadStore.getTime());
+    return playheadStore.subscribe(updatePlayheadCss);
+  }, [playheadStore, updatePlayheadCss]);
+
   const { ticks: rulerTicks } = useMemo(
     () => computeRulerTicks(timelineSpan, zoom),
     [timelineSpan, zoom],
@@ -393,7 +467,7 @@ export function TimelinePanel({
       let maxDur = Infinity;
       if (clipObj?.payload.kind === "media") {
         const mediaId = clipObj.payload.media_id;
-        const asset = mediaPool.find((m) => m.id === mediaId);
+        const asset = mediaById.get(mediaId);
         if (
           asset &&
           (asset.kind === "video" || asset.kind === "audio") &&
@@ -566,7 +640,7 @@ export function TimelinePanel({
           <button
             type="button"
             onClick={() => onSeek(0)}
-            className="grid h-6 w-6 place-items-center rounded-full border border-areia/12 text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Jump to start"
             title="Jump to start"
           >
@@ -574,8 +648,8 @@ export function TimelinePanel({
           </button>
           <button
             type="button"
-            onClick={() => onSeek(Math.max(0, playheadSec - 1))}
-            className="grid h-6 w-6 place-items-center rounded-full border border-areia/10 text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            onClick={() => onSeek(Math.max(0, playheadStore.getTime() - 1))}
+            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Step back 1 second"
             title="Step back 1s"
           >
@@ -584,20 +658,20 @@ export function TimelinePanel({
           <button
             type="button"
             onClick={onTogglePlay}
-            className="grid h-7 w-7 place-items-center rounded-full bg-primary text-areia shadow-[0_0_14px_-2px_rgba(240,90,0,0.7)] transition-transform hover:scale-105 active:scale-95 motion-reduce:transition-none"
+            className="grid h-7 w-7 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_0_14px_-2px_rgba(240,90,0,0.7)] transition-transform hover:scale-105 active:scale-95 motion-reduce:transition-none"
             aria-label={isPlaying ? "Pause" : "Play"}
             title={isPlaying ? "Pause (Space)" : "Play (Space)"}
           >
             {isPlaying ? (
-              <Pause className="h-3.5 w-3.5" />
+              <Pause className="h-3.5 w-3.5 fill-current" />
             ) : (
-              <Play className="h-3.5 w-3.5 translate-x-[0.5px]" />
+              <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
             )}
           </button>
           <button
             type="button"
-            onClick={() => onSeek(Math.min(timelineSpan, playheadSec + 1))}
-            className="grid h-6 w-6 place-items-center rounded-full border border-areia/10 text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            onClick={() => onSeek(Math.min(timelineSpan, playheadStore.getTime() + 1))}
+            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Step forward 1 second"
             title="Step forward 1s"
           >
@@ -605,10 +679,8 @@ export function TimelinePanel({
           </button>
 
           <div className="ml-2 flex items-baseline gap-1.5">
-            <span className="tabular-nums text-[13px] font-semibold tracking-tight text-amarelo-ideias">
-              {formatTimecode(playheadSec, safeFps)}
-            </span>
-            <span className="tabular-nums text-[11px] text-areia/40">
+            <PlayheadTimecode playheadStore={playheadStore} fps={safeFps} />
+            <span className="tabular-nums text-[11px] text-text-muted">
               / {formatTimecode(timelineSpan, safeFps)}
             </span>
           </div>
@@ -624,7 +696,7 @@ export function TimelinePanel({
                 <button
                   type="button"
                   onClick={onSplitSelected}
-                  className="flex h-6 items-center gap-1 rounded-full border border-areia/14 bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
+                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
                   title={`Split selected clip(s) at playhead (${singleKeyShortcuts ? "S" : "Shift+S"})`}
                 >
                   <Scissors className="h-3 w-3 text-laranja-criacao" />
@@ -635,7 +707,7 @@ export function TimelinePanel({
                 <button
                   type="button"
                   onClick={onDeleteSelected}
-                  className="flex h-6 items-center gap-1 rounded-full border border-areia/14 bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
+                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
                   title="Delete selected clip(s) (Delete)"
                 >
                   <Trash2 className="h-3 w-3 text-vermelho-foco" />
@@ -655,14 +727,14 @@ export function TimelinePanel({
             className={`flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
               snapEnabled
                 ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
-                : "border-areia/12 bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
+                : "border-border-control bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
             }`}
           >
             <Magnet className="h-3 w-3" />
             <span className="hidden sm:inline">Snap</span>
           </button>
 
-          <div className="flex items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-1.5 py-0.5">
+          <div className="flex items-center gap-1 rounded-full border border-border-control bg-void/65 px-1.5 py-0.5">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
@@ -690,7 +762,7 @@ export function TimelinePanel({
               <button
                 type="button"
                 onClick={resetZoomFit}
-                className="ml-0.5 rounded-full border border-areia/15 bg-carbono px-1.5 py-0.5 text-[9px] font-medium text-amarelo-ideias hover:border-amarelo-ideias/50"
+                className="ml-0.5 rounded-full border border-border-control bg-carbono px-1.5 py-0.5 text-[9px] font-medium text-amarelo-ideias hover:border-amarelo-ideias/50"
                 title="Reset zoom to fit timeline"
               >
                 Fit
@@ -798,7 +870,7 @@ export function TimelinePanel({
           }
         }}
         onDrop={() => setDraggingPayload(null)}
-        className={`relative flex min-h-0 flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll ${
+        className={`relative flex min-h-0 flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-44 scroll-pt-6 ${
           zoom > 1 ? "overflow-x-auto" : "overflow-x-hidden"
         }`}
       >
@@ -809,7 +881,7 @@ export function TimelinePanel({
             <button
               type="button"
               onClick={() => setShowAllTracks((v) => !v)}
-              className="tabular-nums rounded-full border border-areia/10 bg-carbono/80 px-2 py-0.5 text-[9px] font-semibold tracking-normal text-areia/70 transition-colors hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              className="tabular-nums rounded-full border border-border-control bg-carbono/80 px-2 py-0.5 text-[9px] font-semibold tracking-normal text-areia/70 transition-colors hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia motion-reduce:transition-none"
               title={
                 showAllTracks
                   ? "Show only active tracks"
@@ -821,13 +893,14 @@ export function TimelinePanel({
             </button>
           </div>
           <div
+            ref={playheadSliderRef}
             role="slider"
             tabIndex={0}
             aria-label="Timeline playhead"
             aria-valuemin={0}
             aria-valuemax={timelineSpan}
-            aria-valuenow={Number(playheadSec.toFixed(2))}
-            aria-valuetext={`${formatTimecode(playheadSec, safeFps)} of ${formatTimecode(timelineSpan, safeFps)}`}
+            aria-valuenow={Number(playheadStore.getTime().toFixed(2))}
+            aria-valuetext={`${formatTimecode(playheadStore.getTime(), safeFps)} of ${formatTimecode(timelineSpan, safeFps)}`}
             style={zoom > 1 ? { minWidth: `${Math.round(zoom * 100)}%` } : undefined}
             onPointerDown={(e) => {
               if (e.button !== 0) return;
@@ -841,7 +914,7 @@ export function TimelinePanel({
             }}
             onKeyDown={(e) => {
               const nextSec = computePlayheadKeySeek(
-                playheadSec,
+                playheadStore.getTime(),
                 timelineSpan,
                 e.key,
                 e.shiftKey,
@@ -868,7 +941,7 @@ export function TimelinePanel({
                 />
                 {tick.major && tick.pct < 98.5 && (
                   <span
-                    className={`tabular-nums pb-0.5 text-[9px] text-areia/45 ${
+                    className={`tabular-nums pb-0.5 text-[9px] text-text-muted ${
                       tick.edge === "start"
                         ? "translate-x-1"
                         : tick.edge === "end"
@@ -884,7 +957,7 @@ export function TimelinePanel({
             {/* Playhead Chevron Cap */}
             <div
               className="pointer-events-none absolute top-0 bottom-0 z-10 -translate-x-1/2"
-              style={{ left: `${playheadPct}%` }}
+              style={{ left: "var(--playhead-pct, 0%)" }}
             >
               <div className="mx-auto flex flex-col items-center">
                 <div className="h-[2px] w-3 rounded-t-sm bg-amarelo-ideias" />
@@ -916,7 +989,7 @@ export function TimelinePanel({
                 const mediaId = e.dataTransfer.getData("application/x-solaris-media-id");
                 if (mediaId) {
                   e.preventDefault();
-                  const item = mediaPool.find((m) => m.id === mediaId);
+                  const item = mediaById.get(mediaId);
                   const target =
                     item?.kind === "audio"
                       ? item.role_hint === "voice" || item.role_hint === "voiceover"
@@ -930,7 +1003,7 @@ export function TimelinePanel({
             className={`flex h-16 items-center justify-center px-4 text-center text-[11px] transition-colors motion-reduce:transition-none ${
               emptyDropHover
                 ? "bg-laranja-criacao/15 text-areia"
-                : "bg-void/35 text-areia/45"
+                : "bg-void/35 text-text-muted"
             }`}
           >
             <span className="pointer-events-none">
@@ -989,7 +1062,7 @@ export function TimelinePanel({
                     className={`rounded px-1.5 py-0.5 text-[9px] font-bold transition-colors motion-reduce:transition-none ${
                       track.solo
                         ? "bg-amarelo-ideias text-void"
-                        : "text-areia/40 hover:bg-accent hover:text-areia"
+                        : "text-text-muted hover:bg-accent hover:text-areia"
                     }`}
                     aria-label={`Solo ${track.code}`}
                     title={`Solo ${track.code}`}
@@ -1003,7 +1076,7 @@ export function TimelinePanel({
                     className={`rounded p-1 transition-colors motion-reduce:transition-none ${
                       track.muted
                         ? "border border-vermelho-foco/55 bg-vermelho-foco/25 text-areia"
-                        : "text-areia/40 hover:bg-accent hover:text-areia"
+                        : "text-icon-muted hover:bg-accent hover:text-areia"
                     }`}
                     aria-label={`Mute ${track.code}`}
                     title={`Mute ${track.code}`}
@@ -1017,7 +1090,7 @@ export function TimelinePanel({
                     className={`rounded p-1 transition-colors motion-reduce:transition-none ${
                       track.locked
                         ? "bg-amarelo-ideias/15 text-amarelo-ideias"
-                        : "text-areia/40 hover:bg-accent hover:text-areia"
+                        : "text-icon-muted hover:bg-accent hover:text-areia"
                     }`}
                     aria-label={`Lock ${track.code}`}
                     title={`Lock ${track.code}`}
@@ -1106,25 +1179,33 @@ export function TimelinePanel({
                   const leftPct = (effectiveStart / timelineSpan) * 100;
                   const widthPct = Math.max(1.8, (effectiveDur / timelineSpan) * 100);
                   const payload = clip.payload;
+                  const canShowWave =
+                    track.kind === "a_roll" ||
+                    track.kind === "voice" ||
+                    track.kind === "music";
                   const mediaAsset =
-                    payload.kind === "media"
-                      ? mediaPool.find((m) => m.id === payload.media_id)
-                      : undefined;
-                  const rawPeaks = mediaAsset?.intelligence.waveform_peaks ?? [];
-                  const slicedPeaks =
-                    rawPeaks.length > 0
-                      ? sliceWaveformPeaks(
+                    payload.kind === "media" ? mediaById.get(payload.media_id) : undefined;
+                  let slicedPeaks: number[] = [];
+                  if (canShowWave && payload.kind === "media") {
+                    if (
+                      isSinglePreview &&
+                      (effectiveSourceIn !== clip.source_in_sec ||
+                        effectiveDur !== clip.duration_sec)
+                    ) {
+                      const rawPeaks = mediaAsset?.intelligence.waveform_peaks ?? [];
+                      if (rawPeaks.length > 0) {
+                        slicedPeaks = sliceWaveformPeaks(
                           rawPeaks,
                           mediaAsset?.intelligence.duration_sec ?? 0,
                           effectiveSourceIn,
                           effectiveDur,
-                        )
-                      : [];
-                  const showWave =
-                    slicedPeaks.length > 0 &&
-                    (track.kind === "a_roll" ||
-                      track.kind === "voice" ||
-                      track.kind === "music");
+                        );
+                      }
+                    } else {
+                      slicedPeaks = waveformPeaksByClipId.get(clip.id) ?? [];
+                    }
+                  }
+                  const showWave = slicedPeaks.length > 0;
 
                   const maxMediaDurationSec =
                     mediaAsset &&
@@ -1197,7 +1278,7 @@ export function TimelinePanel({
                         }
                       }}
                       title={`${clip.label} (${effectiveStart.toFixed(2)}s · ${effectiveDur.toFixed(2)}s)`}
-                      className={`group absolute top-[2px] bottom-[2px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-[10px] text-areia/95 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-laranja-criacao focus-visible:border-amarelo-ideias motion-reduce:transition-none ${
+                      className={`solaris-focus-inset group absolute top-[2px] bottom-[2px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-[10px] text-areia/95 transition-colors motion-reduce:transition-none ${
                         track.locked
                           ? "cursor-not-allowed opacity-75"
                           : "cursor-grab active:cursor-grabbing"
@@ -1269,7 +1350,7 @@ export function TimelinePanel({
                 {/* Playhead Line */}
                 <div
                   className="pointer-events-none absolute top-0 bottom-0 z-10 w-[1.5px] bg-laranja-criacao shadow-[0_0_8px_rgba(240,90,0,0.85)]"
-                  style={{ left: `${playheadPct}%` }}
+                  style={{ left: "var(--playhead-pct, 0%)" }}
                 />
               </div>
             </div>
