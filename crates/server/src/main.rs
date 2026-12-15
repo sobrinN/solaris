@@ -94,7 +94,7 @@ async fn main() {
 
     let state = AppState::initialize(&config).expect("failed to initialize solaris server state");
     let shutdown = state.inner.shutdown.clone();
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let listener = TcpListener::bind((host.as_str(), port))
         .await
@@ -108,4 +108,8 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal(shutdown))
         .await
         .expect("solaris-server exited unexpectedly");
+    state.cancel_all_active_jobs().await;
+    state
+        .wait_for_background_tasks(std::time::Duration::from_secs(3))
+        .await;
 }

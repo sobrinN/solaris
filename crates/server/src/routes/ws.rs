@@ -6,7 +6,26 @@ use axum::response::IntoResponse;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::state::AppState;
+
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn send_with_timeout_or_shutdown(
+    socket: &mut WebSocket,
+    msg: Message,
+    shutdown: &CancellationToken,
+    timeout: Duration,
+) -> bool {
+    tokio::select! {
+        res = tokio::time::timeout(timeout, socket.send(msg)) => {
+            matches!(res, Ok(Ok(())))
+        }
+        _ = shutdown.cancelled() => false,
+    }
+}
 
 #[derive(Deserialize)]
 pub struct WsQuery {
@@ -27,6 +46,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, project_filter: Optio
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await; // consume immediate initial tick
+    let mut awaiting_pong = false;
 
     loop {
         tokio::select! {
@@ -36,7 +56,14 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, project_filter: Optio
                         if !event.matches_project(project_filter.as_deref()) {
                             continue;
                         }
-                        if socket.send(Message::Text(event.json.clone())).await.is_err() {
+                        if !send_with_timeout_or_shutdown(
+                            &mut socket,
+                            Message::Text(event.json.clone()),
+                            &state.inner.shutdown,
+                            WS_SEND_TIMEOUT,
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -46,7 +73,13 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, project_filter: Optio
                             project_filter = ?project_filter,
                             "websocket event stream lagged; closing socket for client resync"
                         );
-                        let _ = socket.send(Message::Close(None)).await;
+                        let _ = send_with_timeout_or_shutdown(
+                            &mut socket,
+                            Message::Close(None),
+                            &state.inner.shutdown,
+                            WS_CLOSE_TIMEOUT,
+                        )
+                        .await;
                         break;
                     }
                     Err(RecvError::Closed) => break,
@@ -55,11 +88,20 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, project_filter: Optio
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        if !send_with_timeout_or_shutdown(
+                            &mut socket,
+                            Message::Pong(payload),
+                            &state.inner.shutdown,
+                            WS_SEND_TIMEOUT,
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        awaiting_pong = false;
+                    }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                         break;
                     }
@@ -67,12 +109,34 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, project_filter: Optio
                 }
             }
             _ = heartbeat.tick() => {
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if awaiting_pong {
+                    tracing::warn!(
+                        project_filter = ?project_filter,
+                        "websocket heartbeat pong timed out; closing unresponsive socket"
+                    );
+                    let _ = send_with_timeout_or_shutdown(
+                        &mut socket,
+                        Message::Close(None),
+                        &state.inner.shutdown,
+                        WS_CLOSE_TIMEOUT,
+                    )
+                    .await;
+                    break;
+                }
+                awaiting_pong = true;
+                if !send_with_timeout_or_shutdown(
+                    &mut socket,
+                    Message::Ping(Vec::new().into()),
+                    &state.inner.shutdown,
+                    WS_SEND_TIMEOUT,
+                )
+                .await
+                {
                     break;
                 }
             }
             _ = state.inner.shutdown.cancelled() => {
-                let _ = socket.send(Message::Close(None)).await;
+                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, socket.send(Message::Close(None))).await;
                 break;
             }
         }

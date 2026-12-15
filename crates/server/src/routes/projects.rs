@@ -124,7 +124,7 @@ pub async fn update_project_metadata(
     Json(req): Json<UpdateProjectMetadataRequest>,
 ) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let project = {
+    let (project, persist_lock) = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
@@ -135,10 +135,13 @@ pub async fn update_project_metadata(
         let project = event
             .project_snapshot()
             .expect("update_metadata emits ProjectReset with project snapshot");
+        let persist_lock = state.project_persist_lock(&id);
         state.emit(event);
-        project
+        (project, persist_lock)
     };
-    state.persist_project_locked(Arc::clone(&project)).await;
+    state
+        .persist_project_with_lock(persist_lock, Arc::clone(&project))
+        .await;
     Ok(Json(project))
 }
 
@@ -177,12 +180,26 @@ pub async fn delete_project(
         }
     }
 
-    state
-        .inner
-        .export_jobs
-        .write()
-        .await
-        .retain(|_, job| job.project_id != id);
+    let export_job_ids: Vec<String> = {
+        let mut jobs = state.inner.export_jobs.write().await;
+        let matching: Vec<String> = jobs
+            .iter()
+            .filter(|(_, job)| job.project_id == id)
+            .map(|(jid, _)| jid.clone())
+            .collect();
+        for jid in &matching {
+            jobs.remove(jid);
+        }
+        matching
+    };
+    if !export_job_ids.is_empty() {
+        let mut cancels = state.inner.export_cancels.write().await;
+        for jid in export_job_ids {
+            if let Some(token) = cancels.remove(&jid) {
+                token.cancel();
+            }
+        }
+    }
     state.clear_logs(Some(&id));
 
     // Serialize project JSON removal against any in-flight persist_project_locked
@@ -238,20 +255,25 @@ pub async fn apply_op(
     validate_safe_id(&id)?;
     state.validate_timeline_command(&req.command).await?;
 
-    let mut guard = state.inner.projects.write().await;
-    let engine = guard
-        .get_mut(&id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
+    let (result, project, persist_lock) = {
+        let mut guard = state.inner.projects.write().await;
+        let engine = guard
+            .get_mut(&id)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
 
-    let (result, event) = engine
-        .apply(req.command, req.meta)
-        .map_err(map_core_error)?;
+        let (result, event) = engine
+            .apply(req.command, req.meta)
+            .map_err(map_core_error)?;
 
-    let project = engine.project_arc();
-    state.emit(event);
-    drop(guard);
+        let project = engine.project_arc();
+        let persist_lock = state.project_persist_lock(&id);
+        state.emit(event);
+        (result, project, persist_lock)
+    };
 
-    state.persist_project_locked(Arc::clone(&project)).await;
+    state
+        .persist_project_with_lock(persist_lock, Arc::clone(&project))
+        .await;
     Ok(Json(ApplyOpResponse { result, project }))
 }
 
@@ -260,19 +282,24 @@ pub async fn undo_project(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let mut guard = state.inner.projects.write().await;
-    let engine = guard
-        .get_mut(&id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
+    let (project, persist_lock) = {
+        let mut guard = state.inner.projects.write().await;
+        let engine = guard
+            .get_mut(&id)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
 
-    let event = engine.undo().map_err(map_core_error)?;
-    let project = event
-        .project_snapshot()
-        .expect("undo emits ProjectReset with project snapshot");
-    state.emit(event);
-    drop(guard);
+        let event = engine.undo().map_err(map_core_error)?;
+        let project = event
+            .project_snapshot()
+            .expect("undo emits ProjectReset with project snapshot");
+        let persist_lock = state.project_persist_lock(&id);
+        state.emit(event);
+        (project, persist_lock)
+    };
 
-    state.persist_project_locked(Arc::clone(&project)).await;
+    state
+        .persist_project_with_lock(persist_lock, Arc::clone(&project))
+        .await;
     Ok(Json(project))
 }
 
@@ -281,19 +308,24 @@ pub async fn redo_project(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let mut guard = state.inner.projects.write().await;
-    let engine = guard
-        .get_mut(&id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
+    let (project, persist_lock) = {
+        let mut guard = state.inner.projects.write().await;
+        let engine = guard
+            .get_mut(&id)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
 
-    let event = engine.redo().map_err(map_core_error)?;
-    let project = event
-        .project_snapshot()
-        .expect("redo emits ProjectReset with project snapshot");
-    state.emit(event);
-    drop(guard);
+        let event = engine.redo().map_err(map_core_error)?;
+        let project = event
+            .project_snapshot()
+            .expect("redo emits ProjectReset with project snapshot");
+        let persist_lock = state.project_persist_lock(&id);
+        state.emit(event);
+        (project, persist_lock)
+    };
 
-    state.persist_project_locked(Arc::clone(&project)).await;
+    state
+        .persist_project_with_lock(persist_lock, Arc::clone(&project))
+        .await;
     Ok(Json(project))
 }
 

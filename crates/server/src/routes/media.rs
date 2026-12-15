@@ -23,6 +23,40 @@ use crate::state::{AppState, map_core_error, map_storage_error, validate_safe_id
 
 const MAX_JSON_IMPORT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap for non-multipart JSON body
 
+/// Unlinks partially written upload files on drop if the request errors or is aborted
+/// before state is committed.
+pub(crate) struct UploadedFilesGuard {
+    paths: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl UploadedFilesGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            committed: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for UploadedFilesGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            for path in &self.paths {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct LocalMediaPathImport {
     pub paths: Vec<LocalPathItem>,
@@ -115,6 +149,7 @@ pub async fn import_media(
         .to_ascii_lowercase();
 
     let mut pending_assets: Vec<(MediaAsset, PathBuf)> = Vec::new();
+    let mut upload_guard = UploadedFilesGuard::new();
 
     if content_type.starts_with("multipart/form-data") {
         let mut multipart =
@@ -146,6 +181,7 @@ pub async fn import_media(
             let saved_path =
                 stream_multipart_field_to_workspace(&state.inner.workspace_dir, &rel_key, field)
                     .await?;
+            upload_guard.push(saved_path.clone());
             let storage = state.inner.storage.clone();
             let rel_clone = rel_key.clone();
             let local_clone = saved_path.clone();
@@ -169,6 +205,11 @@ pub async fn import_media(
                 intelligence: MediaIntelligenceManifest::default(),
             };
             pending_assets.push((asset, saved_path));
+        }
+        if let Some(hint) = requested_role_hint {
+            for (asset, _) in &mut pending_assets {
+                asset.role_hint = hint.clone();
+            }
         }
     } else {
         let is_json = content_type
@@ -217,7 +258,7 @@ pub async fn import_media(
         .iter()
         .map(|(asset, _)| asset.clone())
         .collect();
-    let project_snapshot = {
+    let project_with_lock = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
@@ -244,10 +285,14 @@ pub async fn import_media(
                 .map_err(map_core_error)?;
             state.emit(event);
         }
-        (!pending_assets.is_empty()).then(|| engine.project_arc())
+        upload_guard.commit();
+        (!pending_assets.is_empty())
+            .then(|| (engine.project_arc(), state.project_persist_lock(&id)))
     };
-    if let Some(project_snapshot) = project_snapshot {
-        state.persist_project_locked(project_snapshot).await;
+    if let Some((project_snapshot, persist_lock)) = project_with_lock {
+        state
+            .persist_project_with_lock(persist_lock, project_snapshot)
+            .await;
     }
 
     // Two-stage background analysis: fast probe/peaks/silences/beats/LUFS first, then proxy video.
@@ -258,6 +303,73 @@ pub async fn import_media(
     Ok(Json(added))
 }
 
+/// Safely removes local upload and proxy files for `asset` strictly confined to
+/// `uploads/{project_id}/` and `proxies/{project_id}/`, refusing to unlink if any
+/// `MediaAsset` in any loaded project still references the same canonical path.
+pub(crate) async fn remove_unreferenced_media_files(
+    state: &AppState,
+    project_id: &str,
+    asset: &MediaAsset,
+) {
+    let project_uploads_dir = state.inner.workspace_dir.join("uploads").join(project_id);
+    if let Ok(canon_project_uploads) = tokio::fs::canonicalize(&project_uploads_dir).await {
+        let candidate_opt = if !asset.path.starts_with("s3://") {
+            tokio::fs::canonicalize(&asset.path).await.ok()
+        } else {
+            let expected_local = project_uploads_dir.join(format!("{}_{}", asset.id, asset.name));
+            tokio::fs::canonicalize(&expected_local).await.ok()
+        };
+        if let Some(canon_file) = candidate_opt
+            && canon_file.starts_with(&canon_project_uploads)
+            && !is_canonical_path_referenced_by_any_project(state, &canon_file).await
+        {
+            let _ = tokio::fs::remove_file(canon_file).await;
+        }
+    }
+
+    let project_proxies_dir = state.inner.workspace_dir.join("proxies").join(project_id);
+    let proxy_file = project_proxies_dir.join(format!("{}.mp4", asset.id));
+    if let Ok(canon_project_proxies) = tokio::fs::canonicalize(&project_proxies_dir).await
+        && let Ok(canon_proxy) = tokio::fs::canonicalize(&proxy_file).await
+        && canon_proxy.starts_with(&canon_project_proxies)
+        && !is_canonical_path_referenced_by_any_project(state, &canon_proxy).await
+    {
+        let _ = tokio::fs::remove_file(canon_proxy).await;
+    }
+}
+
+async fn is_canonical_path_referenced_by_any_project(
+    state: &AppState,
+    canon_target: &Path,
+) -> bool {
+    let candidate_paths: Vec<String> = {
+        let guard = state.inner.projects.read().await;
+        let mut paths = Vec::new();
+        for engine in guard.values() {
+            for m in &engine.project().media_pool {
+                if !m.path.is_empty() && !m.path.starts_with("s3://") {
+                    paths.push(m.path.clone());
+                }
+                if let Some(proxy) = &m.intelligence.proxy_path
+                    && !proxy.is_empty()
+                    && !proxy.starts_with("s3://")
+                {
+                    paths.push(proxy.clone());
+                }
+            }
+        }
+        paths
+    };
+    for p in candidate_paths {
+        if let Ok(canon) = tokio::fs::canonicalize(&p).await
+            && canon == canon_target
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub async fn delete_media(
     State(state): State<AppState>,
     AxumPath((id, media_id)): AxumPath<(String, String)>,
@@ -265,7 +377,7 @@ pub async fn delete_media(
     validate_safe_id(&id)?;
     validate_safe_id(&media_id)?;
 
-    let (project, removed_asset) = {
+    let (project, persist_lock, removed_asset, defer_file_cleanup) = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
@@ -285,40 +397,20 @@ pub async fn delete_media(
             )
             .map_err(map_core_error)?;
         let project = engine.project_arc();
+        let persist_lock = state.project_persist_lock(&id);
+        let defer = engine.can_undo() || engine.can_redo();
         state.emit(event);
-        (project, existing)
+        (project, persist_lock, existing, defer)
     };
 
-    state.persist_project_locked(Arc::clone(&project)).await;
+    state
+        .persist_project_with_lock(persist_lock, Arc::clone(&project))
+        .await;
 
-    if let Some(asset) = removed_asset {
-        let uploads_dir = state.inner.workspace_dir.join("uploads");
-        if let Ok(canon_uploads) = tokio::fs::canonicalize(&uploads_dir).await {
-            if !asset.path.starts_with("s3://") {
-                if let Ok(canon_file) = tokio::fs::canonicalize(&asset.path).await
-                    && canon_file.starts_with(&canon_uploads)
-                {
-                    let _ = tokio::fs::remove_file(canon_file).await;
-                }
-            } else {
-                let expected_local = uploads_dir
-                    .join(&id)
-                    .join(format!("{}_{}", asset.id, asset.name));
-                if let Ok(canon_file) = tokio::fs::canonicalize(&expected_local).await
-                    && canon_file.starts_with(&canon_uploads)
-                {
-                    let _ = tokio::fs::remove_file(canon_file).await;
-                }
-            }
-        }
-        let proxies_dir = state.inner.workspace_dir.join("proxies");
-        let proxy_file = proxies_dir.join(&id).join(format!("{media_id}.mp4"));
-        if let Ok(canon_proxies) = tokio::fs::canonicalize(&proxies_dir).await
-            && let Ok(canon_proxy) = tokio::fs::canonicalize(&proxy_file).await
-            && canon_proxy.starts_with(&canon_proxies)
-        {
-            let _ = tokio::fs::remove_file(canon_proxy).await;
-        }
+    // Defer physical deletion while RemoveMedia remains undoable so Undo restores
+    // a working stream/preview/export; files are cleaned up on project deletion.
+    if !defer_file_cleanup && let Some(asset) = removed_asset {
+        remove_unreferenced_media_files(&state, &id, &asset).await;
     }
 
     Ok(Json(project))
@@ -337,7 +429,7 @@ pub async fn update_media_role(
     validate_safe_id(&id)?;
     validate_safe_id(&media_id)?;
 
-    let (result, project_snapshot) = {
+    let (result, project_snapshot, persist_lock) = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
@@ -352,11 +444,14 @@ pub async fn update_media_role(
             )
             .map_err(map_core_error)?;
         let snapshot = engine.project_arc();
+        let persist_lock = state.project_persist_lock(&id);
         state.emit(event);
-        (res, snapshot)
+        (res, snapshot, persist_lock)
     };
 
-    state.persist_project_locked(project_snapshot).await;
+    state
+        .persist_project_with_lock(persist_lock, project_snapshot)
+        .await;
     Ok(Json(result))
 }
 
@@ -366,22 +461,33 @@ pub fn spawn_media_analysis_task(
     asset: MediaAsset,
     path: PathBuf,
 ) {
-    tokio::spawn(async move {
-        let toolchain = state_bg.inner.toolchain.clone();
+    let state_runner = state_bg.clone();
+    state_bg.spawn_background_task(async move {
+        let shutdown = state_runner.inner.shutdown.clone();
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let toolchain = state_runner.inner.toolchain.clone();
         let kind = asset.kind;
         let media_id = asset.id.clone();
         let path_fast = path.clone();
 
-        let fast_intel = tokio::task::spawn_blocking(move || {
+        let fast_handle = tokio::task::spawn_blocking(move || {
             probe_and_analyze_fast(&toolchain, &path_fast, kind)
-        })
-        .await
-        .unwrap_or_default();
+        });
+        let fast_intel = tokio::select! {
+            res = fast_handle => res.unwrap_or_default(),
+            _ = shutdown.cancelled() => return,
+        };
+
+        if shutdown.is_cancelled() {
+            return;
+        }
 
         // Merge fast probe fields into latest asset intelligence inside write lock so concurrent
         // transcripts or proxy paths are never overwritten by a stale snapshot.
         let snap1 = {
-            let mut guard = state_bg.inner.projects.write().await;
+            let mut guard = state_runner.inner.projects.write().await;
             if let Some(engine) = guard.get_mut(&project_id)
                 && let Some(existing) = engine
                     .project()
@@ -405,8 +511,9 @@ pub fn spawn_media_analysis_task(
                     CommandMeta::default(),
                 ) {
                     let project = engine.project_arc();
-                    state_bg.emit(op_event);
-                    Some(project)
+                    let persist_lock = state_runner.project_persist_lock(&project_id);
+                    state_runner.emit(op_event);
+                    Some((project, persist_lock))
                 } else {
                     None
                 }
@@ -414,30 +521,38 @@ pub fn spawn_media_analysis_task(
                 None
             }
         };
-        if let Some(project) = snap1 {
-            state_bg.persist_project_locked(project).await;
+        if let Some((project, persist_lock)) = snap1 {
+            state_runner
+                .persist_project_with_lock(persist_lock, project)
+                .await;
+        }
+
+        if shutdown.is_cancelled() {
+            return;
         }
 
         if kind == MediaKind::Video && fast_intel.analyzed {
-            let proxy_dir = state_bg
+            let proxy_dir = state_runner
                 .inner
                 .workspace_dir
                 .join("proxies")
                 .join(&project_id);
             let proxy_path = proxy_dir.join(format!("{media_id}.mp4"));
             let proxy_path_str = proxy_path.to_string_lossy().to_string();
-            let toolchain2 = state_bg.inner.toolchain.clone();
-            let encoders = state_bg.inner.capabilities.hw_encoders.clone();
-            let ok = tokio::task::spawn_blocking(move || {
+            let toolchain2 = state_runner.inner.toolchain.clone();
+            let encoders = state_runner.inner.capabilities.hw_encoders.clone();
+            let proxy_handle = tokio::task::spawn_blocking(move || {
                 generate_proxy_with_encoders(&toolchain2, &path, &proxy_path, 720, &encoders)
                     .is_ok()
-            })
-            .await
-            .unwrap_or(false);
+            });
+            let ok = tokio::select! {
+                res = proxy_handle => res.unwrap_or(false),
+                _ = shutdown.cancelled() => return,
+            };
 
-            if ok {
+            if ok && !shutdown.is_cancelled() {
                 let snap2 = {
-                    let mut guard = state_bg.inner.projects.write().await;
+                    let mut guard = state_runner.inner.projects.write().await;
                     if let Some(engine) = guard.get_mut(&project_id)
                         && let Some(mut merged) = engine
                             .project()
@@ -455,8 +570,9 @@ pub fn spawn_media_analysis_task(
                             CommandMeta::default(),
                         ) {
                             let project = engine.project_arc();
-                            state_bg.emit(op_event);
-                            Some(project)
+                            let persist_lock = state_runner.project_persist_lock(&project_id);
+                            state_runner.emit(op_event);
+                            Some((project, persist_lock))
                         } else {
                             None
                         }
@@ -464,8 +580,10 @@ pub fn spawn_media_analysis_task(
                         None
                     }
                 };
-                if let Some(project) = snap2 {
-                    state_bg.persist_project_locked(project).await;
+                if let Some((project, persist_lock)) = snap2 {
+                    state_runner
+                        .persist_project_with_lock(persist_lock, project)
+                        .await;
                 }
             }
         }
@@ -913,6 +1031,252 @@ mod tests {
             "expected exactly {expected_ops} OpCommitted delta event(s) (1 fast analysis + optional 1 proxy)"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remove_unreferenced_media_files_confines_to_project_and_respects_other_references() {
+        let dir = std::env::temp_dir().join(format!("solaris_media_confine_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let proj_a = Project::new_default("Project A", AspectPreset::Landscape16x9);
+        let mut proj_b = Project::new_default("Project B", AspectPreset::Landscape16x9);
+        let pid_a = proj_a.id.clone();
+        let pid_b = proj_b.id.clone();
+
+        // File owned by Project B under uploads/{pid_b}/
+        let file_b = dir.join("uploads").join(&pid_b).join("b_clip.mp4");
+        std::fs::create_dir_all(file_b.parent().unwrap()).unwrap();
+        std::fs::write(&file_b, b"project-b-bytes").unwrap();
+
+        // File owned by Project A under uploads/{pid_a}/
+        let file_a = dir.join("uploads").join(&pid_a).join("a_clip.mp4");
+        std::fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+        std::fs::write(&file_a, b"project-a-bytes").unwrap();
+
+        // Project B references Project A's file
+        let shared_asset_in_b = MediaAsset {
+            id: "media-shared-b".to_string(),
+            name: "a_clip.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "b_roll".to_string(),
+            path: file_a.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        };
+        proj_b.media_pool.push(shared_asset_in_b);
+
+        {
+            let mut guard = state.inner.projects.write().await;
+            guard.insert(pid_a.clone(), ProjectEngine::new(proj_a));
+            guard.insert(pid_b.clone(), ProjectEngine::new(proj_b));
+        }
+
+        // 1. Deleting from Project A must NOT unlink a file inside uploads/{pid_b}/
+        let foreign_asset = MediaAsset {
+            id: "media-foreign".to_string(),
+            name: "b_clip.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: file_b.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        };
+        remove_unreferenced_media_files(&state, &pid_a, &foreign_asset).await;
+        assert!(
+            file_b.exists(),
+            "Project A must never delete a file in Project B's uploads directory"
+        );
+
+        // 2. Deleting from Project A must NOT unlink uploads/{pid_a}/a_clip.mp4 while Project B references it
+        let own_shared_asset = MediaAsset {
+            id: "media-own-a".to_string(),
+            name: "a_clip.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: file_a.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        };
+        remove_unreferenced_media_files(&state, &pid_a, &own_shared_asset).await;
+        assert!(
+            file_a.exists(),
+            "shared file still referenced by another project must not be unlinked"
+        );
+
+        // 3. Once Project B no longer references file_a, Project A can unlink its own unreferenced file
+        state.inner.projects.write().await.remove(&pid_b);
+        remove_unreferenced_media_files(&state, &pid_a, &own_shared_asset).await;
+        assert!(
+            !file_a.exists(),
+            "unreferenced file inside Project A's uploads directory should be unlinked"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn undo_after_delete_media_still_resolves_and_streams_file() {
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("solaris_media_undo_stream_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let mut project = Project::new_default("Undo Stream", AspectPreset::Landscape16x9);
+        let pid = project.id.clone();
+        let media_id = "media-undo-1".to_string();
+        let file_path = dir
+            .join("uploads")
+            .join(&pid)
+            .join(format!("{media_id}_clip.mp4"));
+        std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        let payload = b"solaris-fake-mp4-stream-payload";
+        std::fs::write(&file_path, payload).unwrap();
+
+        let asset = MediaAsset {
+            id: media_id.clone(),
+            name: "clip.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: file_path.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        };
+        project.media_pool.push(asset);
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid.clone(), ProjectEngine::new(project));
+
+        let app = crate::routes::build_router(state);
+
+        // Delete media
+        let del_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/projects/{pid}/media/{media_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+        assert!(
+            file_path.exists(),
+            "upload file must be preserved while RemoveMedia is undoable"
+        );
+
+        // Undo RemoveMedia
+        let undo_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{pid}/undo"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undo_res.status(), StatusCode::OK);
+
+        // Stream media after Undo must succeed with original bytes
+        let stream_res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/projects/{pid}/media/{media_id}/stream"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_res.status(), StatusCode::OK);
+        let streamed = axum::body::to_bytes(stream_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(streamed.as_ref(), payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multipart_import_media_applies_trailing_role_hint() {
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("solaris_media_role_hint_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let project = Project::new_default("Role Hint Order", AspectPreset::Landscape16x9);
+        let pid = project.id.clone();
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid.clone(), ProjectEngine::new(project));
+
+        let app = crate::routes::build_router(state.clone());
+        let boundary = "----SolarisTestBoundary123";
+        let body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"clip.mp4\"\r\n\
+             Content-Type: video/mp4\r\n\r\n\
+             fake-video-bytes\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"role_hint\"\r\n\r\n\
+             b_roll\r\n\
+             --{boundary}--\r\n"
+        );
+
+        let res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{pid}/media/import"))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let imported: Vec<MediaAsset> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(
+            imported[0].role_hint, "b_roll",
+            "trailing role_hint multipart field must apply to uploaded assets"
+        );
+
+        state.cancel_all_active_jobs().await;
+        state
+            .wait_for_background_tasks(Duration::from_secs(2))
+            .await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -14,7 +14,8 @@ use solaris_core_ir::{
 use solaris_media_engine::{ParsedCubeLut, parse_cube_file, probe_and_analyze_fast};
 
 use crate::routes::media::{
-    LocalPathItem, sanitize_file_name, stream_file_with_range, stream_multipart_field_to_workspace,
+    LocalPathItem, UploadedFilesGuard, sanitize_file_name, stream_file_with_range,
+    stream_multipart_field_to_workspace,
 };
 use crate::state::{AppState, map_storage_error, save_json_atomic_async, validate_safe_id};
 
@@ -155,6 +156,7 @@ pub async fn upload_brand_media(
         .to_ascii_lowercase();
 
     let mut added: Vec<(BrandReferenceAsset, PathBuf)> = Vec::new();
+    let mut upload_guard = UploadedFilesGuard::new();
 
     if content_type.starts_with("multipart/form-data") {
         let mut multipart =
@@ -182,6 +184,7 @@ pub async fn upload_brand_media(
             let saved_path =
                 stream_multipart_field_to_workspace(&state.inner.workspace_dir, &rel_key, field)
                     .await?;
+            upload_guard.push(saved_path.clone());
             let storage = state.inner.storage.clone();
             let rel_clone = rel_key.clone();
             let local_clone = saved_path.clone();
@@ -287,6 +290,7 @@ pub async fn upload_brand_media(
             .write()
             .await
             .insert(brand_id.clone(), next.clone());
+        upload_guard.commit();
         next
     };
 

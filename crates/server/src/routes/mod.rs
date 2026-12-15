@@ -64,7 +64,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/projects/{id}/captions/generate",
             post(agent::generate_captions_route),
         )
-        .route("/api/v1/gfx/sandbox", post(register_gfx_sandbox))
+        .route(
+            "/api/v1/gfx/sandbox",
+            post(register_gfx_sandbox)
+                .layer(DefaultBodyLimit::max(MAX_GFX_SANDBOX_BYTES + 1024 * 1024)),
+        )
         .route(
             "/api/v1/gfx/lint",
             post(lint_gfx_html_route).layer(DefaultBodyLimit::max(MAX_GFX_LINT_BODY_BYTES)),
@@ -661,7 +665,7 @@ async fn serve_gfx_sandbox(
     resp.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; sandbox allow-scripts",
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src 'self' http://127.0.0.1:* data: blob:; sandbox allow-scripts",
         ),
     );
     Ok(resp)
@@ -2180,7 +2184,7 @@ mod tests {
                 .headers()
                 .get(header::CONTENT_SECURITY_POLICY)
                 .unwrap(),
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; sandbox allow-scripts"
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src 'self' http://127.0.0.1:* data: blob:; sandbox allow-scripts"
         );
         assert_eq!(
             sb_get
@@ -2345,6 +2349,7 @@ mod tests {
         let mid = imported[0].id.clone();
 
         let del_res = app
+            .clone()
             .oneshot(
                 HttpRequest::builder()
                     .method("DELETE")
@@ -2362,7 +2367,26 @@ mod tests {
         )
         .unwrap();
         assert!(after_del.media_pool.is_empty());
-        assert!(!media_file.exists(), "uploaded file should be deleted");
+        assert!(
+            media_file.exists(),
+            "uploaded file should remain on disk while RemoveMedia is undoable"
+        );
+
+        let del_proj_res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/projects/{}", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_proj_res.status(), StatusCode::NO_CONTENT);
+        assert!(
+            !media_file.exists(),
+            "uploaded file should be deleted when project is deleted"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3964,6 +3988,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(after_undo2.media_pool.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gfx_sandbox_route_accepts_large_brand_font_inlined_html() {
+        let (app, dir) = test_app("gfx_large_route", None);
+        // 3 MiB payload exceeds Axum's default 2 MiB body limit and old 512 KiB sandbox cap
+        let large_html = format!(
+            "<!doctype html><html><body>{}</body></html>",
+            "A".repeat(3 * 1024 * 1024)
+        );
+        let post_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/sandbox")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&serde_json::json!({ "html": large_html })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_res.status(), StatusCode::OK);
+        let sb_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(post_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sb_path = sb_json["path"].as_str().unwrap().to_string();
+
+        let get_res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(&sb_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let csp = get_res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("font-src 'self' http://127.0.0.1:* data: blob:"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
