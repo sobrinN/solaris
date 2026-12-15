@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Search, Terminal, Trash2, X } from "lucide-react";
 import type { LogEntry } from "@solaris/engine-client";
+import { SolarDialog } from "../ui/SolarDialog";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 import { DiagnosticLogList } from "./DiagnosticLogList";
@@ -41,15 +42,6 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
     };
   }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return [...logs]
@@ -67,8 +59,6 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
         );
       });
   }, [logs, filter, query]);
-
-  if (!open) return null;
 
   const errorCount = logs.filter((l) => l.level === "error").length;
   const warnCount = logs.filter((l) => l.level === "warn").length;
@@ -116,17 +106,14 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <SolarDialog
+      open={open}
+      onClose={onClose}
+      variant="modal"
       aria-labelledby="solaris-logs-drawer-title"
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-void/80 p-4 backdrop-blur-md"
+      className="bg-void/80 p-4 backdrop-blur-md"
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="flex h-[82dvh] w-full max-w-4xl flex-col rounded-2xl border border-areia/15 bg-carbono/95 shadow-2xl"
-      >
+      <div className="flex h-[82dvh] w-full max-w-4xl flex-col rounded-2xl border border-areia/15 bg-carbono/95 shadow-2xl">
         <div className="flex items-center justify-between border-b border-areia/10 px-4 py-3">
           <div className="flex items-center gap-2.5">
             <Terminal className="h-4 w-4 text-amarelo-ideias" />
@@ -252,6 +239,6 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
           />
         </div>
       </div>
-    </div>
+    </SolarDialog>
   );
 }
