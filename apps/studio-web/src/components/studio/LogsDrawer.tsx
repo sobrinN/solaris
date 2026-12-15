@@ -5,6 +5,7 @@ import { SolarDialog } from "../ui/SolarDialog";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 import { DiagnosticLogList } from "./DiagnosticLogList";
+import { SolarField } from "../ui/SolarField";
 
 interface LogsDrawerProps {
   open: boolean;
@@ -200,16 +201,28 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
               </SolarToggleButton>
             ))}
           </SolarToggleGroup>
-          <div className="relative min-w-[200px] flex-1 max-w-xs">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-icon-muted" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Filter model, tool, error, finish_reason..."
-              className="solaris-focus-ring h-7 w-full rounded-lg border border-border-control bg-void/80 pr-2.5 pl-7 text-[11px] text-areia placeholder:text-text-muted"
-            />
-          </div>
+          <SolarField
+            label="Filter diagnostic logs"
+            labelVisibility="sr-only"
+            className="relative min-w-[200px] flex-1 max-w-xs"
+          >
+            {(field) => (
+              <>
+                <Search
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-icon-muted"
+                />
+                <input
+                  {...field}
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Filter model, tool, error, finish_reason..."
+                  className="solaris-focus-ring h-7 w-full rounded-lg border border-border-control bg-void/80 pr-2.5 pl-7 text-[11px] text-areia placeholder:text-text-muted"
+                />
+              </>
+            )}
+          </SolarField>
         </div>
 
         <SolarLiveRegion
