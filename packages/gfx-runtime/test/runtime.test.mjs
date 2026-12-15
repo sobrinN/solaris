@@ -117,6 +117,24 @@ test("lintGfxHtml blocks CSS imports/URLs, new Date, WebSocket, meta refresh, em
   assert.ok(jsErrorCodes.has("no-send-beacon"));
   assert.ok(jsErrorCodes.has("no-window-location"));
 
+  for (const snippet of [
+    "location.href = 'https://evil.test';",
+    "const q = location.search;",
+    "document.location = 'https://evil.test';",
+    "const u = document.URL;",
+    "const u2 = document.documentURI;",
+    "self.location.assign('https://evil.test');",
+    "globalThis.location.replace('https://evil.test');",
+  ]) {
+    const issues = lintGfxHtml(
+      `<div data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>${snippet}</script></div>`,
+    );
+    assert.ok(
+      issues.some((i) => i.severity === "error" && i.code === "no-window-location"),
+      `expected no-window-location for: ${snippet}`,
+    );
+  }
+
   const metaRefresh = lintGfxHtml(
     '<meta http-equiv="refresh" content="0;url=https://evil.test" /><div data-start="0" data-duration="2" style="color:var(--brand-ink)">Hi</div>',
   );

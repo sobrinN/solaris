@@ -136,7 +136,6 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/exports/{job_id}/download",
             get(exports::download_export),
         )
-        .route("/api/v1/gfx/sandbox/{sandbox_id}", get(serve_gfx_sandbox))
         .route("/api/v1/ws", get(ws::ws_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -145,6 +144,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let mut router = Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/gfx/sandbox/{sandbox_id}", get(serve_gfx_sandbox))
         .merge(api_protected)
         .merge(stream_and_ws)
         .layer(cors);
@@ -209,6 +209,12 @@ async fn serve_static_ui(State(state): State<AppState>, req: Request) -> Respons
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             );
+            if mime.starts_with("text/html") {
+                resp.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("frame-src 'self'; frame-ancestors 'self'"),
+                );
+            }
             let assets_dir = root.join("assets");
             if target.starts_with(&assets_dir) {
                 resp.headers_mut().insert(
@@ -565,23 +571,51 @@ struct GfxSandboxRequest {
 struct GfxSandboxResponse {
     id: String,
     path: String,
+    token: String,
+    expires_in_sec: u64,
 }
 
 async fn register_gfx_sandbox(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<GfxSandboxRequest>,
 ) -> Result<Json<GfxSandboxResponse>, (StatusCode, String)> {
     let id = state.register_gfx_sandbox(req.html).await?;
+    let session_id = extract_session_cookie(&headers).map(str::to_string);
+    let (token, expires_in_sec) = state.issue_gfx_sandbox_token(&id, session_id).await;
     Ok(Json(GfxSandboxResponse {
         path: format!("/api/v1/gfx/sandbox/{id}"),
         id,
+        token,
+        expires_in_sec,
     }))
 }
 
 async fn serve_gfx_sandbox(
     State(state): State<AppState>,
     AxumPath(sandbox_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> Result<Response, (StatusCode, String)> {
+    if !is_host_allowed(&state, &headers) {
+        return Err((StatusCode::FORBIDDEN, "Forbidden host".to_string()));
+    }
+    if let Some(expected) = &state.inner.auth_token {
+        let mut authorized = has_valid_bearer_or_session(&state, &headers, expected).await;
+        if !authorized && let Some(query) = uri.query() {
+            for pair in query.split('&') {
+                if let Some(tok) = pair.strip_prefix("token=")
+                    && state.verify_gfx_sandbox_token(&sandbox_id, tok).await
+                {
+                    authorized = true;
+                    break;
+                }
+            }
+        }
+        if !authorized {
+            return Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_string()));
+        }
+    }
     validate_safe_id(&sandbox_id)?;
     let Some(html) = state.get_gfx_sandbox(&sandbox_id).await else {
         return Err((
@@ -2078,6 +2112,8 @@ mod tests {
         )
         .unwrap();
         let sb_path = sb_json["path"].as_str().unwrap().to_string();
+        let sb_token = sb_json["token"].as_str().unwrap().to_string();
+        assert!(!sb_token.is_empty());
 
         // Unauthenticated GET to sandbox fails
         let sb_unauth = app
@@ -2092,12 +2128,25 @@ mod tests {
             .unwrap();
         assert_eq!(sb_unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // Authenticated GET via ?ticket= succeeds with strict sandbox CSP
-        let sb_get = app
+        // General media_ticket is rejected on the GFX sandbox route
+        let sb_with_media_ticket = app
             .clone()
             .oneshot(
                 HttpRequest::builder()
                     .uri(format!("{sb_path}?ticket={ticket}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb_with_media_ticket.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated GET via ?token=<sandbox_token> succeeds with strict sandbox CSP
+        let sb_get = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("{sb_path}?token={sb_token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2119,7 +2168,7 @@ mod tests {
             "nosniff"
         );
 
-        // Logout revokes session AND linked media_ticket, and sets Secure when X-Forwarded-Proto: https
+        // Logout revokes session AND linked media_ticket + sandbox tokens, and sets Secure when X-Forwarded-Proto: https
         let logout = app
             .clone()
             .oneshot(
@@ -2143,17 +2192,32 @@ mod tests {
         assert!(clear_cookie.contains("Max-Age=0"));
         assert!(clear_cookie.contains("; Secure"));
 
-        // Ticket issued by that session is now immediately invalid
+        // Sandbox token issued by that session is now immediately invalid
         let sb_after_logout = app
+            .clone()
             .oneshot(
                 HttpRequest::builder()
-                    .uri(format!("{sb_path}?ticket={ticket}"))
+                    .uri(format!("{sb_path}?token={sb_token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(sb_after_logout.status(), StatusCode::UNAUTHORIZED);
+
+        // Media ticket issued by that session is also immediately invalid
+        let export_after_logout = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!(
+                        "/api/v1/exports/nonexistent/download?ticket={ticket}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_after_logout.status(), StatusCode::UNAUTHORIZED);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2630,6 +2694,232 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gfx_sandbox_token_is_scoped_and_rejected_on_media_export_and_ws_routes() {
+        let (app, dir) = test_app("sandbox_token_scope", Some("secret-scope-token"));
+
+        // Register two distinct GFX sandboxes
+        let sb1_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/sandbox")
+                    .header(header::AUTHORIZATION, "Bearer secret-scope-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"html":"<div>Sandbox One</div>"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb1_res.status(), StatusCode::OK);
+        let sb1: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sb1_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sb1_path = sb1["path"].as_str().unwrap();
+        let sb1_token = sb1["token"].as_str().unwrap();
+
+        let sb2_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/sandbox")
+                    .header(header::AUTHORIZATION, "Bearer secret-scope-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"html":"<div>Sandbox Two</div>"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb2_res.status(), StatusCode::OK);
+        let sb2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sb2_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sb2_path = sb2["path"].as_str().unwrap();
+
+        // Matching sandbox token works for sandbox 1
+        let ok_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("{sb1_path}?token={sb1_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+
+        // Sandbox 1 token is rejected for sandbox 2
+        let cross_sandbox = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("{sb2_path}?token={sb1_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_sandbox.status(), StatusCode::UNAUTHORIZED);
+
+        // Sandbox token is rejected with 401 on export download, media stream, and WebSocket routes
+        for uri in [
+            format!("/api/v1/exports/nonexistent-probe/download?ticket={sb1_token}"),
+            format!(
+                "/api/v1/projects/nonexistent-proj/media/nonexistent-media/stream?ticket={sb1_token}"
+            ),
+            format!("/api/v1/ws?ticket={sb1_token}"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for sandbox token on {uri}"
+            );
+        }
+
+        // Sandbox token is also rejected via Sec-WebSocket-Protocol subprotocol
+        let ws_proto = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/ws")
+                    .header(
+                        header::SEC_WEBSOCKET_PROTOCOL,
+                        format!("solaris.v1, solaris.ticket.{sb1_token}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_proto.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gfx_sandbox_allows_tokenless_access_on_loopback_without_auth_token() {
+        let (app, dir) = test_app("sandbox_loopback_no_auth", None);
+
+        let sb_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/sandbox")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"html":"<div>Loopback Sandbox</div>"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb_res.status(), StatusCode::OK);
+        let sb: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sb_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sb_path = sb["path"].as_str().unwrap();
+
+        let get_no_token = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(sb_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_no_token.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn serve_static_ui_emits_frame_src_and_frame_ancestors_csp_on_html() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_static_csp_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let static_dir = dir.join("dist");
+        std::fs::create_dir_all(static_dir.join("assets")).unwrap();
+        std::fs::write(
+            static_dir.join("index.html"),
+            "<!doctype html><html></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            static_dir.join("assets").join("app.js"),
+            "console.log('ok');",
+        )
+        .unwrap();
+
+        let cfg = ServerConfig {
+            workspace_dir: dir.clone(),
+            static_dir: Some(static_dir),
+            ..ServerConfig::default()
+        };
+        let state = AppState::initialize(&cfg).expect("init state");
+        let app = build_router(state);
+
+        let html_res = app
+            .clone()
+            .oneshot(HttpRequest::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(html_res.status(), StatusCode::OK);
+        let csp = html_res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("HTML response must include Content-Security-Policy")
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("frame-src 'self'"), "unexpected CSP: {csp}");
+        assert!(
+            csp.contains("frame-ancestors 'self'"),
+            "unexpected CSP: {csp}"
+        );
+
+        let js_res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/assets/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(js_res.status(), StatusCode::OK);
+        assert!(
+            js_res
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_none(),
+            "non-HTML assets should not emit HTML frame-src CSP"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

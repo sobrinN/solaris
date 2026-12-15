@@ -2017,11 +2017,11 @@ const API_RULES: Array<{
   {
     code: "no-window-location",
     pattern:
-      /(?:^|[^A-Za-z0-9_])(?:location|frames)(?=$|[^A-Za-z0-9_])|(?:^|[^A-Za-z0-9_])document\s*\.\s*URL(?=$|[^A-Za-z0-9_])|\[\s*["'`]location["'`]\s*\]/,
+      /(?:^|[^A-Za-z0-9_])(?:location|frames)(?=$|[^A-Za-z0-9_])|(?:^|[^A-Za-z0-9_])document\s*\.\s*(?:URL|documentURI)(?=$|[^A-Za-z0-9_])|\[\s*["'`]location["'`]\s*\]/,
     message:
-      "Navigation APIs ('location', 'frames', 'document.URL') are forbidden in Solaris GFX; overlays must render offline deterministically.",
+      "Navigation and URL APIs ('location', 'frames', 'document.URL', 'document.documentURI') are forbidden in Solaris GFX; overlays must render offline deterministically.",
     fixHint:
-      "Remove all location, frames, and document.URL navigation or reads from GFX scripts.",
+      "Remove all location, frames, document.URL, and document.documentURI navigation or reads from GFX scripts.",
   },
 ];
 

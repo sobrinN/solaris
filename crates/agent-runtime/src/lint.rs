@@ -273,11 +273,13 @@ fn has_bracketed_prop(source: &str, prop: &str) -> bool {
 
 /// Detects forbidden browser navigation APIs: bare `location`, `window.location`,
 /// `document.location`, `self.location`, `globalThis.location`, `top.location`,
-/// `parent.location`, `frames`, `document.URL`, and bracketed `["location"]` / `['location']`.
+/// `parent.location`, `frames`, `document.URL`, `document.documentURI`, and
+/// bracketed `["location"]` / `['location']`.
 fn has_navigation_api(source: &str) -> bool {
     has_word_token(source, "location")
         || has_word_token(source, "frames")
         || has_dotted_token(source, "document", "URL")
+        || has_dotted_token(source, "document", "documentURI")
         || has_bracketed_prop(source, "location")
 }
 
@@ -3010,8 +3012,8 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             &mut findings,
             "no-window-location",
             GfxLintSeverity::Error,
-            "Navigation APIs ('location', 'frames', 'document.URL') are forbidden in Solaris GFX; overlays must render offline deterministically.",
-            "Remove all location, frames, and document.URL navigation or reads from GFX scripts.",
+            "Navigation and URL APIs ('location', 'frames', 'document.URL', 'document.documentURI') are forbidden in Solaris GFX; overlays must render offline deterministically.",
+            "Remove all location, frames, document.URL, and document.documentURI navigation or reads from GFX scripts.",
             None,
             None,
         );
@@ -4210,6 +4212,26 @@ mod tests {
 
         let inline_handler = r#"<div data-start="0" data-duration="2" style="color:var(--brand-ink)" onclick="fetch('https://evil.test')">Click</div>"#;
         assert!(!lint_gfx_html(inline_handler).valid);
+
+        for snippet in [
+            "location.href = 'https://evil.test';",
+            "const q = location.search;",
+            "document.location = 'https://evil.test';",
+            "const u = document.URL;",
+            "const u2 = document.documentURI;",
+            "self.location.assign('https://evil.test');",
+            "globalThis.location.replace('https://evil.test');",
+        ] {
+            let html = format!(
+                r#"<div data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>{snippet}</script></div>"#
+            );
+            let rep = lint_gfx_html(&html);
+            assert!(
+                !rep.valid && rep.findings.iter().any(|f| f.code == "no-window-location"),
+                "expected no-window-location for snippet: {snippet}, got {:?}",
+                rep.errors
+            );
+        }
     }
 
     #[test]
