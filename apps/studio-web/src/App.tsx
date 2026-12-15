@@ -30,6 +30,7 @@ import { BrandPlaybookDrawer } from "./components/BrandPlaybookDrawer";
 import { inferCanvasFromVideo } from "./lib/canvasMatch";
 import { PreEditorChat } from "./components/chat/PreEditorChat";
 import { SolarisWordmark } from "./components/SolarisBrand";
+import { SolarLiveRegion } from "./components/ui/SolarLiveRegion";
 import { createEngineClient } from "./lib/engineBridge";
 
 const StudioWorkspace = lazy(() => import("./components/studio/StudioWorkspace"));
@@ -915,11 +916,12 @@ export function App() {
                 />
               </div>
             </div>
-            {authError && (
-              <div className="mt-3 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-xs text-areia">
-                {authError}
-              </div>
-            )}
+            <SolarLiveRegion
+              variant="alert"
+              className="mt-3 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-xs text-areia"
+            >
+              {authError}
+            </SolarLiveRegion>
             <div className="mt-5 flex justify-end">
               <button
                 type="submit"
