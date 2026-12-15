@@ -22,7 +22,9 @@ import {
   isDesktopTauri,
   saveDesktopOpenRouterKey,
 } from "../lib/engineBridge";
+import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
+import { SolarToggleButton, SolarToggleGroup } from "./ui/SolarToggleGroup";
 
 interface AiSettingsModalProps {
   open: boolean;
@@ -81,6 +83,7 @@ export function AiSettingsModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { announce } = useLiveAnnouncer();
 
   const desktopKeychain = isDesktopTauri();
   const mcpEndpoint = `${client.getBaseUrl()}${agentStatus?.mcp_http_path ?? "/mcp"}`;
@@ -98,7 +101,8 @@ export function AiSettingsModal({
 
   if (!open) return null;
 
-  const copyText = (id: string, text: string) => {
+  const copyText = (id: string, text: string, label?: string) => {
+    const announcement = label ? `${label} copied to clipboard` : "Copied to clipboard";
     if (!navigator.clipboard?.writeText) {
       setErrorMsg("Clipboard access denied. Copy the command manually.");
       return;
@@ -107,6 +111,7 @@ export function AiSettingsModal({
       .writeText(text)
       .then(() => {
         setCopiedId(id);
+        announce(announcement, "polite");
         setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
       })
       .catch(() => {
@@ -192,9 +197,9 @@ export function AiSettingsModal({
     const isAutoPrimary = !selectedModelOverride && modelAdvisor?.director.primary === cand.id;
     const active = selectedModelOverride === cand.id || isAutoPrimary;
     return (
-      <button
+      <SolarToggleButton
         key={cand.id}
-        type="button"
+        active={active}
         disabled={savingModel}
         onClick={() => void handlePickModel(cand.id)}
         className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors motion-reduce:transition-none ${
@@ -224,7 +229,7 @@ export function AiSettingsModal({
             ? `$${cand.prompt_usd_per_m.toFixed(2)}/M`
             : "n/a"}
         </span>
-      </button>
+      </SolarToggleButton>
     );
   };
 
@@ -258,16 +263,18 @@ export function AiSettingsModal({
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto p-5 text-xs">
-          {errorMsg && (
-            <div className="rounded-xl border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-areia">
-              {errorMsg}
-            </div>
-          )}
-          {successMsg && (
-            <div className="rounded-xl border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-3 py-2 text-areia">
-              {successMsg}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="rounded-xl border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-areia"
+          >
+            {errorMsg}
+          </SolarLiveRegion>
+          <SolarLiveRegion
+            variant="status"
+            className="rounded-xl border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-3 py-2 text-areia"
+          >
+            {successMsg}
+          </SolarLiveRegion>
 
           {/* Section 1: BYOK OpenRouter Key */}
           <section className="space-y-3 rounded-2xl border border-areia/12 bg-void/60 p-4">
@@ -409,9 +416,9 @@ export function AiSettingsModal({
                   </p>
                 </div>
                 {omniCandidates.length > 0 && (
-                  <div className="space-y-1.5">
+                  <SolarToggleGroup label="Omni-modal models" className="space-y-1.5">
                     {omniCandidates.map(renderModelCard)}
-                  </div>
+                  </SolarToggleGroup>
                 )}
               </div>
 
@@ -426,9 +433,9 @@ export function AiSettingsModal({
                   </p>
                 </div>
                 {programmaticCandidates.length > 0 && (
-                  <div className="space-y-1.5">
+                  <SolarToggleGroup label="Programmatic models" className="space-y-1.5">
                     {programmaticCandidates.map(renderModelCard)}
-                  </div>
+                  </SolarToggleGroup>
                 )}
               </div>
             </div>
@@ -505,7 +512,7 @@ export function AiSettingsModal({
                   </div>
                   <button
                     type="button"
-                    onClick={() => copyText(row.id, row.value)}
+                    onClick={() => copyText(row.id, row.value, row.label)}
                     className="flex shrink-0 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-[10px] text-areia/80 hover:border-amarelo-ideias/50"
                   >
                     {copiedId === row.id ? (
