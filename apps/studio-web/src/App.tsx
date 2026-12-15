@@ -28,6 +28,7 @@ import { AiSettingsModal } from "./components/AiSettingsModal";
 import { BrandPlaybookDrawer } from "./components/BrandPlaybookDrawer";
 import { SolarDialog } from "./components/ui/SolarDialog";
 import { inferCanvasFromVideo } from "./lib/canvasMatch";
+import { directorHistoryKey } from "./lib/directorHistory";
 import { PreEditorChat } from "./components/chat/PreEditorChat";
 import { SolarisWordmark } from "./components/SolarisBrand";
 import { SolarLiveRegion } from "./components/ui/SolarLiveRegion";
@@ -126,13 +127,16 @@ export function App() {
   activeProjectRef.current = activeProject;
   const activeProjectIdRef = useRef<string | null>(null);
   activeProjectIdRef.current = activeProject?.id ?? null;
+  const projectSwitchSeqRef = useRef(0);
   const wsConnectedRef = useRef(false);
   wsConnectedRef.current = wsConnected;
   const authTokenInputRef = useRef<HTMLInputElement | null>(null);
 
   const applyExportJobIfNewer = useCallback((next: ExportJobStatus | null) => {
+    if (next && activeProjectIdRef.current !== next.project_id) return;
     setExportJob((prev) => {
       if (!next) return null;
+      if (activeProjectIdRef.current !== next.project_id) return prev;
       if (!prev || prev.id !== next.id) return next;
       const prevRank = EXPORT_STATE_RANK[prev.state];
       const nextRank = EXPORT_STATE_RANK[next.state];
@@ -143,8 +147,10 @@ export function App() {
   }, []);
 
   const applySwarmRunIfNewer = useCallback((next: SwarmRunStatus | null) => {
+    if (next && activeProjectIdRef.current !== next.project_id) return;
     setActiveSwarmRun((prev) => {
       if (!next) return null;
+      if (activeProjectIdRef.current !== next.project_id) return prev;
       if (!prev || prev.run_id !== next.run_id) return next;
       const prevRank = SWARM_STATE_RANK[prev.state];
       const nextRank = SWARM_STATE_RANK[next.state];
@@ -181,13 +187,17 @@ export function App() {
     return client.onTicketChange(() => setTicketVersion((v) => v + 1));
   }, [client]);
 
-  const applyProjectIfNewer = useCallback((next: Project | null) => {
+  const applyProjectIfNewer = useCallback((next: Project) => {
+    if (activeProjectIdRef.current !== next.id) return;
+    const current = activeProjectRef.current;
+    if (current && current.id === next.id && next.revision >= current.revision) {
+      activeProjectRef.current = next;
+    }
     setActiveProject((prev) => {
-      if (!next) {
-        activeProjectRef.current = null;
-        return null;
+      if (!prev || prev.id !== next.id) {
+        return prev;
       }
-      if (prev && prev.id === next.id && next.revision < prev.revision) {
+      if (next.revision < prev.revision) {
         return prev;
       }
       activeProjectRef.current = next;
@@ -273,15 +283,18 @@ export function App() {
   useEffect(() => {
     if (!client || activeProject || !draftProject?.id) return;
     const draftId = draftProject.id;
+    let cancelled = false;
     let resyncInFlight = false;
     const triggerDraftResync = () => {
-      if (resyncInFlight) return;
+      if (cancelled || resyncInFlight || draftProjectRef.current?.id !== draftId) return;
       resyncInFlight = true;
       void client
         .getProject(draftId)
         .then((fresh) => {
+          if (cancelled || draftProjectRef.current?.id !== draftId) return;
           setDraftProject((prev) => {
-            if (prev && prev.id === fresh.id && fresh.revision < prev.revision) {
+            if (!prev || prev.id !== draftId) return prev;
+            if (fresh.revision < prev.revision) {
               return prev;
             }
             draftProjectRef.current = fresh;
@@ -294,6 +307,7 @@ export function App() {
         });
     };
     const unsubscribe = client.subscribeEvents(draftId, (envelope) => {
+      if (cancelled || draftProjectRef.current?.id !== draftId) return;
       if (envelope.payload.event === "op_committed") {
         const { project, needsResync } = applyProjectDelta(
           draftProjectRef.current,
@@ -301,14 +315,16 @@ export function App() {
         );
         if (needsResync) {
           triggerDraftResync();
-        } else if (project) {
+        } else if (project && project.id === draftId) {
           draftProjectRef.current = project;
           setDraftProject(project);
         }
       } else if (envelope.payload.event === "project_reset") {
         const proj = envelope.payload.project;
+        if (proj.id !== draftId) return;
         setDraftProject((prev) => {
-          if (prev && prev.id === proj.id && proj.revision < prev.revision) {
+          if (!prev || prev.id !== draftId) return prev;
+          if (proj.revision < prev.revision) {
             return prev;
           }
           draftProjectRef.current = proj;
@@ -316,19 +332,23 @@ export function App() {
         });
       } else if (envelope.payload.event === "media_analyzed") {
         const { media_id, intelligence } = envelope.payload;
-        setDraftProject((prev) =>
-          prev
-            ? {
-                ...prev,
-                media_pool: prev.media_pool.map((m) =>
-                  m.id === media_id ? { ...m, intelligence } : m,
-                ),
-              }
-            : prev,
-        );
+        const base = draftProjectRef.current;
+        if (base && base.id === draftId) {
+          const updated: Project = {
+            ...base,
+            media_pool: base.media_pool.map((m) =>
+              m.id === media_id ? { ...m, intelligence } : m,
+            ),
+          };
+          draftProjectRef.current = updated;
+          setDraftProject(updated);
+        }
       }
     });
-    return unsubscribe;
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [client, activeProject, draftProject?.id]);
 
   const handleEngineSignIn = async (e: FormEvent) => {
@@ -383,6 +403,7 @@ export function App() {
     const unsubscribe = client.subscribeEvents(
       pid,
       (envelope) => {
+        if (!active || activeProjectIdRef.current !== pid) return;
         const lightEvent = toLightweightStudioEvent(envelope);
         if (lightEvent) {
           setEvents((prev) => [...prev.slice(-119), lightEvent]);
@@ -394,7 +415,7 @@ export function App() {
           );
           if (needsResync) {
             triggerActiveResync();
-          } else if (project) {
+          } else if (project && project.id === pid) {
             activeProjectRef.current = project;
             setActiveProject(project);
           }
@@ -402,16 +423,17 @@ export function App() {
           applyProjectIfNewer(envelope.payload.project);
         } else if (envelope.payload.event === "media_analyzed") {
           const { media_id, intelligence } = envelope.payload;
-          setActiveProject((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  media_pool: prev.media_pool.map((m) =>
-                    m.id === media_id ? { ...m, intelligence } : m,
-                  ),
-                }
-              : prev,
-          );
+          const base = activeProjectRef.current;
+          if (base && base.id === pid) {
+            const updated: Project = {
+              ...base,
+              media_pool: base.media_pool.map((m) =>
+                m.id === media_id ? { ...m, intelligence } : m,
+              ),
+            };
+            activeProjectRef.current = updated;
+            setActiveProject(updated);
+          }
         } else if (envelope.payload.event === "export_progress") {
           applyExportJobIfNewer(envelope.payload.job);
         } else if (envelope.payload.event === "swarm_progress") {
@@ -433,24 +455,38 @@ export function App() {
           });
         }
       },
-      setWsConnected,
+      (connected) => {
+        if (active) setWsConnected(connected);
+      },
       () => {
-        void client.getProject(pid).then(applyProjectIfNewer).catch(() => {});
+        if (!active) return;
+        void client
+          .getProject(pid)
+          .then((fresh) => {
+            if (!active) return;
+            applyProjectIfNewer(fresh);
+          })
+          .catch(() => {});
         void client
           .getLogs({ projectId: pid, limit: 250 })
           .then((refreshedLogs) => {
-            if (active) setLogs((prev) => mergeLogEntries(prev, refreshedLogs));
+            if (!active) return;
+            setLogs((prev) => mergeLogEntries(prev, refreshedLogs));
           })
           .catch(() => {});
         const curExport = exportJobRef.current;
         if (
           curExport &&
+          curExport.project_id === pid &&
           curExport.state !== "completed" &&
           curExport.state !== "failed"
         ) {
           void client
             .getExportJob(curExport.id)
-            .then(applyExportJobIfNewer)
+            .then((job) => {
+              if (!active) return;
+              applyExportJobIfNewer(job);
+            })
             .catch(() => {});
         }
         const curSwarm = activeSwarmRunRef.current;
@@ -463,7 +499,10 @@ export function App() {
         ) {
           void client
             .getSwarmRun(pid, curSwarm.run_id)
-            .then(applySwarmRunIfNewer)
+            .then((run) => {
+              if (!active) return;
+              applySwarmRunIfNewer(run);
+            })
             .catch(() => {});
         }
       },
@@ -506,7 +545,9 @@ export function App() {
   };
 
   const handleOpenExistingProject = async (projectId: string) => {
+    const seq = ++projectSwitchSeqRef.current;
     const proj = await client.getProject(projectId);
+    if (projectSwitchSeqRef.current !== seq) return;
     setEvents([]);
     setLogs([]);
     setExportJob(null);
@@ -521,11 +562,15 @@ export function App() {
     if (proj.brand_playbook_id) {
       setSelectedBrandId(proj.brand_playbook_id);
     }
+    activeProjectIdRef.current = proj.id;
+    activeProjectRef.current = proj;
     setActiveProject(proj);
   };
 
   const handleCreateBlankProject = async (name: string, aspect: AspectPreset) => {
+    const seq = ++projectSwitchSeqRef.current;
     const created = await client.createProject(name.trim(), aspect, selectedBrandId);
+    if (projectSwitchSeqRef.current !== seq) return;
     setEvents([]);
     setLogs([]);
     setExportJob(null);
@@ -538,23 +583,27 @@ export function App() {
     draftCreatePromiseRef.current = null;
     draftFileMediaMapRef.current.clear();
     activeProjectIdRef.current = created.id;
+    activeProjectRef.current = created;
     setActiveProject(created);
     void client.listProjects().then(setRecentProjects).catch(() => {});
   };
 
   const handleRenameActiveProject = async (name: string) => {
     if (!activeProject) return;
-    const updated = await client.updateProjectMetadata(activeProject.id, {
+    const targetPid = activeProject.id;
+    const updated = await client.updateProjectMetadata(targetPid, {
       name: name.trim(),
     });
-    applyProjectIfNewer(updated);
+    if (activeProjectIdRef.current === targetPid) {
+      applyProjectIfNewer(updated);
+    }
     void client.listProjects().then(setRecentProjects).catch(() => {});
   };
 
   const handleDeleteProject = async (projectId: string) => {
     await client.deleteProject(projectId);
     try {
-      window.sessionStorage.removeItem(`solaris.director.history.${projectId}`);
+      window.sessionStorage.removeItem(directorHistoryKey(projectId));
     } catch {
       // Ignore storage access errors
     }
@@ -565,7 +614,9 @@ export function App() {
       draftFileMediaMapRef.current.clear();
     }
     if (activeProjectIdRef.current === projectId) {
+      projectSwitchSeqRef.current += 1;
       activeProjectIdRef.current = null;
+      activeProjectRef.current = null;
       setActiveProject(null);
       setEvents([]);
       setLogs([]);
@@ -582,13 +633,16 @@ export function App() {
   const handleSelectBrand = async (brandId: string) => {
     setSelectedBrandId(brandId);
     if (activeProject && activeProject.brand_playbook_id !== brandId) {
+      const targetPid = activeProject.id;
       try {
         const res = await client.applyOp(
-          activeProject.id,
+          targetPid,
           { type: "set_brand_playbook", brand_playbook_id: brandId },
           { agent_id: "user", role: "user" },
         );
-        applyProjectIfNewer(res.project);
+        if (activeProjectIdRef.current === targetPid) {
+          applyProjectIfNewer(res.project);
+        }
       } catch {
         // Ignore if project closed concurrently
       }
@@ -604,19 +658,35 @@ export function App() {
       let draft = draftProjectRef.current;
       if (!draft) {
         if (!draftCreatePromiseRef.current) {
-          draftCreatePromiseRef.current = client
+          const createPromise = client
             .createProject("solaris_draft", aspect, selectedBrandId)
             .then((created) => {
-              draftProjectRef.current = created;
-              setDraftProject(created);
+              if (
+                draftCreatePromiseRef.current === createPromise &&
+                activeProjectIdRef.current === null
+              ) {
+                draftProjectRef.current = created;
+                setDraftProject(created);
+              }
               return created;
             })
             .catch((err) => {
-              draftCreatePromiseRef.current = null;
+              if (draftCreatePromiseRef.current === createPromise) {
+                draftCreatePromiseRef.current = null;
+              }
               throw err;
             });
+          draftCreatePromiseRef.current = createPromise;
         }
-        draft = await draftCreatePromiseRef.current;
+        const pendingPromise = draftCreatePromiseRef.current;
+        draft = await pendingPromise;
+        if (
+          draftCreatePromiseRef.current !== pendingPromise ||
+          activeProjectIdRef.current !== null ||
+          draftProjectRef.current?.id !== draft.id
+        ) {
+          return;
+        }
       }
 
       const imported = await client.importMediaFiles(draft.id, incoming);
@@ -643,7 +713,10 @@ export function App() {
       if (!refreshed) {
         refreshed = await client.getProject(draft.id);
       }
-      if (draftProjectRef.current?.id === draft.id) {
+      if (
+        activeProjectIdRef.current === null &&
+        draftProjectRef.current?.id === draft.id
+      ) {
         draftProjectRef.current = refreshed;
         setDraftProject(refreshed);
       }
@@ -699,6 +772,7 @@ export function App() {
         .replace(/^_+|_+$/g, "")
         .slice(0, 40) || "solaris_edit";
 
+    const seq = ++projectSwitchSeqRef.current;
     let project: Project;
     if (!draftProjectRef.current && draftCreatePromiseRef.current) {
       try {
@@ -764,6 +838,7 @@ export function App() {
       }
     }
 
+    if (projectSwitchSeqRef.current !== seq) return;
     setEvents([]);
     setLogs([]);
     setExportJob(null);
@@ -776,6 +851,7 @@ export function App() {
     draftCreatePromiseRef.current = null;
     draftFileMediaMapRef.current.clear();
     activeProjectIdRef.current = project.id;
+    activeProjectRef.current = project;
     setActiveProject(project);
 
     // Auto-start Swarm whenever the user provided a directing prompt (including zero-asset programmatic videos!)
@@ -873,7 +949,13 @@ export function App() {
             onRenameProject={handleRenameActiveProject}
             onDeleteProject={handleDeleteProject}
             onBackToChat={() => {
+              projectSwitchSeqRef.current += 1;
+              activeProjectIdRef.current = null;
+              activeProjectRef.current = null;
               setActiveProject(null);
+              setExportJob(null);
+              setActiveSwarmRun(null);
+              setQaReport(null);
               setSwarmStartError(null);
             }}
             onOpenBrandDrawer={() => setBrandDrawerOpen(true)}

@@ -74,16 +74,15 @@ export function BrandPlaybookDrawer({
   }, [open, brand?.id]);
 
   const mergeServerMediaFields = (serverBrand: BrandPlaybook) => {
-    setDraft((prev) =>
-      prev
-        ? {
-            ...prev,
-            reference_media: serverBrand.reference_media,
-            default_lut: serverBrand.default_lut,
-            updated_at: serverBrand.updated_at,
-          }
-        : serverBrand,
-    );
+    setDraft((prev) => {
+      if (!prev || prev.id !== serverBrand.id) return prev;
+      return {
+        ...prev,
+        reference_media: serverBrand.reference_media,
+        default_lut: serverBrand.default_lut,
+        updated_at: serverBrand.updated_at,
+      };
+    });
     onBrandRefreshed(serverBrand);
   };
 
