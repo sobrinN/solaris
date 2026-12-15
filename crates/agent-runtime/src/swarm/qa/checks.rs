@@ -5,7 +5,10 @@ use solaris_core_ir::{
     AspectPreset, BrandPlaybook, Clip, ClipKind, ColorGrade, Project, QaCheckItem, QaSeverity,
     SavedCodeAsset, TimelineCommand, TrackKind,
 };
-use solaris_media_engine::{MediaError, MediaToolchain, audit_project_gfx_via_chromium};
+use solaris_media_engine::{
+    MediaError, MediaToolchain, PropInterpolationOptions, audit_project_gfx_via_chromium,
+    interpolate_props, merge_json_props,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::SolarisBackend;
@@ -819,88 +822,6 @@ pub(super) async fn check_and_fix_safe_zones(
     any_mutated
 }
 
-fn merge_json_props(
-    defaults: &serde_json::Value,
-    overrides: &serde_json::Value,
-) -> serde_json::Value {
-    match (defaults, overrides) {
-        (serde_json::Value::Object(def_map), serde_json::Value::Object(ov_map)) => {
-            let mut merged = def_map.clone();
-            for (k, v) in ov_map {
-                let next = match merged.get(k) {
-                    Some(existing) if existing.is_object() && v.is_object() => {
-                        merge_json_props(existing, v)
-                    }
-                    _ => v.clone(),
-                };
-                merged.insert(k.clone(), next);
-            }
-            serde_json::Value::Object(merged)
-        }
-        (_, serde_json::Value::Null) => defaults.clone(),
-        (_, ov) => ov.clone(),
-    }
-}
-
-fn resolve_prop_value<'a>(
-    props: &'a serde_json::Value,
-    key: &str,
-) -> Option<&'a serde_json::Value> {
-    if let Some(v) = props.get(key) {
-        return Some(v);
-    }
-    if !key.contains('.') {
-        return None;
-    }
-    let mut cur = props;
-    for part in key.split('.') {
-        cur = cur.get(part)?;
-    }
-    Some(cur)
-}
-
-fn is_valid_prop_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
-fn resolve_template_preserving_missing(html_source: &str, props: &serde_json::Value) -> String {
-    let mut out = String::with_capacity(html_source.len());
-    let mut rest = html_source;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        if let Some(end) = after.find("}}") {
-            let key = after[..end].trim();
-            let resolved = is_valid_prop_key(key)
-                .then(|| resolve_prop_value(props, key))
-                .flatten()
-                .and_then(|v| match v {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Number(n) => Some(n.to_string()),
-                    serde_json::Value::Bool(b) => Some(b.to_string()),
-                    _ => None,
-                });
-            if let Some(s) = resolved {
-                out.push_str(&s);
-                rest = &after[end + 2..];
-            } else {
-                out.push_str("{{");
-                out.push_str(&after[..end]);
-                out.push_str("}}");
-                rest = &after[end + 2..];
-            }
-        } else {
-            out.push_str("{{");
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 fn extract_visible_html_text(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
@@ -949,7 +870,14 @@ pub(super) fn find_unresolved_template_tokens(
     html_source: &str,
     props: &serde_json::Value,
 ) -> Vec<String> {
-    let resolved = resolve_template_preserving_missing(html_source, props);
+    let resolved = interpolate_props(
+        html_source,
+        props,
+        PropInterpolationOptions {
+            escape_html: false,
+            skip_invalid_span: true,
+        },
+    );
     let visible = extract_visible_html_text(&resolved);
     let mut tokens = Vec::new();
     let mut rest = visible.as_str();
