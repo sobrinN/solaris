@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   Check,
   ChevronDown,
@@ -11,11 +18,15 @@ import {
   X,
 } from "lucide-react";
 import type { AspectPreset, Project, ProjectSummary } from "@solaris/engine-client";
+import { focusFirstInContainer } from "../../lib/focusManagement";
+import { usePopoverFocus } from "../../lib/usePopoverFocus";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
+
+const PROJECT_MANAGER_PANEL_ID = "solaris-project-manager-popover";
 
 interface ProjectManagerPopoverProps {
   currentProject: Project;
@@ -75,6 +86,8 @@ export function ProjectManagerPopover({
   onNewProjectInChat,
 }: ProjectManagerPopoverProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const [search, setSearch] = useState("");
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(currentProject.name);
@@ -90,6 +103,14 @@ export function ProjectManagerPopover({
     setRenaming(false);
   }, [currentProject.id, currentProject.name]);
 
+  usePopoverFocus({
+    open,
+    onClose: () => onOpenChange(false),
+    containerRef,
+    panelRef,
+    triggerRef,
+  });
+
   useEffect(() => {
     if (!open) {
       setSearch("");
@@ -97,34 +118,34 @@ export function ProjectManagerPopover({
       setCreatingBlank(false);
       setConfirmDeleteId(null);
       setErrorMsg(null);
-      return;
     }
-    const onPointerDown = (e: PointerEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        onOpenChange(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (confirmDeleteId) {
-          setConfirmDeleteId(null);
-        } else if (renaming) {
-          setRenaming(false);
-          setRenameDraft(currentProject.name);
-        } else if (creatingBlank) {
-          setCreatingBlank(false);
-        } else {
-          onOpenChange(false);
+  }, [open]);
+
+  const handleContainerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!open || e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const restorePanelFocus = () => {
+      queueMicrotask(() => {
+        if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
+          focusFirstInContainer(panelRef.current);
         }
-      }
+      });
     };
-    window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, confirmDeleteId, renaming, creatingBlank, currentProject.name, onOpenChange]);
+    if (confirmDeleteId) {
+      setConfirmDeleteId(null);
+      restorePanelFocus();
+    } else if (renaming) {
+      setRenaming(false);
+      setRenameDraft(currentProject.name);
+      restorePanelFocus();
+    } else if (creatingBlank) {
+      setCreatingBlank(false);
+      restorePanelFocus();
+    } else {
+      onOpenChange(false);
+    }
+  };
 
   const sortedProjects = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -209,12 +230,14 @@ export function ProjectManagerPopover({
   const currentAspectLabel = ASPECT_LABELS[currentProject.canvas.aspect_preset];
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} onKeyDown={handleContainerKeyDown} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => onOpenChange(!open)}
         aria-expanded={open}
         aria-haspopup="dialog"
+        aria-controls={PROJECT_MANAGER_PANEL_ID}
         title={`Switch or manage projects (${currentProject.name})`}
         className={`flex h-7 max-w-[280px] items-center gap-1.5 rounded-full border px-2.5 text-[11px] transition-colors motion-reduce:transition-none ${
           open
@@ -239,8 +262,11 @@ export function ProjectManagerPopover({
 
       {open && (
         <div
+          ref={panelRef}
+          id={PROJECT_MANAGER_PANEL_ID}
           role="dialog"
           aria-label="Project Manager"
+          tabIndex={-1}
           className="absolute left-0 z-50 mt-2 w-[340px] rounded-2xl border border-areia/14 bg-carbono/96 p-3 shadow-[0_24px_64px_-16px_rgba(0,0,0,0.92)] backdrop-blur-xl sm:w-[376px]"
         >
           {/* Active Project Header & Inline Rename */}

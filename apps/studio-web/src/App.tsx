@@ -27,6 +27,7 @@ import {
 } from "@solaris/engine-client";
 import { AiSettingsModal } from "./components/AiSettingsModal";
 import { BrandPlaybookDrawer } from "./components/BrandPlaybookDrawer";
+import { SolarDialog } from "./components/ui/SolarDialog";
 import { inferCanvasFromVideo } from "./lib/canvasMatch";
 import { PreEditorChat } from "./components/chat/PreEditorChat";
 import { SolarisWordmark } from "./components/SolarisBrand";
@@ -121,6 +122,7 @@ export function App() {
   activeProjectIdRef.current = activeProject?.id ?? null;
   const wsConnectedRef = useRef(false);
   wsConnectedRef.current = wsConnected;
+  const authTokenInputRef = useRef<HTMLInputElement | null>(null);
 
   const applyExportJobIfNewer = useCallback((next: ExportJobStatus | null) => {
     setExportJob((prev) => {
@@ -867,73 +869,74 @@ export function App() {
         onClose={() => setAiSettingsOpen(false)}
       />
 
-      {authRequired && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="solaris-auth-title"
-          className="fixed inset-0 z-50 grid place-items-center bg-void/85 p-4 backdrop-blur-xl"
+      <SolarDialog
+        open={authRequired}
+        dismissible={false}
+        variant="modal"
+        aria-labelledby="solaris-auth-title"
+        initialFocusRef={authTokenInputRef}
+        className="bg-void/85 p-4 backdrop-blur-xl"
+      >
+        <form
+          onSubmit={(e) => void handleEngineSignIn(e)}
+          className="w-full max-w-md rounded-2xl border border-areia/15 bg-carbono/95 p-6 shadow-2xl"
         >
-          <form
-            onSubmit={(e) => void handleEngineSignIn(e)}
-            className="w-full max-w-md rounded-2xl border border-areia/15 bg-carbono/95 p-6 shadow-2xl"
+          <div className="mb-4 flex items-center justify-between">
+            <SolarisWordmark />
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-laranja-criacao/35 bg-laranja-criacao/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-widest text-amarelo-ideias">
+              <Lock className="h-3 w-3" />
+              Protected Engine
+            </span>
+          </div>
+          <h2
+            id="solaris-auth-title"
+            className="text-base font-medium tracking-tight text-areia"
           >
-            <div className="mb-4 flex items-center justify-between">
-              <SolarisWordmark />
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-laranja-criacao/35 bg-laranja-criacao/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-widest text-amarelo-ideias">
-                <Lock className="h-3 w-3" />
-                Protected Engine
-              </span>
-            </div>
-            <h2
-              id="solaris-auth-title"
-              className="text-base font-medium tracking-tight text-areia"
+            Sign in to Solaris Engine
+          </h2>
+          <p className="mt-1.5 text-xs leading-relaxed text-areia/65">
+            This server requires an access token (<span className="text-areia/85">SOLARIS_AUTH_TOKEN</span>).
+            Your token is exchanged for an HttpOnly session cookie and is never stored in localStorage.
+          </p>
+          <div className="mt-4">
+            <label
+              htmlFor="solaris-auth-token-input"
+              className="mb-1.5 block text-[11px] font-medium uppercase tracking-wider text-areia/60"
             >
-              Sign in to Solaris Engine
-            </h2>
-            <p className="mt-1.5 text-xs leading-relaxed text-areia/65">
-              This server requires an access token (<span className="text-areia/85">SOLARIS_AUTH_TOKEN</span>).
-              Your token is exchanged for an HttpOnly session cookie and is never stored in localStorage.
-            </p>
-            <div className="mt-4">
-              <label
-                htmlFor="solaris-auth-token-input"
-                className="mb-1.5 block text-[11px] font-medium uppercase tracking-wider text-areia/60"
-              >
-                Engine Access Token
-              </label>
-              <div className="relative">
-                <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-icon-muted" />
-                <input
-                  id="solaris-auth-token-input"
-                  type="password"
-                  autoFocus
-                  autoComplete="current-password"
-                  value={authTokenInput}
-                  onChange={(e) => setAuthTokenInput(e.target.value)}
-                  placeholder="Enter SOLARIS_AUTH_TOKEN"
-                  className="solaris-focus-ring w-full rounded-xl border border-border-control bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-text-muted"
-                />
-              </div>
+              Engine Access Token
+            </label>
+            <div className="relative">
+              <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-icon-muted" />
+              <input
+                ref={authTokenInputRef}
+                id="solaris-auth-token-input"
+                type="password"
+                autoFocus
+                autoComplete="current-password"
+                value={authTokenInput}
+                onChange={(e) => setAuthTokenInput(e.target.value)}
+                placeholder="Enter SOLARIS_AUTH_TOKEN"
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-text-muted"
+              />
             </div>
-            <SolarLiveRegion
-              variant="alert"
-              className="mt-3 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-xs text-areia"
+          </div>
+          <SolarLiveRegion
+            variant="alert"
+            className="mt-3 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-xs text-areia"
+          >
+            {authError}
+          </SolarLiveRegion>
+          <div className="mt-5 flex justify-end">
+            <button
+              type="submit"
+              disabled={authSubmitting || !authTokenInput.trim()}
+              className="btn-solar-outline rounded-full px-5 py-2 text-xs font-medium text-areia transition-opacity hover:opacity-95 disabled:opacity-40 motion-reduce:transition-none"
             >
-              {authError}
-            </SolarLiveRegion>
-            <div className="mt-5 flex justify-end">
-              <button
-                type="submit"
-                disabled={authSubmitting || !authTokenInput.trim()}
-                className="btn-solar-outline rounded-full px-5 py-2 text-xs font-medium text-areia transition-opacity hover:opacity-95 disabled:opacity-40 motion-reduce:transition-none"
-              >
-                {authSubmitting ? "Authenticating..." : "Unlock Studio"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+              {authSubmitting ? "Authenticating..." : "Unlock Studio"}
+            </button>
+          </div>
+        </form>
+      </SolarDialog>
     </>
   );
 }

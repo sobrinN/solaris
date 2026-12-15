@@ -18,6 +18,7 @@ import type {
   BrandReferenceKind,
   SolarisEngineClient,
 } from "@solaris/engine-client";
+import { SolarDialog } from "./ui/SolarDialog";
 import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
@@ -72,17 +73,6 @@ export function BrandPlaybookDrawer({
     }
   }, [open, brand?.id]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
-  if (!open || !draft) return null;
-
   const mergeServerMediaFields = (serverBrand: BrandPlaybook) => {
     setDraft((prev) =>
       prev
@@ -98,6 +88,7 @@ export function BrandPlaybookDrawer({
   };
 
   const handleSave = async () => {
+    if (!draft) return;
     setSaving(true);
     setErrorMsg(null);
     try {
@@ -111,6 +102,7 @@ export function BrandPlaybookDrawer({
   };
 
   const handleCreateNew = async () => {
+    if (!draft) return;
     setErrorMsg(null);
     try {
       const id = `brand-${Date.now()}`;
@@ -130,7 +122,7 @@ export function BrandPlaybookDrawer({
   };
 
   const handleUploadFiles = async (incoming: FileList | null) => {
-    if (!incoming || incoming.length === 0) return;
+    if (!draft || !incoming || incoming.length === 0) return;
     const count = incoming.length;
     setUploading(true);
     setErrorMsg(null);
@@ -156,6 +148,7 @@ export function BrandPlaybookDrawer({
   };
 
   const handleDeleteRef = async (assetId: string) => {
+    if (!draft) return;
     setErrorMsg(null);
     try {
       const updated = await client.deleteBrandMedia(draft.id, assetId);
@@ -166,7 +159,7 @@ export function BrandPlaybookDrawer({
   };
 
   const handleNoteBlur = async (item: BrandReferenceAsset, notes: string) => {
-    if (item.notes === notes) return;
+    if (!draft || item.notes === notes) return;
     setErrorMsg(null);
     try {
       const updated = await client.updateBrandMedia(draft.id, item.id, { notes });
@@ -177,16 +170,15 @@ export function BrandPlaybookDrawer({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <SolarDialog
+      open={open && Boolean(draft)}
+      onClose={onClose}
+      variant="drawer"
       aria-labelledby="brand-drawer-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="fixed inset-0 z-50 flex justify-end bg-void/70 backdrop-blur-sm"
+      className="bg-void/70 backdrop-blur-sm"
     >
-      <div className="flex h-full w-full max-w-lg flex-col border-l border-areia/12 bg-carbono shadow-2xl">
+      {draft && (
+        <div className="flex h-full w-full max-w-lg flex-col border-l border-areia/12 bg-carbono shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-areia/10 px-5 py-4">
           <div className="flex items-center gap-2.5">
@@ -591,8 +583,9 @@ export function BrandPlaybookDrawer({
             {saving ? "Saving..." : "Save Playbook"}
           </button>
         </div>
-      </div>
-    </div>
+        </div>
+      )}
+    </SolarDialog>
   );
 }
 
