@@ -95,10 +95,6 @@ impl McpServer {
         }
     }
 
-    pub async fn handle_json_str(&self, raw: &str) -> Option<JsonRpcResponse> {
-        self.handle_json_str_with_version(raw, None).await
-    }
-
     pub async fn handle_json_str_with_version(
         &self,
         raw: &str,
@@ -116,10 +112,6 @@ impl McpServer {
         };
         self.handle_json_rpc_with_version(raw_val, protocol_version)
             .await
-    }
-
-    pub async fn handle_json_rpc(&self, req: Value) -> Option<JsonRpcResponse> {
-        self.handle_json_rpc_with_version(req, None).await
     }
 
     pub async fn handle_json_rpc_with_version(
@@ -192,10 +184,6 @@ impl McpServer {
         };
         self.handle_request_with_version(req, protocol_version)
             .await
-    }
-
-    pub async fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
-        self.handle_request_with_version(req, None).await
     }
 
     pub async fn handle_request_with_version(
@@ -785,7 +773,10 @@ mod tests {
         }));
 
         let init = server
-            .handle_json_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)
+            .handle_json_str_with_version(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+                None,
+            )
             .await
             .unwrap();
         let init_res = init.result.unwrap();
@@ -800,15 +791,16 @@ mod tests {
 
         // Explicit "id": null must return -32600 (Invalid Request), not be dropped as notification
         let null_id = server
-            .handle_json_str(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)
+            .handle_json_str_with_version(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#, None)
             .await
             .unwrap();
         assert_eq!(null_id.error.unwrap().code, -32600);
 
         // Unknown tool must return -32602
         let unknown_tool = server
-            .handle_json_str(
+            .handle_json_str_with_version(
                 r#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"does.not.exist","arguments":{}}}"#,
+                None,
             )
             .await
             .unwrap();
@@ -816,15 +808,19 @@ mod tests {
 
         // Unknown resource must return -32002
         let unknown_res = server
-            .handle_json_str(
+            .handle_json_str_with_version(
                 r#"{"jsonrpc":"2.0","id":98,"method":"resources/read","params":{"uri":"solaris://does-not-exist"}}"#,
+                None,
             )
             .await
             .unwrap();
         assert_eq!(unknown_res.error.unwrap().code, -32002);
 
         let templates = server
-            .handle_json_str(r#"{"jsonrpc":"2.0","id":10,"method":"resources/templates/list"}"#)
+            .handle_json_str_with_version(
+                r#"{"jsonrpc":"2.0","id":10,"method":"resources/templates/list"}"#,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -836,7 +832,7 @@ mod tests {
         assert_eq!(anchor_for_tool("audio.enable_ducking"), "audio.mixer");
 
         let tools = server
-            .handle_json_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .handle_json_str_with_version(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, None)
             .await
             .unwrap();
         assert_eq!(
@@ -845,8 +841,9 @@ mod tests {
         );
 
         let skill = server
-            .handle_json_str(
+            .handle_json_str_with_version(
                 r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"skill://director-core"}}"#,
+                None,
             )
             .await
             .unwrap();
@@ -857,8 +854,9 @@ mod tests {
         assert!(text.contains("Director Core"));
 
         let created = server
-            .handle_json_str(
+            .handle_json_str_with_version(
                 r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"project.create","arguments":{"name":"mcp_demo"}}}"#,
+                None,
             )
             .await
             .unwrap();
@@ -868,32 +866,40 @@ mod tests {
             .to_string();
 
         let placed = server
-            .handle_json_str(&format!(
-                r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"timeline.place_clip","arguments":{{"project_id":"{pid}","track_id":"v1","clip_id":"c1","media_id":"m1","start_sec":0,"duration_sec":3.0}}}}}}"#
-            ))
+            .handle_json_str_with_version(
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"timeline.place_clip","arguments":{{"project_id":"{pid}","track_id":"v1","clip_id":"c1","media_id":"m1","start_sec":0,"duration_sec":3.0}}}}}}"#
+                ),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(placed.result.unwrap()["isError"], false);
 
         // Missing media_id must fail cleanly
         let bad_media = server
-            .handle_json_str(&format!(
-                r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"timeline.place_clip","arguments":{{"project_id":"{pid}","track_id":"v1","clip_id":"c2","media_id":"missing","start_sec":3,"duration_sec":2.0}}}}}}"#
-            ))
+            .handle_json_str_with_version(
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"timeline.place_clip","arguments":{{"project_id":"{pid}","track_id":"v1","clip_id":"c2","media_id":"missing","start_sec":3,"duration_sec":2.0}}}}}}"#
+                ),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(bad_media.result.unwrap()["isError"], true);
 
         // Protocol 2024-11-05 must omit structuredContent
         let _ = server
-            .handle_json_str(
+            .handle_json_str_with_version(
                 r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+                None,
             )
             .await
             .unwrap();
         let legacy_call = server
-            .handle_json_str(
+            .handle_json_str_with_version(
                 r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"project.list","arguments":{}}}"#,
+                None,
             )
             .await
             .unwrap();
@@ -906,8 +912,9 @@ mod tests {
         );
 
         let templates_res = server
-            .handle_json_str(
+            .handle_json_str_with_version(
                 r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"solaris://templates"}}"#,
+                None,
             )
             .await
             .unwrap();
@@ -919,8 +926,9 @@ mod tests {
         );
 
         let pack_res = server
-            .handle_json_str(
+            .handle_json_str_with_version(
                 r#"{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"solaris://assets/pack"}}"#,
+                None,
             )
             .await
             .unwrap();
@@ -932,9 +940,12 @@ mod tests {
         );
 
         let qa_res = server
-            .handle_json_str(&format!(
-                r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"project.run_qa","arguments":{{"project_id":"{pid}","auto_fix":true}}}}}}"#
-            ))
+            .handle_json_str_with_version(
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"project.run_qa","arguments":{{"project_id":"{pid}","auto_fix":true}}}}}}"#
+                ),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(qa_res.result.unwrap()["isError"], false);
