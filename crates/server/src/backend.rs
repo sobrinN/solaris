@@ -1217,6 +1217,26 @@ impl SolarisBackend for AppState {
         ]
     }
 
+    fn load_brand_fonts(
+        &self,
+        brand_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<solaris_media_engine::BrandFontData>, AgentError>> {
+        let bid = brand_id.to_string();
+        Box::pin(async move {
+            let (_, _, brand_fonts) = self.load_brand_render_context(&bid).await;
+            Ok(brand_fonts)
+        })
+    }
+
+    fn resolve_readable_path(&self, raw_path: &str) -> BoxFuture<'_, Result<PathBuf, AgentError>> {
+        let raw = raw_path.to_string();
+        Box::pin(async move {
+            self.resolve_readable_path_async(raw)
+                .await
+                .map_err(|e| AgentError::ToolError(e.to_string()))
+        })
+    }
+
     fn audit_gfx_clip_via_chromium(
         &self,
         project_id: &str,

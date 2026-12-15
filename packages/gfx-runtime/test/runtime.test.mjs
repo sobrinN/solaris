@@ -117,6 +117,24 @@ test("lintGfxHtml blocks CSS imports/URLs, new Date, WebSocket, meta refresh, em
   assert.ok(jsErrorCodes.has("no-send-beacon"));
   assert.ok(jsErrorCodes.has("no-window-location"));
 
+  for (const snippet of [
+    "location.href = 'https://evil.test';",
+    "const q = location.search;",
+    "document.location = 'https://evil.test';",
+    "const u = document.URL;",
+    "const u2 = document.documentURI;",
+    "self.location.assign('https://evil.test');",
+    "globalThis.location.replace('https://evil.test');",
+  ]) {
+    const issues = lintGfxHtml(
+      `<div data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>${snippet}</script></div>`,
+    );
+    assert.ok(
+      issues.some((i) => i.severity === "error" && i.code === "no-window-location"),
+      `expected no-window-location for: ${snippet}`,
+    );
+  }
+
   const metaRefresh = lintGfxHtml(
     '<meta http-equiv="refresh" content="0;url=https://evil.test" /><div data-start="0" data-duration="2" style="color:var(--brand-ink)">Hi</div>',
   );
@@ -574,6 +592,57 @@ test("lightweight subpath exports work without vendorAssets and match buildSandb
   assert.match(coreDoc, /data:font\/woff2;base64,QUFB/);
   assert.match(coreDoc, /window\.gsap = \{ version: 'test' \};/);
   assert.match(coreDoc, /<div>Subpath<\/div>/);
+});
+
+function buildSyntheticGfxScene(n) {
+  const css = [];
+  const html = [];
+  const js = ["const tl = gsap.timeline({ paused: true });"];
+  for (let i = 0; i < n; i += 1) {
+    css.push(`.card-${i} { opacity: 0; transform: translateY(10px); color: var(--brand-ink); }`);
+    html.push(
+      `<div id="el-${i}" class="item card-${i}" style="color: var(--brand-ink)">Item ${i}</div>`,
+    );
+    const t0 = (i * 0.1).toFixed(2);
+    const t1 = (i * 0.1 + 0.5).toFixed(2);
+    js.push(
+      `tl.fromTo(".card-${i}", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.4 }, ${t0});`,
+    );
+    js.push(`tl.to(".card-${i}", { opacity: 0, y: -10, duration: 0.3 }, ${t1});`);
+  }
+  return `<style>\n${css.join("\n")}\n</style>\n<div class="clip" data-start="0" data-duration="15">\n${html.join("\n")}\n</div>\n<script>\n${js.join("\n")}\n</script>`;
+}
+
+test("lintGfxHtml scales near-linearly across N=10, 30, 60, 120 synthetic scenes", () => {
+  const timings = new Map();
+  for (const n of [10, 30, 60, 120]) {
+    const scene = buildSyntheticGfxScene(n);
+    const warmup = lintGfxHtml(scene);
+    assert.equal(warmup.length, n, `expected ${n} css-transform-conflict findings for N=${n}`);
+    assert.ok(
+      warmup.every((issue) => issue.code === "gsap-css-transform-conflict" && issue.line != null),
+    );
+
+    const iters = 10;
+    const t0 = performance.now();
+    for (let i = 0; i < iters; i += 1) {
+      const issues = lintGfxHtml(scene);
+      assert.equal(issues.length, n);
+    }
+    timings.set(n, (performance.now() - t0) / iters);
+  }
+
+  const ms60 = timings.get(60);
+  const ms120 = timings.get(120);
+  assert.ok(
+    ms120 < 100,
+    `expected N=120 lintGfxHtml < 100ms, got ${ms120.toFixed(2)}ms (${JSON.stringify([...timings])})`,
+  );
+  const ratio = ms120 / Math.max(ms60, 0.1);
+  assert.ok(
+    ratio < 3.5,
+    `expected near-linear scaling from N=60 (${ms60.toFixed(2)}ms) to N=120 (${ms120.toFixed(2)}ms), got ${ratio.toFixed(2)}x`,
+  );
 });
 
 

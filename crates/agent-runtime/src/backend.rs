@@ -177,6 +177,26 @@ pub trait SolarisBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Load confined, base64-encoded brand font files for a brand playbook.
+    fn load_brand_fonts(
+        &self,
+        _brand_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<solaris_media_engine::BrandFontData>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Resolve a readable path through the backend's confined `AssetStorage` boundary.
+    fn resolve_readable_path(
+        &self,
+        _raw_path: &str,
+    ) -> BoxFuture<'_, Result<std::path::PathBuf, AgentError>> {
+        Box::pin(async {
+            Err(AgentError::ToolError(
+                "path resolution is not permitted".to_string(),
+            ))
+        })
+    }
+
     /// Fast single-clip Chromium CDP preflight audit used for live inspection while Gfx agents build.
     fn audit_gfx_clip_via_chromium(
         &self,

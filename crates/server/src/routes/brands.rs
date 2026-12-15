@@ -34,11 +34,41 @@ pub async fn list_brands(State(state): State<AppState>) -> Json<Vec<BrandPlayboo
     Json(list)
 }
 
+async fn validate_brand_asset_paths(
+    state: &AppState,
+    brand: &BrandPlaybook,
+) -> Result<(), (StatusCode, String)> {
+    for item in &brand.reference_media {
+        state
+            .resolve_readable_path_async(item.path.clone())
+            .await
+            .map_err(map_storage_error)?;
+        if let Some(proxy) = &item.intelligence.proxy_path
+            && !proxy.trim().is_empty()
+        {
+            state
+                .resolve_readable_path_async(proxy.clone())
+                .await
+                .map_err(map_storage_error)?;
+        }
+    }
+    if let Some(lut) = &brand.default_lut
+        && !lut.trim().is_empty()
+    {
+        state
+            .resolve_readable_path_async(lut.clone())
+            .await
+            .map_err(map_storage_error)?;
+    }
+    Ok(())
+}
+
 pub async fn upsert_brand(
     State(state): State<AppState>,
     Json(mut brand): Json<BrandPlaybook>,
 ) -> Result<Json<BrandPlaybook>, (StatusCode, String)> {
     validate_safe_id(&brand.id)?;
+    validate_brand_asset_paths(&state, &brand).await?;
     brand.updated_at = Utc::now();
     let path = state
         .inner
@@ -64,6 +94,7 @@ pub async fn update_brand(
     Json(mut brand): Json<BrandPlaybook>,
 ) -> Result<Json<BrandPlaybook>, (StatusCode, String)> {
     validate_safe_id(&id)?;
+    validate_brand_asset_paths(&state, &brand).await?;
     brand.id = id.clone();
     brand.updated_at = Utc::now();
 

@@ -136,7 +136,6 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/exports/{job_id}/download",
             get(exports::download_export),
         )
-        .route("/api/v1/gfx/sandbox/{sandbox_id}", get(serve_gfx_sandbox))
         .route("/api/v1/ws", get(ws::ws_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -145,6 +144,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let mut router = Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/gfx/sandbox/{sandbox_id}", get(serve_gfx_sandbox))
         .merge(api_protected)
         .merge(stream_and_ws)
         .layer(cors);
@@ -209,6 +209,12 @@ async fn serve_static_ui(State(state): State<AppState>, req: Request) -> Respons
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             );
+            if mime.starts_with("text/html") {
+                resp.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("frame-src 'self'; frame-ancestors 'self'"),
+                );
+            }
             let assets_dir = root.join("assets");
             if target.starts_with(&assets_dir) {
                 resp.headers_mut().insert(
@@ -565,23 +571,51 @@ struct GfxSandboxRequest {
 struct GfxSandboxResponse {
     id: String,
     path: String,
+    token: String,
+    expires_in_sec: u64,
 }
 
 async fn register_gfx_sandbox(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<GfxSandboxRequest>,
 ) -> Result<Json<GfxSandboxResponse>, (StatusCode, String)> {
     let id = state.register_gfx_sandbox(req.html).await?;
+    let session_id = extract_session_cookie(&headers).map(str::to_string);
+    let (token, expires_in_sec) = state.issue_gfx_sandbox_token(&id, session_id).await;
     Ok(Json(GfxSandboxResponse {
         path: format!("/api/v1/gfx/sandbox/{id}"),
         id,
+        token,
+        expires_in_sec,
     }))
 }
 
 async fn serve_gfx_sandbox(
     State(state): State<AppState>,
     AxumPath(sandbox_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> Result<Response, (StatusCode, String)> {
+    if !is_host_allowed(&state, &headers) {
+        return Err((StatusCode::FORBIDDEN, "Forbidden host".to_string()));
+    }
+    if let Some(expected) = &state.inner.auth_token {
+        let mut authorized = has_valid_bearer_or_session(&state, &headers, expected).await;
+        if !authorized && let Some(query) = uri.query() {
+            for pair in query.split('&') {
+                if let Some(tok) = pair.strip_prefix("token=")
+                    && state.verify_gfx_sandbox_token(&sandbox_id, tok).await
+                {
+                    authorized = true;
+                    break;
+                }
+            }
+        }
+        if !authorized {
+            return Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_string()));
+        }
+    }
     validate_safe_id(&sandbox_id)?;
     let Some(html) = state.get_gfx_sandbox(&sandbox_id).await else {
         return Err((
@@ -2078,6 +2112,8 @@ mod tests {
         )
         .unwrap();
         let sb_path = sb_json["path"].as_str().unwrap().to_string();
+        let sb_token = sb_json["token"].as_str().unwrap().to_string();
+        assert!(!sb_token.is_empty());
 
         // Unauthenticated GET to sandbox fails
         let sb_unauth = app
@@ -2092,12 +2128,25 @@ mod tests {
             .unwrap();
         assert_eq!(sb_unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // Authenticated GET via ?ticket= succeeds with strict sandbox CSP
-        let sb_get = app
+        // General media_ticket is rejected on the GFX sandbox route
+        let sb_with_media_ticket = app
             .clone()
             .oneshot(
                 HttpRequest::builder()
                     .uri(format!("{sb_path}?ticket={ticket}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb_with_media_ticket.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated GET via ?token=<sandbox_token> succeeds with strict sandbox CSP
+        let sb_get = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("{sb_path}?token={sb_token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2119,7 +2168,7 @@ mod tests {
             "nosniff"
         );
 
-        // Logout revokes session AND linked media_ticket, and sets Secure when X-Forwarded-Proto: https
+        // Logout revokes session AND linked media_ticket + sandbox tokens, and sets Secure when X-Forwarded-Proto: https
         let logout = app
             .clone()
             .oneshot(
@@ -2143,17 +2192,32 @@ mod tests {
         assert!(clear_cookie.contains("Max-Age=0"));
         assert!(clear_cookie.contains("; Secure"));
 
-        // Ticket issued by that session is now immediately invalid
+        // Sandbox token issued by that session is now immediately invalid
         let sb_after_logout = app
+            .clone()
             .oneshot(
                 HttpRequest::builder()
-                    .uri(format!("{sb_path}?ticket={ticket}"))
+                    .uri(format!("{sb_path}?token={sb_token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(sb_after_logout.status(), StatusCode::UNAUTHORIZED);
+
+        // Media ticket issued by that session is also immediately invalid
+        let export_after_logout = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!(
+                        "/api/v1/exports/nonexistent/download?ticket={ticket}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_after_logout.status(), StatusCode::UNAUTHORIZED);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2635,6 +2699,232 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gfx_sandbox_token_is_scoped_and_rejected_on_media_export_and_ws_routes() {
+        let (app, dir) = test_app("sandbox_token_scope", Some("secret-scope-token"));
+
+        // Register two distinct GFX sandboxes
+        let sb1_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/sandbox")
+                    .header(header::AUTHORIZATION, "Bearer secret-scope-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"html":"<div>Sandbox One</div>"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb1_res.status(), StatusCode::OK);
+        let sb1: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sb1_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sb1_path = sb1["path"].as_str().unwrap();
+        let sb1_token = sb1["token"].as_str().unwrap();
+
+        let sb2_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/sandbox")
+                    .header(header::AUTHORIZATION, "Bearer secret-scope-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"html":"<div>Sandbox Two</div>"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb2_res.status(), StatusCode::OK);
+        let sb2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sb2_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sb2_path = sb2["path"].as_str().unwrap();
+
+        // Matching sandbox token works for sandbox 1
+        let ok_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("{sb1_path}?token={sb1_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+
+        // Sandbox 1 token is rejected for sandbox 2
+        let cross_sandbox = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("{sb2_path}?token={sb1_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_sandbox.status(), StatusCode::UNAUTHORIZED);
+
+        // Sandbox token is rejected with 401 on export download, media stream, and WebSocket routes
+        for uri in [
+            format!("/api/v1/exports/nonexistent-probe/download?ticket={sb1_token}"),
+            format!(
+                "/api/v1/projects/nonexistent-proj/media/nonexistent-media/stream?ticket={sb1_token}"
+            ),
+            format!("/api/v1/ws?ticket={sb1_token}"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for sandbox token on {uri}"
+            );
+        }
+
+        // Sandbox token is also rejected via Sec-WebSocket-Protocol subprotocol
+        let ws_proto = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/ws")
+                    .header(
+                        header::SEC_WEBSOCKET_PROTOCOL,
+                        format!("solaris.v1, solaris.ticket.{sb1_token}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_proto.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gfx_sandbox_allows_tokenless_access_on_loopback_without_auth_token() {
+        let (app, dir) = test_app("sandbox_loopback_no_auth", None);
+
+        let sb_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/sandbox")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"html":"<div>Loopback Sandbox</div>"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb_res.status(), StatusCode::OK);
+        let sb: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sb_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sb_path = sb["path"].as_str().unwrap();
+
+        let get_no_token = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(sb_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_no_token.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn serve_static_ui_emits_frame_src_and_frame_ancestors_csp_on_html() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_static_csp_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let static_dir = dir.join("dist");
+        std::fs::create_dir_all(static_dir.join("assets")).unwrap();
+        std::fs::write(
+            static_dir.join("index.html"),
+            "<!doctype html><html></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            static_dir.join("assets").join("app.js"),
+            "console.log('ok');",
+        )
+        .unwrap();
+
+        let cfg = ServerConfig {
+            workspace_dir: dir.clone(),
+            static_dir: Some(static_dir),
+            ..ServerConfig::default()
+        };
+        let state = AppState::initialize(&cfg).expect("init state");
+        let app = build_router(state);
+
+        let html_res = app
+            .clone()
+            .oneshot(HttpRequest::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(html_res.status(), StatusCode::OK);
+        let csp = html_res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("HTML response must include Content-Security-Policy")
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("frame-src 'self'"), "unexpected CSP: {csp}");
+        assert!(
+            csp.contains("frame-ancestors 'self'"),
+            "unexpected CSP: {csp}"
+        );
+
+        let js_res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/assets/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(js_res.status(), StatusCode::OK);
+        assert!(
+            js_res
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_none(),
+            "non-HTML assets should not emit HTML frame-src CSP"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn non_loopback_gates_dev_cors_origins_while_loopback_and_explicit_work() {
         let non_loopback_dir = std::env::temp_dir().join(format!(
             "solaris_srv_non_loopback_cors_{}",
@@ -2923,6 +3213,415 @@ mod tests {
         let _ = std::fs::remove_dir_all(&non_loopback_dir);
         let _ = std::fs::remove_dir_all(&explicit_dir);
         let _ = std::fs::remove_dir_all(&loopback_dir);
+    }
+
+    #[tokio::test]
+    async fn brand_routes_enforce_asset_storage_confinement_and_block_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_srv_brand_confine_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let outside_dir = std::env::temp_dir().join(format!(
+            "solaris_srv_brand_outside_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_font = outside_dir.join("external_canary.ttf");
+        std::fs::write(&outside_font, b"EXTERNAL-CANARY-FONT-BYTES").unwrap();
+        let outside_lut = outside_dir.join("external.cube");
+        std::fs::write(&outside_lut, b"LUT_3D_SIZE 2\n").unwrap();
+
+        let creds_path = dir.join("agent_credentials.json");
+        std::fs::write(
+            &creds_path,
+            r#"{"openrouter_api_key":"sk-or-v1-canary-secret"}"#,
+        )
+        .unwrap();
+
+        let workspace_font_dir = dir.join("brands_media").join("confined-brand");
+        std::fs::create_dir_all(&workspace_font_dir).unwrap();
+        let workspace_font = workspace_font_dir.join("allowed.ttf");
+        std::fs::write(&workspace_font, b"ALLOWED-WORKSPACE-FONT").unwrap();
+        let workspace_lut = workspace_font_dir.join("allowed.cube");
+        std::fs::write(&workspace_lut, b"LUT_3D_SIZE 2\n").unwrap();
+
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            allow_external_media_reads: false,
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let app = build_router(state);
+
+        let make_brand = |id: &str, ref_path: Option<&str>, lut_path: Option<&str>| {
+            let mut brand = BrandPlaybook::solaris_default();
+            brand.id = id.to_string();
+            brand.name = format!("Brand {id}");
+            brand.default_lut = lut_path.map(str::to_string);
+            if let Some(p) = ref_path {
+                brand
+                    .reference_media
+                    .push(solaris_core_ir::BrandReferenceAsset {
+                        id: "ref-1".to_string(),
+                        name: "font.ttf".to_string(),
+                        kind: BrandReferenceKind::Font,
+                        path: p.to_string(),
+                        notes: String::new(),
+                        added_at: Utc::now(),
+                        intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+                    });
+            }
+            serde_json::to_string(&brand).unwrap()
+        };
+
+        let outside_font_str = outside_font.to_string_lossy().to_string();
+        let outside_lut_str = outside_lut.to_string_lossy().to_string();
+        let creds_str = creds_path.to_string_lossy().to_string();
+        let workspace_font_str = workspace_font.to_string_lossy().to_string();
+        let workspace_lut_str = workspace_lut.to_string_lossy().to_string();
+
+        // POST /api/v1/brands rejects external reference_media, agent_credentials.json, external default_lut, credentials default_lut, and s3:// on local storage
+        for body in [
+            make_brand("b-ext-ref", Some(&outside_font_str), None),
+            make_brand("b-cred-ref", Some(&creds_str), None),
+            make_brand("b-ext-lut", None, Some(&outside_lut_str)),
+            make_brand("b-cred-lut", None, Some(&creds_str)),
+            make_brand("b-s3-ref", Some("s3://bucket/font.ttf"), None),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/v1/brands")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+
+        // PUT /api/v1/brands/{id} enforces the exact same confinement rules
+        for body in [
+            make_brand("canary-brand", Some(&outside_font_str), None),
+            make_brand("canary-brand", Some(&creds_str), None),
+            make_brand("canary-brand", None, Some(&outside_lut_str)),
+            make_brand("canary-brand", None, Some(&creds_str)),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("PUT")
+                        .uri("/api/v1/brands/canary-brand")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Valid workspace-confined paths succeed for both POST and PUT
+        let ok_post = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(make_brand(
+                        "confined-brand",
+                        Some(&workspace_font_str),
+                        Some(&workspace_lut_str),
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_post.status(), StatusCode::OK);
+
+        let ok_put = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PUT")
+                    .uri("/api/v1/brands/confined-brand")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(make_brand(
+                        "confined-brand",
+                        Some(&workspace_font_str),
+                        Some(&workspace_lut_str),
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_put.status(), StatusCode::OK);
+
+        // Even with allow_external_media_reads == true, agent_credentials.json must still return 403
+        let permissive_state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            allow_external_media_reads: true,
+            ..ServerConfig::default()
+        })
+        .expect("init permissive state");
+        let permissive_app = build_router(permissive_state);
+        let cred_put = permissive_app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PUT")
+                    .uri("/api/v1/brands/confined-brand")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(make_brand(
+                        "confined-brand",
+                        Some(&creds_str),
+                        None,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cred_put.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn qa_and_compare_reference_enforce_confinement_on_legacy_brand_json() {
+        use base64::Engine as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("solaris_srv_qa_confine_{}", uuid::Uuid::new_v4()));
+        let outside_dir =
+            std::env::temp_dir().join(format!("solaris_srv_qa_outside_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("brands")).unwrap();
+        std::fs::create_dir_all(dir.join("brands_media").join("legacy-canary")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_canary_marker = "EXTERNAL_CANARY_MARKER_9911";
+        let cred_canary_marker = "CRED_CANARY_SECRET_8822";
+        let valid_font_marker = "VALID_WORKSPACE_FONT_7733";
+
+        let outside_font = outside_dir.join("canary.ttf");
+        std::fs::write(&outside_font, outside_canary_marker.as_bytes()).unwrap();
+        let outside_png = outside_dir.join("outside.png");
+        std::fs::write(&outside_png, b"not-a-real-png").unwrap();
+
+        let creds_path = dir.join("agent_credentials.json");
+        std::fs::write(
+            &creds_path,
+            format!(r#"{{"openrouter_api_key":"{cred_canary_marker}"}}"#),
+        )
+        .unwrap();
+
+        let valid_font = dir
+            .join("brands_media")
+            .join("legacy-canary")
+            .join("safe.ttf");
+        std::fs::write(&valid_font, valid_font_marker.as_bytes()).unwrap();
+
+        let unregistered_ws_file = dir.join("unregistered.png");
+        std::fs::write(&unregistered_ws_file, b"unregistered").unwrap();
+
+        // Simulate a legacy brand JSON already on disk containing unvalidated external & credentials paths
+        let mut legacy_brand = BrandPlaybook::solaris_default();
+        legacy_brand.id = "legacy-canary".to_string();
+        legacy_brand.name = "Legacy Canary".to_string();
+        legacy_brand.reference_media = vec![
+            solaris_core_ir::BrandReferenceAsset {
+                id: "ext-font".to_string(),
+                name: "ext.ttf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: outside_font.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+            solaris_core_ir::BrandReferenceAsset {
+                id: "cred-font".to_string(),
+                name: "creds.ttf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: creds_path.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+            solaris_core_ir::BrandReferenceAsset {
+                id: "safe-font".to_string(),
+                name: "safe.ttf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: valid_font.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+            solaris_core_ir::BrandReferenceAsset {
+                id: "ext-png".to_string(),
+                name: "outside.png".to_string(),
+                kind: BrandReferenceKind::StyleFrame,
+                path: outside_png.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+        ];
+        std::fs::write(
+            dir.join("brands").join("legacy-canary.json"),
+            serde_json::to_string_pretty(&legacy_brand).unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            allow_external_media_reads: false,
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        // 1) SolarisBackend::load_brand_fonts must only return the confined workspace font
+        let loaded_fonts = state.load_brand_fonts("legacy-canary").await.unwrap();
+        assert_eq!(loaded_fonts.len(), 1);
+        assert_eq!(loaded_fonts[0].family, "safe");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&loaded_fonts[0].data_base64)
+            .unwrap();
+        assert_eq!(decoded, valid_font_marker.as_bytes());
+
+        let app = build_router(state.clone());
+
+        // 2) Create a project bound to legacy-canary with a GFX clip that tries to exfiltrate <style> @font-face data URIs
+        let create_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"qa_confine","brand_playbook_id":"legacy-canary"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let project: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let probe_html = r#"<!doctype html><html><body style="margin:0;width:1080px;height:1920px;background:#111111;"><div id="probe" style="color:#161616;background:#111111;font-size:24px;padding:40px;">Probe</div><script>const css=Array.from(document.querySelectorAll('style')).map(s=>s.textContent).join(' ');const el=document.getElementById('probe');if(el){el.id='probe_'+css.slice(0,2000);}window.solarisSeek=function(){};</script></body></html>"#;
+        let place_gfx = serde_json::to_string(&serde_json::json!({
+            "command": TimelineCommand::PlaceClip {
+                track_id: "g1".into(),
+                clip: Clip {
+                    id: "c_probe".into(),
+                    label: "Probe".into(),
+                    start_sec: 0.0,
+                    duration_sec: 2.0,
+                    source_in_sec: 0.0,
+                    transform: Transform2D::default(),
+                    audio: AudioSettings::default(),
+                    payload: ClipKind::Gfx {
+                        gfx: solaris_core_ir::GfxInstance {
+                            asset_id: None,
+                            inline_html: Some(probe_html.to_string()),
+                            props: serde_json::json!({}),
+                            motion_assertions: Vec::new(),
+                        },
+                    },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
+                },
+            },
+            "meta": { "agent_id": "user", "role": "user" }
+        }))
+        .unwrap();
+        let op_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/ops", project.id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(place_gfx))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(op_res.status(), StatusCode::OK);
+
+        let qa_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/qa", project.id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"auto_fix":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qa_res.status(), StatusCode::OK);
+        let qa_body = String::from_utf8(
+            axum::body::to_bytes(qa_res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let outside_b64 = base64::engine::general_purpose::STANDARD.encode(outside_canary_marker);
+        let cred_b64 = base64::engine::general_purpose::STANDARD.encode(cred_canary_marker);
+        assert!(
+            !qa_body.contains(outside_canary_marker) && !qa_body.contains(&outside_b64),
+            "QA report must not leak external canary bytes: {qa_body}"
+        );
+        assert!(
+            !qa_body.contains(cred_canary_marker) && !qa_body.contains(&cred_b64),
+            "QA report must not leak agent_credentials.json bytes: {qa_body}"
+        );
+
+        // 3) preview.compare_reference must reject external, nonexistent, credentials, and unregistered paths with a uniform error
+        let nonexistent = outside_dir.join("does_not_exist.png");
+        let mut errors = Vec::new();
+        for candidate in [
+            &outside_png,
+            &nonexistent,
+            &creds_path,
+            &unregistered_ws_file,
+        ] {
+            let err = solaris_agent_runtime::execute_tool(
+                &state,
+                "preview.compare_reference",
+                serde_json::json!({
+                    "project_id": project.id,
+                    "time_sec": 0.5,
+                    "reference_path": candidate.to_string_lossy(),
+                }),
+                solaris_core_ir::CommandMeta::default(),
+            )
+            .await
+            .expect_err("confined preview.compare_reference must reject path");
+            errors.push(err.to_string());
+        }
+        assert!(
+            errors.windows(2).all(|w| w[0] == w[1]),
+            "preview.compare_reference must return a uniform error to avoid path existence probing: {errors:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 
     #[tokio::test]
