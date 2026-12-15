@@ -3491,7 +3491,7 @@ mod tests {
 
     #[test]
     fn passes_shared_lint_parity_cases_and_surfaces_fix_hints() {
-        let raw = include_str!("../../../packages/gfx-runtime/test/lint_parity_cases.json");
+        let raw = include_str!("lint_parity_cases.json");
         let cases: Vec<ParityCase> =
             serde_json::from_str(raw).expect("parse lint_parity_cases.json");
         assert!(
@@ -3605,6 +3605,26 @@ mod tests {
         assert!(rep_ok.valid);
         assert!(!rep_ok.descendant_svg_trap);
         assert!(rep_ok.warnings.is_empty(), "got: {:?}", rep_ok.warnings);
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Warning
+                    && f.code == "descendant-svg-absolute")
+        );
+        assert!(
+            rep_bare
+                .findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Warning
+                    && f.code == "descendant-svg-absolute")
+        );
+        assert!(
+            rep_media
+                .findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Warning
+                    && f.code == "descendant-svg-absolute")
+        );
     }
 
     #[test]
@@ -3658,18 +3678,111 @@ mod tests {
 
         let inline_handler = r#"<div data-start="0" data-duration="2" style="color:var(--brand-ink)" onclick="fetch('https://evil.test')">Click</div>"#;
         assert!(!lint_gfx_html(inline_handler).valid);
+
+        let migrated_js = r#"<div data-start="0" data-duration="2" style="color:var(--brand-ink)" onclick="window.location = 'https://evil.test'"><script>const d = new Date(); const ws = new WebSocket("wss://evil.test"); const es = new EventSource("/sse"); navigator.sendBeacon("/log");</script></div>"#;
+        let migrated_rep = lint_gfx_html(migrated_js);
+        let migrated_codes: HashSet<&str> = migrated_rep
+            .findings
+            .iter()
+            .filter(|f| f.severity == GfxLintSeverity::Error)
+            .map(|f| f.code.as_str())
+            .collect();
+        for expected in [
+            "no-new-date",
+            "no-websocket",
+            "no-event-source",
+            "no-send-beacon",
+            "no-window-location",
+        ] {
+            assert!(
+                migrated_codes.contains(expected),
+                "expected error code {expected}, got {:?}",
+                migrated_codes
+            );
+        }
+
+        let dollar_fetch = lint_gfx_html(
+            r#"<div data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>const $fetch = (x) => x; $fetch(1);</script></div>"#,
+        );
+        assert!(
+            dollar_fetch
+                .findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Error && f.code == "no-fetch")
+        );
     }
 
     #[test]
     fn rejects_css_import_external_urls_srcset_media_tags_svg_image_and_meta_refresh() {
         let css_import = r#"<style>@import url("https://fonts.googleapis.com/css2?family=Inter");</style><div data-start="0" data-duration="1" style="color:var(--brand-ink)">Hi</div>"#;
-        assert!(!lint_gfx_html(css_import).valid);
+        let css_import_rep = lint_gfx_html(css_import);
+        assert!(!css_import_rep.valid);
+        assert!(
+            css_import_rep
+                .findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Error && f.code == "no-css-import")
+        );
 
         let inline_style_url = r#"<div data-start="0" data-duration="1" style="color:var(--brand-ink);background:url(https://evil.test/bg.png)">Hi</div>"#;
-        assert!(!lint_gfx_html(inline_style_url).valid);
+        let inline_style_rep = lint_gfx_html(inline_style_url);
+        assert!(!inline_style_rep.valid);
+        assert!(
+            inline_style_rep
+                .findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Error && f.code == "no-external-css-url")
+        );
+
+        let css_file_scheme = r#"<style>.a { background: url("file:///etc/passwd"); }</style><div data-start="0" data-duration="2" style="color:var(--brand-ink)">Hi</div>"#;
+        let css_file_rep = lint_gfx_html(css_file_scheme);
+        assert!(!css_file_rep.valid);
+        assert!(
+            css_file_rep
+                .findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Error && f.code == "no-external-css-url")
+        );
 
         let srcset_bad = r#"<div data-start="0" data-duration="1" style="color:var(--brand-ink)"><img srcset="data:image/png;base64,AAA 1x, https://evil.test/hi.png 2x" /></div>"#;
-        assert!(!lint_gfx_html(srcset_bad).valid);
+        let srcset_rep = lint_gfx_html(srcset_bad);
+        assert!(!srcset_rep.valid);
+        assert!(
+            srcset_rep
+                .findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Error && f.code == "no-external-resource")
+        );
+
+        let meta_refresh = lint_gfx_html(
+            r#"<meta http-equiv="refresh" content="0;url=https://evil.test" /><div data-start="0" data-duration="2" style="color:var(--brand-ink)">Hi</div>"#,
+        );
+        assert!(
+            meta_refresh
+                .findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Error && f.code == "no-meta-refresh")
+        );
+
+        let video_tag = lint_gfx_html(
+            r#"<video src="https://evil.test/v.mp4"></video><div data-start="0" data-duration="2" style="color:var(--brand-ink)">Hi</div>"#,
+        );
+        assert!(
+            video_tag
+                .findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Error && f.code == "no-embedded-media")
+        );
+
+        let svg_external_image = lint_gfx_html(
+            r#"<svg><image xlink:href="https://evil.test/img.png" /></svg><div data-start="0" data-duration="2" style="color:var(--brand-ink)">Hi</div>"#,
+        );
+        assert!(
+            svg_external_image
+                .findings
+                .iter()
+                .any(|f| f.severity == GfxLintSeverity::Error && f.code == "no-external-resource")
+        );
 
         for tag in [
             r#"<video src="a.mp4"></video>"#,

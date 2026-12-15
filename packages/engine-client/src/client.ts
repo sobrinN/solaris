@@ -15,6 +15,7 @@ import type {
   ExportJobStatus,
   ExportRequest,
   GeneratePlanRequest,
+  GfxLintReport,
   GfxSandboxResponse,
   HealthResponse,
   LogEntry,
@@ -77,6 +78,7 @@ export class SolarisEngineClient {
   private refreshTimer?: ReturnType<typeof setTimeout>;
   private readonly ticketListeners = new Set<() => void>();
   private readonly gfxSandboxCache = new Map<string, { id: string; html: string }>();
+  private readonly gfxLintCache = new Map<string, { html: string; report: GfxLintReport }>();
 
   constructor(options: EngineClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:41731").replace(/\/+$/, "");
@@ -101,6 +103,7 @@ export class SolarisEngineClient {
     }
     this.ticketListeners.clear();
     this.gfxSandboxCache.clear();
+    this.gfxLintCache.clear();
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
@@ -145,6 +148,7 @@ export class SolarisEngineClient {
     this.mediaTicket = undefined;
     this.ticketExpiresAt = 0;
     this.gfxSandboxCache.clear();
+    this.gfxLintCache.clear();
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = undefined;
@@ -373,6 +377,51 @@ export class SolarisEngineClient {
     }
     this.gfxSandboxCache.set(key, { id: res.id, html });
     return this.getGfxSandboxUrl(res.id);
+  }
+
+  getCachedGfxLint(html: string): GfxLintReport | undefined {
+    const key = hashGfxHtml(html);
+    const cached = this.gfxLintCache.get(key);
+    if (cached && cached.html === html) {
+      this.gfxLintCache.delete(key);
+      this.gfxLintCache.set(key, cached);
+      return cached.report;
+    }
+    return undefined;
+  }
+
+  async lintGfxHtml(html: string): Promise<GfxLintReport> {
+    const key = hashGfxHtml(html);
+    const cached = this.gfxLintCache.get(key);
+    if (cached && cached.html === html) {
+      this.gfxLintCache.delete(key);
+      this.gfxLintCache.set(key, cached);
+      return cached.report;
+    }
+
+    const res = await this.request<Omit<GfxLintReport, "findings"> & { findings?: GfxLintReport["findings"] }>(
+      "/api/v1/gfx/lint",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ html }),
+      },
+    );
+    const report: GfxLintReport = {
+      valid: res.valid,
+      errors: res.errors ?? [],
+      warnings: res.warnings ?? [],
+      findings: res.findings ?? [],
+    };
+
+    if (this.gfxLintCache.size >= MAX_GFX_SANDBOX_CACHE_ENTRIES) {
+      const oldestKey = this.gfxLintCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.gfxLintCache.delete(oldestKey);
+      }
+    }
+    this.gfxLintCache.set(key, { html, report });
+    return report;
   }
 
   listBrands(): Promise<BrandPlaybook[]> {

@@ -14,10 +14,6 @@
       "types": "./dist/compileCore.d.ts",
       "default": "./dist/compileCore.js"
     },
-    "./lint": {
-      "types": "./dist/lint.d.ts",
-      "default": "./dist/lint.js"
-    },
     "./schema": {
       "types": "./dist/schema.d.ts",
       "default": "./dist/schema.js"

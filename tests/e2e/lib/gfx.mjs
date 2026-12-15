@@ -6,7 +6,6 @@ export const {
   escapeHtml,
   extractPropFields,
   interpolateProps,
-  lintGfxHtml,
 } = gfxRuntime;
 
 export const DEFAULT_BRAND_TOKENS = {
@@ -38,20 +37,6 @@ export function compileTestGfxDoc({
     initialTimeSec,
     fontCss,
   });
-}
-
-/**
- * Returns only `severity === "error"` issues from `lintGfxHtml`.
- */
-export function lintErrors(html) {
-  return lintGfxHtml(html).filter((issue) => issue.severity === "error");
-}
-
-/**
- * Returns only `severity === "warning"` issues from `lintGfxHtml`.
- */
-export function lintWarnings(html) {
-  return lintGfxHtml(html).filter((issue) => issue.severity === "warning");
 }
 
 /**

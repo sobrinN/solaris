@@ -2042,6 +2042,7 @@ export function StudioWorkspace({
         {/* Right: Inspector */}
         <div className="min-h-0">
           <InspectorPanel
+            client={client}
             grade={draftGrade}
             gradeTargetLabel={activeFxClip ? "FX Clip" : "Master Grade"}
             hasBrandLut={Boolean(brandLut)}

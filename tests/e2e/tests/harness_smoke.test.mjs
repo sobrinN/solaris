@@ -26,9 +26,6 @@ import {
 import {
   buildGfxAssetPayload,
   compileTestGfxDoc,
-  lintErrors,
-  lintGfxHtml,
-  lintWarnings,
 } from "../lib/gfx.mjs";
 import { createMcpHttpClient, startMcpStdioClient } from "../lib/mcp.mjs";
 import {
@@ -82,24 +79,41 @@ describe("E2E Harness Smoke Suite", () => {
     }
   });
 
-  it("validates @solaris/gfx-runtime ESM bridge, linter, compiler, and asset builder", () => {
+  it("validates @solaris/gfx-runtime ESM bridge, server GFX linter API, compiler, and asset builder", async () => {
     const validStatic = createGfxHtmlFixture("valid_static", { headline: "Smoke Title" });
     const validAnim = createGfxHtmlFixture("valid_animated", { headline: "Animated Title" });
     const brokenFetch = createGfxHtmlFixture("broken_fetch");
     const brokenScript = createGfxHtmlFixture("broken_external_script");
 
-    assert.equal(lintErrors(validStatic).length, 0);
-    assert.equal(lintErrors(validAnim).length, 0);
-    assert.equal(lintWarnings(validStatic).length, 0);
+    const lintHtml = async (html) => {
+      const res = await server.fetch("/api/v1/gfx/lint", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ html }),
+      });
+      assert.equal(res.status, 200);
+      return await res.json();
+    };
 
-    const fetchIssues = lintGfxHtml(brokenFetch);
+    const validStaticReport = await lintHtml(validStatic);
+    assert.equal(validStaticReport.valid, true);
+    assert.equal(validStaticReport.errors.length, 0);
+    assert.equal(validStaticReport.warnings.length, 0);
+
+    const validAnimReport = await lintHtml(validAnim);
+    assert.equal(validAnimReport.valid, true);
+    assert.equal(validAnimReport.errors.length, 0);
+
+    const fetchReport = await lintHtml(brokenFetch);
+    assert.equal(fetchReport.valid, false);
     assert.ok(
-      fetchIssues.some((i) => i.code === "no-fetch" && i.severity === "error"),
-      `Expected no-fetch error, got: ${JSON.stringify(fetchIssues)}`
+      (fetchReport.findings ?? []).some((i) => i.code === "no-fetch" && i.severity === "error"),
+      `Expected no-fetch error, got: ${JSON.stringify(fetchReport)}`
     );
-    const scriptIssues = lintGfxHtml(brokenScript);
+    const scriptReport = await lintHtml(brokenScript);
+    assert.equal(scriptReport.valid, false);
     assert.ok(
-      scriptIssues.some(
+      (scriptReport.findings ?? []).some(
         (i) => i.code === "no-external-script" && i.severity === "error"
       )
     );
@@ -114,7 +128,9 @@ describe("E2E Harness Smoke Suite", () => {
 
     const asset = buildGfxAssetPayload({ id: "smoke-asset-1" });
     assert.equal(asset.id, "smoke-asset-1");
-    assert.ok(lintErrors(asset.html_source).length === 0);
+    const assetReport = await lintHtml(asset.html_source);
+    assert.equal(assetReport.valid, true);
+    assert.equal(assetReport.errors.length, 0);
   });
 
   it("inspects synthetic FFmpeg media, LUT, PNG pixels, and legacy JSON fixtures", async () => {

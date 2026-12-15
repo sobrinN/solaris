@@ -577,6 +577,24 @@ export interface GfxSandboxResponse {
   path: string;
 }
 
+export type GfxLintSeverity = "error" | "warning";
+
+export interface GfxLintFinding {
+  code: string;
+  severity: GfxLintSeverity;
+  message: string;
+  fix_hint: string;
+  selector?: string;
+  line?: number;
+}
+
+export interface GfxLintReport {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  findings: GfxLintFinding[];
+}
+
 export type TimelineCommand =
   | { type: "add_media"; asset: MediaAsset }
   | { type: "remove_media"; media_id: string }

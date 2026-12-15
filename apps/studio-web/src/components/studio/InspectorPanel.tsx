@@ -6,7 +6,9 @@ import type {
   CaptionPreset,
   Clip,
   ColorGrade,
+  GfxLintFinding,
   MediaKind,
+  SolarisEngineClient,
   SpeedRampPreset,
   TimelineCommand,
   Transform2D,
@@ -14,7 +16,6 @@ import type {
   TransitionSpec,
 } from "@solaris/engine-client";
 import { extractPropFields } from "@solaris/gfx-runtime/schema";
-import { lintGfxHtml } from "@solaris/gfx-runtime/lint";
 import {
   applyColorLook,
   COLOR_LOOK_PRESETS,
@@ -33,6 +34,7 @@ import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 
 interface InspectorPanelProps {
+  client: SolarisEngineClient;
   grade: ColorGrade;
   gradeTargetLabel?: string;
   hasBrandLut: boolean;
@@ -106,6 +108,7 @@ const SPEED_RAMPS: Array<{ id: SpeedRampPreset; label: string }> = [
 ];
 
 export function InspectorPanel({
+  client,
   grade,
   gradeTargetLabel = "Master Grade",
   hasBrandLut,
@@ -265,15 +268,49 @@ export function InspectorPanel({
   }, [activeCaptionPreset, selectedCaption]);
 
   const gfxFields = selectedGfx ? extractPropFields({}, localProps) : [];
+  const selectedGfxHtml = selectedGfx?.inline_html ?? null;
 
-  const gfxLintIssues = useMemo(() => {
-    if (!selectedGfx?.inline_html) return [];
-    // Omit the advisory brand-token hint on bespoke inline scenes so custom-palette
-    // prompts don't show a false-positive warning in the Clip Inspector.
-    return lintGfxHtml(selectedGfx.inline_html).filter(
-      (issue) => issue.code !== "missing-brand-tokens",
-    );
-  }, [selectedGfx?.inline_html]);
+  const [gfxLintIssues, setGfxLintIssues] = useState<GfxLintFinding[]>(() => {
+    if (!selectedGfxHtml) return [];
+    const cached = client.getCachedGfxLint(selectedGfxHtml);
+    return cached
+      ? cached.findings.filter((issue) => issue.code !== "missing-brand-tokens")
+      : [];
+  });
+
+  useEffect(() => {
+    if (!selectedGfxHtml) {
+      setGfxLintIssues([]);
+      return;
+    }
+    const cached = client.getCachedGfxLint(selectedGfxHtml);
+    if (cached) {
+      // Omit the advisory brand-token hint on bespoke inline scenes so custom-palette
+      // prompts don't show a false-positive warning in the Clip Inspector.
+      setGfxLintIssues(
+        cached.findings.filter((issue) => issue.code !== "missing-brand-tokens"),
+      );
+      return;
+    }
+
+    let cancelled = false;
+    setGfxLintIssues([]);
+    void client
+      .lintGfxHtml(selectedGfxHtml)
+      .then((report) => {
+        if (cancelled) return;
+        setGfxLintIssues(
+          report.findings.filter((issue) => issue.code !== "missing-brand-tokens"),
+        );
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setGfxLintIssues([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, selectedGfxHtml]);
 
   const handlePropChange = (key: string, nextVal: unknown) => {
     if (!selectedClip || !selectedGfx) return;
