@@ -2188,7 +2188,7 @@ export function StudioWorkspace({
             setTimelineHeight(nextHeight);
           }
         }}
-        className="group flex h-2 shrink-0 cursor-row-resize items-center justify-center select-none focus-visible:outline-none"
+        className="group -my-2 flex h-6 shrink-0 cursor-row-resize items-center justify-center select-none focus-visible:outline-none"
         title="Drag or use Arrow Up/Down to resize timeline"
       >
         <span className="h-1 w-12 rounded-full bg-areia/15 transition-colors group-hover:bg-laranja-criacao/75 group-focus-visible:bg-laranja-criacao group-focus-visible:ring-2 group-focus-visible:ring-laranja-criacao/60 motion-reduce:transition-none" />
