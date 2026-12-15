@@ -215,8 +215,15 @@ pub async fn run_qa_pass_with_options(
     if !cancel.is_cancelled() {
         check_gfx_lint(&project, &assets, &mut checks);
         check_overlay_cut_overhangs(&project, &assets, &mut checks);
-        dom_clip_fixes =
-            check_gfx_dom_and_contrast(&project, brand.as_ref(), &assets, None, &mut checks).await;
+        dom_clip_fixes = check_gfx_dom_and_contrast(
+            backend,
+            &project,
+            brand.as_ref(),
+            &assets,
+            None,
+            &mut checks,
+        )
+        .await;
     }
 
     // 5. Playback frame capture & optional OpenRouter multimodal vision critique
@@ -367,6 +374,7 @@ pub async fn run_qa_pass_with_options(
             let round_set: HashSet<String> = round_repaired_ids.into_iter().collect();
             let mut verify_checks = Vec::new();
             let verified_dom_fixes = check_gfx_dom_and_contrast(
+                backend,
                 &project,
                 brand.as_ref(),
                 &assets,

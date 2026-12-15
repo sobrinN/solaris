@@ -1398,6 +1398,7 @@ pub fn map_storage_error(err: MediaError) -> (StatusCode, String) {
     let status = if lower.contains("escapes workspace")
         || lower.contains("not allowed")
         || lower.contains("bucket mismatch")
+        || lower.contains("denied")
     {
         StatusCode::FORBIDDEN
     } else if lower.contains("no such file") || lower.contains("not found") || lower.contains("404")
