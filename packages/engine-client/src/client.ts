@@ -76,6 +76,8 @@ export class SolarisEngineClient {
   private mediaTicket?: string;
   private ticketExpiresAt = 0;
   private refreshTimer?: ReturnType<typeof setTimeout>;
+  private sessionEpoch = 0;
+  private refreshRetryMs = 5_000;
   private readonly ticketListeners = new Set<() => void>();
   private readonly gfxSandboxCache = new Map<
     string,
@@ -100,6 +102,7 @@ export class SolarisEngineClient {
   }
 
   dispose(): void {
+    this.sessionEpoch += 1;
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = undefined;
@@ -147,38 +150,64 @@ export class SolarisEngineClient {
   }
 
   async signOut(): Promise<void> {
-    this.authToken = undefined;
-    this.hasSession = false;
-    this.mediaTicket = undefined;
-    this.ticketExpiresAt = 0;
-    this.gfxSandboxCache.clear();
-    this.gfxLintCache.clear();
+    this.sessionEpoch += 1;
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = undefined;
     }
+    const token = this.authToken;
     try {
-      await this.request<void>("/api/v1/auth/session", { method: "DELETE" });
+      await this.request<void>("/api/v1/auth/session", {
+        method: "DELETE",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
     } catch {
       // Ignore if already signed out
+    } finally {
+      this.authToken = undefined;
+      this.hasSession = false;
+      this.mediaTicket = undefined;
+      this.ticketExpiresAt = 0;
+      this.refreshRetryMs = 5_000;
+      this.gfxSandboxCache.clear();
+      this.gfxLintCache.clear();
+      for (const listener of this.ticketListeners) listener();
     }
-    for (const listener of this.ticketListeners) listener();
+  }
+
+  private scheduleSessionRefresh(delayMs: number, epoch: number): void {
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = undefined;
+    }
+    if (this.sessionEpoch !== epoch) return;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      if (this.sessionEpoch !== epoch) return;
+      void this.establishSession(true).catch(() => {
+        if (this.sessionEpoch !== epoch) return;
+        if (!this.authToken && !this.hasSession) return;
+        const retryDelay = this.refreshRetryMs;
+        this.refreshRetryMs = Math.min(30_000, this.refreshRetryMs * 2);
+        this.scheduleSessionRefresh(retryDelay, epoch);
+      });
+    }, delayMs);
   }
 
   async establishSession(force = false): Promise<void> {
     if (!force && !this.authToken && !this.hasSession) return;
+    const epoch = this.sessionEpoch;
     const res = await this.request<{ media_ticket: string; expires_in_sec?: number }>(
       "/api/v1/auth/session",
       { method: "POST" },
     );
+    if (this.sessionEpoch !== epoch) return;
     this.hasSession = true;
     this.mediaTicket = res.media_ticket;
+    this.refreshRetryMs = 5_000;
     const ttlMs = (res.expires_in_sec ?? 1800) * 1000;
     this.ticketExpiresAt = Date.now() + ttlMs;
-    if (this.refreshTimer) clearTimeout(this.refreshTimer);
-    this.refreshTimer = setTimeout(() => {
-      void this.establishSession(true).catch(() => {});
-    }, Math.max(30_000, ttlMs * 0.75));
+    this.scheduleSessionRefresh(Math.max(30_000, ttlMs * 0.75), epoch);
     for (const listener of this.ticketListeners) listener();
   }
 
@@ -764,14 +793,19 @@ export class SolarisEngineClient {
       const protocols = this.mediaTicket
         ? ["solaris.v1", `solaris.ticket.${this.mediaTicket}`]
         : undefined;
+      let socket: WebSocket;
       try {
-        ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
+        socket = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
       } catch {
         onStatusChange?.(false);
         scheduleReconnect();
         return;
       }
-      ws.onopen = () => {
+      ws = socket;
+      let opened = false;
+      socket.onopen = () => {
+        if (closed || ws !== socket) return;
+        opened = true;
         backoffMs = 1000;
         onStatusChange?.(true);
         if (hasConnectedOnce) {
@@ -779,7 +813,8 @@ export class SolarisEngineClient {
         }
         hasConnectedOnce = true;
       };
-      ws.onmessage = (msg) => {
+      socket.onmessage = (msg) => {
+        if (closed || ws !== socket) return;
         try {
           const parsed = JSON.parse(String(msg.data)) as EngineEventEnvelope;
           onEvent(parsed);
@@ -787,12 +822,17 @@ export class SolarisEngineClient {
           // Ignore malformed frame
         }
       };
-      ws.onclose = () => {
+      socket.onclose = () => {
+        if (closed || ws !== socket) return;
+        if (!opened && (this.authToken || this.hasSession)) {
+          this.ticketExpiresAt = 0;
+        }
         onStatusChange?.(false);
         scheduleReconnect();
       };
-      ws.onerror = () => {
-        ws?.close();
+      socket.onerror = () => {
+        if (closed || ws !== socket) return;
+        socket.close();
       };
     };
 
@@ -801,7 +841,14 @@ export class SolarisEngineClient {
     return () => {
       closed = true;
       if (timer) clearTimeout(timer);
-      ws?.close();
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.close();
+        ws = null;
+      }
     };
   }
 }

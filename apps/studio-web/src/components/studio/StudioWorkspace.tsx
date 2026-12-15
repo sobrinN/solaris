@@ -214,12 +214,17 @@ export function StudioWorkspace({
     });
   }, []);
 
+  const activeProjectIdRef = useRef(project.id);
+  activeProjectIdRef.current = project.id;
+
   useEffect(() => {
+    setIsPlaying(false);
+    playheadStore.setTime(0);
     setSelectedClipIds([]);
     setSelectionAnchorId(null);
     setSelectedMediaId(null);
     setViewerMode("program");
-  }, [project.id]);
+  }, [project.id, playheadStore]);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [logsDrawerOpen, setLogsDrawerOpen] = useState(false);
   const [brandLut, setBrandLut] = useState<ParsedCubeLut | null>(null);
@@ -1648,9 +1653,10 @@ export function StudioWorkspace({
   };
 
   const handleStartSwarm = async (options: StartSwarmOptions) => {
+    const pid = project.id;
     onClearSwarmError?.();
     onQaReportChange(null);
-    const run = await client.startSwarmRun(project.id, {
+    const run = await client.startSwarmRun(pid, {
       prompt: options.prompt,
       mode: options.mode,
       selected_clip_ids: options.selectedClipIds,
@@ -1659,6 +1665,7 @@ export function StudioWorkspace({
       model_override: selectedModelOverride || undefined,
       allow_local_fallback: !(agentStatus?.openrouter_configured ?? false),
     });
+    if (activeProjectIdRef.current !== pid) return;
     onSwarmRunChange(run);
   };
 
@@ -1777,15 +1784,20 @@ export function StudioWorkspace({
 
   const handleRunQa = async () => {
     if (qaRunning) return;
+    const pid = project.id;
     setQaRunning(true);
     setQaError(null);
     try {
-      const report = await client.runProjectQa(project.id, true);
+      const report = await client.runProjectQa(pid, true);
+      if (activeProjectIdRef.current !== pid) return;
       onQaReportChange(report);
-      const updated = await client.getProject(project.id);
+      const updated = await client.getProject(pid);
+      if (activeProjectIdRef.current !== pid) return;
       onProjectUpdate(updated);
     } catch (err) {
-      setQaError(err instanceof Error ? err.message : "Failed to run QA");
+      if (activeProjectIdRef.current === pid) {
+        setQaError(err instanceof Error ? err.message : "Failed to run QA");
+      }
     } finally {
       setQaRunning(false);
     }
@@ -1824,7 +1836,11 @@ export function StudioWorkspace({
         projectName={project.name}
         client={client}
         activeJob={exportJob}
-        onJobStarted={(job) => onExportJobChange(job)}
+        onJobStarted={(job) => {
+          if (activeProjectIdRef.current === job.project_id) {
+            onExportJobChange(job);
+          }
+        }}
         onExportDelivered={handleExportDelivered}
         onClose={() => setExportModalOpen(false)}
       />

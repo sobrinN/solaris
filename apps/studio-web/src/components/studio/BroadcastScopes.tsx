@@ -278,9 +278,7 @@ export function BroadcastScopes({
     drawVectorscope(null);
   }, [grade, drawWaveform, drawVectorscope]);
 
-  const hasLiveMeters = Boolean(
-    liveMeters && (liveMeters.voicePct > 0 || liveMeters.musicPct > 0),
-  );
+  const hasLiveMeters = liveMeters !== null;
   const displayLufs = hasLiveMeters
     ? (liveMeters?.momentaryLufs ?? integratedLufs)
     : integratedLufs;

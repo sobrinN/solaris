@@ -703,7 +703,51 @@ export function WebGLProgramStage({
     );
   }, [playheadStore, playableLayers]);
 
-  // Redraw when paused/scrubbing or grade/media changes (avoid duplicating rAF uploads while playing)
+  const stageWellRef = useRef<HTMLDivElement | null>(null);
+  const [stageWellSize, setStageWellSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+
+  useEffect(() => {
+    const el = stageWellRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const w = Math.floor(rect.width);
+      const h = Math.floor(rect.height);
+      if (w <= 0 || h <= 0) return;
+      setStageWellSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const aspectRatio = width / Math.max(1, height);
+  const fittedDims = useMemo(() => {
+    if (stageWellSize.w > 0 && stageWellSize.h > 0) {
+      const wellRatio = stageWellSize.w / stageWellSize.h;
+      const fitW =
+        wellRatio > aspectRatio ? stageWellSize.h * aspectRatio : stageWellSize.w;
+      const fitH = fitW / aspectRatio;
+      return {
+        w: Math.max(1, Math.floor(fitW)),
+        h: Math.max(1, Math.floor(fitH)),
+        measured: true,
+      };
+    }
+    return { w: 0, h: 0, measured: false };
+  }, [stageWellSize.w, stageWellSize.h, aspectRatio]);
+
+  const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+  const { targetW, targetH } = useMemo(() => {
+    const nextW = fittedDims.measured
+      ? Math.min(Math.max(width, 720), Math.max(540, Math.round(fittedDims.w * dpr)))
+      : 720;
+    const nextH = Math.max(2, Math.round((nextW * height) / Math.max(1, width)));
+    return { targetW: nextW, targetH: nextH };
+  }, [fittedDims.measured, fittedDims.w, width, height, dpr]);
+
+  // Redraw when paused/scrubbing or grade/media/canvas size changes (avoid duplicating rAF uploads while playing)
   useEffect(() => {
     if (!hasVisualMedia) {
       drawCurrentFrame();
@@ -713,7 +757,7 @@ export function WebGLProgramStage({
     if (!isPlaying) {
       drawCurrentFrame();
     }
-  }, [hasVisualMedia, isPlaying, drawCurrentFrame, grade, playableLayers]);
+  }, [hasVisualMedia, isPlaying, drawCurrentFrame, grade, playableLayers, targetW, targetH]);
 
   // Stable rAF redraw loop ONLY during active playback
   useEffect(() => {
@@ -810,41 +854,6 @@ export function WebGLProgramStage({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gfxKeySignature, brandTokens, brandFontCss]);
-
-  const stageWellRef = useRef<HTMLDivElement | null>(null);
-  const [stageWellSize, setStageWellSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
-
-  useEffect(() => {
-    const el = stageWellRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const measure = () => {
-      const rect = el.getBoundingClientRect();
-      const w = Math.floor(rect.width);
-      const h = Math.floor(rect.height);
-      if (w <= 0 || h <= 0) return;
-      setStageWellSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  const aspectRatio = width / Math.max(1, height);
-  const fittedDims = useMemo(() => {
-    if (stageWellSize.w > 0 && stageWellSize.h > 0) {
-      const wellRatio = stageWellSize.w / stageWellSize.h;
-      const fitW =
-        wellRatio > aspectRatio ? stageWellSize.h * aspectRatio : stageWellSize.w;
-      const fitH = fitW / aspectRatio;
-      return {
-        w: Math.max(1, Math.floor(fitW)),
-        h: Math.max(1, Math.floor(fitH)),
-        measured: true,
-      };
-    }
-    return { w: 0, h: 0, measured: false };
-  }, [stageWellSize.w, stageWellSize.h, aspectRatio]);
 
   // Canonical virtual design coordinate space matching the canvas aspect ratio so GFX
   // overlays scale identically across narrow 9:16 monitors, widescreen panes, and exports.
@@ -962,26 +971,17 @@ export function WebGLProgramStage({
       })}
 
       {/* Persistently mounted WebGL2 Canvas */}
-      {(() => {
-        const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-        const targetW = fittedDims.measured
-          ? Math.min(Math.max(width, 720), Math.max(540, Math.round(fittedDims.w * dpr)))
-          : 720;
-        const targetH = Math.max(2, Math.round((targetW * height) / Math.max(1, width)));
-        return (
-          <canvas
-            ref={canvasRef}
-            width={targetW}
-            height={targetH}
-            role="img"
-            aria-label={formatProgramStageAriaLabel(width, height)}
-            aria-hidden={!hasVisualMedia}
-            className={`h-full w-full object-cover ${
-              hasVisualMedia ? "opacity-100" : "pointer-events-none opacity-0"
-            }`}
-          />
-        );
-      })()}
+      <canvas
+        ref={canvasRef}
+        width={targetW}
+        height={targetH}
+        role="img"
+        aria-label={formatProgramStageAriaLabel(width, height)}
+        aria-hidden={!hasVisualMedia}
+        className={`h-full w-full object-cover ${
+          hasVisualMedia ? "opacity-100" : "pointer-events-none opacity-0"
+        }`}
+      />
 
       {!hasVisualMedia && normalizedGfxClips.length === 0 && normalizedCaptionClips.length === 0 && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-4 text-center">

@@ -283,9 +283,6 @@ export function SwarmActivityPanel({
     setBusy(true);
     setErrorMsg(null);
     const historyToSend = conversationHistory(history);
-    const nextHistory = appendDirectorTurn(history, { role: "user", text: trimmed });
-    setHistory(nextHistory);
-    saveDirectorHistory(getSessionStorage(), projectId, nextHistory);
     try {
       await onStartSwarm({
         prompt: trimmed,
@@ -294,6 +291,9 @@ export function SwarmActivityPanel({
         playheadSec: Number(playheadStore.getTime().toFixed(2)),
         conversationHistory: historyToSend,
       });
+      const nextHistory = appendDirectorTurn(history, { role: "user", text: trimmed });
+      setHistory(nextHistory);
+      saveDirectorHistory(getSessionStorage(), projectId, nextHistory);
       setPrompt("");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to start swarm");
