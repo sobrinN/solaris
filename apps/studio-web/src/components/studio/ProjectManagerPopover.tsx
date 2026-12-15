@@ -20,6 +20,8 @@ import {
 import type { AspectPreset, Project, ProjectSummary } from "@solaris/engine-client";
 import { focusFirstInContainer } from "../../lib/focusManagement";
 import { usePopoverFocus } from "../../lib/usePopoverFocus";
+import { CompactIconButton } from "../ui/CompactIconButton";
+import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
@@ -322,49 +324,47 @@ export function ProjectManagerPopover({
                   {currentProject.name}
                 </span>
                 <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
+                  <CompactTabButton
                     onClick={() => {
                       setConfirmDeleteId(null);
                       setRenameDraft(currentProject.name);
                       setRenaming(true);
                     }}
-                    className="flex shrink-0 items-center gap-1 rounded-full border border-border-control px-2 py-0.5 text-[10px] text-areia/75 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia"
+                    className="gap-1 border border-border-control px-2 text-[10px] text-areia/75 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia"
                   >
                     <Pencil className="h-2.5 w-2.5 text-amarelo-ideias" />
                     <span>Rename</span>
-                  </button>
+                  </CompactTabButton>
                   {confirmDeleteId === `header:${currentProject.id}` ? (
                     <div className="flex items-center gap-1">
-                      <button
-                        type="button"
+                      <CompactTabButton
                         disabled={busyId !== null}
                         onClick={() => void handleDeleteProject(currentProject.id)}
-                        className="rounded-full bg-vermelho-foco px-2 py-0.5 text-[10px] font-semibold text-areia hover:brightness-110 disabled:opacity-45"
+                        className="bg-vermelho-foco px-2 text-[10px] font-semibold text-areia hover:brightness-110"
                       >
                         {busyId === `delete:${currentProject.id}` ? "..." : "Delete"}
-                      </button>
-                      <button
-                        type="button"
+                      </CompactTabButton>
+                      <CompactIconButton
+                        shape="pill"
                         disabled={busyId !== null}
                         onClick={() => setConfirmDeleteId(null)}
                         aria-label="Cancel delete"
-                        className="grid h-5 w-5 place-items-center rounded-full border border-border-control text-areia/65 hover:text-areia"
+                        className="border border-border-control text-areia/65 hover:text-areia"
                       >
                         <X className="h-2.5 w-2.5" />
-                      </button>
+                      </CompactIconButton>
                     </div>
                   ) : (
-                    <button
-                      type="button"
+                    <CompactIconButton
+                      shape="pill"
                       disabled={busyId !== null}
                       onClick={() => setConfirmDeleteId(`header:${currentProject.id}`)}
                       title="Delete current project"
                       aria-label="Delete current project"
-                      className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-border-control text-icon-muted hover:border-vermelho-foco/60 hover:bg-vermelho-foco/15 hover:text-vermelho-foco disabled:opacity-40"
+                      className="border border-border-control text-icon-muted hover:border-vermelho-foco/60 hover:bg-vermelho-foco/15 hover:text-vermelho-foco"
                     >
                       <Trash2 className="h-2.5 w-2.5" />
-                    </button>
+                    </CompactIconButton>
                   )}
                 </div>
               </div>
@@ -428,7 +428,7 @@ export function ProjectManagerPopover({
                       key={opt.value}
                       active={newAspect === opt.value}
                       onClick={() => setNewAspect(opt.value)}
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums transition-colors motion-reduce:transition-none ${
+                      className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2 text-[10px] font-medium tabular-nums transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
                         newAspect === opt.value
                           ? "bg-laranja-criacao/25 text-areia ring-1 ring-laranja-criacao/50"
                           : "bg-carbono text-areia/60 hover:text-areia"
@@ -543,14 +543,13 @@ export function ProjectManagerPopover({
                       <div className="flex shrink-0 items-center gap-1">
                         {isConfirming ? (
                           <>
-                            <button
-                              type="button"
+                            <CompactTabButton
                               disabled={busyId !== null}
                               onClick={() => void handleDeleteProject(proj.id)}
-                              className="rounded-full bg-vermelho-foco px-2 py-0.5 text-[10px] font-semibold text-areia hover:brightness-110 disabled:opacity-45"
+                              className="bg-vermelho-foco px-2 text-[10px] font-semibold text-areia hover:brightness-110"
                             >
                               {busyId === `delete:${proj.id}` ? "..." : "Delete"}
-                            </button>
+                            </CompactTabButton>
                             <button
                               type="button"
                               disabled={busyId !== null}

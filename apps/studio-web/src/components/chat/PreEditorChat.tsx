@@ -28,6 +28,8 @@ import type {
 } from "@solaris/engine-client";
 import { isOmniModalModel } from "../AiSettingsModal";
 import { SolarisWordmark } from "../SolarisBrand";
+import { CompactIconButton } from "../ui/CompactIconButton";
+import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarSelect } from "../ui/SolarSelect";
@@ -337,8 +339,7 @@ export function PreEditorChat({
                             <div className="flex shrink-0 items-center gap-1">
                               {isConfirming ? (
                                 <>
-                                  <button
-                                    type="button"
+                                  <CompactTabButton
                                     disabled={deletingId !== null}
                                     onClick={() => {
                                       setDeletingId(proj.id);
@@ -354,19 +355,18 @@ export function PreEditorChat({
                                         })
                                         .finally(() => setDeletingId(null));
                                     }}
-                                    className="rounded-full bg-vermelho-foco px-2 py-0.5 text-[10px] font-semibold text-areia hover:brightness-110 disabled:opacity-45"
+                                    className="bg-vermelho-foco px-2 text-[10px] font-semibold text-areia hover:brightness-110"
                                   >
                                     {isDeleting ? "..." : "Delete"}
-                                  </button>
-                                  <button
-                                    type="button"
+                                  </CompactTabButton>
+                                  <CompactIconButton
                                     disabled={deletingId !== null}
                                     onClick={() => setConfirmDeleteId(null)}
                                     aria-label="Cancel delete"
-                                    className="grid h-5 w-5 place-items-center rounded-md border border-border-control text-areia/65 hover:text-areia"
+                                    className="rounded-md border border-border-control text-areia/65 hover:text-areia"
                                   >
                                     <X className="h-2.5 w-2.5" />
-                                  </button>
+                                  </CompactIconButton>
                                 </>
                               ) : (
                                 <button
@@ -575,14 +575,14 @@ export function PreEditorChat({
                       <span className="tabular-nums text-[10px] text-text-muted">
                         {(file.size / (1024 * 1024)).toFixed(1)} MB
                       </span>
-                      <button
-                        type="button"
+                      <CompactIconButton
+                        shape="pill"
                         onClick={() => handleRemoveFile(idx)}
-                        className="rounded-full p-0.5 text-areia/50 hover:bg-grafite hover:text-areia"
+                        className="text-areia/50 hover:bg-grafite hover:text-areia"
                         aria-label={`Remove ${file.name}`}
                       >
                         <X className="h-3 w-3" />
-                      </button>
+                      </CompactIconButton>
                     </div>
                   ))}
                 </div>

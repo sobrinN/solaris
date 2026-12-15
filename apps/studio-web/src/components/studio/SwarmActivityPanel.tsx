@@ -27,6 +27,8 @@ import { REFINEMENT_CHIPS } from "../../lib/refinementChips";
 import { resolveSwarmProgress } from "../../lib/swarmProgress";
 import type { PlayheadStore } from "../../lib/playheadStore";
 import type { SelectedClip } from "../../lib/timelineSelection";
+import { CompactIconButton } from "../ui/CompactIconButton";
+import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarProgressBar } from "../ui/SolarProgressBar";
@@ -330,7 +332,7 @@ export function SwarmActivityPanel({
               <SolarTab
                 key={tab.id}
                 value={tab.id}
-                className={`flex items-center gap-1 rounded-full px-2 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
+                className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center gap-1 rounded-full px-2 font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
                   activeTab === tab.id
                     ? "bg-laranja-criacao/25 text-areia"
                     : "text-areia/55 hover:text-areia"
@@ -344,16 +346,15 @@ export function SwarmActivityPanel({
             ))}
           </SolarTabList>
 
-          <button
-            type="button"
+          <CompactTabButton
             disabled={qaRunning}
             onClick={() => void onRunQa()}
             title="Run quality control and repair issues (frames, -14 LUFS & safe zones)"
-            className="flex items-center gap-1 rounded-full border border-border-control bg-void/75 px-2 py-0.5 text-[10px] font-medium text-areia/85 transition-colors hover:border-amarelo-ideias/50 hover:bg-accent disabled:opacity-45 motion-reduce:transition-none"
+            className="gap-1 border border-border-control bg-void/75 px-2 text-[10px] font-medium text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
           >
             <ShieldCheck className="h-2.5 w-2.5 text-amarelo-ideias" />
             <span>{qaRunning ? "Repairing..." : "Repair"}</span>
-          </button>
+          </CompactTabButton>
         </div>
       </div>
 
@@ -558,22 +559,22 @@ export function SwarmActivityPanel({
                 {activeContextClips.map(({ clip }) => (
                   <span
                     key={clip.id}
-                    className="inline-flex max-w-[148px] items-center gap-1 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-2 py-0.5 text-[10px] text-areia"
+                    className="inline-flex max-w-[164px] items-center gap-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/10 py-0 pr-0.5 pl-2 text-[10px] text-areia"
                   >
                     <span className="truncate" title={clip.label}>
                       {clip.label}
                     </span>
-                    <button
-                      type="button"
+                    <CompactIconButton
+                      shape="pill"
                       aria-label={`Remove ${clip.label} from prompt context`}
                       onClick={() => {
                         setOmittedClipIds((prev) => [...prev, clip.id]);
                         onRemoveSelectedClip?.(clip.id);
                       }}
-                      className="text-areia/65 hover:text-areia"
+                      className="text-areia/65 hover:bg-areia/10 hover:text-areia"
                     >
                       <X className="h-2.5 w-2.5" />
-                    </button>
+                    </CompactIconButton>
                   </span>
                 ))}
               </div>
@@ -663,18 +664,18 @@ export function SwarmActivityPanel({
             {hasTimelineClips && (
               <div className="flex flex-wrap gap-1">
                 {REFINEMENT_CHIPS.map((chip) => (
-                  <button
+                  <CompactTabButton
                     key={chip.id}
-                    type="button"
+                    shape="rounded"
                     disabled={isRunning}
                     onClick={() => {
                       setPrompt(chip.prompt);
                       composerRef.current?.focus();
                     }}
-                    className="rounded-md border border-border-control bg-void/65 px-2 py-0.5 text-[10px] text-areia/70 transition-colors hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia disabled:opacity-40 motion-reduce:transition-none"
+                    className="border border-border-control bg-void/65 px-2 text-[10px] text-areia/70 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia disabled:opacity-40"
                   >
                     {chip.label}
-                  </button>
+                  </CompactTabButton>
                 ))}
               </div>
             )}
