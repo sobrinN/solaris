@@ -33,7 +33,8 @@ const GFX_SANDBOX_TOKEN_TTL_SECS: u64 = 300;
 const MAX_GFX_SANDBOXES: usize = 128;
 const MAX_LOG_ENTRIES: usize = 500;
 const MAX_LOG_DETAILS_CHARS: usize = 12_000;
-pub const MAX_GFX_SANDBOX_BYTES: usize = 512 * 1024;
+pub const MAX_GFX_SANDBOX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_GFX_SANDBOX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 2;
 const AGENT_CREDENTIALS_FILE: &str = "agent_credentials.json";
 const DISMISSED_STARTERS_FILE: &str = ".dismissed_starters.json";
@@ -199,8 +200,11 @@ pub struct AppStateInner {
     /// Built-in starter GFX IDs the user deleted; persisted so restarts never resurrect them.
     pub dismissed_starters: RwLock<HashSet<String>>,
     pub export_jobs: RwLock<HashMap<String, ExportJobStatus>>,
+    pub export_cancels: RwLock<HashMap<String, CancellationToken>>,
     pub swarm_runs: RwLock<HashMap<String, SwarmRunStatus>>,
     pub swarm_cancels: RwLock<HashMap<String, CancellationToken>>,
+    pub background_tasks: std::sync::Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>,
+    pub bg_task_seq: AtomicU64,
     pub media_tickets: RwLock<HashMap<String, MediaTicketEntry>>,
     pub gfx_sandbox_tokens: RwLock<HashMap<String, GfxSandboxTokenEntry>>,
     pub sessions: RwLock<HashMap<String, DateTime<Utc>>>,
@@ -392,8 +396,11 @@ impl AppState {
                 assets: RwLock::new(assets),
                 dismissed_starters: RwLock::new(dismissed_starters),
                 export_jobs: RwLock::new(HashMap::new()),
+                export_cancels: RwLock::new(HashMap::new()),
                 swarm_runs: RwLock::new(HashMap::new()),
                 swarm_cancels: RwLock::new(HashMap::new()),
+                background_tasks: std::sync::Mutex::new(HashMap::new()),
+                bg_task_seq: AtomicU64::new(0),
                 media_tickets: RwLock::new(HashMap::new()),
                 gfx_sandbox_tokens: RwLock::new(HashMap::new()),
                 sessions: RwLock::new(HashMap::new()),
@@ -455,7 +462,87 @@ impl AppState {
             .join(format!("{project_id}.json"))
     }
 
-    fn project_persist_lock(&self, project_id: &str) -> Arc<Mutex<ProjectPersistState>> {
+    pub fn spawn_background_task<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let task_id = self.inner.bg_task_seq.fetch_add(1, Ordering::Relaxed);
+        let state_cleanup = self.clone();
+        let handle = tokio::spawn(async move {
+            struct TaskCleanupGuard {
+                state: AppState,
+                task_id: u64,
+            }
+            impl Drop for TaskCleanupGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut tasks) = self.state.inner.background_tasks.lock() {
+                        tasks.remove(&self.task_id);
+                    }
+                }
+            }
+            let _guard = TaskCleanupGuard {
+                state: state_cleanup,
+                task_id,
+            };
+            fut.await;
+        });
+        let mut tasks = self
+            .inner
+            .background_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|_, h| !h.is_finished());
+        if !handle.is_finished() {
+            tasks.insert(task_id, handle);
+        }
+    }
+
+    pub async fn cancel_all_active_jobs(&self) {
+        self.inner.shutdown.cancel();
+        {
+            let cancels = self.inner.export_cancels.read().await;
+            for tok in cancels.values() {
+                tok.cancel();
+            }
+        }
+        {
+            let cancels = self.inner.swarm_cancels.read().await;
+            for tok in cancels.values() {
+                tok.cancel();
+            }
+        }
+    }
+
+    pub async fn wait_for_background_tasks(&self, timeout: std::time::Duration) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut tasks = self
+                .inner
+                .background_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tasks.drain().map(|(_, h)| h).collect()
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let abort_handles: Vec<tokio::task::AbortHandle> =
+            handles.iter().map(|h| h.abort_handle()).collect();
+        let wait_all = async move {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        };
+        if tokio::time::timeout(timeout, wait_all).await.is_err() {
+            tracing::warn!(
+                "background tasks did not finish within {timeout:?}; aborting remaining tasks"
+            );
+            for ah in abort_handles {
+                ah.abort();
+            }
+        }
+    }
+
+    pub fn project_persist_lock(&self, project_id: &str) -> Arc<Mutex<ProjectPersistState>> {
         let mut locks = self
             .inner
             .project_persist_locks
@@ -467,8 +554,11 @@ impl AppState {
             .clone()
     }
 
-    pub async fn persist_project_locked(&self, project: Arc<Project>) {
-        let lock = self.project_persist_lock(&project.id);
+    pub async fn persist_project_with_lock(
+        &self,
+        lock: Arc<Mutex<ProjectPersistState>>,
+        project: Arc<Project>,
+    ) {
         let mut state = lock.lock().await;
         if state.deleted {
             return;
@@ -497,8 +587,16 @@ impl AppState {
         }
     }
 
-    pub async fn force_persist_project(&self, project: Arc<Project>) {
+    pub async fn persist_project_locked(&self, project: Arc<Project>) {
         let lock = self.project_persist_lock(&project.id);
+        self.persist_project_with_lock(lock, project).await;
+    }
+
+    pub async fn force_persist_project_with_lock(
+        &self,
+        lock: Arc<Mutex<ProjectPersistState>>,
+        project: Arc<Project>,
+    ) {
         let mut state = lock.lock().await;
         if state.deleted {
             return;
@@ -521,6 +619,11 @@ impl AppState {
                 tracing::error!(project_id = %project_id, "project force-persist task failed: {err}");
             }
         }
+    }
+
+    pub async fn force_persist_project(&self, project: Arc<Project>) {
+        let lock = self.project_persist_lock(&project.id);
+        self.force_persist_project_with_lock(lock, project).await;
     }
 
     /// Removes the project's persistence lock entry from the outer map, acquires that
@@ -1002,8 +1105,17 @@ impl AppState {
                 guard.push_back(entry);
             }
         } else {
-            while guard.len() >= MAX_GFX_SANDBOXES {
-                guard.pop_front();
+            let mut total_bytes: usize = guard.iter().map(|(_, h)| h.len()).sum();
+            let incoming_bytes = html.len();
+            while guard.len() >= MAX_GFX_SANDBOXES
+                || (!guard.is_empty()
+                    && total_bytes.saturating_add(incoming_bytes) > MAX_GFX_SANDBOX_TOTAL_BYTES)
+            {
+                if let Some((_, evicted)) = guard.pop_front() {
+                    total_bytes = total_bytes.saturating_sub(evicted.len());
+                } else {
+                    break;
+                }
             }
             guard.push_back((id.clone(), html));
         }
@@ -1131,6 +1243,41 @@ impl AppState {
             return Ok(());
         }
         let _guard = self.inner.credentials_persist_lock.lock().await;
+        self.write_agent_credentials_locked(update_api_key, update_default_model)
+            .await
+    }
+
+    /// Atomically persists agent credential updates to disk and applies them to the
+    /// in-memory `OpenRouterClient` while holding `credentials_persist_lock`.
+    pub async fn update_agent_credentials(
+        &self,
+        update_api_key: Option<Option<String>>,
+        update_default_model: Option<Option<String>>,
+    ) -> Result<(), (StatusCode, String)> {
+        if update_api_key.is_none() && update_default_model.is_none() {
+            return Ok(());
+        }
+        let _guard = self.inner.credentials_persist_lock.lock().await;
+        self.write_agent_credentials_locked(update_api_key.clone(), update_default_model.clone())
+            .await?;
+        if let Some(next_key) = update_api_key {
+            let is_setting = next_key.is_some();
+            self.inner.openrouter.set_api_key(next_key);
+            if is_setting {
+                self.inner.model_advisor.clear_error_cooldown().await;
+            }
+        }
+        if let Some(next_model) = update_default_model {
+            self.inner.openrouter.set_default_model(next_model);
+        }
+        Ok(())
+    }
+
+    async fn write_agent_credentials_locked(
+        &self,
+        update_api_key: Option<Option<String>>,
+        update_default_model: Option<Option<String>>,
+    ) -> Result<(), (StatusCode, String)> {
         let workspace_dir = self.inner.workspace_dir.clone();
         tokio::task::spawn_blocking(move || {
             let mut creds = load_persisted_credentials(&workspace_dir);
@@ -2515,6 +2662,149 @@ mod tests {
             "BENCH_CONCURRENT_PERSIST: projects={num_projects} rounds={rounds} total_writes={total_writes} wall_ms={:.2} throughput_writes_per_sec={:.1}",
             elapsed.as_secs_f64() * 1000.0,
             total_writes as f64 / elapsed.as_secs_f64()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gfx_sandbox_accepts_large_payloads_and_eviction_bounds_memory() {
+        let dir =
+            std::env::temp_dir().join(format!("solaris_gfx_sandbox_evict_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        // A 20 MiB document (representing inlined brand fonts + GSAP) succeeds
+        let payload_len = 20 * 1024 * 1024;
+        let doc1 = format!("<!doctype html><!--1-->{}", "a".repeat(payload_len));
+        let doc2 = format!("<!doctype html><!--2-->{}", "b".repeat(payload_len));
+        let doc3 = format!("<!doctype html><!--3-->{}", "c".repeat(payload_len));
+        let doc4 = format!("<!doctype html><!--4-->{}", "d".repeat(payload_len));
+
+        let id1 = state
+            .register_gfx_sandbox(doc1)
+            .await
+            .expect("20 MiB doc1 should succeed");
+        let id2 = state
+            .register_gfx_sandbox(doc2)
+            .await
+            .expect("20 MiB doc2 should succeed");
+        let id3 = state
+            .register_gfx_sandbox(doc3)
+            .await
+            .expect("20 MiB doc3 should succeed");
+        let id4 = state
+            .register_gfx_sandbox(doc4)
+            .await
+            .expect("20 MiB doc4 should succeed");
+
+        // Total stored bytes must stay bounded by MAX_GFX_SANDBOX_TOTAL_BYTES (64 MiB),
+        // evicting oldest entries (doc1) while keeping recent ones (doc4).
+        let total_bytes: usize = state
+            .inner
+            .gfx_sandboxes
+            .read()
+            .await
+            .iter()
+            .map(|(_, h)| h.len())
+            .sum();
+        assert!(
+            total_bytes <= MAX_GFX_SANDBOX_TOTAL_BYTES,
+            "total sandbox bytes ({total_bytes}) must not exceed {MAX_GFX_SANDBOX_TOTAL_BYTES}"
+        );
+        assert!(
+            state.get_gfx_sandbox(&id1).await.is_none(),
+            "oldest large sandbox entry should be evicted"
+        );
+        assert!(state.get_gfx_sandbox(&id4).await.is_some());
+        let _ = (id2, id3);
+
+        // Exceeding MAX_GFX_SANDBOX_BYTES still returns 413 Payload Too Large
+        let too_big = "x".repeat(MAX_GFX_SANDBOX_BYTES + 1);
+        let err = state
+            .register_gfx_sandbox(too_big)
+            .await
+            .expect_err("payload over MAX_GFX_SANDBOX_BYTES must fail");
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_project_after_mutator_drops_projects_lock_does_not_resurrect_or_leak() {
+        let dir = std::env::temp_dir().join(format!("solaris_delete_window_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let mut project = Project::new_default(
+            "race-window-project",
+            solaris_core_ir::AspectPreset::Vertical9x16,
+        );
+        project.revision = 1;
+        let pid = project.id.clone();
+        state
+            .persist_project_locked(Arc::new(project.clone()))
+            .await;
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid.clone(), ProjectEngine::new(project.clone()));
+
+        // Mutator acquires projects.write(), mutates, captures persist_lock while holding
+        // projects.write(), then drops projects.write() before persisting.
+        let (mutated_snapshot, persist_lock) = {
+            let mut guard = state.inner.projects.write().await;
+            let engine = guard.get_mut(&pid).expect("project exists");
+            let event = engine
+                .update_metadata(Some("renamed-before-delete".to_string()), None)
+                .expect("update metadata");
+            let snap = event.project_snapshot().expect("snapshot");
+            let lock = state.project_persist_lock(&pid);
+            (snap, lock)
+        };
+
+        // delete_project runs in the window after projects.write() was dropped and before
+        // the mutator calls persist_project_with_lock.
+        let status = crate::routes::projects::delete_project(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(pid.clone()),
+        )
+        .await
+        .expect("delete project succeeds");
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!state.project_file_path(&pid).exists());
+
+        // Now the in-flight mutator resumes and attempts to persist with its captured lock.
+        state
+            .persist_project_with_lock(Arc::clone(&persist_lock), Arc::clone(&mutated_snapshot))
+            .await;
+        assert!(
+            !state.project_file_path(&pid).exists(),
+            "persist_project_with_lock must not resurrect deleted project JSON"
+        );
+        state
+            .force_persist_project_with_lock(persist_lock, mutated_snapshot)
+            .await;
+        assert!(
+            !state.project_file_path(&pid).exists(),
+            "force_persist_project_with_lock must not resurrect deleted project JSON"
+        );
+        assert!(
+            !state
+                .inner
+                .project_persist_locks
+                .lock()
+                .unwrap()
+                .contains_key(&pid),
+            "project_persist_locks must not leak an entry for the deleted project"
         );
 
         let _ = fs::remove_dir_all(&dir);

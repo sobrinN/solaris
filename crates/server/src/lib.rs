@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
 
 pub mod backend;
 pub mod routes;
@@ -13,22 +12,26 @@ pub use routes::build_router;
 pub use state::{AppState, ServerConfig, is_loopback_host, validate_bind_auth};
 
 pub struct EmbeddedServerHandle {
-    shutdown_token: CancellationToken,
+    state: AppState,
     shutdown_tx: Option<oneshot::Sender<()>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
 impl EmbeddedServerHandle {
     pub fn trigger_shutdown(&mut self) {
-        self.shutdown_token.cancel();
+        self.state.inner.shutdown.cancel();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
     }
 
     pub async fn shutdown_with_timeout(mut self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
         self.trigger_shutdown();
-        if tokio::time::timeout(timeout, &mut self.handle)
+        self.state.cancel_all_active_jobs().await;
+
+        let server_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if tokio::time::timeout(server_remaining, &mut self.handle)
             .await
             .is_err()
         {
@@ -37,6 +40,9 @@ impl EmbeddedServerHandle {
             );
             self.handle.abort();
         }
+
+        let bg_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.state.wait_for_background_tasks(bg_remaining).await;
     }
 }
 
@@ -46,7 +52,7 @@ pub async fn spawn_embedded_handle(
     validate_bind_auth(&config.host, config.auth_token.as_deref())?;
     let state = AppState::initialize(&config)?;
     let shutdown_token = state.inner.shutdown.clone();
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
     let bound_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -62,7 +68,7 @@ pub async fn spawn_embedded_handle(
     Ok((
         bound_addr,
         EmbeddedServerHandle {
-            shutdown_token,
+            state,
             shutdown_tx: Some(shutdown_tx),
             handle,
         },
@@ -117,6 +123,50 @@ mod tests {
         assert!(
             TcpStream::connect(addr).await.is_err(),
             "embedded server should stop accepting connections after shutdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_timeout_cancels_export_jobs_and_waits_for_background_cleanup() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir =
+            std::env::temp_dir().join(format!("solaris_embedded_shutdown_bg_{}", Uuid::new_v4()));
+        let config = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        };
+
+        let (_addr, handle) = spawn_embedded_handle(config)
+            .await
+            .expect("spawn embedded server");
+
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let cleaned_up_bg = Arc::clone(&cleaned_up);
+        let cancel_tok = handle.state.inner.shutdown.child_token();
+        handle
+            .state
+            .inner
+            .export_cancels
+            .write()
+            .await
+            .insert("job-1".to_string(), cancel_tok.clone());
+
+        handle.state.spawn_background_task(async move {
+            cancel_tok.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cleaned_up_bg.store(true, Ordering::SeqCst);
+        });
+
+        handle.shutdown_with_timeout(Duration::from_secs(3)).await;
+        assert!(
+            cleaned_up.load(Ordering::SeqCst),
+            "shutdown_with_timeout must wait for tracked background tasks to complete cleanup"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

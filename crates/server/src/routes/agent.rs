@@ -112,16 +112,8 @@ pub async fn set_agent_credentials(
     }
 
     state
-        .persist_agent_credentials(api_key_update.clone(), default_model_update.clone())
+        .update_agent_credentials(api_key_update, default_model_update)
         .await?;
-
-    if let Some(next_key) = api_key_update {
-        state.inner.openrouter.set_api_key(next_key);
-        state.inner.model_advisor.clear_error_cooldown().await;
-    }
-    if let Some(next_model) = default_model_update {
-        state.inner.openrouter.set_default_model(next_model);
-    }
 
     Ok(get_agent_status(State(state)).await)
 }
@@ -129,8 +121,7 @@ pub async fn set_agent_credentials(
 pub async fn clear_agent_credentials(
     State(state): State<AppState>,
 ) -> Result<Json<AgentStatusResponse>, (StatusCode, String)> {
-    state.persist_agent_credentials(Some(None), None).await?;
-    state.inner.openrouter.set_api_key(None);
+    state.update_agent_credentials(Some(None), None).await?;
     Ok(get_agent_status(State(state)).await)
 }
 
@@ -367,8 +358,14 @@ pub async fn start_swarm_run(
         updated_at: now,
     };
 
-    let cancel = CancellationToken::new();
-    {
+    let cancel = state.inner.shutdown.child_token();
+    state
+        .inner
+        .swarm_cancels
+        .write()
+        .await
+        .insert(run_id.clone(), cancel.clone());
+    let evicted_ids: Vec<String> = {
         let mut runs = state.inner.swarm_runs.write().await;
         let has_active_run = runs.values().any(|r| {
             r.project_id == id
@@ -378,13 +375,16 @@ pub async fn start_swarm_run(
                 )
         });
         if has_active_run {
+            drop(runs);
+            state.inner.swarm_cancels.write().await.remove(&run_id);
             return Err((
                 StatusCode::CONFLICT,
                 "A swarm run is already active for this project".to_string(),
             ));
         }
-        if runs.len() >= 64
-            && let Some(oldest_id) = runs
+        let mut evicted = Vec::new();
+        while runs.len() >= 64 {
+            if let Some(oldest_id) = runs
                 .iter()
                 .filter(|(_, r)| {
                     matches!(
@@ -394,18 +394,22 @@ pub async fn start_swarm_run(
                 })
                 .min_by_key(|(_, r)| r.updated_at)
                 .map(|(k, _)| k.clone())
-        {
-            runs.remove(&oldest_id);
-            state.inner.swarm_cancels.write().await.remove(&oldest_id);
+            {
+                runs.remove(&oldest_id);
+                evicted.push(oldest_id);
+            } else {
+                break;
+            }
         }
         runs.insert(run_id.clone(), initial.clone());
+        evicted
+    };
+    if !evicted_ids.is_empty() {
+        let mut cancels = state.inner.swarm_cancels.write().await;
+        for evicted_id in evicted_ids {
+            cancels.remove(&evicted_id);
+        }
     }
-    state
-        .inner
-        .swarm_cancels
-        .write()
-        .await
-        .insert(run_id.clone(), cancel.clone());
 
     state.emit(EngineEvent::SwarmProgress {
         project_id: id.clone(),
@@ -415,32 +419,16 @@ pub async fn start_swarm_run(
     let state_bg = state.clone();
     let run_id_bg = run_id.clone();
     let proj_id_bg = id.clone();
+    let started_at = now;
+    let used_local_fallback = initial.used_local_fallback;
 
     tokio::spawn(async move {
         let backend: Arc<dyn SolarisBackend> = Arc::new(state_bg.clone());
         let openrouter = state_bg.inner.openrouter.clone();
         let advisor = state_bg.inner.model_advisor.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SwarmRunStatus>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SwarmRunStatus>();
 
-        let writer_state = state_bg.clone();
-        let writer_rid = run_id_bg.clone();
-        let writer_pid = proj_id_bg.clone();
-        let writer_task = tokio::spawn(async move {
-            while let Some(next_status) = rx.recv().await {
-                writer_state
-                    .inner
-                    .swarm_runs
-                    .write()
-                    .await
-                    .insert(writer_rid.clone(), next_status.clone());
-                writer_state.emit(EngineEvent::SwarmProgress {
-                    project_id: writer_pid.clone(),
-                    run: next_status,
-                });
-            }
-        });
-
-        let final_status = run_swarm(
+        let run_fut = run_swarm(
             backend,
             openrouter,
             advisor,
@@ -451,30 +439,100 @@ pub async fn start_swarm_run(
             move |next_status| {
                 let _ = tx.send(next_status);
             },
+        );
+        execute_tracked_swarm_run(
+            state_bg,
+            proj_id_bg,
+            run_id_bg,
+            started_at,
+            used_local_fallback,
+            rx,
+            run_fut,
         )
         .await;
+    });
 
-        let _ = writer_task.await;
+    Ok((StatusCode::ACCEPTED, Json(initial)))
+}
 
-        state_bg
-            .inner
-            .swarm_runs
-            .write()
-            .await
-            .insert(run_id_bg.clone(), final_status.clone());
-        state_bg
-            .inner
-            .swarm_cancels
-            .write()
-            .await
-            .remove(&run_id_bg);
+async fn execute_tracked_swarm_run<F>(
+    state_bg: AppState,
+    proj_id_bg: String,
+    run_id_bg: String,
+    started_at: chrono::DateTime<Utc>,
+    used_local_fallback: bool,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<SwarmRunStatus>,
+    run_fut: F,
+) where
+    F: std::future::Future<Output = SwarmRunStatus> + Send + 'static,
+{
+    let writer_state = state_bg.clone();
+    let writer_rid = run_id_bg.clone();
+    let writer_pid = proj_id_bg.clone();
+    let writer_task = tokio::spawn(async move {
+        while let Some(next_status) = rx.recv().await {
+            let existed = {
+                let mut runs = writer_state.inner.swarm_runs.write().await;
+                if let Some(slot) = runs.get_mut(&writer_rid) {
+                    *slot = next_status.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            if existed {
+                writer_state.emit(EngineEvent::SwarmProgress {
+                    project_id: writer_pid.clone(),
+                    run: next_status,
+                });
+            }
+        }
+    });
+
+    let final_status = match tokio::spawn(run_fut).await {
+        Ok(status) => status,
+        Err(join_err) => SwarmRunStatus {
+            run_id: run_id_bg.clone(),
+            project_id: proj_id_bg.clone(),
+            state: SwarmRunState::Failed,
+            phase_label: "Swarm run failed unexpectedly".to_string(),
+            progress: 1.0,
+            model_used: None,
+            used_local_fallback,
+            active_roles: Vec::new(),
+            ops_committed: 0,
+            summary: None,
+            error: Some(format!("swarm task panicked: {join_err}")),
+            qa_report: None,
+            refinement_summary: None,
+            started_at,
+            updated_at: Utc::now(),
+        },
+    };
+
+    let _ = writer_task.await;
+
+    let existed = {
+        let mut runs = state_bg.inner.swarm_runs.write().await;
+        if let Some(slot) = runs.get_mut(&run_id_bg) {
+            *slot = final_status.clone();
+            true
+        } else {
+            false
+        }
+    };
+    state_bg
+        .inner
+        .swarm_cancels
+        .write()
+        .await
+        .remove(&run_id_bg);
+    if existed {
         state_bg.emit(EngineEvent::SwarmProgress {
             project_id: proj_id_bg,
             run: final_status,
         });
-    });
-
-    Ok((StatusCode::ACCEPTED, Json(initial)))
+    }
 }
 
 pub async fn get_swarm_run(
@@ -969,6 +1027,129 @@ mod tests {
             let (status, _) = post_run(&app, &pid, body).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn swarm_run_panic_marks_failed_cleans_cancels_and_does_not_brick_project() {
+        let (state, dir) = test_state("swarm_panic_recovery");
+        let pid = insert_project(&state, false).await;
+        let run_id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let initial = SwarmRunStatus {
+            run_id: run_id.clone(),
+            project_id: pid.clone(),
+            state: SwarmRunState::Queued,
+            phase_label: "Queued".to_string(),
+            progress: 0.0,
+            model_used: None,
+            used_local_fallback: true,
+            active_roles: Vec::new(),
+            ops_committed: 0,
+            summary: None,
+            error: None,
+            qa_report: None,
+            refinement_summary: None,
+            started_at: now,
+            updated_at: now,
+        };
+        state
+            .inner
+            .swarm_cancels
+            .write()
+            .await
+            .insert(run_id.clone(), CancellationToken::new());
+        state
+            .inner
+            .swarm_runs
+            .write()
+            .await
+            .insert(run_id.clone(), initial);
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SwarmRunStatus>();
+        execute_tracked_swarm_run(
+            state.clone(),
+            pid.clone(),
+            run_id.clone(),
+            now,
+            true,
+            rx,
+            async move {
+                let _keep_tx = tx;
+                panic!("simulated swarm panic");
+            },
+        )
+        .await;
+
+        // Run must be marked Failed and cancel token removed
+        {
+            let runs = state.inner.swarm_runs.read().await;
+            let status = runs.get(&run_id).expect("run still recorded");
+            assert_eq!(status.state, SwarmRunState::Failed);
+            assert!(
+                status
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("panicked")
+            );
+        }
+        assert!(
+            !state.inner.swarm_cancels.read().await.contains_key(&run_id),
+            "swarm_cancels must be cleaned up after panic"
+        );
+
+        // Project must NOT be bricked with 409 Conflict on a subsequent start_swarm_run
+        let app = build_router(state.clone());
+        let (status, _body) = post_run(
+            &app,
+            &pid,
+            r#"{"prompt":"Try again after panic","allow_local_fallback":false}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        // Also verify a run removed by delete_project is not resurrected on completion
+        let deleted_run_id = Uuid::new_v4().to_string();
+        state
+            .inner
+            .swarm_cancels
+            .write()
+            .await
+            .insert(deleted_run_id.clone(), CancellationToken::new());
+        let (tx2, rx2) = tokio::sync::mpsc::unbounded_channel::<SwarmRunStatus>();
+        execute_tracked_swarm_run(
+            state.clone(),
+            pid.clone(),
+            deleted_run_id.clone(),
+            now,
+            true,
+            rx2,
+            async move {
+                let _keep_tx = tx2;
+                panic!("panic after delete_project");
+            },
+        )
+        .await;
+        assert!(
+            !state
+                .inner
+                .swarm_runs
+                .read()
+                .await
+                .contains_key(&deleted_run_id),
+            "deleted swarm run must not be re-inserted"
+        );
+        assert!(
+            !state
+                .inner
+                .swarm_cancels
+                .read()
+                .await
+                .contains_key(&deleted_run_id),
+            "deleted swarm run cancel token must be cleaned up"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

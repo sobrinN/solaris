@@ -27,7 +27,21 @@ impl Drop for TempDirCleanupGuard {
 }
 
 use crate::routes::media::{sanitize_file_name, stream_file_with_range};
-use crate::state::{AppState, validate_safe_id};
+use crate::state::{AppState, map_storage_error, validate_safe_id};
+
+async fn update_existing_export_job(
+    state: &AppState,
+    job_id: &str,
+    status: ExportJobStatus,
+) -> bool {
+    let mut jobs = state.inner.export_jobs.write().await;
+    if let Some(slot) = jobs.get_mut(job_id) {
+        *slot = status;
+        true
+    } else {
+        false
+    }
+}
 
 pub async fn start_export(
     State(state): State<AppState>,
@@ -88,7 +102,7 @@ pub async fn enqueue_export_job(
             let safe = state
                 .resolve_readable_path_async(asset.path.clone())
                 .await
-                .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+                .map_err(map_storage_error)?;
             resolved_media_paths.insert(asset.id.clone(), safe.to_string_lossy().to_string());
         }
     }
@@ -108,7 +122,7 @@ pub async fn enqueue_export_job(
                 let safe_lut = state
                     .resolve_readable_path_async(raw_clip_lut)
                     .await
-                    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+                    .map_err(map_storage_error)?;
                 grade.lut_path = Some(safe_lut.to_string_lossy().to_string());
             }
         }
@@ -120,7 +134,7 @@ pub async fn enqueue_export_job(
             state
                 .resolve_readable_path_async(p)
                 .await
-                .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?,
+                .map_err(map_storage_error)?,
         ),
         None => None,
     };
@@ -155,16 +169,26 @@ pub async fn enqueue_export_job(
         error: None,
         updated_at: Utc::now(),
     };
+    let job_cancel = state.inner.shutdown.child_token();
+    state
+        .inner
+        .export_cancels
+        .write()
+        .await
+        .insert(job_id.clone(), job_cancel.clone());
     {
         let mut jobs = state.inner.export_jobs.write().await;
-        if jobs.len() >= 64
-            && let Some(oldest_id) = jobs
+        while jobs.len() >= 64 {
+            if let Some(oldest_id) = jobs
                 .iter()
                 .filter(|(_, j)| matches!(j.state, ExportState::Completed | ExportState::Failed))
                 .min_by_key(|(_, j)| j.updated_at)
                 .map(|(k, _)| k.clone())
-        {
-            jobs.remove(&oldest_id);
+            {
+                jobs.remove(&oldest_id);
+            } else {
+                break;
+            }
         }
         jobs.insert(job_id.clone(), initial.clone());
     }
@@ -175,16 +199,39 @@ pub async fn enqueue_export_job(
 
     let state_bg = state.clone();
     let job_id_bg = job_id.clone();
-    tokio::spawn(async move {
-        let Ok(_export_permit) = state_bg
-            .inner
-            .export_semaphore
-            .clone()
-            .acquire_owned()
-            .await
-        else {
-            return;
+    state.spawn_background_task(async move {
+        struct ExportCancelGuard {
+            state: AppState,
+            job_id: String,
+        }
+        impl Drop for ExportCancelGuard {
+            fn drop(&mut self) {
+                if let Ok(mut cancels) = self.state.inner.export_cancels.try_write() {
+                    cancels.remove(&self.job_id);
+                } else {
+                    let state = self.state.clone();
+                    let jid = self.job_id.clone();
+                    tokio::spawn(async move {
+                        state.inner.export_cancels.write().await.remove(&jid);
+                    });
+                }
+            }
+        }
+        let _cancel_guard = ExportCancelGuard {
+            state: state_bg.clone(),
+            job_id: job_id_bg.clone(),
         };
+
+        let _export_permit = tokio::select! {
+            res = state_bg.inner.export_semaphore.clone().acquire_owned() => match res {
+                Ok(permit) => permit,
+                Err(_) => return,
+            },
+            _ = job_cancel.cancelled() => return,
+        };
+        if job_cancel.is_cancelled() {
+            return;
+        }
 
         let export_started = Instant::now();
         let has_overlays = project.tracks.iter().any(|t| {
@@ -233,16 +280,12 @@ pub async fn enqueue_export_job(
                     ),
                     updated_at: Utc::now(),
                 };
-                state_bg
-                    .inner
-                    .export_jobs
-                    .write()
-                    .await
-                    .insert(job_id_bg, failed.clone());
-                state_bg.emit(EngineEvent::ExportProgress {
-                    project_id: id.clone(),
-                    job: failed.clone(),
-                });
+                if update_existing_export_job(&state_bg, &job_id_bg, failed.clone()).await {
+                    state_bg.emit(EngineEvent::ExportProgress {
+                        project_id: id.clone(),
+                        job: failed.clone(),
+                    });
+                }
                 state_bg.push_log(LogEntry {
                     id: Uuid::new_v4().to_string(),
                     timestamp: Utc::now(),
@@ -267,16 +310,12 @@ pub async fn enqueue_export_job(
                 error: None,
                 updated_at: Utc::now(),
             };
-            state_bg
-                .inner
-                .export_jobs
-                .write()
-                .await
-                .insert(job_id_bg.clone(), rendering_gfx.clone());
-            state_bg.emit(EngineEvent::ExportProgress {
-                project_id: id.clone(),
-                job: rendering_gfx,
-            });
+            if update_existing_export_job(&state_bg, &job_id_bg, rendering_gfx.clone()).await {
+                state_bg.emit(EngineEvent::ExportProgress {
+                    project_id: id.clone(),
+                    job: rendering_gfx,
+                });
+            }
             state_bg.push_log(LogEntry {
                 id: Uuid::new_v4().to_string(),
                 timestamp: Utc::now(),
@@ -299,8 +338,8 @@ pub async fn enqueue_export_job(
             let state_ov = state_bg.clone();
             let job_ov = job_id_bg.clone();
             let proj_id_ov = id.clone();
-            let render_res = tokio::task::spawn_blocking(move || {
-                let mut last_emit = Instant::now() - Duration::from_millis(500);
+            let render_handle = tokio::task::spawn_blocking(move || {
+                let mut last_emit: Option<Instant> = None;
                 let mut next_log_milestone = 25u32;
                 render_project_overlays_via_chromium_with_progress(
                     &tc,
@@ -334,8 +373,11 @@ pub async fn enqueue_export_job(
                             });
                         }
                         let is_final = ov_prog.completed_frames >= ov_prog.total_frames;
-                        if is_final || last_emit.elapsed() >= Duration::from_millis(250) {
-                            last_emit = Instant::now();
+                        if is_final
+                            || last_emit
+                                .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(250))
+                        {
+                            last_emit = Some(Instant::now());
                             let frac = (ov_prog.completed_frames as f32 / total as f32)
                                 .clamp(0.0, 1.0);
                             let scaled = 0.15 + frac * 0.45;
@@ -349,18 +391,28 @@ pub async fn enqueue_export_job(
                                 error: None,
                                 updated_at: Utc::now(),
                             };
+                            let mut existed = true;
                             if let Ok(mut jobs) = state_ov.inner.export_jobs.try_write() {
-                                jobs.insert(job_ov.clone(), prog_job.clone());
+                                if let Some(slot) = jobs.get_mut(&job_ov) {
+                                    *slot = prog_job.clone();
+                                } else {
+                                    existed = false;
+                                }
                             }
-                            state_ov.emit(EngineEvent::ExportProgress {
-                                project_id: proj_id_ov.clone(),
-                                job: prog_job,
-                            });
+                            if existed {
+                                state_ov.emit(EngineEvent::ExportProgress {
+                                    project_id: proj_id_ov.clone(),
+                                    job: prog_job,
+                                });
+                            }
                         }
                     },
                 )
-            })
-            .await;
+            });
+            let render_res = tokio::select! {
+                res = render_handle => res,
+                _ = job_cancel.cancelled() => return,
+            };
 
             match render_res {
                 Ok(Ok(specs)) => {
@@ -392,16 +444,12 @@ pub async fn enqueue_export_job(
                         error: Some(format!("Overlay render failed: {err}")),
                         updated_at: Utc::now(),
                     };
-                    state_bg
-                        .inner
-                        .export_jobs
-                        .write()
-                        .await
-                        .insert(job_id_bg, failed.clone());
-                    state_bg.emit(EngineEvent::ExportProgress {
-                        project_id: id.clone(),
-                        job: failed.clone(),
-                    });
+                    if update_existing_export_job(&state_bg, &job_id_bg, failed.clone()).await {
+                        state_bg.emit(EngineEvent::ExportProgress {
+                            project_id: id.clone(),
+                            job: failed.clone(),
+                        });
+                    }
                     state_bg.push_log(LogEntry {
                         id: Uuid::new_v4().to_string(),
                         timestamp: Utc::now(),
@@ -429,16 +477,12 @@ pub async fn enqueue_export_job(
                         error: Some(format!("Overlay render task panicked: {join_err}")),
                         updated_at: Utc::now(),
                     };
-                    state_bg
-                        .inner
-                        .export_jobs
-                        .write()
-                        .await
-                        .insert(job_id_bg, failed.clone());
-                    state_bg.emit(EngineEvent::ExportProgress {
-                        project_id: id.clone(),
-                        job: failed.clone(),
-                    });
+                    if update_existing_export_job(&state_bg, &job_id_bg, failed.clone()).await {
+                        state_bg.emit(EngineEvent::ExportProgress {
+                            project_id: id.clone(),
+                            job: failed.clone(),
+                        });
+                    }
                     state_bg.push_log(LogEntry {
                         id: Uuid::new_v4().to_string(),
                         timestamp: Utc::now(),
@@ -460,6 +504,10 @@ pub async fn enqueue_export_job(
             Vec::new()
         };
 
+        if job_cancel.is_cancelled() {
+            return;
+        }
+
         let compose_base = if has_overlays { 0.60_f32 } else { 0.15_f32 };
         let compose_span = 0.98_f32 - compose_base;
         let mut compositing = ExportJobStatus {
@@ -472,16 +520,12 @@ pub async fn enqueue_export_job(
             error: None,
             updated_at: Utc::now(),
         };
-        state_bg
-            .inner
-            .export_jobs
-            .write()
-            .await
-            .insert(job_id_bg.clone(), compositing.clone());
-        state_bg.emit(EngineEvent::ExportProgress {
-            project_id: id.clone(),
-            job: compositing.clone(),
-        });
+        if update_existing_export_job(&state_bg, &job_id_bg, compositing.clone()).await {
+            state_bg.emit(EngineEvent::ExportProgress {
+                project_id: id.clone(),
+                job: compositing.clone(),
+            });
+        }
         state_bg.push_log(LogEntry {
             id: Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
@@ -501,7 +545,7 @@ pub async fn enqueue_export_job(
         let job_prog = job_id_bg.clone();
         let proj_id_prog = id.clone();
 
-        let res = tokio::task::spawn_blocking(move || {
+        let compose_handle = tokio::task::spawn_blocking(move || {
             let mut last_emit = Instant::now();
             execute_export_with_progress(
                 &toolchain,
@@ -528,18 +572,28 @@ pub async fn enqueue_export_job(
                             error: None,
                             updated_at: Utc::now(),
                         };
+                        let mut existed = true;
                         if let Ok(mut jobs) = state_prog.inner.export_jobs.try_write() {
-                            jobs.insert(job_prog.clone(), prog_job.clone());
+                            if let Some(slot) = jobs.get_mut(&job_prog) {
+                                *slot = prog_job.clone();
+                            } else {
+                                existed = false;
+                            }
                         }
-                        state_prog.emit(EngineEvent::ExportProgress {
-                            project_id: proj_id_prog.clone(),
-                            job: prog_job,
-                        });
+                        if existed {
+                            state_prog.emit(EngineEvent::ExportProgress {
+                                project_id: proj_id_prog.clone(),
+                                job: prog_job,
+                            });
+                        }
                     }
                 },
             )
-        })
-        .await;
+        });
+        let res = tokio::select! {
+            res = compose_handle => res,
+            _ = job_cancel.cancelled() => return,
+        };
 
         let _ = tokio::fs::remove_dir_all(&overlay_tmp_dir).await;
 
@@ -580,16 +634,12 @@ pub async fn enqueue_export_job(
             }
         }
 
-        state_bg
-            .inner
-            .export_jobs
-            .write()
-            .await
-            .insert(job_id_bg, compositing.clone());
-        state_bg.emit(EngineEvent::ExportProgress {
-            project_id: id.clone(),
-            job: compositing.clone(),
-        });
+        if update_existing_export_job(&state_bg, &job_id_bg, compositing.clone()).await {
+            state_bg.emit(EngineEvent::ExportProgress {
+                project_id: id.clone(),
+                job: compositing.clone(),
+            });
+        }
         let total_elapsed = export_started.elapsed().as_secs_f64();
         if compositing.state == ExportState::Failed {
             state_bg.push_log(LogEntry {
@@ -665,7 +715,7 @@ pub async fn download_export(
     let safe_path = state
         .resolve_readable_path_async(output_str)
         .await
-        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+        .map_err(map_storage_error)?;
     let file_name = safe_path
         .file_name()
         .and_then(|n| n.to_str())

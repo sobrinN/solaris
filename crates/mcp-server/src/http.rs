@@ -116,16 +116,14 @@ pub async fn mcp_post_handler(
         .and_then(|m| m.as_str())
         .is_some_and(|m| m == "initialize");
 
-    let (session_id, session_version) = if is_initialize {
+    let (mut session_id, session_version) = if is_initialize {
         if let Some(existing) = incoming_sid.as_deref()
             && let Some(ver) = sessions.touch_and_version(existing).await
         {
             (Some(existing.to_string()), ver)
         } else {
-            (
-                Some(sessions.create(DEFAULT_PROTOCOL_VERSION.to_string()).await),
-                DEFAULT_PROTOCOL_VERSION.to_string(),
-            )
+            // Defer allocating a new session until `initialize` succeeds (`resp.result.is_some()`).
+            (None, DEFAULT_PROTOCOL_VERSION.to_string())
         }
     } else if let Some(sid) = incoming_sid {
         let Some(ver) = sessions.touch_and_version(&sid).await else {
@@ -154,15 +152,19 @@ pub async fn mcp_post_handler(
         return out;
     };
 
-    if is_initialize
-        && let Some(ref sid) = session_id
-        && let Some(negotiated) = resp
+    if is_initialize && resp.result.is_some() {
+        let negotiated = resp
             .result
             .as_ref()
             .and_then(|r| r.get("protocolVersion"))
             .and_then(|v| v.as_str())
-    {
-        sessions.update_version(sid, negotiated.to_string()).await;
+            .unwrap_or(DEFAULT_PROTOCOL_VERSION)
+            .to_string();
+        if let Some(ref sid) = session_id {
+            sessions.update_version(sid, negotiated).await;
+        } else {
+            session_id = Some(sessions.create(negotiated).await);
+        }
     }
 
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
@@ -414,5 +416,43 @@ mod tests {
             .unwrap();
         let val_new: serde_json::Value = serde_json::from_slice(&body_new).unwrap();
         assert!(val_new["result"].get("structuredContent").is_some());
+    }
+
+    #[tokio::test]
+    async fn invalid_initialize_does_not_allocate_session() {
+        let server = McpServer::new(Arc::new(DummyBackend));
+        let sessions = McpSessionStore::new();
+        let empty_headers = HeaderMap::new();
+
+        // Invalid jsonrpc version on initialize returns an error and must not allocate a session
+        let bad_ver = mcp_post_handler(
+            &server,
+            &sessions,
+            &empty_headers,
+            r#"{"jsonrpc":"1.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        )
+        .await;
+        assert_eq!(bad_ver.status(), StatusCode::OK);
+        assert!(
+            bad_ver.headers().get("mcp-session-id").is_none(),
+            "failed initialize must not return mcp-session-id"
+        );
+        assert_eq!(
+            sessions.sessions.read().await.len(),
+            0,
+            "failed initialize must not allocate a session"
+        );
+
+        // Notification initialize (missing id) returns 202 Accepted and must not allocate a session
+        let notif_init = mcp_post_handler(
+            &server,
+            &sessions,
+            &empty_headers,
+            r#"{"jsonrpc":"2.0","method":"initialize","params":{}}"#.to_string(),
+        )
+        .await;
+        assert_eq!(notif_init.status(), StatusCode::ACCEPTED);
+        assert!(notif_init.headers().get("mcp-session-id").is_none());
+        assert_eq!(sessions.sessions.read().await.len(), 0);
     }
 }

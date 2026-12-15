@@ -137,7 +137,7 @@ impl SolarisBackend for AppState {
             self.validate_timeline_command(&command)
                 .await
                 .map_err(|(_, msg)| AgentError::ToolError(msg))?;
-            let (result, project) = {
+            let (result, project, persist_lock) = {
                 let mut guard = self.inner.projects.write().await;
                 let engine = guard
                     .get_mut(&pid)
@@ -146,10 +146,12 @@ impl SolarisBackend for AppState {
                     .apply(command, meta)
                     .map_err(|e| AgentError::ToolError(e.to_string()))?;
                 let project = engine.project_arc();
+                let persist_lock = self.project_persist_lock(&pid);
                 self.emit(event);
-                (result, project)
+                (result, project, persist_lock)
             };
-            self.persist_project_locked(Arc::clone(&project)).await;
+            self.persist_project_with_lock(persist_lock, Arc::clone(&project))
+                .await;
             let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok((result, project))
         })
@@ -158,7 +160,7 @@ impl SolarisBackend for AppState {
     fn undo(&self, project_id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
         let pid = project_id.to_string();
         Box::pin(async move {
-            let project = {
+            let (project, persist_lock) = {
                 let mut guard = self.inner.projects.write().await;
                 let engine = guard
                     .get_mut(&pid)
@@ -169,10 +171,12 @@ impl SolarisBackend for AppState {
                 let project = event
                     .project_snapshot()
                     .expect("undo emits ProjectReset with project snapshot");
+                let persist_lock = self.project_persist_lock(&pid);
                 self.emit(event);
-                project
+                (project, persist_lock)
             };
-            self.persist_project_locked(Arc::clone(&project)).await;
+            self.persist_project_with_lock(persist_lock, Arc::clone(&project))
+                .await;
             let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok(project)
         })
@@ -181,7 +185,7 @@ impl SolarisBackend for AppState {
     fn redo(&self, project_id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
         let pid = project_id.to_string();
         Box::pin(async move {
-            let project = {
+            let (project, persist_lock) = {
                 let mut guard = self.inner.projects.write().await;
                 let engine = guard
                     .get_mut(&pid)
@@ -192,10 +196,12 @@ impl SolarisBackend for AppState {
                 let project = event
                     .project_snapshot()
                     .expect("redo emits ProjectReset with project snapshot");
+                let persist_lock = self.project_persist_lock(&pid);
                 self.emit(event);
-                project
+                (project, persist_lock)
             };
-            self.persist_project_locked(Arc::clone(&project)).await;
+            self.persist_project_with_lock(persist_lock, Arc::clone(&project))
+                .await;
             let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok(project)
         })
@@ -290,7 +296,7 @@ impl SolarisBackend for AppState {
                 resolved_pairs.push((asset, resolved));
             }
 
-            let project = {
+            let project_with_lock = {
                 let mut guard = self.inner.projects.write().await;
                 let engine = guard
                     .get_mut(&pid)
@@ -316,10 +322,11 @@ impl SolarisBackend for AppState {
                         .map_err(|e| AgentError::ToolError(e.to_string()))?;
                     self.emit(event);
                 }
-                (!assets.is_empty()).then(|| engine.project_arc())
+                (!assets.is_empty())
+                    .then(|| (engine.project_arc(), self.project_persist_lock(&pid)))
             };
-            if let Some(project) = project {
-                self.persist_project_locked(project).await;
+            if let Some((project, persist_lock)) = project_with_lock {
+                self.persist_project_with_lock(persist_lock, project).await;
             }
             for (asset, resolved) in resolved_pairs {
                 spawn_media_analysis_task(self.clone(), pid.clone(), asset, resolved);
@@ -482,8 +489,9 @@ impl SolarisBackend for AppState {
                         CommandMeta::default(),
                     ) {
                         let project = engine.project_arc();
+                        let persist_lock = self.project_persist_lock(&pid);
                         self.emit(ev);
-                        Some(project)
+                        Some((project, persist_lock))
                     } else {
                         None
                     }
@@ -491,8 +499,8 @@ impl SolarisBackend for AppState {
                     None
                 }
             };
-            if let Some(project) = snap {
-                self.persist_project_locked(project).await;
+            if let Some((project, persist_lock)) = snap {
+                self.persist_project_with_lock(persist_lock, project).await;
             }
 
             Ok(words)
@@ -532,6 +540,7 @@ impl SolarisBackend for AppState {
                 .workspace_dir
                 .join("tmp_frames")
                 .join(Uuid::new_v4().to_string());
+            let _out_dir_guard = TempDirGuard(out_dir.clone());
             let out_dir_cleanup = out_dir.clone();
             let tc = self.inner.toolchain.clone();
             let pairs_res = tokio::task::spawn_blocking(move || {
