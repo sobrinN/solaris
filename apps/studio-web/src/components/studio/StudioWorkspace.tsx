@@ -50,6 +50,17 @@ import {
   type SwarmCursorPreference,
 } from "../../lib/swarmCursorPreference";
 import {
+  computeSplitterKeyHeight,
+  getTimelineHeightPreset,
+  isTextInputTarget,
+  matchesSplitShortcut,
+  nextTimelineHeightPreset,
+  shouldIgnoreSpaceShortcut,
+  SINGLE_KEY_SHORTCUTS_STORAGE_KEY,
+  TIMELINE_HEIGHT_MAX,
+  TIMELINE_HEIGHT_MIN,
+} from "../../lib/timelineKeyboard";
+import {
   buildBatchDelete,
   buildBatchSplitAtPlayhead,
   buildGroupMoveBatch,
@@ -64,6 +75,7 @@ import {
 import { ExportModal } from "./ExportModal";
 import { InspectorPanel } from "./InspectorPanel";
 import { LogsDrawer } from "./LogsDrawer";
+import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { MediaBinPanel } from "./MediaBinPanel";
 import { SourceMonitor } from "./SourceMonitor";
 import { StudioHeader } from "./StudioHeader";
@@ -182,6 +194,25 @@ export function StudioWorkspace({
   const [scopesOpen, setScopesOpen] = useState(true);
   const [timelineHeight, setTimelineHeight] = useState(248);
   const timelineResizeRef = useRef<{ originY: number; originH: number } | null>(null);
+  const [singleKeyShortcuts, setSingleKeyShortcuts] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SINGLE_KEY_SHORTCUTS_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+
+  const handleToggleSingleKeyShortcuts = useCallback(() => {
+    setSingleKeyShortcuts((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SINGLE_KEY_SHORTCUTS_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors in restricted contexts
+      }
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     setSelectedClipIds([]);
@@ -232,18 +263,28 @@ export function StudioWorkspace({
     [client, project.id],
   );
 
-  const showErrorToast = useCallback((err: unknown, fallback: string) => {
-    const msg = typeof err === "string" ? err : err instanceof Error ? err.message : fallback;
-    setOpErrorToast(msg);
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setOpErrorToast(null), 5000);
-  }, []);
+  const { announce } = useLiveAnnouncer();
 
-  const showStatusToast = useCallback((message: string) => {
-    setStatusToast(message);
-    if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
-    statusToastTimerRef.current = setTimeout(() => setStatusToast(null), 6000);
-  }, []);
+  const showErrorToast = useCallback(
+    (err: unknown, fallback: string) => {
+      const msg = typeof err === "string" ? err : err instanceof Error ? err.message : fallback;
+      setOpErrorToast(msg);
+      announce(msg, "assertive");
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(() => setOpErrorToast(null), 5000);
+    },
+    [announce],
+  );
+
+  const showStatusToast = useCallback(
+    (message: string) => {
+      setStatusToast(message);
+      announce(message, "polite");
+      if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
+      statusToastTimerRef.current = setTimeout(() => setStatusToast(null), 6000);
+    },
+    [announce],
+  );
 
   const handleExportDelivered = useCallback(
     (savedPath: string, browserDownload: boolean) => {
@@ -540,11 +581,21 @@ export function StudioWorkspace({
     return { trackId: selectedClips[0].trackId, clip: selectedClips[0].clip };
   }, [selectedClips]);
 
-  const selectedMediaKind = useMemo(() => {
+  const selectedClipLocked = selectedClips.length === 1 ? selectedClips[0].locked : false;
+
+  const selectedMediaAsset = useMemo(() => {
     if (!selectedClip || selectedClip.clip.payload.kind !== "media") return null;
     const mid = selectedClip.clip.payload.media_id;
-    return project.media_pool.find((m) => m.id === mid)?.kind ?? null;
+    return project.media_pool.find((m) => m.id === mid) ?? null;
   }, [selectedClip, project.media_pool]);
+
+  const selectedMediaKind = selectedMediaAsset?.kind ?? null;
+  const selectedMediaDurationSec =
+    selectedMediaAsset &&
+    (selectedMediaAsset.kind === "video" || selectedMediaAsset.kind === "audio") &&
+    selectedMediaAsset.intelligence.duration_sec > 0
+      ? selectedMediaAsset.intelligence.duration_sec
+      : null;
 
   const hasTimelineClips = useMemo(
     () => project.tracks.some((t) => t.clips.length > 0),
@@ -1373,19 +1424,20 @@ export function StudioWorkspace({
     const onKeyDown = (e: KeyboardEvent) => {
       if (exportModalOpen || logsDrawerOpen || projectManagerOpen || modalsOpen) return;
       const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.tagName === "BUTTON" ||
-          target.tagName === "A" ||
-          target.getAttribute("role") === "slider" ||
-          target.isContentEditable)
-      ) {
+      if (isTextInputTarget(target)) {
         return;
       }
       if (e.code === "Space") {
+        if (
+          shouldIgnoreSpaceShortcut(target) ||
+          Boolean(
+            target?.closest(
+              'button, a, [role="button"], [role="slider"], [role="tab"], [role="separator"]',
+            ),
+          )
+        ) {
+          return;
+        }
         e.preventDefault();
         handleTogglePlay();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
@@ -1413,11 +1465,12 @@ export function StudioWorkspace({
         e.preventDefault();
         void handleDeleteSelectedClip();
       } else if (
-        e.key.toLowerCase() === "s" &&
-        !e.metaKey &&
-        !e.ctrlKey &&
+        matchesSplitShortcut(e, singleKeyShortcuts) &&
         selectedClipIds.length > 0
       ) {
+        if (!e.shiftKey && (target?.tagName === "BUTTON" || target?.tagName === "A")) {
+          return;
+        }
         e.preventDefault();
         void handleSplitSelectedClip();
       }
@@ -1431,6 +1484,7 @@ export function StudioWorkspace({
     modalsOpen,
     project.tracks,
     selectedClipIds,
+    singleKeyShortcuts,
     handleTogglePlay,
     handleUndo,
     handleRedo,
@@ -1784,7 +1838,6 @@ export function StudioWorkspace({
 
       {statusToast && !opErrorToast && (
         <div
-          role="status"
           className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-amarelo-ideias/45 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
         >
           <span className="flex-1 truncate" title={statusToast}>
@@ -1803,7 +1856,6 @@ export function StudioWorkspace({
 
       {opErrorToast && (
         <div
-          role="alert"
           className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-vermelho-foco/55 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
         >
           <span className="flex-1">{opErrorToast}</span>
@@ -2077,6 +2129,11 @@ export function StudioWorkspace({
             onUpdateClipSpeed={(trackId, clipId, rate, ramp) =>
               void handleUpdateClipSpeed(trackId, clipId, rate, ramp)
             }
+            onTrimOrMoveClip={(trackId, clipId, patch) =>
+              void handleTrimOrMoveClip(trackId, clipId, patch)
+            }
+            selectedClipLocked={selectedClipLocked}
+            selectedMediaDurationSec={selectedMediaDurationSec}
             onUpdateCaptionClip={(trackId, clipId, caption) =>
               void handleUpdateCaptionClip(trackId, clipId, caption)
             }
@@ -2094,8 +2151,13 @@ export function StudioWorkspace({
       {/* Resizable Timeline Splitter */}
       <div
         role="separator"
+        tabIndex={0}
         aria-orientation="horizontal"
         aria-label="Resize timeline height"
+        aria-valuemin={TIMELINE_HEIGHT_MIN}
+        aria-valuemax={TIMELINE_HEIGHT_MAX}
+        aria-valuenow={timelineHeight}
+        aria-valuetext={`${timelineHeight} pixels (${getTimelineHeightPreset(timelineHeight).label})`}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -2105,7 +2167,9 @@ export function StudioWorkspace({
           const st = timelineResizeRef.current;
           if (!st) return;
           const dy = st.originY - e.clientY;
-          setTimelineHeight(Math.max(156, Math.min(420, st.originH + dy)));
+          setTimelineHeight(
+            Math.max(TIMELINE_HEIGHT_MIN, Math.min(TIMELINE_HEIGHT_MAX, st.originH + dy)),
+          );
         }}
         onPointerUp={(e) => {
           if (!timelineResizeRef.current) return;
@@ -2117,10 +2181,17 @@ export function StudioWorkspace({
         onPointerCancel={() => {
           timelineResizeRef.current = null;
         }}
-        className="group flex h-2 shrink-0 cursor-row-resize items-center justify-center select-none"
-        title="Drag to resize timeline"
+        onKeyDown={(e) => {
+          const nextHeight = computeSplitterKeyHeight(timelineHeight, e.key, e.shiftKey);
+          if (nextHeight !== null) {
+            e.preventDefault();
+            setTimelineHeight(nextHeight);
+          }
+        }}
+        className="group flex h-2 shrink-0 cursor-row-resize items-center justify-center select-none focus-visible:outline-none"
+        title="Drag or use Arrow Up/Down to resize timeline"
       >
-        <span className="h-1 w-12 rounded-full bg-areia/15 transition-colors group-hover:bg-laranja-criacao/75 motion-reduce:transition-none" />
+        <span className="h-1 w-12 rounded-full bg-areia/15 transition-colors group-hover:bg-laranja-criacao/75 group-focus-visible:bg-laranja-criacao group-focus-visible:ring-2 group-focus-visible:ring-laranja-criacao/60 motion-reduce:transition-none" />
       </div>
 
       {/* Bottom: Dynamic Timeline */}
@@ -2133,6 +2204,12 @@ export function StudioWorkspace({
           totalDurationSec={totalDurationSec}
           fps={projectFps}
           heightPx={timelineHeight}
+          heightPresetLabel={getTimelineHeightPreset(timelineHeight).label}
+          onCycleHeight={() =>
+            setTimelineHeight(nextTimelineHeightPreset(timelineHeight).heightPx)
+          }
+          singleKeyShortcuts={singleKeyShortcuts}
+          onToggleSingleKeyShortcuts={handleToggleSingleKeyShortcuts}
           isPlaying={isPlaying}
           selectedClipIds={selectedClipIds}
           selectionAnchorId={selectionAnchorId}
@@ -2170,6 +2247,7 @@ export function StudioWorkspace({
         width={project.canvas.width}
         height={project.canvas.height}
         fps={projectFps}
+        singleKeyShortcuts={singleKeyShortcuts}
       />
     </div>
   );

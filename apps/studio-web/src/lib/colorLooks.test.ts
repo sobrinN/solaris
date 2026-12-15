@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ColorGrade } from "@solaris/engine-client";
+import parityFixtures from "../../../../crates/core-ir/data/grade_parity_fixtures.json" with { type: "json" };
 import {
   applyColorLook,
   COLOR_LOOK_PRESETS,
@@ -11,6 +12,60 @@ import {
   resolveEffectiveColorGrade,
   sliderTrackGradient,
 } from "./colorLooks.ts";
+
+function assertClose(label: string, actual: number, expected: number): void {
+  assert.ok(
+    Math.abs(actual - expected) < 1e-9,
+    `${label}: expected ${expected}, got ${actual}`,
+  );
+}
+
+function assertGradeClose(
+  caseName: string,
+  actual: ColorGrade,
+  expected: ColorGrade,
+): void {
+  assertClose(`${caseName}.lift.r`, actual.lift.r, expected.lift.r);
+  assertClose(`${caseName}.lift.g`, actual.lift.g, expected.lift.g);
+  assertClose(`${caseName}.lift.b`, actual.lift.b, expected.lift.b);
+  assertClose(`${caseName}.gamma.r`, actual.gamma.r, expected.gamma.r);
+  assertClose(`${caseName}.gamma.g`, actual.gamma.g, expected.gamma.g);
+  assertClose(`${caseName}.gamma.b`, actual.gamma.b, expected.gamma.b);
+  assertClose(`${caseName}.gain.r`, actual.gain.r, expected.gain.r);
+  assertClose(`${caseName}.gain.g`, actual.gain.g, expected.gain.g);
+  assertClose(`${caseName}.gain.b`, actual.gain.b, expected.gain.b);
+  assertClose(`${caseName}.temp`, actual.temp, expected.temp);
+  assertClose(`${caseName}.tint`, actual.tint, expected.tint);
+  assertClose(`${caseName}.contrast`, actual.contrast, expected.contrast);
+  assertClose(`${caseName}.saturation`, actual.saturation, expected.saturation);
+  assertClose(`${caseName}.exposure`, actual.exposure, expected.exposure);
+  assertClose(
+    `${caseName}.brightness`,
+    actual.brightness ?? 0,
+    expected.brightness ?? 0,
+  );
+  assert.equal(
+    actual.lut_path ?? null,
+    expected.lut_path ?? null,
+    `${caseName}.lut_path`,
+  );
+  assertClose(
+    `${caseName}.lut_intensity`,
+    actual.lut_intensity,
+    expected.lut_intensity,
+  );
+  assertClose(
+    `${caseName}.vignette`,
+    actual.vignette ?? 0,
+    expected.vignette ?? 0,
+  );
+  assertClose(`${caseName}.grain`, actual.grain ?? 0, expected.grain ?? 0);
+  assert.equal(
+    actual.look_preset ?? null,
+    expected.look_preset ?? null,
+    `${caseName}.look_preset`,
+  );
+}
 
 const BASE_GRADE: ColorGrade = {
   lift: { r: 0.1, g: 0, b: -0.05 },
@@ -255,5 +310,21 @@ describe("colorLooks", () => {
     const clampedMax = sliderTrackGradient(2.5, 0.4, 1.6, 1, "#F05A00");
     assert.ok(clampedMax.includes("50.00%"));
     assert.ok(clampedMax.includes("100.00%"));
+  });
+
+  it("matches shared Rust/TS golden parity fixtures for resolution and FX stacking", () => {
+    assert.ok(parityFixtures.resolve_cases.length > 0);
+    assert.ok(parityFixtures.compose_cases.length > 0);
+
+    for (const fixture of parityFixtures.resolve_cases) {
+      const actual = resolveEffectiveColorGrade(fixture.input);
+      assertGradeClose(fixture.name, actual, fixture.expected);
+    }
+
+    for (const fixture of parityFixtures.compose_cases) {
+      const actual = composeEffectiveGrade(fixture.base, fixture.fx);
+      assertGradeClose(fixture.name, actual, fixture.expected);
+      assert.deepEqual(resolveEffectiveColorGrade(actual), actual);
+    }
   });
 });

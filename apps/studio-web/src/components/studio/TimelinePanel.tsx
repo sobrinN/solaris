@@ -1,7 +1,9 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
+  ChevronsUpDown,
+  Keyboard,
   Lock,
   Magnet,
   Pause,
@@ -30,6 +32,11 @@ import {
   snapTimeSec,
 } from "../../lib/timelineFormat";
 import {
+  computeKeyboardClipEdit,
+  computePlayheadKeySeek,
+  formatClipAriaLabel,
+} from "../../lib/timelineKeyboard";
+import {
   clampGroupDelta,
   marqueeHits,
   rangeSelection,
@@ -46,6 +53,10 @@ interface TimelinePanelProps {
   fps?: number;
   canvasLabel?: string;
   heightPx?: number;
+  heightPresetLabel?: string;
+  onCycleHeight?: () => void;
+  singleKeyShortcuts?: boolean;
+  onToggleSingleKeyShortcuts?: () => void;
   isPlaying: boolean;
   selectedClipIds: string[];
   selectionAnchorId: string | null;
@@ -195,6 +206,10 @@ export function TimelinePanel({
   totalDurationSec,
   fps = 30,
   heightPx,
+  heightPresetLabel,
+  onCycleHeight,
+  singleKeyShortcuts = false,
+  onToggleSingleKeyShortcuts,
   isPlaying,
   selectedClipIds,
   selectionAnchorId,
@@ -219,6 +234,31 @@ export function TimelinePanel({
   const [emptyDropHover, setEmptyDropHover] = useState(false);
   const [showAllTracks, setShowAllTracks] = useState(true);
   const [draggingPayload, setDraggingPayload] = useState<"media" | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const liveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
+    };
+  }, []);
+
+  const announcePolite = (message: string) => {
+    if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
+    liveTimerRef.current = setTimeout(() => {
+      setLiveAnnouncement(message);
+    }, 150);
+  };
+
+  const panTimeline = (direction: -1 | 1) => {
+    const el = tracksContainerRef.current;
+    if (!el) return;
+    const step = Math.max(120, Math.round(el.clientWidth * 0.25));
+    el.scrollLeft = Math.max(
+      0,
+      Math.min(el.scrollWidth - el.clientWidth, el.scrollLeft + direction * step),
+    );
+  };
 
   const activeTrackSet = useMemo(() => new Set(activeTrackIds), [activeTrackIds]);
   const visibleTracks = useMemo(() => {
@@ -280,16 +320,26 @@ export function TimelinePanel({
     return map;
   }, [tracks, mediaById]);
 
+  const playheadSliderRef = useRef<HTMLDivElement | null>(null);
   const safeFps = Math.max(1, Math.round(fps));
   const timelineSpan = totalDurationSec > 0 ? Math.max(12, Math.ceil(totalDurationSec + 2)) : 20;
   const updatePlayheadCss = useCallback(
     (sec: number) => {
       const el = tracksContainerRef.current;
-      if (!el) return;
-      const pct = Math.min(100, Math.max(0, (sec / timelineSpan) * 100));
-      el.style.setProperty("--playhead-pct", `${pct}%`);
+      if (el) {
+        const pct = Math.min(100, Math.max(0, (sec / timelineSpan) * 100));
+        el.style.setProperty("--playhead-pct", `${pct}%`);
+      }
+      const slider = playheadSliderRef.current;
+      if (slider) {
+        slider.setAttribute("aria-valuenow", String(Number(sec.toFixed(2))));
+        slider.setAttribute(
+          "aria-valuetext",
+          `${formatTimecode(sec, safeFps)} of ${formatTimecode(timelineSpan, safeFps)}`,
+        );
+      }
     },
-    [timelineSpan],
+    [timelineSpan, safeFps],
   );
 
   useLayoutEffect(() => {
@@ -590,7 +640,7 @@ export function TimelinePanel({
           <button
             type="button"
             onClick={() => onSeek(0)}
-            className="grid h-6 w-6 place-items-center rounded-full border border-areia/12 text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Jump to start"
             title="Jump to start"
           >
@@ -599,7 +649,7 @@ export function TimelinePanel({
           <button
             type="button"
             onClick={() => onSeek(Math.max(0, playheadStore.getTime() - 1))}
-            className="grid h-6 w-6 place-items-center rounded-full border border-areia/10 text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Step back 1 second"
             title="Step back 1s"
           >
@@ -608,20 +658,20 @@ export function TimelinePanel({
           <button
             type="button"
             onClick={onTogglePlay}
-            className="grid h-7 w-7 place-items-center rounded-full bg-primary text-areia shadow-[0_0_14px_-2px_rgba(240,90,0,0.7)] transition-transform hover:scale-105 active:scale-95 motion-reduce:transition-none"
+            className="grid h-7 w-7 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_0_14px_-2px_rgba(240,90,0,0.7)] transition-transform hover:scale-105 active:scale-95 motion-reduce:transition-none"
             aria-label={isPlaying ? "Pause" : "Play"}
             title={isPlaying ? "Pause (Space)" : "Play (Space)"}
           >
             {isPlaying ? (
-              <Pause className="h-3.5 w-3.5" />
+              <Pause className="h-3.5 w-3.5 fill-current" />
             ) : (
-              <Play className="h-3.5 w-3.5 translate-x-[0.5px]" />
+              <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
             )}
           </button>
           <button
             type="button"
             onClick={() => onSeek(Math.min(timelineSpan, playheadStore.getTime() + 1))}
-            className="grid h-6 w-6 place-items-center rounded-full border border-areia/10 text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Step forward 1 second"
             title="Step forward 1s"
           >
@@ -630,7 +680,7 @@ export function TimelinePanel({
 
           <div className="ml-2 flex items-baseline gap-1.5">
             <PlayheadTimecode playheadStore={playheadStore} fps={safeFps} />
-            <span className="tabular-nums text-[11px] text-areia/40">
+            <span className="tabular-nums text-[11px] text-text-muted">
               / {formatTimecode(timelineSpan, safeFps)}
             </span>
           </div>
@@ -646,8 +696,8 @@ export function TimelinePanel({
                 <button
                   type="button"
                   onClick={onSplitSelected}
-                  className="flex h-6 items-center gap-1 rounded-full border border-areia/14 bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
-                  title="Split selected clip(s) at playhead (S)"
+                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
+                  title={`Split selected clip(s) at playhead (${singleKeyShortcuts ? "S" : "Shift+S"})`}
                 >
                   <Scissors className="h-3 w-3 text-laranja-criacao" />
                   <span>Split</span>
@@ -657,7 +707,7 @@ export function TimelinePanel({
                 <button
                   type="button"
                   onClick={onDeleteSelected}
-                  className="flex h-6 items-center gap-1 rounded-full border border-areia/14 bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
+                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
                   title="Delete selected clip(s) (Delete)"
                 >
                   <Trash2 className="h-3 w-3 text-vermelho-foco" />
@@ -677,14 +727,14 @@ export function TimelinePanel({
             className={`flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
               snapEnabled
                 ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
-                : "border-areia/12 bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
+                : "border-border-control bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
             }`}
           >
             <Magnet className="h-3 w-3" />
             <span className="hidden sm:inline">Snap</span>
           </button>
 
-          <div className="flex items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-1.5 py-0.5">
+          <div className="flex items-center gap-1 rounded-full border border-border-control bg-void/65 px-1.5 py-0.5">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
@@ -712,14 +762,81 @@ export function TimelinePanel({
               <button
                 type="button"
                 onClick={resetZoomFit}
-                className="ml-0.5 rounded-full border border-areia/15 bg-carbono px-1.5 py-0.5 text-[9px] font-medium text-amarelo-ideias hover:border-amarelo-ideias/50"
+                className="ml-0.5 rounded-full border border-border-control bg-carbono px-1.5 py-0.5 text-[9px] font-medium text-amarelo-ideias hover:border-amarelo-ideias/50"
                 title="Reset zoom to fit timeline"
               >
                 Fit
               </button>
             )}
           </div>
+
+          {onCycleHeight && (
+            <button
+              type="button"
+              onClick={onCycleHeight}
+              aria-label={`Timeline height: ${heightPresetLabel ?? "Standard"}. Click to cycle preset`}
+              title="Cycle timeline height (Compact, Standard, Tall)"
+              className="flex h-6 items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-2 text-[10px] font-medium text-areia/75 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            >
+              <ChevronsUpDown className="h-3 w-3 text-areia/60" />
+              <span>{heightPresetLabel ?? "Height"}</span>
+            </button>
+          )}
+
+          {zoom > 1 && (
+            <div className="flex items-center overflow-hidden rounded-full border border-areia/12 bg-void/65">
+              <button
+                type="button"
+                onClick={() => panTimeline(-1)}
+                aria-label="Pan timeline left"
+                title="Pan timeline left"
+                className="grid h-6 w-6 place-items-center border-r border-areia/10 text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              >
+                <ChevronLeft className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => panTimeline(1)}
+                aria-label="Pan timeline right"
+                title="Pan timeline right"
+                className="grid h-6 w-6 place-items-center text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              >
+                <ChevronRight className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
+          {onToggleSingleKeyShortcuts && (
+            <button
+              type="button"
+              onClick={onToggleSingleKeyShortcuts}
+              aria-pressed={singleKeyShortcuts}
+              aria-label={
+                singleKeyShortcuts
+                  ? "S single-key split shortcut"
+                  : "Shift+S split shortcut"
+              }
+              title={
+                singleKeyShortcuts
+                  ? "Single-key shortcuts enabled (S splits). Click to require Shift+S."
+                  : "Safe shortcuts enabled (Shift+S splits). Click to allow single-key S."
+              }
+              className={`flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
+                singleKeyShortcuts
+                  ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
+                  : "border-areia/12 bg-void/65 text-areia/70 hover:bg-accent hover:text-areia"
+              }`}
+            >
+              <Keyboard className="h-3 w-3" />
+              <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "Shift+S"}</span>
+            </button>
+          )}
         </div>
+      </div>
+
+      {/* Polite live region for keyboard timeline edits */}
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {liveAnnouncement}
       </div>
 
       {/* Tracks */}
@@ -753,8 +870,8 @@ export function TimelinePanel({
           }
         }}
         onDrop={() => setDraggingPayload(null)}
-        className={`relative flex min-h-0 flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll ${
-          zoom > 1 ? "overflow-x-auto solaris-scroll-no-x" : "overflow-x-hidden"
+        className={`relative flex min-h-0 flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-44 scroll-pt-6 ${
+          zoom > 1 ? "overflow-x-auto" : "overflow-x-hidden"
         }`}
       >
         {/* Timecode Ruler */}
@@ -764,7 +881,7 @@ export function TimelinePanel({
             <button
               type="button"
               onClick={() => setShowAllTracks((v) => !v)}
-              className="tabular-nums rounded-full border border-areia/10 bg-carbono/80 px-2 py-0.5 text-[9px] font-semibold tracking-normal text-areia/70 transition-colors hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              className="tabular-nums rounded-full border border-border-control bg-carbono/80 px-2 py-0.5 text-[9px] font-semibold tracking-normal text-areia/70 transition-colors hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia motion-reduce:transition-none"
               title={
                 showAllTracks
                   ? "Show only active tracks"
@@ -776,6 +893,14 @@ export function TimelinePanel({
             </button>
           </div>
           <div
+            ref={playheadSliderRef}
+            role="slider"
+            tabIndex={0}
+            aria-label="Timeline playhead"
+            aria-valuemin={0}
+            aria-valuemax={timelineSpan}
+            aria-valuenow={Number(playheadStore.getTime().toFixed(2))}
+            aria-valuetext={`${formatTimecode(playheadStore.getTime(), safeFps)} of ${formatTimecode(timelineSpan, safeFps)}`}
             style={zoom > 1 ? { minWidth: `${Math.round(zoom * 100)}%` } : undefined}
             onPointerDown={(e) => {
               if (e.button !== 0) return;
@@ -787,7 +912,19 @@ export function TimelinePanel({
                 seekFromPointer(e.currentTarget, e.clientX);
               }
             }}
-            className="relative min-w-0 flex-1 cursor-pointer select-none"
+            onKeyDown={(e) => {
+              const nextSec = computePlayheadKeySeek(
+                playheadStore.getTime(),
+                timelineSpan,
+                e.key,
+                e.shiftKey,
+              );
+              if (nextSec !== null) {
+                e.preventDefault();
+                onSeek(nextSec);
+              }
+            }}
+            className="group/ruler relative min-w-0 flex-1 cursor-pointer select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-laranja-criacao"
           >
             {rulerTicks.map((tick) => (
               <div
@@ -804,7 +941,7 @@ export function TimelinePanel({
                 />
                 {tick.major && tick.pct < 98.5 && (
                   <span
-                    className={`tabular-nums pb-0.5 text-[9px] text-areia/45 ${
+                    className={`tabular-nums pb-0.5 text-[9px] text-text-muted ${
                       tick.edge === "start"
                         ? "translate-x-1"
                         : tick.edge === "end"
@@ -866,7 +1003,7 @@ export function TimelinePanel({
             className={`flex h-16 items-center justify-center px-4 text-center text-[11px] transition-colors motion-reduce:transition-none ${
               emptyDropHover
                 ? "bg-laranja-criacao/15 text-areia"
-                : "bg-void/35 text-areia/45"
+                : "bg-void/35 text-text-muted"
             }`}
           >
             <span className="pointer-events-none">
@@ -921,10 +1058,11 @@ export function TimelinePanel({
                   <button
                     type="button"
                     onClick={() => onToggleTrackFlag(track.id, "solo", !track.solo)}
+                    aria-pressed={track.solo}
                     className={`rounded px-1.5 py-0.5 text-[9px] font-bold transition-colors motion-reduce:transition-none ${
                       track.solo
                         ? "bg-amarelo-ideias text-void"
-                        : "text-areia/40 hover:bg-accent hover:text-areia"
+                        : "text-text-muted hover:bg-accent hover:text-areia"
                     }`}
                     aria-label={`Solo ${track.code}`}
                     title={`Solo ${track.code}`}
@@ -934,10 +1072,11 @@ export function TimelinePanel({
                   <button
                     type="button"
                     onClick={() => onToggleTrackFlag(track.id, "muted", !track.muted)}
+                    aria-pressed={track.muted}
                     className={`rounded p-1 transition-colors motion-reduce:transition-none ${
                       track.muted
                         ? "border border-vermelho-foco/55 bg-vermelho-foco/25 text-areia"
-                        : "text-areia/40 hover:bg-accent hover:text-areia"
+                        : "text-icon-muted hover:bg-accent hover:text-areia"
                     }`}
                     aria-label={`Mute ${track.code}`}
                     title={`Mute ${track.code}`}
@@ -947,10 +1086,11 @@ export function TimelinePanel({
                   <button
                     type="button"
                     onClick={() => onToggleTrackFlag(track.id, "locked", !track.locked)}
+                    aria-pressed={track.locked}
                     className={`rounded p-1 transition-colors motion-reduce:transition-none ${
                       track.locked
                         ? "bg-amarelo-ideias/15 text-amarelo-ideias"
-                        : "text-areia/40 hover:bg-accent hover:text-areia"
+                        : "text-icon-muted hover:bg-accent hover:text-areia"
                     }`}
                     aria-label={`Lock ${track.code}`}
                     title={`Lock ${track.code}`}
@@ -1043,6 +1183,8 @@ export function TimelinePanel({
                     track.kind === "a_roll" ||
                     track.kind === "voice" ||
                     track.kind === "music";
+                  const mediaAsset =
+                    payload.kind === "media" ? mediaById.get(payload.media_id) : undefined;
                   let slicedPeaks: number[] = [];
                   if (canShowWave && payload.kind === "media") {
                     if (
@@ -1050,7 +1192,6 @@ export function TimelinePanel({
                       (effectiveSourceIn !== clip.source_in_sec ||
                         effectiveDur !== clip.duration_sec)
                     ) {
-                      const mediaAsset = mediaById.get(payload.media_id);
                       const rawPeaks = mediaAsset?.intelligence.waveform_peaks ?? [];
                       if (rawPeaks.length > 0) {
                         slicedPeaks = sliceWaveformPeaks(
@@ -1066,12 +1207,28 @@ export function TimelinePanel({
                   }
                   const showWave = slicedPeaks.length > 0;
 
+                  const maxMediaDurationSec =
+                    mediaAsset &&
+                    (mediaAsset.kind === "video" || mediaAsset.kind === "audio") &&
+                    mediaAsset.intelligence.duration_sec > 0
+                      ? mediaAsset.intelligence.duration_sec
+                      : null;
+
                   return (
                     <div
                       key={clip.id}
                       role="button"
                       tabIndex={0}
-                      aria-selected={selected}
+                      aria-pressed={selected}
+                      aria-label={formatClipAriaLabel(
+                        {
+                          label: clip.label,
+                          start_sec: effectiveStart,
+                          duration_sec: effectiveDur,
+                        },
+                        track.code,
+                        track.locked,
+                      )}
                       data-timeline-clip-id={clip.id}
                       data-cursor-anchor={`timeline.clip.${clip.id}`}
                       onPointerDown={(e) => beginClipDrag(e, track, clip, "move")}
@@ -1082,11 +1239,46 @@ export function TimelinePanel({
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
-                          handleClipClick(e, clip.id);
+                          e.stopPropagation();
+                          if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                            handleClipClick(e, clip.id);
+                          } else if (selected && selectedClipIds.length === 1) {
+                            onSelectionChange([], null);
+                          } else {
+                            onSelectionChange([clip.id], clip.id);
+                          }
+                          return;
+                        }
+                        const edit = computeKeyboardClipEdit(
+                          clip,
+                          track,
+                          e.key,
+                          {
+                            shiftKey: e.shiftKey,
+                            altKey: e.altKey,
+                            ctrlKey: e.ctrlKey,
+                            metaKey: e.metaKey,
+                          },
+                          {
+                            maxMediaDurationSec,
+                            isMultiSelected:
+                              selected && selectedClipIds.length > 1 && Boolean(onGroupMove),
+                          },
+                        );
+                        if (!edit.handled) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (edit.isGroupMove && edit.groupDeltaSec !== undefined && onGroupMove) {
+                          onGroupMove(edit.groupDeltaSec);
+                        } else if (edit.patch && onTrimOrMoveClip) {
+                          onTrimOrMoveClip(track.id, clip.id, edit.patch);
+                        }
+                        if (edit.announcement) {
+                          announcePolite(edit.announcement);
                         }
                       }}
                       title={`${clip.label} (${effectiveStart.toFixed(2)}s · ${effectiveDur.toFixed(2)}s)`}
-                      className={`group absolute top-[2px] bottom-[2px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-[10px] text-areia/95 transition-colors motion-reduce:transition-none ${
+                      className={`solaris-focus-inset group absolute top-[2px] bottom-[2px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-[10px] text-areia/95 transition-colors motion-reduce:transition-none ${
                         track.locked
                           ? "cursor-not-allowed opacity-75"
                           : "cursor-grab active:cursor-grabbing"
@@ -1105,6 +1297,7 @@ export function TimelinePanel({
                       />
                       {!track.locked && onTrimOrMoveClip && (
                         <div
+                          aria-hidden="true"
                           onPointerDown={(e) => beginClipDrag(e, track, clip, "trim-left")}
                           onPointerMove={updateClipDrag}
                           onPointerUp={finishClipDrag}
@@ -1117,6 +1310,7 @@ export function TimelinePanel({
                       )}
                       {!track.locked && onTrimOrMoveClip && (
                         <div
+                          aria-hidden="true"
                           onPointerDown={(e) => beginClipDrag(e, track, clip, "trim-right")}
                           onPointerMove={updateClipDrag}
                           onPointerUp={finishClipDrag}
@@ -1145,7 +1339,7 @@ export function TimelinePanel({
                       )}
                       <span className="relative truncate font-medium leading-none">
                         {clip.label}
-                      </span>
+                      </span>{" "}
                       <span className="relative tabular-nums shrink-0 text-[9px] leading-none text-areia/55">
                         {formatCompactDuration(effectiveDur)}
                       </span>
