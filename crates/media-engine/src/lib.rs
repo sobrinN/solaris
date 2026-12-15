@@ -11,11 +11,9 @@ pub mod storage;
 pub mod transcribe;
 
 pub use analyze::{
-    analyze_media_file, compute_peaks_from_f32_samples, detect_beats_from_f32_samples,
-    detect_scene_cuts, detect_silences, estimate_default_reframe, extract_waveform_and_beats,
-    extract_waveform_peaks, generate_llm_video_proxy, generate_proxy, generate_proxy_with_encoders,
-    measure_loudness, parse_ebur128_integrated_lufs, parse_scdet_stderr,
-    parse_silencedetect_stderr, probe_and_analyze_fast,
+    compute_peaks_from_f32_samples, detect_beats_from_f32_samples, detect_scene_cuts,
+    estimate_default_reframe, generate_llm_video_proxy, generate_proxy_with_encoders,
+    parse_ebur128_integrated_lufs, parse_scdet_stderr, probe_and_analyze_fast,
 };
 pub use error::MediaError;
 pub use export::{
@@ -51,6 +49,5 @@ pub use s3_storage::{S3Storage, S3StorageConfig};
 pub use storage::{AssetStorage, LocalFsStorage};
 pub use transcribe::{
     discover_whisper_model, extract_audio_for_stt, parse_whisper_json,
-    transcribe_via_ffmpeg_whisper, transcribe_via_ffmpeg_whisper_checked,
-    transcribe_via_whisper_cli, validate_language_code,
+    transcribe_via_ffmpeg_whisper_checked, transcribe_via_whisper_cli, validate_language_code,
 };
