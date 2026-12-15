@@ -1198,7 +1198,7 @@ fn run_chromium_screenshot(
     Ok(())
 }
 
-fn merge_json_props(
+pub fn merge_json_props(
     defaults: &serde_json::Value,
     overrides: &serde_json::Value,
 ) -> serde_json::Value {
@@ -1245,7 +1245,17 @@ fn is_valid_prop_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-fn interpolate_props(html_source: &str, props: &serde_json::Value) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropInterpolationOptions {
+    pub escape_html: bool,
+    pub skip_invalid_span: bool,
+}
+
+pub fn interpolate_props(
+    html_source: &str,
+    props: &serde_json::Value,
+    options: PropInterpolationOptions,
+) -> String {
     let mut out = String::with_capacity(html_source.len());
     let mut rest = html_source;
     while let Some(start) = rest.find("{{") {
@@ -1261,12 +1271,21 @@ fn interpolate_props(html_source: &str, props: &serde_json::Value) -> String {
                     _ => None,
                 });
                 if let Some(s) = val {
-                    out.push_str(&escape_html(&s));
+                    if options.escape_html {
+                        out.push_str(&escape_html(&s));
+                    } else {
+                        out.push_str(&s);
+                    }
                 } else {
                     out.push_str("{{");
                     out.push_str(&after[..end]);
                     out.push_str("}}");
                 }
+                rest = &after[end + 2..];
+            } else if options.skip_invalid_span {
+                out.push_str("{{");
+                out.push_str(&after[..end]);
+                out.push_str("}}");
                 rest = &after[end + 2..];
             } else {
                 // Preserve JS object literals like `{{a: 1}}` untouched
@@ -1614,7 +1633,14 @@ fn resolve_gfx_body_html(clip: &Clip, assets: &[SavedCodeAsset]) -> Option<Strin
             escape_html(&clip.label)
         ),
     };
-    let body = interpolate_props(&template, &merged_props);
+    let body = interpolate_props(
+        &template,
+        &merged_props,
+        PropInterpolationOptions {
+            escape_html: true,
+            skip_invalid_span: false,
+        },
+    );
 
     let tx = if clip.transform.x.is_finite() {
         clip.transform.x
@@ -6467,5 +6493,114 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             "matching props must clear unreplaced_placeholder: {:?}",
             audits[1].report.findings
         );
+    }
+
+    #[test]
+    fn merge_json_props_merges_nested_objects_and_respects_null_overrides() {
+        let defaults = serde_json::json!({
+            "title": "Default Title",
+            "theme": {
+                "accent": "#F05A00",
+                "bg": "#080404",
+                "badge": { "label": "NEW", "visible": true }
+            },
+            "count": 10
+        });
+        let overrides = serde_json::json!({
+            "title": "Custom Title",
+            "theme": {
+                "accent": "#F7B733",
+                "badge": { "label": "LIVE" }
+            },
+            "extra": "added"
+        });
+        let merged = merge_json_props(&defaults, &overrides);
+        assert_eq!(
+            merged,
+            serde_json::json!({
+                "title": "Custom Title",
+                "theme": {
+                    "accent": "#F7B733",
+                    "bg": "#080404",
+                    "badge": { "label": "LIVE", "visible": true }
+                },
+                "count": 10,
+                "extra": "added"
+            })
+        );
+
+        assert_eq!(
+            merge_json_props(&defaults, &serde_json::Value::Null),
+            defaults
+        );
+        assert_eq!(
+            merge_json_props(&defaults, &serde_json::json!("scalar")),
+            serde_json::json!("scalar")
+        );
+    }
+
+    #[test]
+    fn interpolate_props_supports_dotted_keys_escaping_raw_mode_and_cursor_options() {
+        let props = serde_json::json!({
+            "headline": "<script>alert(\"x\")</script> & 'ok'",
+            "stats": {
+                "count": 42,
+                "active": true
+            },
+            "flat.key": "direct",
+            "nested": { "obj": { "inner": 1 } }
+        });
+
+        let template = "<h1>{{headline}}</h1><p>{{ stats.count }} / {{stats.active}} / {{flat.key}} / {{missing}} / {{nested.obj}}</p>";
+        let escaped = interpolate_props(
+            template,
+            &props,
+            PropInterpolationOptions {
+                escape_html: true,
+                skip_invalid_span: false,
+            },
+        );
+        assert_eq!(
+            escaped,
+            "<h1>&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;ok&#39;</h1><p>42 / true / direct / {{missing}} / {{nested.obj}}</p>"
+        );
+
+        let raw = interpolate_props(
+            template,
+            &props,
+            PropInterpolationOptions {
+                escape_html: false,
+                skip_invalid_span: true,
+            },
+        );
+        assert_eq!(
+            raw,
+            "<h1><script>alert(\"x\")</script> & 'ok'</h1><p>42 / true / direct / {{missing}} / {{nested.obj}}</p>"
+        );
+
+        // Invalid-key cursor behavior:
+        // - JS object literal `{{a: 1}}` is preserved in both modes.
+        // - Nested `{{bad {{stats.count}}}}` resolves inner `{{stats.count}}` when `skip_invalid_span: false`,
+        //   but skips past the first `}}` when `skip_invalid_span: true`.
+        let nested_template = "const obj = {{a: 1}}; {{bad {{stats.count}}}}";
+        let render_mode = interpolate_props(
+            nested_template,
+            &props,
+            PropInterpolationOptions {
+                escape_html: true,
+                skip_invalid_span: false,
+            },
+        );
+        assert_eq!(render_mode, "const obj = {{a: 1}}; {{bad 42}}");
+
+        let qa_mode = interpolate_props(
+            nested_template,
+            &props,
+            PropInterpolationOptions {
+                escape_html: false,
+                skip_invalid_span: true,
+            },
+        );
+        assert_eq!(qa_mode, "const obj = {{a: 1}}; {{bad {{stats.count}}}}");
     }
 }
