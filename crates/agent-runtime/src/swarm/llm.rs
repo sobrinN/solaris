@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use crate::backend::SolarisBackend;
 use crate::error::AgentError;
 use crate::openrouter::{
-    ChatMessage, ChatRequest, ContentPart, MediaUrlRef, MessageContent, OpenRouterClient,
-    ProviderPreferences, ReasoningConfig, ToolDefinition, truncate_msg,
+    ChatCompletionResponse, ChatMessage, ChatRequest, ContentPart, MediaUrlRef, MessageContent,
+    OpenRouterClient, ProviderPreferences, ReasoningConfig, ToolDefinition, truncate_msg,
 };
 use crate::planner::CreativePlan;
 use crate::skills::{get_skill_resource, skill_references_for_role, skills_for_role};
@@ -22,7 +22,8 @@ use crate::swarm::media_prep::{collect_document_excerpts, prepare_director_media
 use crate::swarm::speech::narration_expected;
 use crate::swarm::{DirectorPlan, SceneSpec, SwarmRunMode, has_broll_candidates};
 use crate::tools::{
-    execute_tool, is_mutating_tool, normalize_tool_name, tools_for_refinement, tools_for_role,
+    ToolOutput, execute_tool, is_mutating_tool, normalize_tool_name, tools_for_refinement,
+    tools_for_role,
 };
 
 const MAX_LLM_VIDEO_PROXY_BYTES: usize = 4 * 1024 * 1024;
@@ -30,6 +31,12 @@ pub(crate) const DIRECTOR_MAX_TOKENS_INITIAL: u32 = 4096;
 pub(crate) const DIRECTOR_MAX_TOKENS_RETRY: u32 = 8192;
 const WORKER_MAX_TOKENS: u32 = 16384;
 const SCENE_WORKER_MAX_TOKENS: u32 = 10240;
+const ALLOWED_SCENE_TOOLS: &[&str] = &[
+    "gfx.place",
+    "gfx.update_clip",
+    "gfx.lint_html",
+    "brand.get_playbook",
+];
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_swarm_log(
@@ -55,21 +62,90 @@ pub(crate) fn emit_swarm_log(
     });
 }
 
-pub(crate) fn route_models(
-    primary: &str,
-    fallbacks: &[String],
-) -> (Option<String>, Option<Vec<String>>) {
+fn dedupe_model_candidates(primary: &str, fallbacks: &[String]) -> Vec<String> {
     let mut ordered = vec![primary.to_string()];
     for fb in fallbacks {
         if !ordered.iter().any(|x| x == fb) {
             ordered.push(fb.clone());
         }
     }
+    ordered
+}
+
+pub(crate) fn route_models(
+    primary: &str,
+    fallbacks: &[String],
+) -> (Option<String>, Option<Vec<String>>) {
+    let ordered = dedupe_model_candidates(primary, fallbacks);
     if ordered.len() > 1 {
         (None, Some(ordered))
     } else {
         (Some(primary.to_string()), None)
     }
+}
+
+fn is_recoverable_truncation_error(err: &AgentError) -> bool {
+    matches!(err, AgentError::StreamError(msg) if {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("truncated")
+            || lower.contains("invalid json")
+            || lower.contains("missing function name")
+    })
+}
+
+fn select_pulse_anchor<S: AsRef<str>>(anchors: &[S], step: usize) -> Option<&str> {
+    (!anchors.is_empty()).then(|| anchors[step % anchors.len()].as_ref())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_chat_with_cursor_pulse(
+    openrouter: &OpenRouterClient,
+    req: &ChatRequest,
+    cancel: &CancellationToken,
+    backend: &Arc<dyn SolarisBackend>,
+    project_id: &str,
+    agent_id: &str,
+    role: AgentRole,
+    anchors: &[&str],
+    label: &str,
+    interval_ms: u64,
+) -> Result<ChatCompletionResponse, AgentError> {
+    let last_pulse_ms = Arc::new(AtomicU64::new(0));
+    let pulse_step = Arc::new(AtomicU32::new(0));
+    let (b, pid, aid, lbl) = (
+        backend.clone(),
+        project_id.to_string(),
+        agent_id.to_string(),
+        label.to_string(),
+    );
+    let anchors: Vec<String> = anchors.iter().map(|a| (*a).to_string()).collect();
+
+    openrouter
+        .chat_stream(req, Some(cancel), |_| {
+            let now = now_epoch_ms();
+            let prev = last_pulse_ms.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= interval_ms
+                && last_pulse_ms
+                    .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                && let Some(anchor) = select_pulse_anchor(
+                    &anchors,
+                    pulse_step.fetch_add(1, Ordering::Relaxed) as usize,
+                )
+            {
+                let (b, pid, aid, anc, lbl) = (
+                    b.clone(),
+                    pid.clone(),
+                    aid.clone(),
+                    anchor.to_string(),
+                    lbl.clone(),
+                );
+                tokio::spawn(async move {
+                    let _ = b.emit_cursor_pulse(&pid, &aid, role, &anc, &lbl).await;
+                });
+            }
+        })
+        .await
 }
 
 fn brand_context_json(brand: &BrandPlaybook) -> serde_json::Value {
@@ -441,10 +517,6 @@ pub(crate) async fn build_openrouter_director_plan(
             ..ChatRequest::default()
         };
 
-        let dir_pulse_ms = Arc::new(AtomicU64::new(0));
-        let dir_pulse_step = Arc::new(AtomicU32::new(0));
-        let dir_backend = backend.clone();
-        let dir_pid = project.id.clone();
         let dir_anchors = if programmatic_visuals {
             [
                 "timeline.track.g1",
@@ -465,33 +537,19 @@ pub(crate) async fn build_openrouter_director_plan(
         } else {
             "planning edit cuts"
         };
-        let resp = match openrouter
-            .chat_stream(&req, Some(cancel), |_| {
-                let now = now_epoch_ms();
-                let prev = dir_pulse_ms.load(Ordering::Relaxed);
-                if now.saturating_sub(prev) >= 520
-                    && dir_pulse_ms
-                        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    let step = dir_pulse_step.fetch_add(1, Ordering::Relaxed) as usize;
-                    let anchor = dir_anchors[step % dir_anchors.len()];
-                    let b = dir_backend.clone();
-                    let pid = dir_pid.clone();
-                    tokio::spawn(async move {
-                        let _ = b
-                            .emit_cursor_pulse(
-                                &pid,
-                                "director-01",
-                                AgentRole::Director,
-                                anchor,
-                                dir_label,
-                            )
-                            .await;
-                    });
-                }
-            })
-            .await
+        let resp = match stream_chat_with_cursor_pulse(
+            openrouter,
+            &req,
+            cancel,
+            backend,
+            &project.id,
+            "director-01",
+            AgentRole::Director,
+            &dir_anchors,
+            dir_label,
+            520,
+        )
+        .await
         {
             Ok(r) => r,
             Err(err) => {
@@ -781,6 +839,503 @@ fn anchor_for_tool_call(
     }
 }
 
+struct WorkerLoopConfig<'a> {
+    backend: &'a Arc<dyn SolarisBackend>,
+    openrouter: &'a OpenRouterClient,
+    model: &'a str,
+    fallbacks: &'a [String],
+    low_reasoning: bool,
+    run_id: &'a str,
+    project_id: &'a str,
+    agent_id: &'a str,
+    role: AgentRole,
+    allowed_tracks: &'a [&'a str],
+    mode: SwarmRunMode,
+    base_anchor: String,
+    max_turns: usize,
+    tools: Vec<ToolDefinition>,
+    meta: CommandMeta,
+    cancel: &'a CancellationToken,
+    ops_counter: &'a Arc<AtomicU32>,
+}
+
+enum WorkerPolicy<'a> {
+    Specialist {
+        programmatic_visuals: bool,
+        target_duration_sec: f64,
+        coverage_nudges: u8,
+    },
+    Scene {
+        clip_id: String,
+        scene: &'a SceneSpec,
+        placed_scene: bool,
+        preflight_needs_fix: bool,
+        preflight_fixes_attempted: u8,
+    },
+}
+
+impl WorkerPolicy<'_> {
+    fn truncation_recovery(
+        &self,
+        agent_id: &str,
+        role: AgentRole,
+        turn: usize,
+        prev: &str,
+        next: &str,
+    ) -> (String, &'static str) {
+        match self {
+            Self::Specialist { .. } => (
+                format!(
+                    "Specialist '{agent_id}' tool call truncated on turn {} ({prev}); recovering on {next} with smaller per-turn calls",
+                    turn + 1
+                ),
+                if role == AgentRole::Gfx {
+                    "Your previous tool call was truncated mid-JSON because the payload was too large. Emit ONLY 1 compact scene per turn by calling `gfx_place` directly (do NOT call `gfx_lint_html` first — `gfx_place` already lints HTML automatically). Keep each scene's `inline_html` concise (~2-4 KB) and continue placing scenes until the full timeline is covered."
+                } else {
+                    "Your previous tool call was truncated or had invalid JSON arguments. Emit 1 smaller, valid JSON tool call per turn and continue."
+                },
+            ),
+            Self::Scene { .. } => (
+                format!(
+                    "Scene worker '{agent_id}' truncated on turn {}; retrying on {next}",
+                    turn + 1
+                ),
+                "Your previous `gfx_place` JSON was truncated. Emit a cleaner, tighter ~2.5 KB `inline_html` scene directly via `gfx_place`.",
+            ),
+        }
+    }
+
+    async fn on_empty_tool_calls(
+        &mut self,
+        cfg: &WorkerLoopConfig<'_>,
+        turn: usize,
+    ) -> Option<String> {
+        if turn + 1 >= cfg.max_turns {
+            return None;
+        }
+        match self {
+            Self::Specialist {
+                programmatic_visuals: true,
+                target_duration_sec,
+                coverage_nudges,
+            } if cfg.role == AgentRole::Gfx && *coverage_nudges < 1 => {
+                let latest = cfg.backend.get_project(cfg.project_id).await.ok()?;
+                let (clips, covered) = measure_track_coverage(&latest, "g1", *target_duration_sec);
+                if clips == 0 || covered < *target_duration_sec * 0.75 {
+                    *coverage_nudges += 1;
+                    let msg = format!(
+                        "{} paused early with {clips} scene(s) covering {covered:.1}s/{target_duration_sec:.1}s; nudging to complete G1",
+                        cfg.agent_id
+                    );
+                    emit_swarm_log(
+                        cfg.backend.as_ref(),
+                        LogLevel::Warn,
+                        "swarm",
+                        cfg.project_id,
+                        cfg.run_id,
+                        Some(cfg.agent_id),
+                        msg,
+                        None,
+                    );
+                    return Some(format!(
+                        "Track `g1` currently has {clips} clip(s) covering only {covered:.1}s of the required {target_duration_sec:.1}s. Call `gfx_place` directly (1-2 scenes per turn, concise ~2-4 KB full-canvas HTML/CSS/SVG/GSAP each) to cover the remaining timeline with ZERO black gaps."
+                    ));
+                }
+                None
+            }
+            Self::Scene {
+                clip_id,
+                scene,
+                placed_scene: false,
+                ..
+            } => Some(format!(
+                "Call `gfx_place` now to place clip `{clip_id}` at `start_sec: {:.2}`, `duration_sec: {:.2}` on `g1`.",
+                scene.start_sec, scene.duration_sec
+            )),
+            Self::Scene {
+                clip_id,
+                preflight_needs_fix: true,
+                preflight_fixes_attempted,
+                ..
+            } if *preflight_fixes_attempted == 0 => {
+                *preflight_fixes_attempted += 1;
+                Some(format!(
+                    "Inspector preflight reported Chromium DOM/motion defects on `{clip_id}`. Call `gfx_update_clip` now to fix those exact selectors before finishing."
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    async fn on_mutating_tool_success(
+        &mut self,
+        cfg: &WorkerLoopConfig<'_>,
+        raw_name: &str,
+        anchor: &str,
+        out: &ToolOutput,
+    ) {
+        let (pid, aid) = (cfg.project_id, cfg.agent_id);
+        match self {
+            Self::Specialist { .. } => {
+                let label: String = out.text.chars().take(28).collect();
+                let _ = cfg
+                    .backend
+                    .emit_cursor_pulse(pid, aid, cfg.role, anchor, &label)
+                    .await;
+            }
+            Self::Scene {
+                scene,
+                placed_scene,
+                preflight_needs_fix,
+                preflight_fixes_attempted,
+                ..
+            } => {
+                let norm = normalize_tool_name(raw_name.trim());
+                if !matches!(norm, "gfx.place" | "gfx.update_clip") {
+                    return;
+                }
+                *placed_scene = true;
+                *preflight_needs_fix = !out
+                    .structured
+                    .get("preflight_passed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let verb = if norm == "gfx.update_clip" {
+                    *preflight_fixes_attempted = preflight_fixes_attempted.saturating_add(1);
+                    "updated"
+                } else {
+                    "placed"
+                };
+                let label = format!("{verb} S{}", scene.scene_index);
+                let _ = cfg
+                    .backend
+                    .emit_cursor_pulse(pid, aid, AgentRole::Gfx, anchor, &label)
+                    .await;
+                if scene.scene_index == 1 && norm == "gfx.place" {
+                    let t = (scene.start_sec + scene.duration_sec * 0.35).max(0.4);
+                    let _ = cfg
+                        .backend
+                        .emit_playhead_seek(pid, t, aid, AgentRole::Gfx)
+                        .await;
+                }
+            }
+        }
+    }
+}
+
+async fn run_worker_turn_loop(
+    cfg: &WorkerLoopConfig<'_>,
+    messages: &mut Vec<ChatMessage>,
+    policy: &mut WorkerPolicy<'_>,
+) -> Result<u32, AgentError> {
+    let model_candidates = dedupe_model_candidates(cfg.model, cfg.fallbacks);
+    let is_specialist = matches!(policy, WorkerPolicy::Specialist { .. });
+    let (max_tokens, temperature) = if is_specialist {
+        (WORKER_MAX_TOKENS, 0.2)
+    } else {
+        (SCENE_WORKER_MAX_TOKENS, 0.25)
+    };
+    let log = |level, src, msg: String, details| {
+        emit_swarm_log(
+            cfg.backend.as_ref(),
+            level,
+            src,
+            cfg.project_id,
+            cfg.run_id,
+            Some(cfg.agent_id),
+            msg,
+            details,
+        );
+    };
+    let (mut active_idx, mut ops, mut tool_errors, mut stream_recoveries) =
+        (0usize, 0u32, 0u32, 0u8);
+
+    for turn in 0..cfg.max_turns {
+        if cfg.cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        let primary = &model_candidates[active_idx];
+        let remaining = model_candidates.get(active_idx + 1..).unwrap_or_default();
+        let use_low_reasoning = cfg.low_reasoning && active_idx == 0;
+        let (req_model, req_models) = if use_low_reasoning {
+            (Some(primary.clone()), None)
+        } else {
+            route_models(primary, remaining)
+        };
+        let req = ChatRequest {
+            model: req_model,
+            models: req_models,
+            messages: messages.clone(),
+            tools: Some(cfg.tools.clone()),
+            session_id: Some(format!("solaris-{}-{}", cfg.project_id, cfg.agent_id)),
+            provider: Some(ProviderPreferences {
+                allow_fallbacks: Some(true),
+                require_parameters: (!use_low_reasoning).then_some(true),
+                ..ProviderPreferences::default()
+            }),
+            reasoning: use_low_reasoning.then(|| ReasoningConfig {
+                effort: Some("low".to_string()),
+                ..ReasoningConfig::default()
+            }),
+            max_tokens: Some(max_tokens),
+            temperature: Some(temperature),
+            ..ChatRequest::default()
+        };
+
+        let pulse_label = match policy {
+            WorkerPolicy::Specialist { .. } => format!("editing turn {}", turn + 1),
+            WorkerPolicy::Scene { scene, .. } => {
+                let title: String = scene.title.chars().take(18).collect();
+                format!("S{}: {title}", scene.scene_index)
+            }
+        };
+        let resp = match stream_chat_with_cursor_pulse(
+            cfg.openrouter,
+            &req,
+            cfg.cancel,
+            cfg.backend,
+            cfg.project_id,
+            cfg.agent_id,
+            cfg.role,
+            &[cfg.base_anchor.as_str()],
+            &pulse_label,
+            450,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if is_recoverable_truncation_error(&err)
+                    && stream_recoveries < 2
+                    && turn + 1 < cfg.max_turns
+                {
+                    stream_recoveries += 1;
+                    tool_errors += 1;
+                    let prev = primary.clone();
+                    if active_idx + 1 < model_candidates.len() {
+                        active_idx += 1;
+                        strip_reasoning_details(messages);
+                    }
+                    let next = &model_candidates[active_idx];
+                    let (warn_msg, coaching) =
+                        policy.truncation_recovery(cfg.agent_id, cfg.role, turn, &prev, next);
+                    log(
+                        LogLevel::Warn,
+                        "openrouter",
+                        warn_msg,
+                        Some(err.to_string()),
+                    );
+                    push_coaching_user_message(messages, coaching);
+                    continue;
+                }
+                let fatal_msg = if is_specialist {
+                    format!(
+                        "Specialist '{}' OpenRouter error on turn {}: {err}",
+                        cfg.agent_id,
+                        turn + 1
+                    )
+                } else {
+                    format!("Scene worker '{}' OpenRouter error: {err}", cfg.agent_id)
+                };
+                log(
+                    LogLevel::Error,
+                    "openrouter",
+                    fatal_msg,
+                    Some(format!("model={primary}")),
+                );
+                return Err(err);
+            }
+        };
+
+        let served = resp.model.as_deref().unwrap_or(primary).to_string();
+        let finish_reason = resp.finish_reason().unwrap_or("unknown").to_string();
+        let usage = resp.usage_summary();
+        let Some(choice) = resp.choices.into_iter().next() else {
+            break;
+        };
+        let assistant_msg = choice.message;
+        let tool_calls = assistant_msg.tool_calls.clone().unwrap_or_default();
+        let turn_details = is_specialist
+            .then(|| {
+                assistant_msg
+                    .content
+                    .as_ref()
+                    .map(|c| c.as_text())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .flatten();
+        let turn_level = if finish_reason == "length" {
+            LogLevel::Warn
+        } else {
+            LogLevel::Debug
+        };
+        let turn_msg = format!(
+            "{} turn {} ({served}, finish={finish_reason}, {usage}, {} tool call(s))",
+            cfg.agent_id,
+            turn + 1,
+            tool_calls.len()
+        );
+        log(turn_level, "openrouter", turn_msg, turn_details);
+
+        messages.push(assistant_msg);
+        if tool_calls.is_empty() {
+            if let Some(nudge) = policy.on_empty_tool_calls(cfg, turn).await {
+                messages.push(ChatMessage::user_text(nudge));
+                continue;
+            }
+            break;
+        }
+
+        let mut captured_images: Vec<String> = Vec::new();
+        for tc in tool_calls {
+            if cfg.cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            let raw_args = tc.function.arguments.trim();
+            let parsed: Result<serde_json::Value, _> = if raw_args.is_empty() {
+                Ok(json!({}))
+            } else {
+                serde_json::from_str(raw_args)
+            };
+            let mut args = match parsed {
+                Ok(v) => v,
+                Err(e) => {
+                    tool_errors += 1;
+                    if is_specialist {
+                        let msg = format!(
+                            "Tool '{}' received malformed JSON args: {e}",
+                            tc.function.name
+                        );
+                        log(LogLevel::Warn, "tool", msg, Some(truncate_msg(raw_args)));
+                    }
+                    let reply = json!({ "ok": false, "error": format!("invalid tool JSON arguments: {e}") }).to_string();
+                    messages.push(ChatMessage::tool_result(tc.id, reply));
+                    continue;
+                }
+            };
+            if let WorkerPolicy::Scene { clip_id, scene, .. } = policy {
+                let norm = normalize_tool_name(tc.function.name.trim());
+                if !ALLOWED_SCENE_TOOLS.contains(&norm) {
+                    tool_errors += 1;
+                    let err = format!(
+                        "scene micro-agent '{}' is not permitted to invoke tool '{norm}'",
+                        cfg.agent_id
+                    );
+                    messages.push(ChatMessage::tool_result(
+                        tc.id,
+                        json!({ "ok": false, "error": err }).to_string(),
+                    ));
+                    continue;
+                }
+                if matches!(norm, "gfx.place" | "gfx.update_clip") {
+                    normalize_programmatic_gfx_place_args(&mut args, clip_id, scene);
+                }
+            }
+            if let Err(e) = validate_worker_tool_scope(
+                cfg.role,
+                &tc.function.name,
+                &args,
+                cfg.allowed_tracks,
+                cfg.mode,
+            ) {
+                tool_errors += 1;
+                if is_specialist {
+                    log(
+                        LogLevel::Warn,
+                        "tool",
+                        format!("Blocked out-of-scope tool '{}': {e}", tc.function.name),
+                        None,
+                    );
+                }
+                messages.push(ChatMessage::tool_result(
+                    tc.id,
+                    json!({ "ok": false, "error": e }).to_string(),
+                ));
+                continue;
+            }
+
+            let anchor = anchor_for_tool_call(cfg.role, &tc.function.name, &args, &cfg.base_anchor);
+            let tool_res = tokio::select! {
+                _ = cfg.cancel.cancelled() => return Err(AgentError::Cancelled),
+                r = execute_tool(cfg.backend.as_ref(), &tc.function.name, args, cfg.meta.clone()) => r,
+            };
+            let reply_str = match tool_res {
+                Ok(out) => {
+                    if is_mutating_tool(&tc.function.name) {
+                        ops += 1;
+                        cfg.ops_counter.fetch_add(1, Ordering::Relaxed);
+                        policy
+                            .on_mutating_tool_success(cfg, &tc.function.name, &anchor, &out)
+                            .await;
+                    }
+                    log(
+                        LogLevel::Info,
+                        "tool",
+                        format!("{}: {}", tc.function.name, out.text),
+                        None,
+                    );
+                    if is_specialist {
+                        captured_images
+                            .extend(out.all_images_base64().into_iter().map(str::to_string));
+                    }
+                    json!({ "ok": true, "summary": out.text, "data": out.structured }).to_string()
+                }
+                Err(err) => {
+                    tool_errors += 1;
+                    log(
+                        LogLevel::Warn,
+                        "tool",
+                        format!("Tool '{}' failed: {err}", tc.function.name),
+                        None,
+                    );
+                    json!({ "ok": false, "error": err.to_string() }).to_string()
+                }
+            };
+            messages.push(ChatMessage::tool_result(tc.id, reply_str));
+        }
+
+        if !captured_images.is_empty() {
+            let mut img_parts = vec![ContentPart::text(
+                "Captured frame(s) from your tool call above for visual inspection:",
+            )];
+            img_parts.extend(captured_images.into_iter().take(6).map(|b64| {
+                ContentPart::ImageUrl {
+                    image_url: MediaUrlRef {
+                        url: format!("data:image/png;base64,{b64}"),
+                    },
+                }
+            }));
+            messages.push(ChatMessage::user_parts(img_parts));
+        }
+
+        if matches!(
+            policy,
+            WorkerPolicy::Scene { placed_scene: true, preflight_needs_fix, preflight_fixes_attempted, .. }
+                if !*preflight_needs_fix || *preflight_fixes_attempted >= 1
+        ) {
+            break;
+        }
+    }
+
+    match policy {
+        WorkerPolicy::Specialist { .. } if ops == 0 && tool_errors > 0 => {
+            Err(AgentError::ToolError(format!(
+                "specialist '{}' committed 0 mutating ops ({tool_errors} tool error(s))",
+                cfg.agent_id
+            )))
+        }
+        WorkerPolicy::Scene {
+            scene,
+            placed_scene: false,
+            ..
+        } => Err(AgentError::ToolError(format!(
+            "scene worker '{}' did not place scene {} ({tool_errors} tool error(s))",
+            cfg.agent_id, scene.scene_index
+        ))),
+        _ => Ok(ops),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_llm_worker_loop(
     backend: &Arc<dyn SolarisBackend>,
@@ -996,342 +1551,31 @@ pub(crate) async fn run_llm_worker_loop(
         role,
         reason: Some("swarm worker".to_string()),
     };
-    let mut model_candidates: Vec<String> = vec![model.to_string()];
-    for fb in fallbacks {
-        if !model_candidates.iter().any(|x| x == fb) {
-            model_candidates.push(fb.clone());
-        }
-    }
-    let base_anchor = default_anchor_for_role(role, allowed_tracks);
-    let mut active_model_idx: usize = 0;
-    let mut mutating_ops_succeeded = 0u32;
-    let mut tool_errors = 0u32;
-    let mut stream_recoveries = 0u8;
-    let mut coverage_nudges = 0u8;
-
-    for turn in 0..max_turns {
-        if cancel.is_cancelled() {
-            return Err(AgentError::Cancelled);
-        }
-        let current_primary = &model_candidates[active_model_idx];
-        let remaining_fallbacks = if active_model_idx + 1 < model_candidates.len() {
-            &model_candidates[active_model_idx + 1..]
-        } else {
-            &[]
-        };
-        let use_low_reasoning = low_reasoning && active_model_idx == 0;
-        let (req_model, req_models) = if use_low_reasoning {
-            (Some(current_primary.clone()), None)
-        } else {
-            route_models(current_primary, remaining_fallbacks)
-        };
-        let req = ChatRequest {
-            model: req_model,
-            models: req_models,
-            messages: messages.clone(),
-            tools: Some(tools.clone()),
-            session_id: Some(format!("solaris-{}-{agent_id}", project.id)),
-            provider: Some(ProviderPreferences {
-                allow_fallbacks: Some(true),
-                require_parameters: if use_low_reasoning { None } else { Some(true) },
-                ..ProviderPreferences::default()
-            }),
-            reasoning: use_low_reasoning.then(|| ReasoningConfig {
-                effort: Some("low".to_string()),
-                ..ReasoningConfig::default()
-            }),
-            max_tokens: Some(WORKER_MAX_TOKENS),
-            temperature: Some(0.2),
-            ..ChatRequest::default()
-        };
-
-        let last_pulse_ms = Arc::new(AtomicU64::new(0));
-        let pulse_backend = backend.clone();
-        let pulse_pid = project.id.clone();
-        let pulse_agent = agent_id.to_string();
-        let pulse_anchor = base_anchor.clone();
-        let pulse_label = format!("editing turn {}", turn + 1);
-
-        let resp = match openrouter
-            .chat_stream(&req, Some(cancel), |_| {
-                let now = now_epoch_ms();
-                let prev = last_pulse_ms.load(Ordering::Relaxed);
-                if now.saturating_sub(prev) >= 450
-                    && last_pulse_ms
-                        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    let b = pulse_backend.clone();
-                    let pid = pulse_pid.clone();
-                    let aid = pulse_agent.clone();
-                    let anc = pulse_anchor.clone();
-                    let lbl = pulse_label.clone();
-                    tokio::spawn(async move {
-                        let _ = b.emit_cursor_pulse(&pid, &aid, role, &anc, &lbl).await;
-                    });
-                }
-            })
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                let is_recoverable_truncation = matches!(&err, AgentError::StreamError(msg) if {
-                    let lower = msg.to_ascii_lowercase();
-                    lower.contains("truncated")
-                        || lower.contains("invalid json")
-                        || lower.contains("missing function name")
-                });
-                if is_recoverable_truncation && stream_recoveries < 2 && turn + 1 < max_turns {
-                    stream_recoveries += 1;
-                    tool_errors += 1;
-                    let prev_model = current_primary.clone();
-                    if active_model_idx + 1 < model_candidates.len() {
-                        active_model_idx += 1;
-                        strip_reasoning_details(&mut messages);
-                    }
-                    let next_model = &model_candidates[active_model_idx];
-                    emit_swarm_log(
-                        backend.as_ref(),
-                        LogLevel::Warn,
-                        "openrouter",
-                        &project.id,
-                        run_id,
-                        Some(agent_id),
-                        format!(
-                            "Specialist '{agent_id}' tool call truncated on turn {} ({prev_model}); recovering on {next_model} with smaller per-turn calls",
-                            turn + 1
-                        ),
-                        Some(err.to_string()),
-                    );
-                    let coaching = if role == AgentRole::Gfx {
-                        "Your previous tool call was truncated mid-JSON because the payload was too large. Emit ONLY 1 compact scene per turn by calling `gfx_place` directly (do NOT call `gfx_lint_html` first — `gfx_place` already lints HTML automatically). Keep each scene's `inline_html` concise (~2-4 KB) and continue placing scenes until the full timeline is covered."
-                    } else {
-                        "Your previous tool call was truncated or had invalid JSON arguments. Emit 1 smaller, valid JSON tool call per turn and continue."
-                    };
-                    push_coaching_user_message(&mut messages, coaching);
-                    continue;
-                }
-                emit_swarm_log(
-                    backend.as_ref(),
-                    LogLevel::Error,
-                    "openrouter",
-                    &project.id,
-                    run_id,
-                    Some(agent_id),
-                    format!(
-                        "Specialist '{agent_id}' OpenRouter error on turn {}: {err}",
-                        turn + 1
-                    ),
-                    Some(format!("model={current_primary}")),
-                );
-                return Err(err);
-            }
-        };
-
-        let served_model = resp.model.as_deref().unwrap_or(current_primary).to_string();
-        let finish_reason = resp.finish_reason().unwrap_or("unknown").to_string();
-        let usage = resp.usage_summary();
-
-        let Some(choice) = resp.choices.into_iter().next() else {
-            break;
-        };
-        let assistant_msg = choice.message;
-        let tool_calls = assistant_msg.tool_calls.clone().unwrap_or_default();
-
-        emit_swarm_log(
-            backend.as_ref(),
-            if finish_reason == "length" {
-                LogLevel::Warn
-            } else {
-                LogLevel::Debug
-            },
-            "openrouter",
-            &project.id,
-            run_id,
-            Some(agent_id),
-            format!(
-                "{agent_id} turn {} ({served_model}, finish={finish_reason}, {usage}, {} tool call(s))",
-                turn + 1,
-                tool_calls.len()
-            ),
-            assistant_msg
-                .content
-                .as_ref()
-                .map(|c| c.as_text())
-                .filter(|s| !s.trim().is_empty()),
-        );
-
-        messages.push(assistant_msg);
-
-        if tool_calls.is_empty() {
-            if programmatic_visuals
-                && role == AgentRole::Gfx
-                && coverage_nudges < 1
-                && turn + 1 < max_turns
-                && let Ok(latest) = backend.get_project(&project.id).await
-            {
-                let (clip_count, covered_sec) =
-                    measure_track_coverage(&latest, "g1", target_duration_sec);
-                if clip_count == 0 || covered_sec < target_duration_sec * 0.75 {
-                    coverage_nudges += 1;
-                    emit_swarm_log(
-                        backend.as_ref(),
-                        LogLevel::Warn,
-                        "swarm",
-                        &project.id,
-                        run_id,
-                        Some(agent_id),
-                        format!(
-                            "{agent_id} paused early with {clip_count} scene(s) covering {covered_sec:.1}s/{target_duration_sec:.1}s; nudging to complete G1"
-                        ),
-                        None,
-                    );
-                    messages.push(ChatMessage::user_text(format!(
-                        "Track `g1` currently has {clip_count} clip(s) covering only {covered_sec:.1}s of the required {target_duration_sec:.1}s. Call `gfx_place` directly (1-2 scenes per turn, concise ~2-4 KB full-canvas HTML/CSS/SVG/GSAP each) to cover the remaining timeline with ZERO black gaps."
-                    )));
-                    continue;
-                }
-            }
-            break;
-        }
-
-        let mut captured_images: Vec<(String, String)> = Vec::new();
-
-        for tc in tool_calls {
-            if cancel.is_cancelled() {
-                return Err(AgentError::Cancelled);
-            }
-            let raw_args = tc.function.arguments.trim();
-            let parsed_args: Result<serde_json::Value, _> = if raw_args.is_empty() {
-                Ok(json!({}))
-            } else {
-                serde_json::from_str(raw_args)
-            };
-
-            let reply_str = match parsed_args {
-                Err(parse_err) => {
-                    tool_errors += 1;
-                    emit_swarm_log(
-                        backend.as_ref(),
-                        LogLevel::Warn,
-                        "tool",
-                        &project.id,
-                        run_id,
-                        Some(agent_id),
-                        format!(
-                            "Tool '{}' received malformed JSON args: {parse_err}",
-                            tc.function.name
-                        ),
-                        Some(truncate_msg(raw_args)),
-                    );
-                    json!({ "ok": false, "error": format!("invalid tool JSON arguments: {parse_err}") })
-                        .to_string()
-                }
-                Ok(args) => {
-                    if let Err(scope_err) = validate_worker_tool_scope(
-                        role,
-                        &tc.function.name,
-                        &args,
-                        allowed_tracks,
-                        mode,
-                    ) {
-                        tool_errors += 1;
-                        emit_swarm_log(
-                            backend.as_ref(),
-                            LogLevel::Warn,
-                            "tool",
-                            &project.id,
-                            run_id,
-                            Some(agent_id),
-                            format!(
-                                "Blocked out-of-scope tool '{}': {scope_err}",
-                                tc.function.name
-                            ),
-                            None,
-                        );
-                        json!({ "ok": false, "error": scope_err }).to_string()
-                    } else {
-                        let tool_anchor =
-                            anchor_for_tool_call(role, &tc.function.name, &args, &base_anchor);
-                        let tool_res = tokio::select! {
-                            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                            r = execute_tool(backend.as_ref(), &tc.function.name, args, meta.clone()) => r,
-                        };
-                        match tool_res {
-                            Ok(out) => {
-                                if is_mutating_tool(&tc.function.name) {
-                                    mutating_ops_succeeded += 1;
-                                    ops_counter.fetch_add(1, Ordering::Relaxed);
-                                    let _ = backend
-                                        .emit_cursor_pulse(
-                                            &project.id,
-                                            agent_id,
-                                            role,
-                                            &tool_anchor,
-                                            &out.text.chars().take(28).collect::<String>(),
-                                        )
-                                        .await;
-                                }
-                                emit_swarm_log(
-                                    backend.as_ref(),
-                                    LogLevel::Info,
-                                    "tool",
-                                    &project.id,
-                                    run_id,
-                                    Some(agent_id),
-                                    format!("{}: {}", tc.function.name, out.text),
-                                    None,
-                                );
-                                for b64 in out.all_images_base64() {
-                                    captured_images
-                                        .push((tc.function.name.clone(), b64.to_string()));
-                                }
-                                json!({ "ok": true, "summary": out.text, "data": out.structured })
-                                    .to_string()
-                            }
-                            Err(err) => {
-                                tool_errors += 1;
-                                emit_swarm_log(
-                                    backend.as_ref(),
-                                    LogLevel::Warn,
-                                    "tool",
-                                    &project.id,
-                                    run_id,
-                                    Some(agent_id),
-                                    format!("Tool '{}' failed: {err}", tc.function.name),
-                                    None,
-                                );
-                                json!({ "ok": false, "error": err.to_string() }).to_string()
-                            }
-                        }
-                    }
-                }
-            };
-            messages.push(ChatMessage::tool_result(tc.id, reply_str));
-        }
-
-        if !captured_images.is_empty() {
-            let mut img_parts = vec![ContentPart::text(
-                "Captured frame(s) from your tool call above for visual inspection:",
-            )];
-            for (_, b64) in captured_images.into_iter().take(6) {
-                img_parts.push(ContentPart::ImageUrl {
-                    image_url: MediaUrlRef {
-                        url: format!("data:image/png;base64,{b64}"),
-                    },
-                });
-            }
-            messages.push(ChatMessage::user_parts(img_parts));
-        }
-    }
-
-    if mutating_ops_succeeded == 0 && tool_errors > 0 {
-        return Err(AgentError::ToolError(format!(
-            "specialist '{agent_id}' committed 0 mutating ops ({tool_errors} tool error(s))"
-        )));
-    }
-
-    Ok(mutating_ops_succeeded)
+    let cfg = WorkerLoopConfig {
+        backend,
+        openrouter,
+        model,
+        fallbacks,
+        low_reasoning,
+        run_id,
+        project_id: &project.id,
+        agent_id,
+        role,
+        allowed_tracks,
+        mode,
+        base_anchor: default_anchor_for_role(role, allowed_tracks),
+        max_turns,
+        tools,
+        meta,
+        cancel,
+        ops_counter,
+    };
+    let mut policy = WorkerPolicy::Specialist {
+        programmatic_visuals,
+        target_duration_sec,
+        coverage_nudges: 0,
+    };
+    run_worker_turn_loop(&cfg, &mut messages, &mut policy).await
 }
 
 /// Dedicated high-craft micro-agent that authors and places a SINGLE programmatic full-canvas
@@ -1459,15 +1703,9 @@ pub(crate) async fn run_programmatic_scene_worker(
         ChatMessage::system_cached(system_prompt),
         ChatMessage::user_text(user_prompt),
     ];
-    let allowed_scene_tools: &[&str] = &[
-        "gfx.place",
-        "gfx.update_clip",
-        "gfx.lint_html",
-        "brand.get_playbook",
-    ];
     let tools: Vec<_> = tools_for_role(AgentRole::Gfx)
         .into_iter()
-        .filter(|t| allowed_scene_tools.contains(&normalize_tool_name(&t.function.name)))
+        .filter(|t| ALLOWED_SCENE_TOOLS.contains(&normalize_tool_name(&t.function.name)))
         .collect();
     let meta = CommandMeta {
         agent_id: mutation_agent_id.to_string(),
@@ -1478,337 +1716,33 @@ pub(crate) async fn run_programmatic_scene_worker(
         )),
     };
 
-    let mut model_candidates: Vec<String> = vec![model.to_string()];
-    for fb in fallbacks {
-        if !model_candidates.iter().any(|x| x == fb) {
-            model_candidates.push(fb.clone());
-        }
-    }
-    let mut active_model_idx: usize = 0;
-    let mut placed_scene = false;
-    let mut preflight_needs_fix = false;
-    let mut preflight_fixes_attempted = 0u8;
-    let mut mutating_ops_succeeded = 0u32;
-    let mut tool_errors = 0u32;
-    let mut stream_recoveries = 0u8;
-    let max_turns = 5usize;
-
-    for turn in 0..max_turns {
-        if cancel.is_cancelled() {
-            return Err(AgentError::Cancelled);
-        }
-        let current_primary = &model_candidates[active_model_idx];
-        let remaining_fallbacks = if active_model_idx + 1 < model_candidates.len() {
-            &model_candidates[active_model_idx + 1..]
-        } else {
-            &[]
-        };
-        let use_low_reasoning = low_reasoning && active_model_idx == 0;
-        let (req_model, req_models) = if use_low_reasoning {
-            (Some(current_primary.clone()), None)
-        } else {
-            route_models(current_primary, remaining_fallbacks)
-        };
-        let req = ChatRequest {
-            model: req_model,
-            models: req_models,
-            messages: messages.clone(),
-            tools: Some(tools.clone()),
-            session_id: Some(format!("solaris-{}-{agent_id}", project.id)),
-            provider: Some(ProviderPreferences {
-                allow_fallbacks: Some(true),
-                require_parameters: if use_low_reasoning { None } else { Some(true) },
-                ..ProviderPreferences::default()
-            }),
-            reasoning: use_low_reasoning.then(|| ReasoningConfig {
-                effort: Some("low".to_string()),
-                ..ReasoningConfig::default()
-            }),
-            max_tokens: Some(SCENE_WORKER_MAX_TOKENS),
-            temperature: Some(0.25),
-            ..ChatRequest::default()
-        };
-
-        let last_pulse_ms = Arc::new(AtomicU64::new(0));
-        let pulse_backend = backend.clone();
-        let pulse_pid = project.id.clone();
-        let pulse_agent = agent_id.to_string();
-        let pulse_anchor = scene_anchor.clone();
-        let pulse_label = format!(
-            "S{}: {}",
-            scene.scene_index,
-            scene.title.chars().take(18).collect::<String>()
-        );
-
-        let resp = match openrouter
-            .chat_stream(&req, Some(cancel), |_| {
-                let now = now_epoch_ms();
-                let prev = last_pulse_ms.load(Ordering::Relaxed);
-                if now.saturating_sub(prev) >= 450
-                    && last_pulse_ms
-                        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    let b = pulse_backend.clone();
-                    let pid = pulse_pid.clone();
-                    let aid = pulse_agent.clone();
-                    let anc = pulse_anchor.clone();
-                    let lbl = pulse_label.clone();
-                    tokio::spawn(async move {
-                        let _ = b
-                            .emit_cursor_pulse(&pid, &aid, AgentRole::Gfx, &anc, &lbl)
-                            .await;
-                    });
-                }
-            })
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                let is_recoverable_truncation = matches!(&err, AgentError::StreamError(msg) if {
-                    let lower = msg.to_ascii_lowercase();
-                    lower.contains("truncated")
-                        || lower.contains("invalid json")
-                        || lower.contains("missing function name")
-                });
-                if is_recoverable_truncation && stream_recoveries < 2 && turn + 1 < max_turns {
-                    stream_recoveries += 1;
-                    tool_errors += 1;
-                    if active_model_idx + 1 < model_candidates.len() {
-                        active_model_idx += 1;
-                        strip_reasoning_details(&mut messages);
-                    }
-                    emit_swarm_log(
-                        backend.as_ref(),
-                        LogLevel::Warn,
-                        "openrouter",
-                        &project.id,
-                        run_id,
-                        Some(agent_id),
-                        format!(
-                            "Scene worker '{agent_id}' truncated on turn {}; retrying on {}",
-                            turn + 1,
-                            model_candidates[active_model_idx]
-                        ),
-                        Some(err.to_string()),
-                    );
-                    push_coaching_user_message(
-                        &mut messages,
-                        "Your previous `gfx_place` JSON was truncated. Emit a cleaner, tighter ~2.5 KB `inline_html` scene directly via `gfx_place`.",
-                    );
-                    continue;
-                }
-                emit_swarm_log(
-                    backend.as_ref(),
-                    LogLevel::Error,
-                    "openrouter",
-                    &project.id,
-                    run_id,
-                    Some(agent_id),
-                    format!("Scene worker '{agent_id}' OpenRouter error: {err}"),
-                    Some(format!("model={current_primary}")),
-                );
-                return Err(err);
-            }
-        };
-
-        let served_model = resp.model.as_deref().unwrap_or(current_primary).to_string();
-        let finish_reason = resp.finish_reason().unwrap_or("unknown").to_string();
-        let usage = resp.usage_summary();
-        let Some(choice) = resp.choices.into_iter().next() else {
-            break;
-        };
-        let assistant_msg = choice.message;
-        let tool_calls = assistant_msg.tool_calls.clone().unwrap_or_default();
-
-        emit_swarm_log(
-            backend.as_ref(),
-            if finish_reason == "length" {
-                LogLevel::Warn
-            } else {
-                LogLevel::Debug
-            },
-            "openrouter",
-            &project.id,
-            run_id,
-            Some(agent_id),
-            format!(
-                "{agent_id} turn {} ({served_model}, finish={finish_reason}, {usage}, {} tool call(s))",
-                turn + 1,
-                tool_calls.len()
-            ),
-            None,
-        );
-
-        messages.push(assistant_msg);
-        if tool_calls.is_empty() {
-            if !placed_scene && turn + 1 < max_turns {
-                messages.push(ChatMessage::user_text(format!(
-                    "Call `gfx_place` now to place clip `{clip_id}` at `start_sec: {:.2}`, `duration_sec: {:.2}` on `g1`.",
-                    scene.start_sec, scene.duration_sec
-                )));
-                continue;
-            }
-            if preflight_needs_fix && preflight_fixes_attempted == 0 && turn + 1 < max_turns {
-                preflight_fixes_attempted += 1;
-                messages.push(ChatMessage::user_text(format!(
-                    "Inspector preflight reported Chromium DOM/motion defects on `{clip_id}`. Call `gfx_update_clip` now to fix those exact selectors before finishing."
-                )));
-                continue;
-            }
-            break;
-        }
-
-        for tc in tool_calls {
-            if cancel.is_cancelled() {
-                return Err(AgentError::Cancelled);
-            }
-            let raw_args = tc.function.arguments.trim();
-            let parsed_args: Result<serde_json::Value, _> = if raw_args.is_empty() {
-                Ok(json!({}))
-            } else {
-                serde_json::from_str(raw_args)
-            };
-            let reply_str = match parsed_args {
-                Err(parse_err) => {
-                    tool_errors += 1;
-                    json!({ "ok": false, "error": format!("invalid tool JSON arguments: {parse_err}") })
-                        .to_string()
-                }
-                Ok(mut args) => {
-                    // Enforce exact scene window & clip_id on `gfx_place` so parallel scene agents
-                    // never collide on duplicate clip IDs or leave timestamp gaps.
-                    let norm_name = normalize_tool_name(tc.function.name.trim());
-                    if !allowed_scene_tools.contains(&norm_name) {
-                        tool_errors += 1;
-                        json!({
-                            "ok": false,
-                            "error": format!("scene micro-agent '{agent_id}' is not permitted to invoke tool '{norm_name}'")
-                        })
-                        .to_string()
-                    } else {
-                        if norm_name == "gfx.place" || norm_name == "gfx.update_clip" {
-                            normalize_programmatic_gfx_place_args(&mut args, &clip_id, scene);
-                        }
-
-                        if let Err(scope_err) = validate_worker_tool_scope(
-                            AgentRole::Gfx,
-                            &tc.function.name,
-                            &args,
-                            &["g1"],
-                            SwarmRunMode::Generate,
-                        ) {
-                            tool_errors += 1;
-                            json!({ "ok": false, "error": scope_err }).to_string()
-                        } else {
-                            let tool_anchor = anchor_for_tool_call(
-                                AgentRole::Gfx,
-                                &tc.function.name,
-                                &args,
-                                &scene_anchor,
-                            );
-                            let tool_res = tokio::select! {
-                                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                                r = execute_tool(backend.as_ref(), &tc.function.name, args, meta.clone()) => r,
-                            };
-                            match tool_res {
-                                Ok(out) => {
-                                    if is_mutating_tool(&tc.function.name) {
-                                        mutating_ops_succeeded += 1;
-                                        ops_counter.fetch_add(1, Ordering::Relaxed);
-                                        if norm_name == "gfx.place"
-                                            || norm_name == "gfx.update_clip"
-                                        {
-                                            placed_scene = true;
-                                            let preflight_ok = out
-                                                .structured
-                                                .get("preflight_passed")
-                                                .and_then(|v| v.as_bool())
-                                                .unwrap_or(true);
-                                            preflight_needs_fix = !preflight_ok;
-                                            if norm_name == "gfx.update_clip" {
-                                                preflight_fixes_attempted =
-                                                    preflight_fixes_attempted.saturating_add(1);
-                                            }
-                                            let _ = backend
-                                                .emit_cursor_pulse(
-                                                    &project.id,
-                                                    agent_id,
-                                                    AgentRole::Gfx,
-                                                    &tool_anchor,
-                                                    &format!(
-                                                        "{} S{}",
-                                                        if norm_name == "gfx.update_clip" {
-                                                            "updated"
-                                                        } else {
-                                                            "placed"
-                                                        },
-                                                        scene.scene_index
-                                                    ),
-                                                )
-                                                .await;
-                                            if scene.scene_index == 1 && norm_name == "gfx.place" {
-                                                let preview_t = (scene.start_sec
-                                                    + scene.duration_sec * 0.35)
-                                                    .max(0.4);
-                                                let _ = backend
-                                                    .emit_playhead_seek(
-                                                        &project.id,
-                                                        preview_t,
-                                                        agent_id,
-                                                        AgentRole::Gfx,
-                                                    )
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                    emit_swarm_log(
-                                        backend.as_ref(),
-                                        LogLevel::Info,
-                                        "tool",
-                                        &project.id,
-                                        run_id,
-                                        Some(agent_id),
-                                        format!("{}: {}", tc.function.name, out.text),
-                                        None,
-                                    );
-                                    json!({ "ok": true, "summary": out.text, "data": out.structured })
-                                        .to_string()
-                                }
-                                Err(err) => {
-                                    tool_errors += 1;
-                                    emit_swarm_log(
-                                        backend.as_ref(),
-                                        LogLevel::Warn,
-                                        "tool",
-                                        &project.id,
-                                        run_id,
-                                        Some(agent_id),
-                                        format!("Tool '{}' failed: {err}", tc.function.name),
-                                        None,
-                                    );
-                                    json!({ "ok": false, "error": err.to_string() }).to_string()
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            messages.push(ChatMessage::tool_result(tc.id, reply_str));
-        }
-
-        if placed_scene && (!preflight_needs_fix || preflight_fixes_attempted >= 1) {
-            break;
-        }
-    }
-
-    if !placed_scene {
-        return Err(AgentError::ToolError(format!(
-            "scene worker '{agent_id}' did not place scene {} ({tool_errors} tool error(s))",
-            scene.scene_index
-        )));
-    }
-    Ok(mutating_ops_succeeded)
+    let cfg = WorkerLoopConfig {
+        backend,
+        openrouter,
+        model,
+        fallbacks,
+        low_reasoning,
+        run_id,
+        project_id: &project.id,
+        agent_id,
+        role: AgentRole::Gfx,
+        allowed_tracks: &["g1"],
+        mode: SwarmRunMode::Generate,
+        base_anchor: scene_anchor,
+        max_turns: 5,
+        tools,
+        meta,
+        cancel,
+        ops_counter,
+    };
+    let mut policy = WorkerPolicy::Scene {
+        clip_id,
+        scene,
+        placed_scene: false,
+        preflight_needs_fix: false,
+        preflight_fixes_attempted: 0,
+    };
+    run_worker_turn_loop(&cfg, &mut messages, &mut policy).await
 }
 
 pub(crate) fn normalize_programmatic_gfx_place_args(
@@ -2302,5 +2236,67 @@ mod tests {
             args.get("asset_id").is_none(),
             "hallucinated asset_id must be stripped when inline_html is present"
         );
+    }
+
+    #[test]
+    fn dedupe_model_candidates_preserves_order_and_removes_duplicates() {
+        let fallbacks = ["model/primary", "model/a", "model/b", "model/a"].map(str::to_string);
+        assert_eq!(
+            dedupe_model_candidates("model/primary", &fallbacks),
+            vec!["model/primary", "model/a", "model/b"]
+        );
+        assert_eq!(
+            dedupe_model_candidates("model/solo", &[]),
+            vec!["model/solo"]
+        );
+    }
+
+    #[test]
+    fn is_recoverable_truncation_error_matches_expected_stream_errors() {
+        for msg in [
+            "Tool call JSON was TRUNCATED mid-payload",
+            "Invalid JSON arguments in stream",
+            "stream chunk missing function name",
+        ] {
+            assert!(is_recoverable_truncation_error(&AgentError::StreamError(
+                msg.to_string()
+            )));
+        }
+        assert!(!is_recoverable_truncation_error(&AgentError::StreamError(
+            "reset".to_string()
+        )));
+        assert!(!is_recoverable_truncation_error(&AgentError::Cancelled));
+        assert!(!is_recoverable_truncation_error(&AgentError::ToolError(
+            "truncated".to_string()
+        )));
+    }
+
+    #[test]
+    fn select_pulse_anchor_cycles_through_anchors_and_handles_empty() {
+        let anchors = [
+            "timeline.track.g1",
+            "timeline.track.t2",
+            "timeline.track.t1",
+            "effects.library",
+        ];
+        let got: Vec<_> = (0..6)
+            .map(|step| select_pulse_anchor(&anchors, step))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                Some("timeline.track.g1"),
+                Some("timeline.track.t2"),
+                Some("timeline.track.t1"),
+                Some("effects.library"),
+                Some("timeline.track.g1"),
+                Some("timeline.track.t2"),
+            ]
+        );
+        assert_eq!(
+            select_pulse_anchor(&["timeline.track.g1@0.00"], 5),
+            Some("timeline.track.g1@0.00")
+        );
+        assert_eq!(select_pulse_anchor(&([] as [&str; 0]), 0), None);
     }
 }

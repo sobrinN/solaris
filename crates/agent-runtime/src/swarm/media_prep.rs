@@ -101,17 +101,18 @@ pub(crate) async fn collect_document_excerpts(
         return Ok(Vec::new());
     }
 
+    type DocExcerptFuture<'a> = BoxFuture<'a, (String, String, Result<Option<String>, AgentError>)>;
+
     let project_id = project.id.as_str();
-    let futures: Vec<BoxFuture<'_, (String, String, Result<Option<String>, AgentError>)>> = docs
+    let futures: Vec<DocExcerptFuture<'_>> = docs
         .into_iter()
         .map(|(doc_id, doc_name)| {
-            let fut: BoxFuture<'_, (String, String, Result<Option<String>, AgentError>)> =
-                Box::pin(async move {
-                    let res = backend
-                        .read_document_excerpt(project_id, &doc_id, 3000)
-                        .await;
-                    (doc_id, doc_name, res)
-                });
+            let fut: DocExcerptFuture<'_> = Box::pin(async move {
+                let res = backend
+                    .read_document_excerpt(project_id, &doc_id, 3000)
+                    .await;
+                (doc_id, doc_name, res)
+            });
             fut
         })
         .collect();
@@ -263,12 +264,15 @@ pub(crate) async fn prepare_director_media(
             return Ok::<Vec<ContentPart>, AgentError>(Vec::new());
         }
 
-        let futures: Vec<BoxFuture<'_, Result<Option<(String, String)>, AgentError>>> = image_ids
+        type ImageReadFuture<'a> = BoxFuture<'a, Result<Option<(String, String)>, AgentError>>;
+
+        let futures: Vec<ImageReadFuture<'_>> = image_ids
             .into_iter()
             .map(|img_id| {
-                let fut: BoxFuture<'_, Result<Option<(String, String)>, AgentError>> = Box::pin(
-                    async move { backend.read_media_image_base64(project_id, &img_id).await },
-                );
+                let fut: ImageReadFuture<'_> =
+                    Box::pin(
+                        async move { backend.read_media_image_base64(project_id, &img_id).await },
+                    );
                 fut
             })
             .collect();

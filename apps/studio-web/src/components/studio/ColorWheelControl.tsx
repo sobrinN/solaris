@@ -1,5 +1,12 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { RgbTriplet } from "@solaris/engine-client";
+import {
+  COLOR_WHEEL_MAX,
+  COLOR_WHEEL_MIN,
+  isRgbOffset,
+  parseRgbChannelInput,
+  stepColorWheelByKey,
+} from "../../lib/studioAccessibility";
 
 interface ColorWheelControlProps {
   label: string;
@@ -8,17 +15,25 @@ interface ColorWheelControlProps {
   onCommit?: (finalVal: RgbTriplet) => void;
 }
 
+const CHANNELS = [
+  { key: "r", short: "R", name: "Red", tint: "text-[#ff6b6b]" },
+  { key: "g", short: "G", name: "Green", tint: "text-[#4ade80]" },
+  { key: "b", short: "B", name: "Blue", tint: "text-[#60a5fa]" },
+] as const;
+
 export function ColorWheelControl({
   label,
   value,
   onChange,
   onCommit,
 }: ColorWheelControlProps) {
+  const idPrefix = useId();
   const wheelRef = useRef<HTMLDivElement | null>(null);
   const latestRef = useRef<RgbTriplet>(value);
   const draggingRef = useRef(false);
   const draggedRef = useRef(false);
   const keyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [drafts, setDrafts] = useState<Partial<Record<"r" | "g" | "b", string>>>({});
   latestRef.current = value;
 
   useEffect(() => {
@@ -27,12 +42,30 @@ export function ColorWheelControl({
     };
   }, []);
 
+  const clearPendingCommit = () => {
+    if (keyCommitTimerRef.current) {
+      clearTimeout(keyCommitTimerRef.current);
+      keyCommitTimerRef.current = null;
+    }
+  };
+
   const scheduleCommit = (next: RgbTriplet) => {
-    if (keyCommitTimerRef.current) clearTimeout(keyCommitTimerRef.current);
+    clearPendingCommit();
     keyCommitTimerRef.current = setTimeout(() => {
       keyCommitTimerRef.current = null;
       onCommit?.(next);
     }, 220);
+  };
+
+  const resetWheel = () => {
+    clearPendingCommit();
+    draggingRef.current = false;
+    draggedRef.current = false;
+    setDrafts({});
+    const reset = { r: 0, g: 0, b: 0 };
+    latestRef.current = reset;
+    onChange(reset);
+    onCommit?.(reset);
   };
 
   const updateFromPointer = (clientX: number, clientY: number) => {
@@ -61,6 +94,7 @@ export function ColorWheelControl({
       g: Number(g.toFixed(3)),
       b: Number(b.toFixed(3)),
     };
+    setDrafts({});
     latestRef.current = next;
     onChange(next);
   };
@@ -72,78 +106,52 @@ export function ColorWheelControl({
   const norm = mag > 1 ? 1 / mag : 1;
   const dotX = px * norm * 24;
   const dotY = py * norm * 24;
-  const pctValue = Math.round(Math.min(1, mag) * 100);
   const offsetMag = Math.min(1, mag) * 0.35;
-  const isOffset = offsetMag > 0.005;
+  const isOffset = isRgbOffset(value);
 
   return (
-    <div className="flex flex-col items-center gap-1">
+    <div
+      role="group"
+      aria-label={`${label} color wheel`}
+      className="flex min-w-0 flex-col items-center gap-1.5"
+    >
+      <div className="flex w-full items-center justify-between gap-1 px-0.5">
+        <span className="text-[9px] font-semibold tracking-[0.14em] text-areia/70">
+          {label}
+        </span>
+        <button
+          type="button"
+          disabled={!isOffset}
+          onClick={resetWheel}
+          aria-label={`Reset ${label} color wheel`}
+          className="rounded px-1 py-0.5 text-[8px] font-medium text-areia/65 transition-colors hover:bg-areia/10 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30 motion-reduce:transition-none"
+        >
+          Reset
+        </button>
+      </div>
+
       <div
         ref={wheelRef}
-        role="slider"
+        role="application"
         tabIndex={0}
-        aria-label={`${label} color wheel`}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={pctValue}
-        aria-valuetext={`R ${value.r.toFixed(2)}, G ${value.g.toFixed(2)}, B ${value.b.toFixed(2)}`}
+        aria-label={`${label} color wheel pad`}
         onDoubleClick={(e) => {
           e.stopPropagation();
-          if (keyCommitTimerRef.current) {
-            clearTimeout(keyCommitTimerRef.current);
-            keyCommitTimerRef.current = null;
-          }
-          draggingRef.current = false;
-          draggedRef.current = false;
-          const reset = { r: 0, g: 0, b: 0 };
-          latestRef.current = reset;
-          onChange(reset);
-          onCommit?.(reset);
+          resetWheel();
         }}
         onKeyDown={(e) => {
-          const step = 0.03;
-          let next: RgbTriplet | null = null;
-          if (e.key === "0" || e.key === "Backspace") {
-            next = { r: 0, g: 0, b: 0 };
-          } else if (e.key === "ArrowRight") {
-            next = {
-              r: Number(Math.min(0.35, value.r + step).toFixed(3)),
-              g: Number(Math.max(-0.35, value.g - step * 0.5).toFixed(3)),
-              b: Number(Math.max(-0.35, value.b - step * 0.5).toFixed(3)),
-            };
-          } else if (e.key === "ArrowLeft") {
-            next = {
-              r: Number(Math.max(-0.35, value.r - step).toFixed(3)),
-              g: Number(Math.min(0.35, value.g + step * 0.5).toFixed(3)),
-              b: Number(Math.min(0.35, value.b + step * 0.5).toFixed(3)),
-            };
-          } else if (e.key === "ArrowUp") {
-            next = {
-              r: value.r,
-              g: Number(Math.max(-0.35, value.g - step).toFixed(3)),
-              b: Number(Math.min(0.35, value.b + step).toFixed(3)),
-            };
-          } else if (e.key === "ArrowDown") {
-            next = {
-              r: value.r,
-              g: Number(Math.min(0.35, value.g + step).toFixed(3)),
-              b: Number(Math.max(-0.35, value.b - step).toFixed(3)),
-            };
-          }
-          if (next) {
-            e.preventDefault();
-            e.stopPropagation();
-            latestRef.current = next;
-            onChange(next);
-            if (e.key === "0" || e.key === "Backspace") {
-              if (keyCommitTimerRef.current) {
-                clearTimeout(keyCommitTimerRef.current);
-                keyCommitTimerRef.current = null;
-              }
-              onCommit?.(next);
-            } else {
-              scheduleCommit(next);
-            }
+          const result = stepColorWheelByKey(latestRef.current, e.key);
+          if (!result) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setDrafts({});
+          latestRef.current = result.next;
+          onChange(result.next);
+          if (result.immediateCommit) {
+            clearPendingCommit();
+            onCommit?.(result.next);
+          } else {
+            scheduleCommit(result.next);
           }
         }}
         onPointerDown={(e) => {
@@ -176,8 +184,8 @@ export function ColorWheelControl({
           draggingRef.current = false;
           draggedRef.current = false;
         }}
-        title="Drag to grade · Double-click to reset"
-        className="relative h-16 w-16 cursor-crosshair select-none rounded-full border border-areia/15 shadow-[inset_0_2px_12px_rgba(0,0,0,0.88)] focus-visible:outline-2 focus-visible:outline-laranja-criacao xl:h-[70px] xl:w-[70px]"
+        title="Drag to grade · Arrow/Page keys to nudge · Home or double-click to reset"
+        className="relative h-16 w-16 cursor-crosshair select-none rounded-full border border-border-control shadow-[inset_0_2px_12px_rgba(0,0,0,0.88)] focus-visible:outline-2 focus-visible:outline-laranja-criacao xl:h-[70px] xl:w-[70px]"
         style={{
           background:
             "radial-gradient(circle at center, rgba(8,4,4,0.88) 0%, rgba(16,10,10,0.68) 46%, rgba(8,4,4,0.12) 100%), conic-gradient(from 90deg, #ff4d4d 0deg, #f7b733 60deg, #34d399 120deg, #38bdf8 180deg, #60a5fa 240deg, #a78bfa 300deg, #ff4d4d 360deg)",
@@ -196,17 +204,76 @@ export function ColorWheelControl({
           }}
         />
       </div>
-      <div className="flex flex-col items-center leading-tight">
-        <span className="text-[9px] font-semibold tracking-[0.14em] text-areia/70">
-          {label}
-        </span>
-        <span
-          className={`tabular-nums text-[9px] ${
-            isOffset ? "font-medium text-amarelo-ideias" : "text-areia/35"
-          }`}
-        >
-          {offsetMag.toFixed(2)}
-        </span>
+      <span
+        className={`tabular-nums text-[9px] leading-none ${
+          isOffset ? "font-medium text-amarelo-ideias" : "text-text-muted"
+        }`}
+      >
+        {offsetMag.toFixed(2)}
+      </span>
+
+      <div className="w-full space-y-1">
+        {CHANNELS.map(({ key, short, name, tint }) => {
+          const inputId = `${idPrefix}-${key}`;
+          const displayValue = drafts[key] ?? value[key].toFixed(2);
+          return (
+            <div key={key} className="flex items-center gap-1">
+              <label
+                htmlFor={inputId}
+                className={`w-3 shrink-0 text-left text-[9px] font-semibold ${tint}`}
+              >
+                {short}
+              </label>
+              <input
+                id={inputId}
+                type="number"
+                step="0.01"
+                min={COLOR_WHEEL_MIN}
+                max={COLOR_WHEEL_MAX}
+                aria-label={`${label} ${name}`}
+                value={displayValue}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setDrafts((prev) => ({ ...prev, [key]: raw }));
+                  const parsed = parseRgbChannelInput(raw);
+                  if (parsed === null) return;
+                  const next: RgbTriplet = {
+                    ...latestRef.current,
+                    [key]: parsed,
+                  };
+                  latestRef.current = next;
+                  onChange(next);
+                  scheduleCommit(next);
+                }}
+                onBlur={() => {
+                  setDrafts((prev) => {
+                    if (!(key in prev)) return prev;
+                    const nextDrafts = { ...prev };
+                    delete nextDrafts[key];
+                    return nextDrafts;
+                  });
+                  if (keyCommitTimerRef.current) {
+                    clearPendingCommit();
+                    onCommit?.(latestRef.current);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    setDrafts((prev) => {
+                      if (!(key in prev)) return prev;
+                      const nextDrafts = { ...prev };
+                      delete nextDrafts[key];
+                      return nextDrafts;
+                    });
+                    clearPendingCommit();
+                    onCommit?.(latestRef.current);
+                  }
+                }}
+                className="h-5 w-full min-w-0 rounded border border-border-control bg-carbono/90 px-1 text-right text-[9px] tabular-nums text-areia focus:border-laranja-criacao focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+              />
+            </div>
+          );
+        })}
       </div>
     </div>
   );
