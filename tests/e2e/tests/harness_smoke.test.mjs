@@ -86,13 +86,12 @@ describe("E2E Harness Smoke Suite", () => {
     const brokenScript = createGfxHtmlFixture("broken_external_script");
 
     const lintHtml = async (html) => {
-      const res = await server.fetch("/api/v1/gfx/lint", {
+      const res = await server.request("/api/v1/gfx/lint", {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ html }),
+        json: { html },
       });
       assert.equal(res.status, 200);
-      return await res.json();
+      return res.json;
     };
 
     const validStaticReport = await lintHtml(validStatic);
