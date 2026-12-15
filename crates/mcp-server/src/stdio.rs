@@ -8,28 +8,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 
-use crate::protocol::McpServer;
-
-pub async fn run_stdio(server: McpServer) -> std::io::Result<()> {
-    let stdin = tokio::io::stdin();
-    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
-    let mut lines = BufReader::new(stdin).lines();
-
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(resp) = server.handle_json_str(trimmed).await
-            && let Ok(out) = serde_json::to_string(&resp)
-        {
-            write_single_json_line(&stdout, &out).await?;
-        }
-    }
-
-    Ok(())
-}
-
 /// Forwards stdio JSON-RPC messages directly to `solaris-server`'s `/mcp`
 /// Streamable HTTP endpoint concurrently so external CLI agents (Codex, Claude Code,
 /// Antigravity) get full feature parity including `preview.capture_frame`,

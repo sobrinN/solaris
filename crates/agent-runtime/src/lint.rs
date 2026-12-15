@@ -221,6 +221,82 @@ fn has_dotted_token(source: &str, obj: &str, prop: &str) -> bool {
     false
 }
 
+fn has_bracketed_prop(source: &str, prop: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'[' {
+            let mut j = i + 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && matches!(bytes[j], b'"' | b'\'' | b'`') {
+                let quote = bytes[j];
+                j += 1;
+                if source[j..].starts_with(prop) {
+                    let after_prop = j + prop.len();
+                    if after_prop < len && bytes[after_prop] == quote {
+                        let mut k = after_prop + 1;
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < len && bytes[k] == b']' {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Detects forbidden browser navigation APIs: bare `location`, `window.location`,
+/// `document.location`, `self.location`, `globalThis.location`, `top.location`,
+/// `parent.location`, `frames`, `document.URL`, `document.documentURI`, and
+/// bracketed `["location"]` / `['location']`.
+fn has_navigation_api(source: &str) -> bool {
+    has_word_token(source, "location")
+        || has_word_token(source, "frames")
+        || has_dotted_token(source, "document", "URL")
+        || has_dotted_token(source, "document", "documentURI")
+        || has_bracketed_prop(source, "location")
+}
+
+/// Detects `file:` URI literals in HTML attributes.
+fn has_file_uri_in_attr(attr_name: &str, raw_val: &str) -> bool {
+    let lower = raw_val.trim().to_ascii_lowercase();
+    if lower.starts_with("file:") || lower.contains("file:/") {
+        return true;
+    }
+    attr_name == "content" && lower.contains("file:")
+}
+
+/// Detects `file:` URI literals in comment-stripped JS scripts or inline event handlers.
+fn has_file_uri_in_js(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    if lower.contains("file:/") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\'' | b'`') {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if lower[j..].starts_with("file:") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_external_url(raw: &str) -> bool {
     let trimmed = raw.trim().to_ascii_lowercase();
     !(trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with('#'))
@@ -2212,6 +2288,7 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
     let mut has_ext_resource = false;
     let mut has_forbidden_media_tag = false;
     let mut has_meta_refresh = false;
+    let mut has_file_uri = false;
     let mut has_finite_data_duration = false;
 
     let mut js_snippets: Vec<(&str, usize)> = scanned.script_blocks.clone();
@@ -2223,6 +2300,9 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
 
     for tag in &scanned.tags {
         for (k, v) in &tag.attrs {
+            if !has_file_uri && has_file_uri_in_attr(k, v) {
+                has_file_uri = true;
+            }
             if k == "data-duration"
                 && let Ok(dur) = v.trim().parse::<f64>()
                 && dur.is_finite()
@@ -2565,23 +2645,35 @@ pub fn lint_gfx_html(html: &str) -> GfxLintReport {
             None,
         );
     }
-    if clean_js_snippets.iter().any(|(js, _)| {
-        has_word_token(js, "location")
-            || has_dotted_token(js, "window", "location")
-            || has_dotted_token(js, "document", "location")
-            || has_dotted_token(js, "self", "location")
-            || has_dotted_token(js, "globalThis", "location")
-            || has_dotted_token(js, "document", "URL")
-            || has_dotted_token(js, "document", "documentURI")
-    }) {
+    if clean_js_snippets
+        .iter()
+        .any(|(js, _)| has_navigation_api(js))
+    {
         push_finding(
             &mut errors,
             &mut warnings,
             &mut findings,
             "no-window-location",
             GfxLintSeverity::Error,
-            "Navigation and URL APIs ('location', 'window.location', 'document.location', 'self.location', 'globalThis.location', 'document.URL', 'document.documentURI') are forbidden in Solaris GFX.",
-            "Remove location and document URL navigation or reads from GFX scripts.",
+            "Navigation and URL APIs ('location', 'frames', 'document.URL', 'document.documentURI') are forbidden in Solaris GFX; overlays must render offline deterministically.",
+            "Remove all location, frames, document.URL, and document.documentURI navigation or reads from GFX scripts.",
+            None,
+            None,
+        );
+    }
+    if has_file_uri
+        || clean_js_snippets
+            .iter()
+            .any(|(js, _)| has_file_uri_in_js(js))
+    {
+        push_finding(
+            &mut errors,
+            &mut warnings,
+            &mut findings,
+            "no-file-uri",
+            GfxLintSeverity::Error,
+            "Local 'file:' URI literals are forbidden in Solaris GFX; overlays must render offline without host filesystem access.",
+            "Remove all file: URIs from HTML attributes and scripts; use inline data: URIs or inline SVG instead.",
             None,
             None,
         );
@@ -3736,6 +3828,65 @@ mod tests {
         assert!(rep.findings[0].message.contains("Fix: "));
         let bad_json = serde_json::to_value(&rep).expect("serialize bad report");
         assert!(bad_json.get("findings").is_some());
+    }
+
+    #[test]
+    fn rejects_all_location_aliases_frames_document_url_and_file_uris_while_allowing_gsap() {
+        let nav_cases = [
+            "location = 'https://evil.test';",
+            "location.href = 'https://evil.test';",
+            "document.location = 'https://evil.test';",
+            "self.location.replace('https://evil.test');",
+            "globalThis.location.assign('https://evil.test');",
+            "top.location = 'https://evil.test';",
+            "parent.location = 'https://evil.test';",
+            "frames[0].postMessage('x', '*');",
+            "const u = document.URL;",
+            r#"window["location"] = 'https://evil.test';"#,
+            "window['location'] = 'https://evil.test';",
+            "globalThis[`location`] = 'https://evil.test';",
+        ];
+        for snippet in nav_cases {
+            let html = format!(
+                r#"<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>{snippet}</script></div>"#
+            );
+            let rep = lint_gfx_html(&html);
+            assert!(!rep.valid, "expected navigation snippet to fail: {snippet}");
+            assert!(
+                rep.findings
+                    .iter()
+                    .any(|f| f.severity == GfxLintSeverity::Error && f.code == "no-window-location"),
+                "expected no-window-location for '{snippet}', got: {:?}",
+                rep.findings
+            );
+        }
+
+        let file_uri_cases = [
+            r#"<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink)"><a href="file:///etc/passwd">x</a></div>"#,
+            r#"<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink)" data-src="file:///etc/hosts">x</div>"#,
+            r#"<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>const u = 'file:///etc/passwd';</script></div>"#,
+            r#"<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>const p = "file:" + "//etc/passwd";</script></div>"#,
+        ];
+        for html in file_uri_cases {
+            let rep = lint_gfx_html(html);
+            assert!(!rep.valid, "expected file: URI HTML to fail: {html}");
+            assert!(
+                rep.findings
+                    .iter()
+                    .any(|f| f.severity == GfxLintSeverity::Error && f.code == "no-file-uri"),
+                "expected no-file-uri for '{html}', got: {:?}",
+                rep.findings
+            );
+        }
+
+        let valid_gsap = r#"<div class="clip" data-start="0" data-duration="2.5" style="color:var(--brand-ink)"><div class="card">Solaris</div></div><script>const tl = gsap.timeline({ paused: true }); tl.fromTo('.card', { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.5 }, 0);</script>"#;
+        let ok = lint_gfx_html(valid_gsap);
+        assert!(ok.valid, "valid GSAP overlay failed lint: {:?}", ok.errors);
+        assert!(
+            ok.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            ok.warnings
+        );
     }
 
     #[test]

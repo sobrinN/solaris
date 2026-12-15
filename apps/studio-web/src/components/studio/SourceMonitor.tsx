@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Music, Plus } from "lucide-react";
 import type { MediaAsset } from "@solaris/engine-client";
+import { formatSourceMediaAriaLabel } from "../../lib/studioAccessibility";
 
 interface SourceMonitorProps {
   media: MediaAsset | null;
@@ -117,6 +118,7 @@ export function SourceMonitor({
               mediaElRef.current = el;
             }}
             src={streamUrl}
+            aria-label={formatSourceMediaAriaLabel("video", media.name)}
             onLoadedMetadata={(e) => {
               const el = e.currentTarget;
               if (Number.isFinite(el.duration) && el.duration > 0) {
@@ -151,6 +153,7 @@ export function SourceMonitor({
                   mediaElRef.current = el;
                 }}
                 src={streamUrl}
+                aria-label={formatSourceMediaAriaLabel("audio", media.name)}
                 onLoadedMetadata={(e) => {
                   const el = e.currentTarget;
                   if (Number.isFinite(el.duration) && el.duration > 0) {
@@ -163,7 +166,7 @@ export function SourceMonitor({
             )}
           </div>
         ) : (
-          <span className="px-4 text-center text-[11px] text-areia/45">
+          <span className="px-4 text-center text-[11px] text-text-muted">
             {media
               ? "No preview available for this clip."
               : "Select a clip in Media to preview and trim it here."}

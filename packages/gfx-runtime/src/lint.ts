@@ -111,6 +111,22 @@ function isExternalUrl(raw: string): boolean {
   return trimmed.length > 0 && !trimmed.startsWith("data:") && !trimmed.startsWith("#");
 }
 
+function hasFileUriInAttr(attrName: string, rawVal: string): boolean {
+  const lower = rawVal.trim().toLowerCase();
+  if (lower.startsWith("file:") || lower.includes("file:/")) {
+    return true;
+  }
+  return attrName === "content" && lower.includes("file:");
+}
+
+function hasFileUriInJs(source: string): boolean {
+  const lower = source.toLowerCase();
+  if (lower.includes("file:/")) {
+    return true;
+  }
+  return /["'`]\s*file:/.test(lower);
+}
+
 function hasExternalSrcsetUrl(raw: string): boolean {
   const len = raw.length;
   let i = 0;
@@ -1756,10 +1772,11 @@ const API_RULES: Array<{
   {
     code: "no-window-location",
     pattern:
-      /(?:^|[^A-Za-z0-9_])(?:(?:window|document|self|globalThis)\s*\.\s*location|location|document\s*\.\s*(?:URL|documentURI))(?=$|[^A-Za-z0-9_])/,
+      /(?:^|[^A-Za-z0-9_])(?:location|frames)(?=$|[^A-Za-z0-9_])|(?:^|[^A-Za-z0-9_])document\s*\.\s*(?:URL|documentURI)(?=$|[^A-Za-z0-9_])|\[\s*["'`]location["'`]\s*\]/,
     message:
-      "Navigation and URL APIs ('location', 'window.location', 'document.location', 'self.location', 'globalThis.location', 'document.URL', 'document.documentURI') are forbidden in Solaris GFX; overlays must render offline deterministically.",
-    fixHint: "Remove location and document URL navigation or reads from GFX scripts.",
+      "Navigation and URL APIs ('location', 'frames', 'document.URL', 'document.documentURI') are forbidden in Solaris GFX; overlays must render offline deterministically.",
+    fixHint:
+      "Remove all location, frames, document.URL, and document.documentURI navigation or reads from GFX scripts.",
   },
 ];
 
@@ -1791,6 +1808,7 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
   let hasExtResource = false;
   let hasEmbeddedMedia = false;
   let hasMetaRefresh = false;
+  let hasFileUri = false;
   let hasFiniteDataDuration = false;
 
   const definedCssVars = new Set<string>(BRAND_CSS_VARS);
@@ -1798,6 +1816,9 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
 
   for (const tag of tags) {
     for (const [k, v] of tag.attrs) {
+      if (!hasFileUri && hasFileUriInAttr(k, v)) {
+        hasFileUri = true;
+      }
       if (k === "data-duration") {
         const dur = Number(v.trim());
         if (Number.isFinite(dur) && dur > 0) hasFiniteDataDuration = true;
@@ -1948,6 +1969,9 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
         pushIssue(issues, rule.code, "error", rule.message, rule.fixHint);
       }
     }
+    if (!hasFileUri && cleanJsSnippets.some(([js]) => hasFileUriInJs(js))) {
+      hasFileUri = true;
+    }
     if (cleanJsSnippets.some(([js]) => hasWebglOrThreejs(js))) {
       pushIssue(
         issues,
@@ -1957,6 +1981,15 @@ export function lintGfxHtml(html: string): GfxLintIssue[] {
         "WebGL and Three.js are disabled under headless Chromium --disable-gpu export. Use CSS 3D (perspective / preserve-3d), inline <svg>, or Canvas 2D (getContext('2d')).",
       );
     }
+  }
+  if (hasFileUri) {
+    pushIssue(
+      issues,
+      "no-file-uri",
+      "error",
+      "Local 'file:' URI literals are forbidden in Solaris GFX; overlays must render offline without host filesystem access.",
+      "Remove all file: URIs from HTML attributes and scripts; use inline data: URIs or inline SVG instead.",
+    );
   }
 
   // Scan GSAP calls & script-level state

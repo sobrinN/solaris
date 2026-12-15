@@ -1,0 +1,86 @@
+{
+  "presets": [
+    {
+      "id": "solar-warm",
+      "label": "Solar Warm",
+      "lift": { "r": 0.01, "g": 0.0, "b": -0.02 },
+      "gamma": { "r": 0.02, "g": 0.01, "b": -0.02 },
+      "gain": { "r": 0.06, "g": 0.02, "b": -0.04 },
+      "temp": 0.35,
+      "tint": 0.0,
+      "contrast_mul": 1.06,
+      "saturation_mul": 1.1,
+      "exposure_delta": 0.0,
+      "vignette_default": 0.15,
+      "grain_default": 0.0
+    },
+    {
+      "id": "teal-orange",
+      "label": "Teal & Orange",
+      "lift": { "r": -0.05, "g": 0.02, "b": 0.06 },
+      "gamma": { "r": 0.01, "g": 0.0, "b": -0.01 },
+      "gain": { "r": 0.07, "g": 0.01, "b": -0.05 },
+      "temp": 0.15,
+      "tint": -0.05,
+      "contrast_mul": 1.1,
+      "saturation_mul": 1.12,
+      "exposure_delta": 0.0,
+      "vignette_default": 0.2,
+      "grain_default": 0.0
+    },
+    {
+      "id": "noir-contrast",
+      "label": "Noir Contrast",
+      "lift": { "r": -0.02, "g": -0.02, "b": -0.02 },
+      "gamma": { "r": 0.0, "g": 0.0, "b": 0.0 },
+      "gain": { "r": 0.04, "g": 0.04, "b": 0.04 },
+      "temp": 0.0,
+      "tint": 0.0,
+      "contrast_mul": 1.32,
+      "saturation_mul": 0.12,
+      "exposure_delta": -0.08,
+      "vignette_default": 0.45,
+      "grain_default": 0.25
+    },
+    {
+      "id": "clean-editorial",
+      "label": "Clean Editorial",
+      "lift": { "r": 0.0, "g": 0.0, "b": 0.0 },
+      "gamma": { "r": 0.0, "g": 0.0, "b": 0.0 },
+      "gain": { "r": 0.01, "g": 0.01, "b": 0.01 },
+      "temp": 0.0,
+      "tint": 0.0,
+      "contrast_mul": 1.05,
+      "saturation_mul": 1.03,
+      "exposure_delta": 0.05,
+      "vignette_default": 0.05,
+      "grain_default": 0.0
+    },
+    {
+      "id": "vintage-film",
+      "label": "Vintage Film",
+      "lift": { "r": 0.03, "g": 0.02, "b": 0.01 },
+      "gamma": { "r": 0.03, "g": 0.01, "b": -0.02 },
+      "gain": { "r": 0.02, "g": 0.01, "b": -0.03 },
+      "temp": 0.2,
+      "tint": 0.05,
+      "contrast_mul": 0.94,
+      "saturation_mul": 0.85,
+      "exposure_delta": 0.0,
+      "vignette_default": 0.3,
+      "grain_default": 0.35
+    }
+  ],
+  "legacy_aliases": {
+    "natural": null,
+    "solar_warm": "solar-warm",
+    "golden_hour": "solar-warm",
+    "teal_orange": "teal-orange",
+    "noir_contrast": "noir-contrast",
+    "obsidian_film": "noir-contrast",
+    "high_contrast": "noir-contrast",
+    "clean_editorial": "clean-editorial",
+    "crisp_broadcast": "clean-editorial",
+    "vintage_film": "vintage-film"
+  }
+}

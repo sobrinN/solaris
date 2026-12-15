@@ -1,0 +1,316 @@
+import type { Clip, Track } from "@solaris/engine-client";
+import { formatCompactDuration } from "./timelineFormat.ts";
+
+export const MIN_CLIP_DURATION_SEC = 0.15;
+export const TIMELINE_HEIGHT_MIN = 156;
+export const TIMELINE_HEIGHT_MAX = 420;
+export const SINGLE_KEY_SHORTCUTS_STORAGE_KEY = "solaris:singleKeyShortcuts";
+
+export interface TimelineHeightPreset {
+  id: "compact" | "standard" | "tall";
+  label: "Compact" | "Standard" | "Tall";
+  heightPx: number;
+}
+
+export const TIMELINE_HEIGHT_PRESETS: readonly TimelineHeightPreset[] = [
+  { id: "compact", label: "Compact", heightPx: 176 },
+  { id: "standard", label: "Standard", heightPx: 248 },
+  { id: "tall", label: "Tall", heightPx: 360 },
+] as const;
+
+export interface ClipTimingPatch {
+  new_start_sec?: number;
+  new_duration_sec?: number;
+  new_source_in_sec?: number;
+}
+
+export interface KeyboardClipEditResult {
+  handled: boolean;
+  locked?: boolean;
+  isGroupMove?: boolean;
+  groupDeltaSec?: number;
+  patch?: ClipTimingPatch;
+  announcement?: string;
+}
+
+function roundSec(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+export function formatClipAriaLabel(
+  clip: Pick<Clip, "label" | "start_sec" | "duration_sec">,
+  trackCode: string,
+  locked: boolean,
+): string {
+  const start = Math.max(0, Number.isFinite(clip.start_sec) ? clip.start_sec : 0);
+  const dur = Math.max(0, Number.isFinite(clip.duration_sec) ? clip.duration_sec : 0);
+  return `${clip.label} ${formatCompactDuration(dur)}, track ${trackCode}, starts at ${start.toFixed(2)}s, duration ${dur.toFixed(2)}s${locked ? ", locked" : ""}`;
+}
+
+export function computeMaxClipDuration(
+  sourceInSec: number,
+  maxMediaDurationSec?: number | null,
+): number {
+  if (
+    maxMediaDurationSec !== undefined &&
+    maxMediaDurationSec !== null &&
+    Number.isFinite(maxMediaDurationSec) &&
+    maxMediaDurationSec > 0
+  ) {
+    return Math.max(MIN_CLIP_DURATION_SEC, roundSec(maxMediaDurationSec - Math.max(0, sourceInSec)));
+  }
+  return Infinity;
+}
+
+export function clampClipTimingEdit(
+  clip: Pick<Clip, "start_sec" | "duration_sec" | "source_in_sec">,
+  field: "start" | "duration" | "source_in",
+  nextValueSec: number,
+  maxMediaDurationSec?: number | null,
+): ClipTimingPatch | null {
+  if (!Number.isFinite(nextValueSec)) return null;
+
+  if (field === "start") {
+    const nextStart = roundSec(Math.max(0, nextValueSec));
+    if (Math.abs(nextStart - clip.start_sec) < 0.001) return null;
+    return { new_start_sec: nextStart };
+  }
+
+  if (field === "duration") {
+    const maxDur = computeMaxClipDuration(clip.source_in_sec, maxMediaDurationSec);
+    const nextDur = roundSec(Math.min(maxDur, Math.max(MIN_CLIP_DURATION_SEC, nextValueSec)));
+    if (Math.abs(nextDur - clip.duration_sec) < 0.001) return null;
+    return { new_duration_sec: nextDur };
+  }
+
+  // source_in
+  const maxSourceIn =
+    maxMediaDurationSec !== undefined &&
+    maxMediaDurationSec !== null &&
+    Number.isFinite(maxMediaDurationSec) &&
+    maxMediaDurationSec > MIN_CLIP_DURATION_SEC
+      ? roundSec(maxMediaDurationSec - MIN_CLIP_DURATION_SEC)
+      : Infinity;
+  const nextSourceIn = roundSec(Math.min(maxSourceIn, Math.max(0, nextValueSec)));
+  const maxDurAfter = computeMaxClipDuration(nextSourceIn, maxMediaDurationSec);
+  const clampedDur = roundSec(Math.min(maxDurAfter, clip.duration_sec));
+  const patch: ClipTimingPatch = { new_source_in_sec: nextSourceIn };
+  if (clampedDur !== roundSec(clip.duration_sec)) {
+    patch.new_duration_sec = clampedDur;
+  }
+  if (
+    Math.abs(nextSourceIn - clip.source_in_sec) < 0.001 &&
+    patch.new_duration_sec === undefined
+  ) {
+    return null;
+  }
+  return patch;
+}
+
+/**
+ * Computes a keyboard nudge or trim edit for a focused timeline clip.
+ * - ArrowLeft / ArrowRight: move clip by ±0.1s (Shift: ±1s)
+ * - Alt+ArrowLeft / Alt+ArrowRight: trim clip start (and source_in) by ±0.1s
+ * - Alt+Shift+ArrowLeft / Alt+Shift+ArrowRight: trim clip duration by ±0.1s
+ */
+export function computeKeyboardClipEdit(
+  clip: Pick<Clip, "id" | "label" | "start_sec" | "duration_sec" | "source_in_sec">,
+  track: Pick<Track, "code" | "locked">,
+  key: string,
+  modifiers: { shiftKey: boolean; altKey: boolean; ctrlKey?: boolean; metaKey?: boolean },
+  options: {
+    maxMediaDurationSec?: number | null;
+    isMultiSelected?: boolean;
+  } = {},
+): KeyboardClipEditResult {
+  if (modifiers.ctrlKey || modifiers.metaKey) return { handled: false };
+  if (key !== "ArrowLeft" && key !== "ArrowRight") return { handled: false };
+
+  const dir = key === "ArrowRight" ? 1 : -1;
+
+  // Move (no Alt)
+  if (!modifiers.altKey) {
+    const step = modifiers.shiftKey ? 1 : 0.1;
+    const delta = roundSec(dir * step);
+
+    if (options.isMultiSelected) {
+      return {
+        handled: true,
+        isGroupMove: true,
+        groupDeltaSec: delta,
+        announcement: `Nudged selected clips by ${delta > 0 ? "+" : ""}${delta.toFixed(2)}s`,
+      };
+    }
+
+    if (track.locked) {
+      return {
+        handled: true,
+        locked: true,
+        announcement: `Track ${track.code} is locked`,
+      };
+    }
+
+    const nextStart = roundSec(Math.max(0, clip.start_sec + delta));
+    if (Math.abs(nextStart - clip.start_sec) < 0.001) {
+      return {
+        handled: true,
+        announcement: `${clip.label} at ${nextStart.toFixed(2)}s, duration ${clip.duration_sec.toFixed(2)}s`,
+      };
+    }
+    return {
+      handled: true,
+      patch: { new_start_sec: nextStart },
+      announcement: `${clip.label} moved to ${nextStart.toFixed(2)}s, duration ${clip.duration_sec.toFixed(2)}s`,
+    };
+  }
+
+  // Trim requires unlocked track
+  if (track.locked) {
+    return {
+      handled: true,
+      locked: true,
+      announcement: `Track ${track.code} is locked`,
+    };
+  }
+
+  const trimDelta = roundSec(dir * 0.1);
+
+  // Alt+Shift+Arrow: trim duration (right edge)
+  if (modifiers.shiftKey) {
+    const maxDur = computeMaxClipDuration(clip.source_in_sec, options.maxMediaDurationSec);
+    const nextDur = roundSec(
+      Math.min(maxDur, Math.max(MIN_CLIP_DURATION_SEC, clip.duration_sec + trimDelta)),
+    );
+    if (Math.abs(nextDur - clip.duration_sec) < 0.001) {
+      return {
+        handled: true,
+        announcement: `${clip.label} start ${clip.start_sec.toFixed(2)}s, duration ${nextDur.toFixed(2)}s`,
+      };
+    }
+    return {
+      handled: true,
+      patch: { new_duration_sec: nextDur },
+      announcement: `${clip.label} trimmed to duration ${nextDur.toFixed(2)}s, start ${clip.start_sec.toFixed(2)}s`,
+    };
+  }
+
+  // Alt+Arrow: trim start (left edge)
+  const maxShift = clip.duration_sec - MIN_CLIP_DURATION_SEC;
+  const minShift = Math.max(-clip.start_sec, -clip.source_in_sec);
+  const shift = roundSec(Math.max(minShift, Math.min(maxShift, trimDelta)));
+  if (Math.abs(shift) < 0.001) {
+    return {
+      handled: true,
+      announcement: `${clip.label} start ${clip.start_sec.toFixed(2)}s, duration ${clip.duration_sec.toFixed(2)}s`,
+    };
+  }
+  const nextStart = roundSec(clip.start_sec + shift);
+  const nextDur = roundSec(clip.duration_sec - shift);
+  const nextSourceIn = roundSec(Math.max(0, clip.source_in_sec + shift));
+  return {
+    handled: true,
+    patch: {
+      new_start_sec: nextStart,
+      new_duration_sec: nextDur,
+      new_source_in_sec: nextSourceIn,
+    },
+    announcement: `${clip.label} trimmed: start ${nextStart.toFixed(2)}s, duration ${nextDur.toFixed(2)}s`,
+  };
+}
+
+export function computePlayheadKeySeek(
+  currentSec: number,
+  timelineSpan: number,
+  key: string,
+  shiftKey: boolean,
+): number | null {
+  const safeSpan = Math.max(0, Number.isFinite(timelineSpan) ? timelineSpan : 0);
+  const safeCur = Math.max(0, Math.min(safeSpan, Number.isFinite(currentSec) ? currentSec : 0));
+  const step = shiftKey ? 1 : 0.1;
+
+  switch (key) {
+    case "ArrowLeft":
+    case "ArrowDown":
+      return roundSec(Math.max(0, safeCur - step));
+    case "ArrowRight":
+    case "ArrowUp":
+      return roundSec(Math.min(safeSpan, safeCur + step));
+    case "PageDown":
+      return roundSec(Math.max(0, safeCur - 5));
+    case "PageUp":
+      return roundSec(Math.min(safeSpan, safeCur + 5));
+    case "Home":
+      return 0;
+    case "End":
+      return roundSec(safeSpan);
+    default:
+      return null;
+  }
+}
+
+export function getTimelineHeightPreset(heightPx: number): TimelineHeightPreset {
+  if (heightPx <= 212) return TIMELINE_HEIGHT_PRESETS[0];
+  if (heightPx <= 304) return TIMELINE_HEIGHT_PRESETS[1];
+  return TIMELINE_HEIGHT_PRESETS[2];
+}
+
+export function nextTimelineHeightPreset(heightPx: number): TimelineHeightPreset {
+  const current = getTimelineHeightPreset(heightPx);
+  const idx = TIMELINE_HEIGHT_PRESETS.findIndex((p) => p.id === current.id);
+  return TIMELINE_HEIGHT_PRESETS[(idx + 1) % TIMELINE_HEIGHT_PRESETS.length];
+}
+
+export function computeSplitterKeyHeight(
+  currentHeightPx: number,
+  key: string,
+  shiftKey: boolean,
+): number | null {
+  const step = shiftKey ? 32 : 16;
+  switch (key) {
+    case "ArrowUp":
+      return Math.min(TIMELINE_HEIGHT_MAX, Math.max(TIMELINE_HEIGHT_MIN, currentHeightPx + step));
+    case "ArrowDown":
+      return Math.min(TIMELINE_HEIGHT_MAX, Math.max(TIMELINE_HEIGHT_MIN, currentHeightPx - step));
+    case "Home":
+      return TIMELINE_HEIGHT_MIN;
+    case "End":
+      return TIMELINE_HEIGHT_MAX;
+    default:
+      return null;
+  }
+}
+
+const SPACE_EXCLUDED_ROLES = new Set(["button", "slider", "tab", "separator"]);
+const TEXT_INPUT_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+const INTERACTIVE_TAGS = new Set(["BUTTON", "A"]);
+
+export interface ShortcutTargetLike {
+  tagName?: string;
+  isContentEditable?: boolean;
+  getAttribute?: (name: string) => string | null;
+}
+
+export function isTextInputTarget(target: ShortcutTargetLike | null): boolean {
+  if (!target) return false;
+  if (target.isContentEditable) return true;
+  return Boolean(target.tagName && TEXT_INPUT_TAGS.has(target.tagName));
+}
+
+export function shouldIgnoreSpaceShortcut(target: ShortcutTargetLike | null): boolean {
+  if (!target) return false;
+  if (isTextInputTarget(target)) return true;
+  if (target.tagName && INTERACTIVE_TAGS.has(target.tagName)) return true;
+  const role = target.getAttribute?.("role");
+  if (role && SPACE_EXCLUDED_ROLES.has(role)) return true;
+  return false;
+}
+
+export function matchesSplitShortcut(
+  event: { key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; altKey: boolean },
+  singleKeyShortcutsEnabled: boolean,
+): boolean {
+  if (event.metaKey || event.ctrlKey || event.altKey) return false;
+  if (event.key.toLowerCase() !== "s") return false;
+  if (event.shiftKey) return true;
+  return singleKeyShortcutsEnabled;
+}

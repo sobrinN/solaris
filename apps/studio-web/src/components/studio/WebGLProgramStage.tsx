@@ -16,6 +16,10 @@ import { resolveEffectiveColorGrade } from "../../lib/colorLooks";
 import { resolveCaptionFontFamily } from "../../lib/inspectorConstants";
 import type { StageOverlayClip } from "../../lib/overlayLayers";
 import { usePlayheadSelector, type PlayheadStore } from "../../lib/playheadStore";
+import {
+  formatGfxOverlayTitle,
+  formatProgramStageAriaLabel,
+} from "../../lib/studioAccessibility";
 import type { SampledPixelFrame } from "./BroadcastScopes";
 import { SandboxedGfxFrame } from "./SandboxedGfxFrame";
 
@@ -969,6 +973,9 @@ export function WebGLProgramStage({
             ref={canvasRef}
             width={targetW}
             height={targetH}
+            role="img"
+            aria-label={formatProgramStageAriaLabel(width, height)}
+            aria-hidden={!hasVisualMedia}
             className={`h-full w-full object-cover ${
               hasVisualMedia ? "opacity-100" : "pointer-events-none opacity-0"
             }`}
@@ -982,7 +989,7 @@ export function WebGLProgramStage({
           <span className="text-xs font-medium text-areia/80">
             Solaris Program Stage
           </span>
-          <span className="text-[10px] text-areia/45">
+          <span className="text-[10px] text-text-muted">
             Import media or direct Swarm to program visuals
           </span>
         </div>
@@ -1015,7 +1022,8 @@ export function WebGLProgramStage({
               <SandboxedGfxFrame
                 client={client}
                 doc={doc}
-                title={`GFX ${clip.id}`}
+                title={formatGfxOverlayTitle(clip.label)}
+                tabIndex={-1}
                 iframeRef={(el) => {
                   iframeRefs.current[clip.id] = el;
                 }}

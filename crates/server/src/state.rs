@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use axum::http::StatusCode;
 use base64::Engine as _;
@@ -142,6 +142,12 @@ impl Default for ServerConfig {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct ProjectPersistState {
+    pub last_revision: Option<u64>,
+    pub deleted: bool,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub inner: Arc<AppStateInner>,
@@ -162,7 +168,7 @@ pub struct AppStateInner {
     pub sessions: RwLock<HashMap<String, DateTime<Utc>>>,
     pub gfx_sandboxes: RwLock<VecDeque<(String, String)>>,
     pub logs: std::sync::RwLock<VecDeque<LogEntry>>,
-    pub persist_revisions: Mutex<HashMap<String, u64>>,
+    pub project_persist_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<ProjectPersistState>>>>,
     pub brand_persist_lock: Mutex<()>,
     pub asset_persist_lock: Mutex<()>,
     pub credentials_persist_lock: Mutex<()>,
@@ -354,7 +360,7 @@ impl AppState {
                 sessions: RwLock::new(HashMap::new()),
                 gfx_sandboxes: RwLock::new(VecDeque::new()),
                 logs: std::sync::RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
-                persist_revisions: Mutex::new(HashMap::new()),
+                project_persist_locks: std::sync::Mutex::new(HashMap::new()),
                 brand_persist_lock: Mutex::new(()),
                 asset_persist_lock: Mutex::new(()),
                 credentials_persist_lock: Mutex::new(()),
@@ -409,10 +415,27 @@ impl AppState {
             .join(format!("{project_id}.json"))
     }
 
+    fn project_persist_lock(&self, project_id: &str) -> Arc<Mutex<ProjectPersistState>> {
+        let mut locks = self
+            .inner
+            .project_persist_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(project_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(ProjectPersistState::default())))
+            .clone()
+    }
+
     pub async fn persist_project_locked(&self, project: &Project) {
-        let mut revs = self.inner.persist_revisions.lock().await;
-        if let Some(&last_rev) = revs.get(&project.id)
-            && project.revision <= last_rev
+        let lock = self.project_persist_lock(&project.id);
+        let mut state = lock.lock().await;
+        if state.deleted {
+            return;
+        }
+        if state
+            .last_revision
+            .is_some_and(|last_rev| project.revision <= last_rev)
         {
             return;
         }
@@ -424,7 +447,7 @@ impl AppState {
             tokio::task::spawn_blocking(move || save_project_atomic(&project_clone, &path)).await;
         match res {
             Ok(Ok(())) => {
-                revs.insert(project_id, revision);
+                state.last_revision = Some(revision);
             }
             Ok(Err(err)) => {
                 tracing::error!(project_id = %project_id, "failed to persist project: {err}");
@@ -436,7 +459,11 @@ impl AppState {
     }
 
     pub async fn force_persist_project(&self, project: &Project) {
-        let mut revs = self.inner.persist_revisions.lock().await;
+        let lock = self.project_persist_lock(&project.id);
+        let mut state = lock.lock().await;
+        if state.deleted {
+            return;
+        }
         let path = self.project_file_path(&project.id);
         let project_clone = project.clone();
         let project_id = project.id.clone();
@@ -445,17 +472,53 @@ impl AppState {
             tokio::task::spawn_blocking(move || save_project_atomic(&project_clone, &path)).await;
         match res {
             Ok(Ok(())) => {
-                revs.insert(project_id, revision);
+                state.last_revision = Some(revision);
             }
             Ok(Err(err)) => {
-                revs.remove(&project_id);
+                state.last_revision = None;
                 tracing::error!(project_id = %project_id, "failed to force-persist project: {err}");
             }
             Err(err) => {
-                revs.remove(&project_id);
+                state.last_revision = None;
                 tracing::error!(project_id = %project_id, "project force-persist task failed: {err}");
             }
         }
+    }
+
+    /// Removes the project's persistence lock entry from the outer map, acquires that
+    /// project's lock to mark it deleted and serialize against any in-flight save, and
+    /// deletes `projects/<project_id>.json` in `spawn_blocking`.
+    pub async fn delete_project_file_locked(&self, project_id: &str) {
+        let lock = {
+            let mut locks = self
+                .inner
+                .project_persist_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            locks.remove(project_id)
+        };
+        let _guard = match lock.as_ref() {
+            Some(lock) => {
+                let mut guard = lock.lock().await;
+                guard.deleted = true;
+                Some(guard)
+            }
+            None => None,
+        };
+        let project_file = self.project_file_path(project_id);
+        let pid = project_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = std::fs::remove_file(&project_file)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    project_id = %pid,
+                    path = %project_file.display(),
+                    "failed to remove project file on delete: {err}"
+                );
+            }
+        })
+        .await;
     }
 
     pub fn emit(&self, event: EngineEvent) {
@@ -1358,15 +1421,14 @@ pub fn validate_bind_auth(host: &str, auth_token: Option<&str>) -> Result<(), st
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    static CT_KEY: OnceLock<ring::hmac::Key> = OnceLock::new();
-    let key = CT_KEY.get_or_init(|| {
+    static CT_KEY: LazyLock<ring::hmac::Key> = LazyLock::new(|| {
         let rng = SystemRandom::new();
         ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &rng).unwrap_or_else(|_| {
             ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"solaris-constant-time-key")
         })
     });
-    let tag_a = ring::hmac::sign(key, a);
-    ring::hmac::verify(key, b, tag_a.as_ref()).is_ok()
+    let tag_a = ring::hmac::sign(&CT_KEY, a);
+    ring::hmac::verify(&CT_KEY, b, tag_a.as_ref()).is_ok()
 }
 
 pub fn validate_safe_id(id: &str) -> Result<(), (StatusCode, String)> {
@@ -1838,6 +1900,321 @@ mod tests {
         assert_eq!(codes, vec!["T2", "T1", "G1", "V2", "V1", "FX", "A1", "A2"]);
 
         drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persist_project_locked_does_not_block_across_distinct_projects() {
+        let dir = std::env::temp_dir().join(format!("solaris_persist_parallel_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let mut project_a =
+            Project::new_default("project-a", solaris_core_ir::AspectPreset::Vertical9x16);
+        let mut project_b =
+            Project::new_default("project-b", solaris_core_ir::AspectPreset::Vertical9x16);
+        project_a.revision = 1;
+        project_b.revision = 1;
+
+        // Seed Project B's per-project lock entry and hold it across Project A's save.
+        state.persist_project_locked(&project_b).await;
+        let lock_b = state.project_persist_lock(&project_b.id);
+        let guard_b = lock_b.lock().await;
+
+        // Project A must complete immediately without waiting for Project B's lock.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.persist_project_locked(&project_a),
+        )
+        .await
+        .expect("Project A persistence must not block on Project B's lock");
+
+        let loaded_a =
+            load_project(&state.project_file_path(&project_a.id)).expect("load project A");
+        assert_eq!(loaded_a.id, project_a.id);
+        assert_eq!(loaded_a.revision, 1);
+
+        drop(guard_b);
+
+        // Also verify deleting Project B (including uploads & proxies directories) does not
+        // block Project A persistence.
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(project_b.id.clone(), ProjectEngine::new(project_b.clone()));
+        let uploads_b = dir.join("uploads").join(&project_b.id);
+        let proxies_b = dir.join("proxies").join(&project_b.id);
+        fs::create_dir_all(&uploads_b).expect("create uploads dir");
+        fs::create_dir_all(&proxies_b).expect("create proxies dir");
+        fs::write(uploads_b.join("clip.bin"), vec![0u8; 64 * 1024]).expect("write upload file");
+        fs::write(proxies_b.join("proxy.bin"), vec![0u8; 64 * 1024]).expect("write proxy file");
+
+        project_a.revision = 2;
+        let delete_fut = crate::routes::projects::delete_project(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(project_b.id.clone()),
+        );
+        let persist_a_fut = state.persist_project_locked(&project_a);
+        let (delete_res, ()) = tokio::join!(delete_fut, persist_a_fut);
+        assert_eq!(
+            delete_res.expect("delete project B"),
+            StatusCode::NO_CONTENT
+        );
+        assert!(!state.project_file_path(&project_b.id).exists());
+        assert!(!uploads_b.exists());
+        assert!(!proxies_b.exists());
+
+        let loaded_a2 =
+            load_project(&state.project_file_path(&project_a.id)).expect("load project A rev 2");
+        assert_eq!(loaded_a2.revision, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_project_file_locked_prevents_in_flight_recreation_and_cleans_map() {
+        let dir = std::env::temp_dir().join(format!("solaris_delete_race_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        // Case 1: An in-flight persist_project_locked is already queued on Project B's lock
+        // when delete_project_file_locked runs; after both complete, the file must not exist
+        // and the map entry must be removed.
+        let mut project_b = Project::new_default(
+            "race-project-b",
+            solaris_core_ir::AspectPreset::Vertical9x16,
+        );
+        project_b.revision = 1;
+        state.persist_project_locked(&project_b).await;
+        assert!(state.project_file_path(&project_b.id).is_file());
+
+        let lock_b = state.project_persist_lock(&project_b.id);
+        let guard_b = lock_b.lock().await;
+
+        let mut project_b_rev2 = project_b.clone();
+        project_b_rev2.revision = 2;
+        let state_save = state.clone();
+        let save_handle = tokio::spawn(async move {
+            state_save.persist_project_locked(&project_b_rev2).await;
+        });
+
+        // Wait until save_handle has cloned lock_b from the map and is waiting on lock_b.
+        for _ in 0..100 {
+            if Arc::strong_count(&lock_b) >= 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            Arc::strong_count(&lock_b) >= 3,
+            "in-flight save must hold Project B's lock Arc"
+        );
+
+        let state_del = state.clone();
+        let pid_b = project_b.id.clone();
+        let del_handle = tokio::spawn(async move {
+            state_del.delete_project_file_locked(&pid_b).await;
+        });
+
+        // Wait until delete_project_file_locked has removed the entry from the outer map.
+        for _ in 0..100 {
+            let removed = !state
+                .inner
+                .project_persist_locks
+                .lock()
+                .unwrap()
+                .contains_key(&project_b.id);
+            if removed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !state
+                .inner
+                .project_persist_locks
+                .lock()
+                .unwrap()
+                .contains_key(&project_b.id),
+            "deleted project ID must be removed from project_persist_locks"
+        );
+
+        drop(guard_b);
+        save_handle.await.expect("save task joined");
+        del_handle.await.expect("delete task joined");
+
+        assert!(
+            !state.project_file_path(&project_b.id).exists(),
+            "in-flight save must not leave projects/<id>.json behind after delete"
+        );
+        assert!(lock_b.lock().await.deleted);
+
+        // Case 2: A task that already obtained the per-project lock Arc before deletion
+        // observes `deleted == true` and skips writing in both persist_project_locked and
+        // force_persist_project.
+        {
+            state
+                .inner
+                .project_persist_locks
+                .lock()
+                .unwrap()
+                .insert(project_b.id.clone(), lock_b.clone());
+        }
+        let mut project_b_rev3 = project_b.clone();
+        project_b_rev3.revision = 3;
+        state.persist_project_locked(&project_b_rev3).await;
+        assert!(
+            !state.project_file_path(&project_b.id).exists(),
+            "persist_project_locked must not recreate a deleted project's JSON file"
+        );
+        state.force_persist_project(&project_b_rev3).await;
+        assert!(
+            !state.project_file_path(&project_b.id).exists(),
+            "force_persist_project must not recreate a deleted project's JSON file"
+        );
+        state
+            .inner
+            .project_persist_locks
+            .lock()
+            .unwrap()
+            .remove(&project_b.id);
+
+        // Case 3: Deleting a project that was loaded on startup (no entry in map yet)
+        // still removes projects/<id>.json cleanly.
+        let project_d = Project::new_default(
+            "startup-loaded-project",
+            solaris_core_ir::AspectPreset::Vertical9x16,
+        );
+        let path_d = state.project_file_path(&project_d.id);
+        save_project_atomic(&project_d, &path_d).expect("seed startup project");
+        assert!(path_d.is_file());
+        state.delete_project_file_locked(&project_d.id).await;
+        assert!(!path_d.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persist_project_locked_enforces_revision_monotonicity() {
+        let dir =
+            std::env::temp_dir().join(format!("solaris_persist_monotonic_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let mut project = Project::new_default(
+            "rev-5-original",
+            solaris_core_ir::AspectPreset::Vertical9x16,
+        );
+        project.revision = 5;
+        state.persist_project_locked(&project).await;
+
+        let path = state.project_file_path(&project.id);
+        let loaded = load_project(&path).expect("load rev 5");
+        assert_eq!(loaded.revision, 5);
+        assert_eq!(loaded.name, "rev-5-original");
+
+        // Older revision must not overwrite newer persisted revision on disk.
+        let mut stale = project.clone();
+        stale.revision = 3;
+        stale.name = "stale-rev-3".to_string();
+        state.persist_project_locked(&stale).await;
+
+        let after_stale = load_project(&path).expect("load after stale");
+        assert_eq!(after_stale.revision, 5);
+        assert_eq!(after_stale.name, "rev-5-original");
+
+        // Equal revision must also be skipped.
+        let mut duplicate = project.clone();
+        duplicate.revision = 5;
+        duplicate.name = "dup-rev-5".to_string();
+        state.persist_project_locked(&duplicate).await;
+
+        let after_dup = load_project(&path).expect("load after dup");
+        assert_eq!(after_dup.revision, 5);
+        assert_eq!(after_dup.name, "rev-5-original");
+
+        // Newer revision writes through and updates persisted state.
+        let mut newer = project.clone();
+        newer.revision = 6;
+        newer.name = "fresh-rev-6".to_string();
+        state.persist_project_locked(&newer).await;
+
+        let after_newer = load_project(&path).expect("load after newer");
+        assert_eq!(after_newer.revision, 6);
+        assert_eq!(after_newer.name, "fresh-rev-6");
+
+        // force_persist_project bypasses the revision check.
+        let mut forced = project.clone();
+        forced.revision = 4;
+        forced.name = "forced-rev-4".to_string();
+        state.force_persist_project(&forced).await;
+
+        let after_forced = load_project(&path).expect("load after forced");
+        assert_eq!(after_forced.revision, 4);
+        assert_eq!(after_forced.name, "forced-rev-4");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    async fn bench_concurrent_project_persistence() {
+        let dir = std::env::temp_dir().join(format!("solaris_bench_persist_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let num_projects = 16usize;
+        let rounds = 8usize;
+        let base_projects: Vec<Project> = (0..num_projects)
+            .map(|i| {
+                Project::new_default(
+                    format!("bench-project-{i}"),
+                    solaris_core_ir::AspectPreset::Vertical9x16,
+                )
+            })
+            .collect();
+
+        // Warmup
+        for p in &base_projects {
+            state.persist_project_locked(p).await;
+        }
+
+        let start = std::time::Instant::now();
+        let mut join_set = tokio::task::JoinSet::new();
+        for mut project in base_projects {
+            let st = state.clone();
+            join_set.spawn(async move {
+                for r in 1..=rounds {
+                    project.revision = r as u64;
+                    st.persist_project_locked(&project).await;
+                }
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            res.expect("persist task panicked");
+        }
+        let elapsed = start.elapsed();
+        let total_writes = num_projects * rounds;
+        println!(
+            "BENCH_CONCURRENT_PERSIST: projects={num_projects} rounds={rounds} total_writes={total_writes} wall_ms={:.2} throughput_writes_per_sec={:.1}",
+            elapsed.as_secs_f64() * 1000.0,
+            total_writes as f64 / elapsed.as_secs_f64()
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

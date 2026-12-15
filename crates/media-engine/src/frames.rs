@@ -6,12 +6,15 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
-use solaris_core_ir::{ColorGrade, Project, Transform2D};
+use solaris_core_ir::{
+    Clip, ClipKind, ColorGrade, MediaAsset, MediaKind, Project, TrackKind, Transform2D,
+};
 
 use crate::error::MediaError;
 use crate::export::{
-    append_color_grade_filters, build_color_grade_core_filters_from_effective,
-    escape_ffmpeg_filter_path, resolve_effective_color_grade, validate_local_media_path,
+    VideoTransformFilters, append_color_grade_filters,
+    build_color_grade_core_filters_from_effective, ensure_even, escape_ffmpeg_filter_path,
+    resolve_effective_color_grade, validate_local_media_path,
 };
 use crate::ffmpeg::MediaToolchain;
 
@@ -32,10 +35,6 @@ pub struct CompositeFrameOptions<'a> {
     pub grade: Option<&'a ColorGrade>,
     pub resolved_lut: Option<&'a Path>,
     pub overlay_pngs: &'a [PathBuf],
-}
-
-fn ensure_even(n: u32) -> u32 {
-    if n <= 2 { 2 } else { n & !1 }
 }
 
 pub fn capture_frame_png(
@@ -102,25 +101,40 @@ pub fn build_grade_preview_vf(
     }
 }
 
-fn resolve_look_comparison_clip(
-    project: &Project,
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ActiveVisualClipOptions {
+    /// When `true`, validates `asset.path` via `validate_local_media_path`.
+    pub validate_media_path: bool,
+    /// When `true`, clamps video timestamps near EOF to `media_dur - 0.04`.
+    pub clamp_to_media_eof: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedVisualClip<'a> {
+    pub clip: &'a Clip,
+    pub asset: &'a MediaAsset,
+    pub local_time_sec: f64,
+}
+
+pub fn has_any_visual_solo(project: &Project) -> bool {
+    project
+        .tracks
+        .iter()
+        .any(|t| matches!(t.kind, TrackKind::ARoll | TrackKind::BRoll) && t.solo)
+}
+
+pub fn resolve_active_visual_clip<'a>(
+    project: &'a Project,
     time_sec: f64,
-) -> Result<Option<(&solaris_core_ir::MediaAsset, f64)>, MediaError> {
-    let media_map: std::collections::HashMap<&str, &solaris_core_ir::MediaAsset> = project
+    options: ActiveVisualClipOptions,
+) -> Result<Option<ResolvedVisualClip<'a>>, MediaError> {
+    let media_map: std::collections::HashMap<&str, &MediaAsset> = project
         .media_pool
         .iter()
         .map(|m| (m.id.as_str(), m))
         .collect();
-    let any_visual_solo = project.tracks.iter().any(|t| {
-        matches!(
-            t.kind,
-            solaris_core_ir::TrackKind::ARoll | solaris_core_ir::TrackKind::BRoll
-        ) && t.solo
-    });
-    for kind in [
-        solaris_core_ir::TrackKind::BRoll,
-        solaris_core_ir::TrackKind::ARoll,
-    ] {
+    let any_visual_solo = has_any_visual_solo(project);
+    for kind in [TrackKind::BRoll, TrackKind::ARoll] {
         if let Some(track) = project
             .tracks
             .iter()
@@ -132,15 +146,14 @@ fn resolve_look_comparison_clip(
                     && clip.duration_sec > 0.0
                     && time_sec >= clip.start_sec
                     && time_sec <= clip.start_sec + clip.duration_sec
-                    && let solaris_core_ir::ClipKind::Media { media_id, .. } = &clip.payload
-                    && let Some(asset) = media_map.get(media_id.as_str())
-                    && matches!(
-                        asset.kind,
-                        solaris_core_ir::MediaKind::Video | solaris_core_ir::MediaKind::Image
-                    )
+                    && let ClipKind::Media { media_id, .. } = &clip.payload
+                    && let Some(asset) = media_map.get(media_id.as_str()).copied()
+                    && matches!(asset.kind, MediaKind::Video | MediaKind::Image)
                 {
-                    validate_local_media_path(&asset.path)?;
-                    let local_t = if asset.kind == solaris_core_ir::MediaKind::Image {
+                    if options.validate_media_path {
+                        validate_local_media_path(&asset.path)?;
+                    }
+                    let local_time_sec = if asset.kind == MediaKind::Image {
                         0.0
                     } else {
                         let rate = clip
@@ -153,14 +166,43 @@ fn resolve_look_comparison_clip(
                         } else {
                             0.0
                         };
-                        src_in + (time_sec - clip.start_sec).max(0.0) * rate
+                        let raw_t = (src_in + (time_sec - clip.start_sec).max(0.0) * rate).max(0.0);
+                        if options.clamp_to_media_eof {
+                            let media_dur = asset.intelligence.duration_sec;
+                            if media_dur.is_finite() && media_dur > 0.05 {
+                                raw_t.min((media_dur - 0.04).max(0.0))
+                            } else {
+                                raw_t
+                            }
+                        } else {
+                            raw_t
+                        }
                     };
-                    return Ok(Some((asset, local_t)));
+                    return Ok(Some(ResolvedVisualClip {
+                        clip,
+                        asset,
+                        local_time_sec,
+                    }));
                 }
             }
         }
     }
     Ok(None)
+}
+
+fn resolve_look_comparison_clip(
+    project: &Project,
+    time_sec: f64,
+) -> Result<Option<(&MediaAsset, f64)>, MediaError> {
+    Ok(resolve_active_visual_clip(
+        project,
+        time_sec,
+        ActiveVisualClipOptions {
+            validate_media_path: true,
+            clamp_to_media_eof: false,
+        },
+    )?
+    .map(|resolved| (resolved.asset, resolved.local_time_sec)))
 }
 
 /// Render a horizontal contact-sheet PNG comparing candidate look presets at `time_sec`.
@@ -585,86 +627,13 @@ fn build_composite_frame_filter_complex(
     overlay_count: usize,
 ) -> String {
     let t = transform.cloned().unwrap_or_default();
-    let scale = if t.scale.is_finite() {
-        t.scale.clamp(0.1, 4.0)
-    } else {
-        1.0
-    };
-    let scaled_w = ensure_even(((out_w as f64 * scale).round() as u32).max(2));
-    let scaled_h = ensure_even(((out_h as f64 * scale).round() as u32).max(2));
-    let ox = if t.x.is_finite() {
-        (t.x * out_w as f64).round() as i32
-    } else {
-        0
-    };
-    let oy = if t.y.is_finite() {
-        (t.y * out_h as f64).round() as i32
-    } else {
-        0
-    };
-
-    let reframe_prefix = if let Some(rf) = &t.smart_reframe
-        && rf.x.is_finite()
-        && rf.y.is_finite()
-        && rf.width.is_finite()
-        && rf.height.is_finite()
-        && rf.width > 0.05
-        && rf.height > 0.05
-    {
-        let rx = rf.x.clamp(0.0, 0.95);
-        let ry = rf.y.clamp(0.0, 0.95);
-        let rw = rf.width.clamp(0.05, 1.0 - rx);
-        let rh = rf.height.clamp(0.05, 1.0 - ry);
-        format!("crop=iw*{rw:.4}:ih*{rh:.4}:iw*{rx:.4}:ih*{ry:.4},")
-    } else {
-        String::new()
-    };
-
-    let (scale_crop_or_pad, overlay_ox, overlay_oy) = if scale >= 1.0 {
-        let crop_expr = if ox == 0 && oy == 0 {
-            format!("crop={out_w}:{out_h}")
-        } else {
-            format!(
-                "crop={out_w}:{out_h}:clamp((iw-{out_w})/2-({ox}),0,iw-{out_w}):clamp((ih-{out_h})/2-({oy}),0,ih-{out_h})"
-            )
-        };
-        (
-            format!(
-                "{reframe_prefix}scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=increase,{crop_expr}"
-            ),
-            0,
-            0,
-        )
-    } else {
-        (
-            format!(
-                "{reframe_prefix}scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=decrease,format=rgba,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=black@0.0"
-            ),
-            ox,
-            oy,
-        )
-    };
-
-    let has_rotation = t.rotation_deg.is_finite() && t.rotation_deg.abs() > 0.05;
-    let rotation_suffix = if has_rotation {
-        let rad = t.rotation_deg.to_radians();
-        format!(",format=rgba,rotate={rad:.6}:c=none:ow=rotw({rad:.6}):oh=roth({rad:.6})")
-    } else {
-        String::new()
-    };
-
-    let has_opacity = t.opacity.is_finite() && t.opacity < 0.999;
-    let opacity_suffix = if has_opacity {
-        format!(
-            ",format=rgba,colorchannelmixer=aa={:.3}",
-            t.opacity.clamp(0.0, 1.0)
-        )
-    } else {
-        String::new()
-    };
-
-    let is_full_frame_opaque =
-        scale >= 1.0 && !has_rotation && !has_opacity && overlay_ox == 0 && overlay_oy == 0;
+    let tf = VideoTransformFilters::from_transform(&t, out_w, out_h);
+    let is_full_frame_opaque = tf.is_full_frame_opaque();
+    let scale_crop_or_pad = tf.scale_crop_or_pad;
+    let overlay_ox = tf.overlay_ox;
+    let overlay_oy = tf.overlay_oy;
+    let rotation_suffix = tf.rotation_suffix;
+    let opacity_suffix = tf.opacity_suffix;
 
     let pos_x = if overlay_ox == 0 {
         "(W-w)/2".to_string()
@@ -2636,5 +2605,157 @@ mod tests {
         // Overflow and huge-allocation guards must return empty Vec without panicking
         assert!(resize_rgba_area_bilinear(&[0u8; 16], 2, 2, u32::MAX, u32::MAX).is_empty());
         assert!(resize_rgba_area_bilinear(&[0u8; 16], u32::MAX, u32::MAX, 2, 2).is_empty());
+    }
+
+    #[test]
+    fn export_and_composite_frame_emit_identical_transform_filters() {
+        use crate::export::{ExportPlanOptions, build_export_plan_with_options};
+        use chrono::Utc;
+        use solaris_core_ir::{
+            AspectPreset, AudioSettings, ExportFormat, ExportQuality, ExportRequest,
+            MediaIntelligenceManifest,
+        };
+
+        let cases: Vec<(&str, Transform2D)> = vec![
+            ("identity_opaque", Transform2D::default()),
+            (
+                "scaled_up_with_offset",
+                Transform2D {
+                    x: 0.1,
+                    y: -0.05,
+                    scale: 1.35,
+                    rotation_deg: 0.0,
+                    opacity: 1.0,
+                    smart_reframe: None,
+                },
+            ),
+            (
+                "scaled_down_pip",
+                Transform2D {
+                    x: -0.15,
+                    y: 0.2,
+                    scale: 0.6,
+                    rotation_deg: 0.0,
+                    opacity: 1.0,
+                    smart_reframe: None,
+                },
+            ),
+            (
+                "reframed_rotated_transparent",
+                Transform2D {
+                    x: 0.05,
+                    y: -0.1,
+                    scale: 1.25,
+                    rotation_deg: 3.5,
+                    opacity: 0.75,
+                    smart_reframe: Some(SmartReframeBox {
+                        x: 0.2,
+                        y: 0.1,
+                        width: 0.6,
+                        height: 0.8,
+                    }),
+                },
+            ),
+            (
+                "scaled_down_rotated_transparent",
+                Transform2D {
+                    x: 0.12,
+                    y: -0.08,
+                    scale: 0.75,
+                    rotation_deg: -4.0,
+                    opacity: 0.5,
+                    smart_reframe: Some(SmartReframeBox {
+                        x: 0.1,
+                        y: 0.05,
+                        width: 0.7,
+                        height: 0.9,
+                    }),
+                },
+            ),
+        ];
+
+        for (label, transform) in cases {
+            let mut project = Project::new_default("transform_parity", AspectPreset::Vertical9x16);
+            let w = project.canvas.width;
+            let h = project.canvas.height;
+            project.media_pool.push(MediaAsset {
+                id: "m1".into(),
+                name: "clip.mp4".into(),
+                kind: MediaKind::Video,
+                role_hint: "a_roll".into(),
+                path: "/tmp/clip.mp4".into(),
+                added_at: Utc::now(),
+                intelligence: MediaIntelligenceManifest::default(),
+            });
+            track_mut(&mut project, "v1").clips.push(Clip {
+                id: "c1".into(),
+                label: "V1".into(),
+                start_sec: 0.0,
+                duration_sec: 3.0,
+                source_in_sec: 0.0,
+                transform: transform.clone(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Media {
+                    media_id: "m1".into(),
+                    ken_burns: false,
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+
+            let req = ExportRequest {
+                format: ExportFormat::Mp4,
+                quality: ExportQuality::High,
+                output_name: Some("out.mp4".into()),
+                target_lufs: -14.0,
+            };
+            let plan = build_export_plan_with_options(
+                &project,
+                &req,
+                Path::new("/tmp/out.mp4"),
+                ExportPlanOptions::default(),
+                &[],
+            )
+            .expect("export plan should succeed");
+            let composite_fc =
+                build_composite_frame_filter_complex(w, h, Some(&transform), None, None, 0);
+
+            let tf = VideoTransformFilters::from_transform(&transform, w, h);
+            let expected_segment = format!(
+                "{}{}{}",
+                tf.scale_crop_or_pad, tf.rotation_suffix, tf.opacity_suffix
+            );
+            assert!(
+                plan.filter_complex.contains(&expected_segment),
+                "export filter_complex missing expected transform segment for {label}: {expected_segment}\nactual: {}",
+                plan.filter_complex
+            );
+            assert!(
+                composite_fc.contains(&expected_segment),
+                "composite filter_complex missing expected transform segment for {label}: {expected_segment}\nactual: {composite_fc}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_any_visual_solo_only_checks_aroll_and_broll() {
+        use solaris_core_ir::AspectPreset;
+
+        let mut project = Project::new_default("solo_check", AspectPreset::Vertical9x16);
+        assert!(!has_any_visual_solo(&project));
+
+        // Soloing a non-visual track (e.g., music/audio/overlay) must not trigger visual solo
+        if let Some(music) = project
+            .tracks
+            .iter_mut()
+            .find(|t| !matches!(t.kind, TrackKind::ARoll | TrackKind::BRoll))
+        {
+            music.solo = true;
+        }
+        assert!(!has_any_visual_solo(&project));
+
+        track_mut(&mut project, "v1").solo = true;
+        assert!(has_any_visual_solo(&project));
     }
 }
