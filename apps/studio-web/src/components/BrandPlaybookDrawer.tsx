@@ -18,6 +18,7 @@ import type {
   BrandReferenceKind,
   SolarisEngineClient,
 } from "@solaris/engine-client";
+import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
 
@@ -240,16 +241,16 @@ export function BrandPlaybookDrawer({
             {errorMsg}
           </SolarLiveRegion>
 
-          <div>
-            <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
-              Playbook Name
-            </label>
-            <input
-              value={draft.name}
-              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-sm text-areia"
-            />
-          </div>
+          <SolarField label="Playbook Name">
+            {(field) => (
+              <input
+                {...field}
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-sm text-areia"
+              />
+            )}
+          </SolarField>
 
           {/* Brand Reference Media & Visual Identity */}
           <div className="space-y-2.5 rounded-2xl border border-areia/12 bg-void/50 p-3.5">
@@ -337,32 +338,40 @@ export function BrandPlaybookDrawer({
                           </div>
                         )}
 
-                        <input
-                          value={item.notes}
-                          placeholder="Tell the LLM what to learn from this asset (e.g. 'use this caption bounce & warm highlights')..."
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setDraft((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    reference_media: prev.reference_media.map((r) =>
-                                      r.id === item.id ? { ...r, notes: val } : r,
-                                    ),
-                                  }
-                                : prev,
-                            );
-                          }}
-                          onBlur={(e) => {
-                            const savedItem = brand?.reference_media.find(
-                              (r) => r.id === item.id,
-                            );
-                            if (savedItem && savedItem.notes !== e.target.value) {
-                              void handleNoteBlur(savedItem, e.target.value);
-                            }
-                          }}
-                          className="solaris-focus-ring w-full rounded-lg border border-border-control bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-text-muted"
-                        />
+                        <SolarField
+                          label="Asset Notes"
+                          labelClassName="mb-1 text-[10px] tracking-[0.12em]"
+                        >
+                          {(field) => (
+                            <input
+                              {...field}
+                              value={item.notes}
+                              placeholder="Tell the LLM what to learn from this asset (e.g. 'use this caption bounce & warm highlights')..."
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setDraft((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        reference_media: prev.reference_media.map((r) =>
+                                          r.id === item.id ? { ...r, notes: val } : r,
+                                        ),
+                                      }
+                                    : prev,
+                                );
+                              }}
+                              onBlur={(e) => {
+                                const savedItem = brand?.reference_media.find(
+                                  (r) => r.id === item.id,
+                                );
+                                if (savedItem && savedItem.notes !== e.target.value) {
+                                  void handleNoteBlur(savedItem, e.target.value);
+                                }
+                              }}
+                              className="solaris-focus-ring w-full rounded-lg border border-border-control bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-text-muted"
+                            />
+                          )}
+                        </SolarField>
                       </div>
 
                       <button
@@ -380,28 +389,28 @@ export function BrandPlaybookDrawer({
             )}
           </div>
 
-          <div>
-            <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
-              BRAND.md Directing Rules
-            </label>
-            <textarea
-              rows={6}
-              value={draft.brand_md}
-              onChange={(e) => setDraft({ ...draft, brand_md: e.target.value })}
-              className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 p-3 text-xs leading-relaxed text-areia"
-            />
-          </div>
+          <SolarField label="BRAND.md Directing Rules">
+            {(field) => (
+              <textarea
+                {...field}
+                rows={6}
+                value={draft.brand_md}
+                onChange={(e) => setDraft({ ...draft, brand_md: e.target.value })}
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 p-3 text-xs leading-relaxed text-areia"
+              />
+            )}
+          </SolarField>
 
-          <div>
-            <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
-              Pacing Cadence
-            </label>
-            <input
-              value={draft.pacing_rules}
-              onChange={(e) => setDraft({ ...draft, pacing_rules: e.target.value })}
-              className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-xs text-areia"
-            />
-          </div>
+          <SolarField label="Pacing Cadence">
+            {(field) => (
+              <input
+                {...field}
+                value={draft.pacing_rules}
+                onChange={(e) => setDraft({ ...draft, pacing_rules: e.target.value })}
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-xs text-areia"
+              />
+            )}
+          </SolarField>
 
           <div>
             <span className="mb-2 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">

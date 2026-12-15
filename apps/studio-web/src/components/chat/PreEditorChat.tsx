@@ -30,6 +30,7 @@ import { isOmniModalModel } from "../AiSettingsModal";
 import { SolarisWordmark } from "../SolarisBrand";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarSelect } from "../ui/SolarSelect";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
@@ -396,9 +397,10 @@ export function PreEditorChat({
           <button
             type="button"
             onClick={onOpenBrandDrawer}
+            aria-label="Brand Playbook"
             className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-border-control bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
           >
-            <Palette className="h-3.5 w-3.5 text-laranja-criacao" />
+            <Palette aria-hidden="true" className="h-3.5 w-3.5 text-laranja-criacao" />
             <span className="hidden md:inline">Brand Playbook</span>
           </button>
         </div>
@@ -586,18 +588,23 @@ export function PreEditorChat({
                 </div>
               )}
 
-              <textarea
-                rows={3}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                    void handleSubmit();
-                  }
-                }}
-                placeholder="Describe the edit: e.g. 'Turn these 12 S-Log3 clips into a 20s 9:16 hook reel with punch-ins, Neon Glow captions, -14 LUFS mix, and animated stat cards...'"
-                className="w-full resize-none bg-transparent px-1.5 py-1 text-sm leading-relaxed text-areia placeholder:text-text-muted outline-none"
-              />
+              <SolarField label="Edit prompt" labelVisibility="sr-only">
+                {(field) => (
+                  <textarea
+                    {...field}
+                    rows={3}
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                        void handleSubmit();
+                      }
+                    }}
+                    placeholder="Describe the edit: e.g. 'Turn these 12 S-Log3 clips into a 20s 9:16 hook reel with punch-ins, Neon Glow captions, -14 LUFS mix, and animated stat cards...'"
+                    className="w-full resize-none bg-transparent px-1.5 py-1 text-sm leading-relaxed text-areia placeholder:text-text-muted outline-none"
+                  />
+                )}
+              </SolarField>
 
               {/* Single-Row Bottom Action Bar (Send always anchored right) */}
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-areia/10 pt-2.5">

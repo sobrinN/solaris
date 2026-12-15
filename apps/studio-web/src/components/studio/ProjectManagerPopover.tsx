@@ -13,6 +13,7 @@ import {
 import type { AspectPreset, Project, ProjectSummary } from "@solaris/engine-client";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
@@ -253,15 +254,24 @@ export function ProjectManagerPopover({
 
             {renaming ? (
               <form onSubmit={(e) => void handleRenameSubmit(e)} className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  autoFocus
-                  value={renameDraft}
-                  onChange={(e) => setRenameDraft(e.target.value)}
-                  disabled={busyId === "rename"}
-                  className="solaris-focus-ring min-w-0 flex-1 rounded-lg border border-laranja-criacao/60 bg-carbono px-2.5 py-1 text-xs text-areia"
-                  placeholder="Project name"
-                />
+                <SolarField
+                  label="Project name"
+                  labelVisibility="sr-only"
+                  className="min-w-0 flex-1"
+                >
+                  {(field) => (
+                    <input
+                      {...field}
+                      type="text"
+                      autoFocus
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      disabled={busyId === "rename"}
+                      className="solaris-focus-ring w-full rounded-lg border border-laranja-criacao/60 bg-carbono px-2.5 py-1 text-xs text-areia"
+                      placeholder="Project name"
+                    />
+                  )}
+                </SolarField>
                 <button
                   type="submit"
                   disabled={busyId === "rename" || !renameDraft.trim()}
@@ -369,14 +379,22 @@ export function ProjectManagerPopover({
               onSubmit={(e) => void handleCreateBlankSubmit(e)}
               className="mt-2.5 space-y-2 rounded-xl border border-laranja-criacao/30 bg-void/80 p-2.5"
             >
-              <input
-                type="text"
-                autoFocus
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="Untitled project name..."
-                className="solaris-focus-ring w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1.5 text-xs text-areia placeholder:text-text-muted"
-              />
+              <SolarField
+                label="Project Name"
+                labelClassName="mb-1 text-[10px] tracking-[0.14em]"
+              >
+                {(field) => (
+                  <input
+                    {...field}
+                    type="text"
+                    autoFocus
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="Untitled project name..."
+                    className="solaris-focus-ring w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1.5 text-xs text-areia placeholder:text-text-muted"
+                  />
+                )}
+              </SolarField>
               <div className="flex items-center justify-between gap-2">
                 <SolarToggleGroup label="Aspect ratio" className="flex items-center gap-1">
                   {ASPECT_OPTIONS.map((opt) => (
@@ -420,16 +438,28 @@ export function ProjectManagerPopover({
             </div>
 
             {projects.length > 4 && (
-              <div className="relative mb-2">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-icon-muted" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Filter projects..."
-                  className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/75 py-1.5 pr-3 pl-8 text-xs text-areia placeholder:text-text-muted"
-                />
-              </div>
+              <SolarField
+                label="Filter projects"
+                labelVisibility="sr-only"
+                className="relative mb-2"
+              >
+                {(field) => (
+                  <>
+                    <Search
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-icon-muted"
+                    />
+                    <input
+                      {...field}
+                      type="text"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder="Filter projects..."
+                      className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/75 py-1.5 pr-3 pl-8 text-xs text-areia placeholder:text-text-muted"
+                    />
+                  </>
+                )}
+              </SolarField>
             )}
 
             <div className="max-h-64 space-y-1 overflow-y-auto pr-0.5">

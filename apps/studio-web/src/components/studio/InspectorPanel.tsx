@@ -32,6 +32,7 @@ import type { SelectedClip } from "../../lib/timelineSelection";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
+import { SolarField } from "../ui/SolarField";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
@@ -575,7 +576,7 @@ export function InspectorPanel({
             selectedClip.trackId === "t2" ? "border-track-t2/35" : "border-track-t1/35"
           }`}
         >
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span
               className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${
                 selectedClip.trackId === "t2" ? "text-track-t2" : "text-track-t1"
@@ -583,35 +584,51 @@ export function InspectorPanel({
             >
               Caption Clip · {selectedClip.trackId.toUpperCase()}
             </span>
-            <input
-              type="color"
-              aria-label="Caption highlight color"
-              title="Highlight color"
-              value={captionColorDraft}
-              onChange={(e) => handleCaptionColorChange(e.target.value)}
-              className="solaris-target-24 h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0.5"
-            />
+            <SolarField
+              label="Highlight Color"
+              className="flex items-center gap-1.5"
+              labelClassName="mb-0 text-[10px] tracking-[0.1em]"
+            >
+              {(field) => (
+                <input
+                  {...field}
+                  type="color"
+                  title="Highlight color"
+                  value={captionColorDraft}
+                  onChange={(e) => handleCaptionColorChange(e.target.value)}
+                  className="solaris-target-24 h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0.5"
+                />
+              )}
+            </SolarField>
           </div>
-          <textarea
-            rows={2}
-            value={captionTextDraft}
-            onFocus={() => {
-              captionTextareaFocusedRef.current = true;
-            }}
-            onChange={(e) => setCaptionTextDraft(e.target.value)}
-            onBlur={() => {
-              captionTextareaFocusedRef.current = false;
-              commitCaptionText();
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                commitCaptionText();
-              }
-            }}
-            placeholder="Edit caption words..."
-            className="solaris-focus-ring w-full resize-none rounded-lg border border-border-control bg-carbono px-2 py-1 text-[11px] text-areia placeholder:text-text-muted"
-          />
+          <SolarField
+            label="Caption Text"
+            labelClassName="mb-1 text-[10px] tracking-[0.14em]"
+          >
+            {(field) => (
+              <textarea
+                {...field}
+                rows={2}
+                value={captionTextDraft}
+                onFocus={() => {
+                  captionTextareaFocusedRef.current = true;
+                }}
+                onChange={(e) => setCaptionTextDraft(e.target.value)}
+                onBlur={() => {
+                  captionTextareaFocusedRef.current = false;
+                  commitCaptionText();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    commitCaptionText();
+                  }
+                }}
+                placeholder="Edit caption words..."
+                className="solaris-focus-ring w-full resize-none rounded-lg border border-border-control bg-carbono px-2 py-1 text-[11px] text-areia placeholder:text-text-muted"
+              />
+            )}
+          </SolarField>
         </div>
       )}
 

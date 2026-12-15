@@ -29,6 +29,7 @@ import type { PlayheadStore } from "../../lib/playheadStore";
 import type { SelectedClip } from "../../lib/timelineSelection";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarProgressBar } from "../ui/SolarProgressBar";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
@@ -580,27 +581,32 @@ export function SwarmActivityPanel({
 
             {/* Multi-line Composer */}
             <div className="solaris-focus-within rounded-lg border border-border-control bg-void/85 p-2">
-              <textarea
-                ref={composerRef}
-                rows={3}
-                disabled={isRunning}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isRunning && !busy) {
-                    e.preventDefault();
-                    void handleRun();
-                  }
-                }}
-                placeholder={
-                  effectiveMode === "refine"
-                    ? "Describe what to adjust (⌘/Ctrl+Enter)..."
-                    : agentStatus?.openrouter_configured
-                      ? `Direct swarm (${activeModelLabel ?? "OpenRouter"})...`
-                      : "Direct swarm (Local mode)..."
-                }
-                className="w-full resize-none bg-transparent text-[11px] leading-snug text-areia placeholder:text-text-muted outline-none disabled:opacity-50"
-              />
+              <SolarField label="Director prompt" labelVisibility="sr-only">
+                {(field) => (
+                  <textarea
+                    {...field}
+                    ref={composerRef}
+                    rows={3}
+                    disabled={isRunning}
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isRunning && !busy) {
+                        e.preventDefault();
+                        void handleRun();
+                      }
+                    }}
+                    placeholder={
+                      effectiveMode === "refine"
+                        ? "Describe what to adjust (⌘/Ctrl+Enter)..."
+                        : agentStatus?.openrouter_configured
+                          ? `Direct swarm (${activeModelLabel ?? "OpenRouter"})...`
+                          : "Direct swarm (Local mode)..."
+                    }
+                    className="w-full resize-none bg-transparent text-[11px] leading-snug text-areia placeholder:text-text-muted outline-none disabled:opacity-50"
+                  />
+                )}
+              </SolarField>
               <div className="mt-1.5 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   {onAttachFiles && (
