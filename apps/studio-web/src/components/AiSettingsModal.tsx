@@ -22,7 +22,11 @@ import {
   isDesktopTauri,
   saveDesktopOpenRouterKey,
 } from "../lib/engineBridge";
+import { SolarDialog } from "./ui/SolarDialog";
+import { SolarField } from "./ui/SolarField";
+import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
+import { SolarToggleButton, SolarToggleGroup } from "./ui/SolarToggleGroup";
 
 interface AiSettingsModalProps {
   open: boolean;
@@ -81,6 +85,7 @@ export function AiSettingsModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { announce } = useLiveAnnouncer();
 
   const desktopKeychain = isDesktopTauri();
   const mcpEndpoint = `${client.getBaseUrl()}${agentStatus?.mcp_http_path ?? "/mcp"}`;
@@ -89,43 +94,24 @@ export function AiSettingsModal({
     if (!open) return;
     setErrorMsg(null);
     setSuccessMsg(null);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
-  if (!open) return null;
-
-  const copyText = (id: string, text: string) => {
-    const fallbackCopy = () => {
-      try {
-        const area = document.createElement("textarea");
-        area.value = text;
-        area.style.position = "fixed";
-        area.style.opacity = "0";
-        document.body.appendChild(area);
-        area.select();
-        document.execCommand("copy");
-        area.remove();
-        setCopiedId(id);
-        setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
-      } catch {
-        setErrorMsg("Clipboard access denied. Copy the command manually.");
-      }
-    };
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          setCopiedId(id);
-          setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
-        })
-        .catch(fallbackCopy);
-    } else {
-      fallbackCopy();
+  const copyText = (id: string, text: string, label?: string) => {
+    const announcement = label ? `${label} copied to clipboard` : "Copied to clipboard";
+    if (!navigator.clipboard?.writeText) {
+      setErrorMsg("Clipboard access denied. Copy the command manually.");
+      return;
     }
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopiedId(id);
+        announce(announcement, "polite");
+        setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
+      })
+      .catch(() => {
+        setErrorMsg("Clipboard access denied. Copy the command manually.");
+      });
   };
 
   const handleSaveKey = async (e: FormEvent) => {
@@ -206,9 +192,9 @@ export function AiSettingsModal({
     const isAutoPrimary = !selectedModelOverride && modelAdvisor?.director.primary === cand.id;
     const active = selectedModelOverride === cand.id || isAutoPrimary;
     return (
-      <button
+      <SolarToggleButton
         key={cand.id}
-        type="button"
+        active={active}
         disabled={savingModel}
         onClick={() => void handlePickModel(cand.id)}
         className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors motion-reduce:transition-none ${
@@ -238,19 +224,17 @@ export function AiSettingsModal({
             ? `$${cand.prompt_usd_per_m.toFixed(2)}/M`
             : "n/a"}
         </span>
-      </button>
+      </SolarToggleButton>
     );
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <SolarDialog
+      open={open}
+      onClose={onClose}
+      variant="modal"
       aria-labelledby="ai-settings-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="fixed inset-0 z-50 grid place-items-center bg-void/80 p-4 backdrop-blur-md"
+      className="bg-void/80 p-4 backdrop-blur-md"
     >
       <div className="flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-areia/14 bg-carbono shadow-2xl">
         {/* Header */}
@@ -272,16 +256,18 @@ export function AiSettingsModal({
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto p-5 text-xs">
-          {errorMsg && (
-            <div className="rounded-xl border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-areia">
-              {errorMsg}
-            </div>
-          )}
-          {successMsg && (
-            <div className="rounded-xl border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-3 py-2 text-areia">
-              {successMsg}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="rounded-xl border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-areia"
+          >
+            {errorMsg}
+          </SolarLiveRegion>
+          <SolarLiveRegion
+            variant="status"
+            className="rounded-xl border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-3 py-2 text-areia"
+          >
+            {successMsg}
+          </SolarLiveRegion>
 
           {/* Section 1: BYOK OpenRouter Key */}
           <section className="space-y-3 rounded-2xl border border-areia/12 bg-void/60 p-4">
@@ -331,33 +317,40 @@ export function AiSettingsModal({
               stored in <code className="font-sans tabular-nums text-areia/85">localStorage</code> or echoed back to the browser.
             </p>
 
-            <form onSubmit={(e) => void handleSaveKey(e)} className="flex flex-wrap items-center gap-2">
-              <input
-                type="password"
-                autoComplete="off"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="sk-or-v1-..."
-                className="solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border border-border-control bg-carbono px-3 text-xs text-areia placeholder:text-text-muted"
-              />
-              <button
-                type="submit"
-                disabled={savingKey || !apiKeyInput.trim()}
-                className="btn-solar-outline h-9 px-4 text-xs font-medium text-areia disabled:opacity-45"
-              >
-                {savingKey ? "Saving..." : "Save Key"}
-              </button>
-              {agentStatus?.openrouter_configured && (
-                <button
-                  type="button"
-                  disabled={savingKey}
-                  onClick={() => void handleClearKey()}
-                  className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco/45 px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
-                >
-                  <Trash2 className="h-3.5 w-3.5 text-vermelho-foco" />
-                  <span>Clear</span>
-                </button>
-              )}
+            <form onSubmit={(e) => void handleSaveKey(e)}>
+              <SolarField label="API Key">
+                {(field) => (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      {...field}
+                      type="password"
+                      autoComplete="off"
+                      value={apiKeyInput}
+                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      placeholder="sk-or-v1-..."
+                      className="solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border border-border-control bg-carbono px-3 text-xs text-areia placeholder:text-text-muted"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingKey || !apiKeyInput.trim()}
+                      className="btn-solar-outline h-9 px-4 text-xs font-medium text-areia disabled:opacity-45"
+                    >
+                      {savingKey ? "Saving..." : "Save Key"}
+                    </button>
+                    {agentStatus?.openrouter_configured && (
+                      <button
+                        type="button"
+                        disabled={savingKey}
+                        onClick={() => void handleClearKey()}
+                        className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco/45 px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-vermelho-foco" />
+                        <span>Clear</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </SolarField>
             </form>
           </section>
 
@@ -423,9 +416,9 @@ export function AiSettingsModal({
                   </p>
                 </div>
                 {omniCandidates.length > 0 && (
-                  <div className="space-y-1.5">
+                  <SolarToggleGroup label="Omni-modal models" className="space-y-1.5">
                     {omniCandidates.map(renderModelCard)}
-                  </div>
+                  </SolarToggleGroup>
                 )}
               </div>
 
@@ -440,9 +433,9 @@ export function AiSettingsModal({
                   </p>
                 </div>
                 {programmaticCandidates.length > 0 && (
-                  <div className="space-y-1.5">
+                  <SolarToggleGroup label="Programmatic models" className="space-y-1.5">
                     {programmaticCandidates.map(renderModelCard)}
-                  </div>
+                  </SolarToggleGroup>
                 )}
               </div>
             </div>
@@ -519,7 +512,7 @@ export function AiSettingsModal({
                   </div>
                   <button
                     type="button"
-                    onClick={() => copyText(row.id, row.value)}
+                    onClick={() => copyText(row.id, row.value, row.label)}
                     className="flex shrink-0 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-[10px] text-areia/80 hover:border-amarelo-ideias/50"
                   >
                     {copiedId === row.id ? (
@@ -545,6 +538,6 @@ export function AiSettingsModal({
           </button>
         </div>
       </div>
-    </div>
+    </SolarDialog>
   );
 }

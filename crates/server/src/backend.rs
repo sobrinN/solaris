@@ -1398,53 +1398,21 @@ fn resolve_preview_frame_target(
     project: &Project,
     time_sec: f64,
 ) -> Option<(String, f64, String, solaris_core_ir::Transform2D)> {
-    let any_visual_solo = project
-        .tracks
-        .iter()
-        .any(|t| matches!(t.kind, TrackKind::ARoll | TrackKind::BRoll) && t.solo);
-    for kind in [TrackKind::BRoll, TrackKind::ARoll] {
-        if let Some(track) = project
-            .tracks
-            .iter()
-            .find(|t| t.kind == kind && !t.muted && (!any_visual_solo || t.solo))
-            && let Some(clip) = track
-                .clips
-                .iter()
-                .find(|c| time_sec >= c.start_sec && time_sec <= c.start_sec + c.duration_sec)
-            && let ClipKind::Media { media_id, .. } = &clip.payload
-            && let Some(asset) = project.media_pool.iter().find(|m| m.id == *media_id)
-            && matches!(asset.kind, MediaKind::Video | MediaKind::Image)
-        {
-            let src_t = if asset.kind == MediaKind::Image {
-                0.0
-            } else {
-                let rate = clip
-                    .playback_rate
-                    .filter(|r| r.is_finite())
-                    .unwrap_or(1.0)
-                    .clamp(0.25, 4.0);
-                let src_in = if clip.source_in_sec.is_finite() {
-                    clip.source_in_sec.max(0.0)
-                } else {
-                    0.0
-                };
-                let raw_t = (src_in + (time_sec - clip.start_sec).max(0.0) * rate).max(0.0);
-                let media_dur = asset.intelligence.duration_sec;
-                if media_dur.is_finite() && media_dur > 0.05 {
-                    raw_t.min((media_dur - 0.04).max(0.0))
-                } else {
-                    raw_t
-                }
-            };
-            return Some((
-                asset.path.clone(),
-                src_t,
-                asset.name.clone(),
-                clip.transform.clone(),
-            ));
-        }
-    }
-    None
+    let resolved = solaris_media_engine::resolve_active_visual_clip(
+        project,
+        time_sec,
+        solaris_media_engine::ActiveVisualClipOptions {
+            validate_media_path: false,
+            clamp_to_media_eof: true,
+        },
+    )
+    .ok()??;
+    Some((
+        resolved.asset.path.clone(),
+        resolved.local_time_sec,
+        resolved.asset.name.clone(),
+        resolved.clip.transform.clone(),
+    ))
 }
 
 #[cfg(test)]
@@ -1537,5 +1505,16 @@ mod tests {
         let (_, src_t_img, name_img, _) = resolve_preview_frame_target(&project, 2.5).unwrap();
         assert_eq!(name_img, "still.png");
         assert_eq!(src_t_img, 0.0);
+
+        // Soloing V1 ignores V2 and resolves V1 video clip
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.kind == TrackKind::ARoll)
+            .unwrap()
+            .solo = true;
+        let (_, src_t_solo, name_solo, _) = resolve_preview_frame_target(&project, 2.5).unwrap();
+        assert_eq!(name_solo, "clip.mp4");
+        assert!((src_t_solo - 4.0).abs() < 1e-9);
     }
 }
