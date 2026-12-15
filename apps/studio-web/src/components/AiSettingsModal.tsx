@@ -22,6 +22,7 @@ import {
   isDesktopTauri,
   saveDesktopOpenRouterKey,
 } from "../lib/engineBridge";
+import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
 import { SolarToggleButton, SolarToggleGroup } from "./ui/SolarToggleGroup";
@@ -339,33 +340,40 @@ export function AiSettingsModal({
               stored in <code className="font-sans tabular-nums text-areia/85">localStorage</code> or echoed back to the browser.
             </p>
 
-            <form onSubmit={(e) => void handleSaveKey(e)} className="flex flex-wrap items-center gap-2">
-              <input
-                type="password"
-                autoComplete="off"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="sk-or-v1-..."
-                className="solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border border-border-control bg-carbono px-3 text-xs text-areia placeholder:text-text-muted"
-              />
-              <button
-                type="submit"
-                disabled={savingKey || !apiKeyInput.trim()}
-                className="btn-solar-outline h-9 px-4 text-xs font-medium text-areia disabled:opacity-45"
-              >
-                {savingKey ? "Saving..." : "Save Key"}
-              </button>
-              {agentStatus?.openrouter_configured && (
-                <button
-                  type="button"
-                  disabled={savingKey}
-                  onClick={() => void handleClearKey()}
-                  className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco/45 px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
-                >
-                  <Trash2 className="h-3.5 w-3.5 text-vermelho-foco" />
-                  <span>Clear</span>
-                </button>
-              )}
+            <form onSubmit={(e) => void handleSaveKey(e)}>
+              <SolarField label="API Key">
+                {(field) => (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      {...field}
+                      type="password"
+                      autoComplete="off"
+                      value={apiKeyInput}
+                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      placeholder="sk-or-v1-..."
+                      className="solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border border-border-control bg-carbono px-3 text-xs text-areia placeholder:text-text-muted"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingKey || !apiKeyInput.trim()}
+                      className="btn-solar-outline h-9 px-4 text-xs font-medium text-areia disabled:opacity-45"
+                    >
+                      {savingKey ? "Saving..." : "Save Key"}
+                    </button>
+                    {agentStatus?.openrouter_configured && (
+                      <button
+                        type="button"
+                        disabled={savingKey}
+                        onClick={() => void handleClearKey()}
+                        className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco/45 px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-vermelho-foco" />
+                        <span>Clear</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </SolarField>
             </form>
           </section>
 
