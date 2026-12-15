@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   Check,
   ChevronDown,
@@ -11,9 +18,15 @@ import {
   X,
 } from "lucide-react";
 import type { AspectPreset, Project, ProjectSummary } from "@solaris/engine-client";
+import { focusFirstInContainer } from "../../lib/focusManagement";
+import { usePopoverFocus } from "../../lib/usePopoverFocus";
+import { CompactIconButton } from "../ui/CompactIconButton";
+import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
+
+const PROJECT_MANAGER_PANEL_ID = "solaris-project-manager-popover";
 
 interface ProjectManagerPopoverProps {
   currentProject: Project;
@@ -73,6 +86,8 @@ export function ProjectManagerPopover({
   onNewProjectInChat,
 }: ProjectManagerPopoverProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const [search, setSearch] = useState("");
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(currentProject.name);
@@ -88,6 +103,14 @@ export function ProjectManagerPopover({
     setRenaming(false);
   }, [currentProject.id, currentProject.name]);
 
+  usePopoverFocus({
+    open,
+    onClose: () => onOpenChange(false),
+    containerRef,
+    panelRef,
+    triggerRef,
+  });
+
   useEffect(() => {
     if (!open) {
       setSearch("");
@@ -95,34 +118,34 @@ export function ProjectManagerPopover({
       setCreatingBlank(false);
       setConfirmDeleteId(null);
       setErrorMsg(null);
-      return;
     }
-    const onPointerDown = (e: PointerEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        onOpenChange(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (confirmDeleteId) {
-          setConfirmDeleteId(null);
-        } else if (renaming) {
-          setRenaming(false);
-          setRenameDraft(currentProject.name);
-        } else if (creatingBlank) {
-          setCreatingBlank(false);
-        } else {
-          onOpenChange(false);
+  }, [open]);
+
+  const handleContainerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!open || e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const restorePanelFocus = () => {
+      queueMicrotask(() => {
+        if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
+          focusFirstInContainer(panelRef.current);
         }
-      }
+      });
     };
-    window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, confirmDeleteId, renaming, creatingBlank, currentProject.name, onOpenChange]);
+    if (confirmDeleteId) {
+      setConfirmDeleteId(null);
+      restorePanelFocus();
+    } else if (renaming) {
+      setRenaming(false);
+      setRenameDraft(currentProject.name);
+      restorePanelFocus();
+    } else if (creatingBlank) {
+      setCreatingBlank(false);
+      restorePanelFocus();
+    } else {
+      onOpenChange(false);
+    }
+  };
 
   const sortedProjects = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -207,12 +230,14 @@ export function ProjectManagerPopover({
   const currentAspectLabel = ASPECT_LABELS[currentProject.canvas.aspect_preset];
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} onKeyDown={handleContainerKeyDown} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => onOpenChange(!open)}
         aria-expanded={open}
         aria-haspopup="dialog"
+        aria-controls={PROJECT_MANAGER_PANEL_ID}
         title={`Switch or manage projects (${currentProject.name})`}
         className={`flex h-7 max-w-[280px] items-center gap-1.5 rounded-full border px-2.5 text-[11px] transition-colors motion-reduce:transition-none ${
           open
@@ -237,8 +262,11 @@ export function ProjectManagerPopover({
 
       {open && (
         <div
+          ref={panelRef}
+          id={PROJECT_MANAGER_PANEL_ID}
           role="dialog"
           aria-label="Project Manager"
+          tabIndex={-1}
           className="absolute left-0 z-50 mt-2 w-[340px] rounded-2xl border border-areia/14 bg-carbono/96 p-3 shadow-[0_24px_64px_-16px_rgba(0,0,0,0.92)] backdrop-blur-xl sm:w-[376px]"
         >
           {/* Active Project Header & Inline Rename */}
@@ -296,49 +324,47 @@ export function ProjectManagerPopover({
                   {currentProject.name}
                 </span>
                 <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
+                  <CompactTabButton
                     onClick={() => {
                       setConfirmDeleteId(null);
                       setRenameDraft(currentProject.name);
                       setRenaming(true);
                     }}
-                    className="flex shrink-0 items-center gap-1 rounded-full border border-border-control px-2 py-0.5 text-[10px] text-areia/75 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia"
+                    className="gap-1 border border-border-control px-2 text-[10px] text-areia/75 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia"
                   >
                     <Pencil className="h-2.5 w-2.5 text-amarelo-ideias" />
                     <span>Rename</span>
-                  </button>
+                  </CompactTabButton>
                   {confirmDeleteId === `header:${currentProject.id}` ? (
                     <div className="flex items-center gap-1">
-                      <button
-                        type="button"
+                      <CompactTabButton
                         disabled={busyId !== null}
                         onClick={() => void handleDeleteProject(currentProject.id)}
-                        className="rounded-full bg-vermelho-foco px-2 py-0.5 text-[10px] font-semibold text-areia hover:brightness-110 disabled:opacity-45"
+                        className="bg-vermelho-foco px-2 text-[10px] font-semibold text-areia hover:brightness-110"
                       >
                         {busyId === `delete:${currentProject.id}` ? "..." : "Delete"}
-                      </button>
-                      <button
-                        type="button"
+                      </CompactTabButton>
+                      <CompactIconButton
+                        shape="pill"
                         disabled={busyId !== null}
                         onClick={() => setConfirmDeleteId(null)}
                         aria-label="Cancel delete"
-                        className="grid h-5 w-5 place-items-center rounded-full border border-border-control text-areia/65 hover:text-areia"
+                        className="border border-border-control text-areia/65 hover:text-areia"
                       >
                         <X className="h-2.5 w-2.5" />
-                      </button>
+                      </CompactIconButton>
                     </div>
                   ) : (
-                    <button
-                      type="button"
+                    <CompactIconButton
+                      shape="pill"
                       disabled={busyId !== null}
                       onClick={() => setConfirmDeleteId(`header:${currentProject.id}`)}
                       title="Delete current project"
                       aria-label="Delete current project"
-                      className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-border-control text-icon-muted hover:border-vermelho-foco/60 hover:bg-vermelho-foco/15 hover:text-vermelho-foco disabled:opacity-40"
+                      className="border border-border-control text-icon-muted hover:border-vermelho-foco/60 hover:bg-vermelho-foco/15 hover:text-vermelho-foco"
                     >
                       <Trash2 className="h-2.5 w-2.5" />
-                    </button>
+                    </CompactIconButton>
                   )}
                 </div>
               </div>
@@ -402,7 +428,7 @@ export function ProjectManagerPopover({
                       key={opt.value}
                       active={newAspect === opt.value}
                       onClick={() => setNewAspect(opt.value)}
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums transition-colors motion-reduce:transition-none ${
+                      className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2 text-[10px] font-medium tabular-nums transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
                         newAspect === opt.value
                           ? "bg-laranja-criacao/25 text-areia ring-1 ring-laranja-criacao/50"
                           : "bg-carbono text-areia/60 hover:text-areia"
@@ -517,14 +543,13 @@ export function ProjectManagerPopover({
                       <div className="flex shrink-0 items-center gap-1">
                         {isConfirming ? (
                           <>
-                            <button
-                              type="button"
+                            <CompactTabButton
                               disabled={busyId !== null}
                               onClick={() => void handleDeleteProject(proj.id)}
-                              className="rounded-full bg-vermelho-foco px-2 py-0.5 text-[10px] font-semibold text-areia hover:brightness-110 disabled:opacity-45"
+                              className="bg-vermelho-foco px-2 text-[10px] font-semibold text-areia hover:brightness-110"
                             >
                               {busyId === `delete:${proj.id}` ? "..." : "Delete"}
-                            </button>
+                            </CompactTabButton>
                             <button
                               type="button"
                               disabled={busyId !== null}

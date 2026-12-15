@@ -28,6 +28,7 @@ import {
   supportsExportDestinationPicker,
   type ExportDestinationTarget,
 } from "../../lib/exportDelivery";
+import { SolarDialog } from "../ui/SolarDialog";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarProgressBar } from "../ui/SolarProgressBar";
@@ -142,12 +143,7 @@ export function ExportModal({
   useEffect(() => {
     if (!open) return;
     setSubmitError(null);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   // Automatically save/download the finished video to the chosen destination,
   // even if the Export modal was closed while the render ran in the background.
@@ -196,8 +192,6 @@ export function ExportModal({
         });
       });
   }, [activeJob, client, deliveryArmSeq]);
-
-  if (!open) return null;
 
   const parseClampedLufs = (): number => {
     const parsed = parseFloat(targetLufsInput);
@@ -439,14 +433,12 @@ export function ExportModal({
       : selectedTarget?.name;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <SolarDialog
+      open={open}
+      onClose={onClose}
+      variant="modal"
       aria-labelledby="export-modal-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="fixed inset-0 z-50 grid place-items-center bg-void/75 p-4 backdrop-blur-sm"
+      className="bg-void/75 p-4 backdrop-blur-sm"
     >
       <div className="w-full max-w-md rounded-2xl border border-areia/14 bg-carbono p-5 shadow-2xl">
         <div className="flex items-center justify-between border-b border-areia/10 pb-3">
@@ -572,7 +564,7 @@ export function ExportModal({
                       setWebSaveMode("downloads");
                       setSubmitError(null);
                     }}
-                    className={`rounded-full px-2 py-0.5 font-medium transition-colors disabled:opacity-50 motion-reduce:transition-none ${
+                    className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2 font-medium transition-colors focus-visible:outline-offset-0 disabled:opacity-50 motion-reduce:transition-none ${
                       webSaveMode === "downloads"
                         ? "bg-laranja-criacao/25 text-areia"
                         : "text-areia/55 hover:text-areia"
@@ -587,7 +579,7 @@ export function ExportModal({
                       setWebSaveMode("save_as");
                       setSubmitError(null);
                     }}
-                    className={`rounded-full px-2 py-0.5 font-medium transition-colors disabled:opacity-50 motion-reduce:transition-none ${
+                    className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2 font-medium transition-colors focus-visible:outline-offset-0 disabled:opacity-50 motion-reduce:transition-none ${
                       webSaveMode === "save_as"
                         ? "bg-amarelo-ideias/25 text-amarelo-ideias"
                         : "text-areia/55 hover:text-areia"
@@ -844,6 +836,6 @@ export function ExportModal({
           </button>
         </div>
       </div>
-    </div>
+    </SolarDialog>
   );
 }

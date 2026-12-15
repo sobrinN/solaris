@@ -22,6 +22,7 @@ import {
   isDesktopTauri,
   saveDesktopOpenRouterKey,
 } from "../lib/engineBridge";
+import { SolarDialog } from "./ui/SolarDialog";
 import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
@@ -93,46 +94,24 @@ export function AiSettingsModal({
     if (!open) return;
     setErrorMsg(null);
     setSuccessMsg(null);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
-  if (!open) return null;
+  }, [open]);
 
   const copyText = (id: string, text: string, label?: string) => {
     const announcement = label ? `${label} copied to clipboard` : "Copied to clipboard";
-    const fallbackCopy = () => {
-      try {
-        const area = document.createElement("textarea");
-        area.value = text;
-        area.style.position = "fixed";
-        area.style.opacity = "0";
-        document.body.appendChild(area);
-        area.select();
-        document.execCommand("copy");
-        area.remove();
+    if (!navigator.clipboard?.writeText) {
+      setErrorMsg("Clipboard access denied. Copy the command manually.");
+      return;
+    }
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
         setCopiedId(id);
         announce(announcement, "polite");
         setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
-      } catch {
+      })
+      .catch(() => {
         setErrorMsg("Clipboard access denied. Copy the command manually.");
-      }
-    };
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          setCopiedId(id);
-          announce(announcement, "polite");
-          setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
-        })
-        .catch(fallbackCopy);
-    } else {
-      fallbackCopy();
-    }
+      });
   };
 
   const handleSaveKey = async (e: FormEvent) => {
@@ -250,14 +229,12 @@ export function AiSettingsModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <SolarDialog
+      open={open}
+      onClose={onClose}
+      variant="modal"
       aria-labelledby="ai-settings-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="fixed inset-0 z-50 grid place-items-center bg-void/80 p-4 backdrop-blur-md"
+      className="bg-void/80 p-4 backdrop-blur-md"
     >
       <div className="flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-areia/14 bg-carbono shadow-2xl">
         {/* Header */}
@@ -561,6 +538,6 @@ export function AiSettingsModal({
           </button>
         </div>
       </div>
-    </div>
+    </SolarDialog>
   );
 }

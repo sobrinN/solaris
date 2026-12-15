@@ -65,13 +65,6 @@ const CHOREOGRAPHY_ACTORS: Array<{
   { agentId: "mix-01", role: "mix", anchors: ["timeline.track.a2", "audio.mixer"], xBias: 0.72, label: "ducking -18 dB" },
 ];
 
-function escapeAttr(val: string): string {
-  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
-    return CSS.escape(val);
-  }
-  return val.replace(/["\\]/g, "\\$&");
-}
-
 function resolveAnchorCoordinates(
   anchor: string,
   xBias = 0.5,
@@ -86,7 +79,7 @@ function resolveAnchorCoordinates(
   // Exact timecode positioning on a timeline track lane (`timeline.track.g1@6.50`)
   if (baseAnchor.startsWith("timeline.track.") && Number.isFinite(parsedSec) && parsedSec >= 0) {
     const trackEl = document.querySelector<HTMLElement>(
-      `[data-cursor-anchor="${escapeAttr(baseAnchor)}"]`,
+      `[data-cursor-anchor="${CSS.escape(baseAnchor)}"]`,
     );
     const laneEl = trackEl?.querySelector<HTMLElement>("[data-timeline-lane]") ?? trackEl;
     if (laneEl) {
@@ -111,8 +104,8 @@ function resolveAnchorCoordinates(
 
   const prefix = baseAnchor.split(".").slice(0, 2).join(".");
   const rawEl =
-    document.querySelector<HTMLElement>(`[data-cursor-anchor="${escapeAttr(baseAnchor)}"]`) ??
-    document.querySelector<HTMLElement>(`[data-cursor-anchor="${escapeAttr(prefix)}"]`) ??
+    document.querySelector<HTMLElement>(`[data-cursor-anchor="${CSS.escape(baseAnchor)}"]`) ??
+    document.querySelector<HTMLElement>(`[data-cursor-anchor="${CSS.escape(prefix)}"]`) ??
     document.querySelector<HTMLElement>(`[data-cursor-anchor="timeline"]`);
   if (!rawEl) return null;
   // Target the timeline lane directly when anchoring to a track row so cursors never cover mute/solo/lock headers
