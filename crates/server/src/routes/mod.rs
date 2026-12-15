@@ -3908,19 +3908,20 @@ mod tests {
         assert_eq!(imported.len(), 300);
 
         // Verify exactly 2 OpCommitted batch events (256 + 44)
-        let mut batch_pool_sizes = Vec::new();
-        while let Ok(env) = rx.try_recv() {
+        let mut batch_upserted_counts = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let env = frame.decode_envelope().expect("decode broadcast frame");
             if let solaris_core_ir::EngineEvent::OpCommitted {
                 command_kind,
-                project,
+                delta,
                 ..
             } = env.payload
                 && command_kind == "batch"
             {
-                batch_pool_sizes.push(project.media_pool.len());
+                batch_upserted_counts.push(delta.upserted_media.len());
             }
         }
-        assert_eq!(batch_pool_sizes, vec![256, 300]);
+        assert_eq!(batch_upserted_counts, vec![256, 44]);
 
         // First undo reverts the 44-item chunk -> 256 items remain
         let undo1 = app

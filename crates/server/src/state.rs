@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
+use axum::extract::ws::Utf8Bytes;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
@@ -153,6 +155,42 @@ pub struct AppState {
     pub inner: Arc<AppStateInner>,
 }
 
+/// Pre-serialized WebSocket broadcast frame paired with routing metadata so
+/// `AppState::emit` serializes each `EngineEventEnvelope` once and every
+/// connected WebSocket subscriber forwards the shared frame without cloning
+/// `Project` or re-running `serde_json::to_string`.
+#[derive(Debug, Clone)]
+pub struct BroadcastEvent {
+    pub project_id: Option<String>,
+    pub json: Utf8Bytes,
+}
+
+impl BroadcastEvent {
+    pub fn from_envelope(envelope: &EngineEventEnvelope) -> Result<Self, serde_json::Error> {
+        let project_id = envelope.payload.routing_project_id().map(str::to_string);
+        let serialized = serde_json::to_string(envelope)?;
+        Ok(Self {
+            project_id,
+            json: Utf8Bytes::from(serialized),
+        })
+    }
+
+    pub fn matches_project(&self, filter: Option<&str>) -> bool {
+        match (filter, self.project_id.as_deref()) {
+            (Some(f), Some(pid)) => pid == f,
+            _ => true,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.json.as_str()
+    }
+
+    pub fn decode_envelope(&self) -> Result<EngineEventEnvelope, serde_json::Error> {
+        serde_json::from_str(self.json.as_str())
+    }
+}
+
 pub struct AppStateInner {
     pub workspace_dir: PathBuf,
     pub projects: RwLock<HashMap<String, ProjectEngine>>,
@@ -180,7 +218,8 @@ pub struct AppStateInner {
     pub openrouter: OpenRouterClient,
     pub model_advisor: Arc<ModelAdvisor>,
     pub mcp_sessions: Arc<McpSessionStore>,
-    pub events_tx: broadcast::Sender<EngineEventEnvelope>,
+    pub events_tx: broadcast::Sender<Arc<BroadcastEvent>>,
+    pub ws_json_serializations: AtomicU64,
     pub auth_token: Option<String>,
     pub is_loopback: bool,
     pub cors_origins: Vec<String>,
@@ -373,6 +412,7 @@ impl AppState {
                 model_advisor,
                 mcp_sessions: Arc::new(McpSessionStore::new()),
                 events_tx,
+                ws_json_serializations: AtomicU64::new(0),
                 auth_token: config.auth_token.clone(),
                 is_loopback: is_loopback_host(&config.host),
                 cors_origins: config.cors_origins.clone(),
@@ -520,7 +560,25 @@ impl AppState {
     }
 
     pub fn emit(&self, event: EngineEvent) {
-        let _ = self.inner.events_tx.send(EngineEventEnvelope::now(event));
+        if self.inner.events_tx.receiver_count() == 0 {
+            return;
+        }
+        let envelope = EngineEventEnvelope::now(event);
+        match BroadcastEvent::from_envelope(&envelope) {
+            Ok(broadcast_event) => {
+                self.inner
+                    .ws_json_serializations
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = self.inner.events_tx.send(Arc::new(broadcast_event));
+            }
+            Err(err) => {
+                tracing::error!("failed to serialize engine event for broadcast: {err}");
+            }
+        }
+    }
+
+    pub fn ws_json_serializations(&self) -> u64 {
+        self.inner.ws_json_serializations.load(Ordering::Relaxed)
     }
 
     pub fn emit_assets_changed(&self, action: &str, asset_id: Option<&str>) {
@@ -1793,8 +1851,9 @@ mod tests {
             .await
             .expect("delete starter");
         let ev = rx.recv().await.expect("deleted event");
+        let decoded = ev.decode_envelope().expect("decode deleted event");
         assert!(matches!(
-            ev.payload,
+            decoded.payload,
             EngineEvent::AssetsChanged { ref action, ref asset_id }
             if action == "deleted" && asset_id.as_deref() == Some("stat-card-solar")
         ));
@@ -1835,8 +1894,9 @@ mod tests {
         let (restored_count, _) = restarted.restore_starter_assets().await.expect("restore");
         assert_eq!(restored_count, 1);
         let ev2 = rx2.recv().await.expect("restored event");
+        let decoded2 = ev2.decode_envelope().expect("decode restored event");
         assert!(matches!(
-            ev2.payload,
+            decoded2.payload,
             EngineEvent::AssetsChanged { ref action, asset_id: None }
             if action == "restored"
         ));
@@ -1900,6 +1960,238 @@ mod tests {
 
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn broadcast_serializes_once_for_20_subscribers_and_zero_when_idle() {
+        let dir = std::env::temp_dir().join(format!("solaris_ws_broadcast_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let mut project = Project::new_default(
+            "Broadcast Bench",
+            solaris_core_ir::AspectPreset::Landscape16x9,
+        );
+        let pid = project.id.clone();
+        let mut heavy_intel = solaris_core_ir::MediaIntelligenceManifest {
+            analyzed: true,
+            duration_sec: 60.0,
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(30.0),
+            has_audio: true,
+            ..Default::default()
+        };
+        heavy_intel.waveform_peaks = vec![0.5; 4000];
+        heavy_intel.transcript = (0..400)
+            .map(|i| solaris_core_ir::TranscriptWord {
+                word: format!("tok{i}"),
+                start_sec: i as f64 * 0.1,
+                end_sec: (i + 1) as f64 * 0.1,
+            })
+            .collect();
+        project.media_pool.push(solaris_core_ir::MediaAsset {
+            id: "media-1".to_string(),
+            name: "a_roll.mp4".to_string(),
+            kind: solaris_core_ir::MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: "/tmp/a_roll.mp4".to_string(),
+            added_at: Utc::now(),
+            intelligence: heavy_intel,
+        });
+        let mut engine = ProjectEngine::new(project);
+
+        // 0 subscribers -> 0 JSON serializations
+        let (_, ev_idle) = engine
+            .apply(
+                TimelineCommand::SetTrackFlags {
+                    track_id: "v1".to_string(),
+                    muted: Some(true),
+                    solo: None,
+                    locked: None,
+                },
+                solaris_core_ir::CommandMeta::default(),
+            )
+            .expect("apply idle op");
+        state.emit(ev_idle);
+        assert_eq!(state.ws_json_serializations(), 0);
+
+        // Connect 20 subscribers
+        let mut subscribers: Vec<_> = (0..20).map(|_| state.inner.events_tx.subscribe()).collect();
+
+        let (_, ev_clip) = engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "v1".to_string(),
+                    clip: solaris_core_ir::Clip {
+                        id: "clip-1".to_string(),
+                        label: "Opening".to_string(),
+                        start_sec: 0.0,
+                        duration_sec: 4.0,
+                        source_in_sec: 0.0,
+                        transform: solaris_core_ir::Transform2D::default(),
+                        audio: solaris_core_ir::AudioSettings::default(),
+                        payload: ClipKind::Media {
+                            media_id: "media-1".to_string(),
+                            ken_burns: false,
+                        },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
+                    },
+                },
+                solaris_core_ir::CommandMeta::default(),
+            )
+            .expect("apply place_clip");
+
+        state.emit(ev_clip);
+        assert_eq!(
+            state.ws_json_serializations(),
+            1,
+            "20 connected subscribers must share a single JSON serialization"
+        );
+
+        let first = subscribers[0].recv().await.expect("sub 0 recv");
+        assert!(first.matches_project(Some(&pid)));
+        assert!(!first.matches_project(Some("other-project")));
+        assert!(first.matches_project(None));
+        assert!(
+            !first.as_str().contains("waveform_peaks")
+                && !first.as_str().contains("transcript")
+                && !first.as_str().contains("media_pool"),
+            "clip OpCommitted frame must exclude media_pool waveforms and transcripts"
+        );
+
+        for (idx, rx) in subscribers.iter_mut().enumerate().skip(1) {
+            let received = rx.recv().await.expect("subscriber recv");
+            assert!(
+                Arc::ptr_eq(&first, &received),
+                "subscriber {idx} must receive the exact same Arc<BroadcastEvent>"
+            );
+            assert_eq!(first.as_str(), received.as_str());
+        }
+
+        // Workspace-global AssetsChanged reaches every project filter
+        state.emit_assets_changed("saved", Some("asset-1"));
+        assert_eq!(state.ws_json_serializations(), 2);
+        let global_ev = subscribers[0].recv().await.expect("global recv");
+        assert!(global_ev.matches_project(Some(&pid)));
+        assert!(global_ev.matches_project(Some("any-other-project")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn benchmark_delta_shared_broadcast_vs_full_project_per_client() {
+        let mut project = Project::new_default(
+            "Multi-Client Benchmark",
+            solaris_core_ir::AspectPreset::Landscape16x9,
+        );
+        for i in 0..4 {
+            let mut intel = solaris_core_ir::MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 120.0,
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30.0),
+                has_audio: true,
+                ..Default::default()
+            };
+            intel.waveform_peaks = vec![0.37; 4000];
+            intel.transcript = (0..400)
+                .map(|w| solaris_core_ir::TranscriptWord {
+                    word: format!("speech_{i}_{w}"),
+                    start_sec: w as f64 * 0.2,
+                    end_sec: (w + 1) as f64 * 0.2,
+                })
+                .collect();
+            project.media_pool.push(solaris_core_ir::MediaAsset {
+                id: format!("media-{i}"),
+                name: format!("clip_{i}.mp4"),
+                kind: solaris_core_ir::MediaKind::Video,
+                role_hint: "a_roll".to_string(),
+                path: format!("/tmp/clip_{i}.mp4"),
+                added_at: Utc::now(),
+                intelligence: intel,
+            });
+        }
+
+        let mut engine = ProjectEngine::new(project);
+        let subscribers = 20usize;
+        let ops = 25usize;
+
+        let mut legacy_bytes = 0usize;
+        let mut delta_bytes = 0usize;
+
+        let legacy_start = std::time::Instant::now();
+        for i in 0..ops {
+            let snap = engine.project().clone();
+            let envelope = EngineEventEnvelope::now(EngineEvent::ProjectReset {
+                project_id: snap.id.clone(),
+                revision: i as u64 + 1,
+                reason: "legacy_full_snapshot".to_string(),
+                project: Arc::new(snap),
+            });
+            for _ in 0..subscribers {
+                let text = serde_json::to_string(&envelope).expect("legacy serialize");
+                legacy_bytes += text.len();
+            }
+        }
+        let legacy_elapsed = legacy_start.elapsed();
+
+        let delta_start = std::time::Instant::now();
+        for i in 0..ops {
+            let (_, ev) = engine
+                .apply(
+                    TimelineCommand::PlaceClip {
+                        track_id: "v1".to_string(),
+                        clip: solaris_core_ir::Clip {
+                            id: format!("bench-clip-{i}"),
+                            label: format!("Shot {i}"),
+                            start_sec: i as f64 * 2.0,
+                            duration_sec: 1.8,
+                            source_in_sec: 0.0,
+                            transform: solaris_core_ir::Transform2D::default(),
+                            audio: solaris_core_ir::AudioSettings::default(),
+                            payload: ClipKind::Media {
+                                media_id: "media-0".to_string(),
+                                ken_burns: false,
+                            },
+                            transition_in: None,
+                            playback_rate: None,
+                            speed_ramp: None,
+                        },
+                    },
+                    solaris_core_ir::CommandMeta::default(),
+                )
+                .expect("apply bench clip");
+            let frame = Arc::new(
+                BroadcastEvent::from_envelope(&EngineEventEnvelope::now(ev))
+                    .expect("delta serialize"),
+            );
+            for _ in 0..subscribers {
+                let shared = Arc::clone(&frame);
+                delta_bytes += shared.as_str().len();
+            }
+        }
+        let delta_elapsed = delta_start.elapsed();
+
+        eprintln!(
+            "WS broadcast benchmark ({ops} ops x {subscribers} clients): \
+             legacy={legacy_bytes} bytes ({legacy_elapsed:?}) vs \
+             delta_shared={delta_bytes} bytes ({delta_elapsed:?})"
+        );
+        assert!(
+            delta_bytes * 10 < legacy_bytes,
+            "delta wire bytes ({delta_bytes}) should be at least 10x smaller than legacy ({legacy_bytes})"
+        );
+        assert!(
+            delta_elapsed < legacy_elapsed,
+            "delta shared broadcast ({delta_elapsed:?}) should be faster than legacy per-client full-project serialization ({legacy_elapsed:?})"
+        );
     }
 
     #[tokio::test]

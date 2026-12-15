@@ -703,6 +703,62 @@ impl Project {
         self.tracks.insert(insert_idx, canonical_t2_track());
         true
     }
+
+    /// Applies a `ProjectDelta` to this project in place.
+    ///
+    /// Returns `true` if the delta was applied or idempotently ignored because
+    /// `delta.revision <= self.revision`. Returns `false` when a revision gap
+    /// is detected (`delta.base_revision != self.revision`) and a full resync
+    /// is required.
+    pub fn apply_delta(&mut self, delta: &crate::commands::ProjectDelta) -> bool {
+        if delta.revision <= self.revision {
+            return true;
+        }
+        if delta.base_revision != self.revision {
+            return false;
+        }
+
+        if !delta.removed_media_ids.is_empty() {
+            self.media_pool
+                .retain(|m| !delta.removed_media_ids.iter().any(|id| id == &m.id));
+        }
+
+        for asset in &delta.upserted_media {
+            if let Some(existing) = self.media_pool.iter_mut().find(|m| m.id == asset.id) {
+                *existing = asset.clone();
+            } else {
+                self.media_pool.push(asset.clone());
+            }
+        }
+
+        for updated_track in &delta.updated_tracks {
+            if let Some(existing) = self.tracks.iter_mut().find(|t| t.id == updated_track.id) {
+                *existing = updated_track.clone();
+            } else {
+                self.tracks.push(updated_track.clone());
+            }
+        }
+
+        if let Some(grade) = &delta.active_grade {
+            self.active_grade = grade.clone();
+        }
+        if let Some(canvas) = &delta.canvas {
+            self.canvas = canvas.clone();
+        }
+        if let Some(playbook_id) = &delta.brand_playbook_id {
+            self.brand_playbook_id = playbook_id.clone();
+        }
+
+        self.revision = delta.revision;
+        self.updated_at = delta.updated_at;
+        self.activity_log.push(delta.activity_entry.clone());
+        if self.activity_log.len() > 200 {
+            let overflow = self.activity_log.len() - 200;
+            self.activity_log.drain(0..overflow);
+        }
+
+        true
+    }
 }
 
 pub fn canonical_t2_track() -> Track {

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::commands::{AgentRole, CommandMeta, EngineEvent, OpResult, TimelineCommand};
+use crate::commands::{
+    AgentRole, CommandMeta, EngineEvent, OpResult, ProjectDelta, TimelineCommand,
+};
 use crate::error::CoreError;
 use crate::model::{
     AudioSettings, CanvasConfig, CaptionBlock, Clip, ClipKind, ColorGrade, GfxInstance, MediaAsset,
@@ -292,6 +294,81 @@ pub struct TrackLock {
     pub acquired_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Default)]
+struct DeltaTracker {
+    touched_tracks: Vec<String>,
+    upserted_media_ids: Vec<String>,
+    removed_media_ids: Vec<String>,
+    active_grade_changed: bool,
+    canvas_changed: bool,
+    brand_playbook_changed: bool,
+}
+
+impl DeltaTracker {
+    fn touch_track(&mut self, track_id: &str) {
+        if !self.touched_tracks.iter().any(|id| id == track_id) {
+            self.touched_tracks.push(track_id.to_string());
+        }
+    }
+
+    fn upsert_media(&mut self, media_id: &str) {
+        if !self.upserted_media_ids.iter().any(|id| id == media_id) {
+            self.upserted_media_ids.push(media_id.to_string());
+        }
+    }
+
+    fn remove_media(&mut self, media_id: &str) {
+        self.upserted_media_ids.retain(|id| id != media_id);
+        if !self.removed_media_ids.iter().any(|id| id == media_id) {
+            self.removed_media_ids.push(media_id.to_string());
+        }
+    }
+
+    fn into_delta(
+        self,
+        project: &Project,
+        base_revision: u64,
+        activity_entry: OpLogEntry,
+    ) -> ProjectDelta {
+        let updated_tracks = if self.touched_tracks.is_empty() {
+            Vec::new()
+        } else {
+            project
+                .tracks
+                .iter()
+                .filter(|t| self.touched_tracks.iter().any(|id| id == &t.id))
+                .cloned()
+                .collect()
+        };
+        let upserted_media = if self.upserted_media_ids.is_empty() {
+            Vec::new()
+        } else {
+            project
+                .media_pool
+                .iter()
+                .filter(|m| self.upserted_media_ids.iter().any(|id| id == &m.id))
+                .cloned()
+                .collect()
+        };
+        ProjectDelta {
+            base_revision,
+            revision: project.revision,
+            updated_at: project.updated_at,
+            activity_entry,
+            updated_tracks,
+            upserted_media,
+            removed_media_ids: self.removed_media_ids,
+            active_grade: self
+                .active_grade_changed
+                .then(|| project.active_grade.clone()),
+            canvas: self.canvas_changed.then(|| project.canvas.clone()),
+            brand_playbook_id: self
+                .brand_playbook_changed
+                .then(|| project.brand_playbook_id.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct HistoryMediaAsset {
     id: String,
@@ -440,6 +517,10 @@ impl ProjectEngine {
 
     pub fn project(&self) -> &Project {
         &self.project
+    }
+
+    pub fn project_arc(&self) -> Arc<Project> {
+        Arc::new(self.project.clone())
     }
 
     pub fn track_locks(&self) -> &HashMap<String, TrackLock> {
@@ -624,32 +705,38 @@ impl ProjectEngine {
 
         let is_undoable = !matches!(command, TimelineCommand::UpdateMediaIntelligence { .. });
         let command_kind = command.kind_name().to_string();
+        let base_revision = self.project.revision;
         let before = if is_undoable {
             Some(HistorySnapshot::from_project(&self.project))
         } else {
             None
         };
         let mut displaced_intel: HashMap<String, MediaIntelligenceManifest> = HashMap::new();
-        let (summary, ui_anchor) = match self.apply_inner(command, &mut displaced_intel) {
-            Ok(res) => res,
-            Err(err) => {
-                if let Some(snapshot) = before {
-                    let log = std::mem::take(&mut self.project.activity_log);
-                    let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
-                        .project
-                        .media_pool
-                        .drain(..)
-                        .map(|m| (m.id, m.intelligence))
-                        .collect();
-                    for (id, intel) in displaced_intel {
-                        live_intel.insert(id, intel);
+        let mut tracker = DeltaTracker::default();
+        let (summary, ui_anchor) =
+            match self.apply_inner(command, &mut displaced_intel, &mut tracker) {
+                Ok(res) => res,
+                Err(err) => {
+                    if let Some(snapshot) = before {
+                        let log = std::mem::take(&mut self.project.activity_log);
+                        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
+                            .project
+                            .media_pool
+                            .drain(..)
+                            .map(|m| (m.id, m.intelligence))
+                            .collect();
+                        for (id, intel) in displaced_intel {
+                            live_intel.insert(id, intel);
+                        }
+                        self.project = snapshot.into_project(
+                            log,
+                            &mut live_intel,
+                            &mut self.removed_media_intel,
+                        );
                     }
-                    self.project =
-                        snapshot.into_project(log, &mut live_intel, &mut self.removed_media_intel);
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
+            };
 
         for (id, intel) in displaced_intel {
             if self.project.media_pool.iter().any(|m| m.id == id) {
@@ -667,7 +754,7 @@ impl ProjectEngine {
         self.project.revision += 1;
         self.project.updated_at = Utc::now();
 
-        self.project.activity_log.push(OpLogEntry {
+        let activity_entry = OpLogEntry {
             revision: self.project.revision,
             timestamp: self.project.updated_at,
             agent_id: meta.agent_id.clone(),
@@ -675,7 +762,8 @@ impl ProjectEngine {
             command_kind: command_kind.clone(),
             summary: summary.clone(),
             ui_anchor: ui_anchor.clone(),
-        });
+        };
+        self.project.activity_log.push(activity_entry.clone());
         if self.project.activity_log.len() > 200 {
             let overflow = self.project.activity_log.len() - 200;
             self.project.activity_log.drain(0..overflow);
@@ -704,6 +792,8 @@ impl ProjectEngine {
             ui_anchor: ui_anchor.clone(),
         };
 
+        let delta = tracker.into_delta(&self.project, base_revision, activity_entry);
+
         let event = EngineEvent::OpCommitted {
             project_id: self.project.id.clone(),
             revision: self.project.revision,
@@ -712,7 +802,7 @@ impl ProjectEngine {
             command_kind,
             summary,
             ui_anchor,
-            project: Arc::new(self.project.clone()),
+            delta,
         };
 
         Ok((result, event))
@@ -823,6 +913,7 @@ impl ProjectEngine {
         &mut self,
         command: TimelineCommand,
         displaced_intel: &mut HashMap<String, MediaIntelligenceManifest>,
+        tracker: &mut DeltaTracker,
     ) -> Result<(String, String), CoreError> {
         match command {
             TimelineCommand::AddMedia { asset } => {
@@ -833,6 +924,7 @@ impl ProjectEngine {
                 }
                 validate_intelligence(&asset.intelligence)?;
                 let label = asset.name.clone();
+                let media_id = asset.id.clone();
                 if let Some(existing) = self
                     .project
                     .media_pool
@@ -844,6 +936,7 @@ impl ProjectEngine {
                 } else {
                     self.project.media_pool.push(asset);
                 }
+                tracker.upsert_media(&media_id);
                 Ok((format!("added media '{label}'"), "media.pool".to_string()))
             }
             TimelineCommand::RemoveMedia { media_id } => {
@@ -862,6 +955,7 @@ impl ProjectEngine {
                 displaced_intel
                     .entry(removed.id.clone())
                     .or_insert(removed.intelligence);
+                tracker.remove_media(&media_id);
                 let mut removed_clips = 0usize;
                 for track in &mut self.project.tracks {
                     let before = track.clips.len();
@@ -871,7 +965,11 @@ impl ProjectEngine {
                             ClipKind::Media { media_id: mid, .. } if mid == &media_id
                         )
                     });
-                    removed_clips += before - track.clips.len();
+                    let diff = before - track.clips.len();
+                    if diff > 0 {
+                        tracker.touch_track(&track.id);
+                        removed_clips += diff;
+                    }
                 }
                 let summary = if removed_clips > 0 {
                     format!(
@@ -895,6 +993,7 @@ impl ProjectEngine {
                     .find(|m| m.id == media_id)
                     .ok_or_else(|| CoreError::MediaNotFound(media_id.clone()))?;
                 asset.intelligence = intelligence;
+                tracker.upsert_media(&media_id);
                 Ok((
                     format!("analyzed '{}'", asset.name),
                     format!("media.pool.{media_id}"),
@@ -945,8 +1044,10 @@ impl ProjectEngine {
                 track
                     .clips
                     .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+                let track_code = track.code.clone();
+                tracker.touch_track(&track_id);
                 Ok((
-                    format!("placed '{label}' on {}", track.code),
+                    format!("placed '{label}' on {track_code}"),
                     format!("timeline.track.{track_id}"),
                 ))
             }
@@ -1031,6 +1132,7 @@ impl ProjectEngine {
                 track
                     .clips
                     .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+                tracker.touch_track(&track_id);
                 Ok((
                     format!("split '{label}' at {split_at_timeline_sec:.2}s"),
                     format!("timeline.clip.{clip_id}"),
@@ -1095,6 +1197,7 @@ impl ProjectEngine {
                 track
                     .clips
                     .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+                tracker.touch_track(&track_id);
                 Ok((
                     format!("trimmed '{label}'"),
                     format!("timeline.clip.{clip_id}"),
@@ -1113,8 +1216,10 @@ impl ProjectEngine {
                     .position(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
                 let removed = track.clips.remove(idx);
+                let track_code = track.code.clone();
+                tracker.touch_track(&track_id);
                 Ok((
-                    format!("deleted '{}' from {}", removed.label, track.code),
+                    format!("deleted '{}' from {track_code}", removed.label),
                     format!("timeline.track.{track_id}"),
                 ))
             }
@@ -1136,8 +1241,10 @@ impl ProjectEngine {
                     .find(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
                 clip.transform = transform;
+                let clip_label = clip.label.clone();
+                tracker.touch_track(&track_id);
                 Ok((
-                    format!("updated transform on '{}'", clip.label),
+                    format!("updated transform on '{clip_label}'"),
                     "program.stage".to_string(),
                 ))
             }
@@ -1168,6 +1275,7 @@ impl ProjectEngine {
                     ),
                     None => format!("cleared transition on '{}'", clip.label),
                 };
+                tracker.touch_track(&track_id);
                 Ok((summary, format!("timeline.clip.{clip_id}")))
             }
             TimelineCommand::SetClipSpeed {
@@ -1198,6 +1306,7 @@ impl ProjectEngine {
                     speed_ramp,
                     clip.label
                 );
+                tracker.touch_track(&track_id);
                 Ok((summary, format!("timeline.clip.{clip_id}")))
             }
             TimelineCommand::SetColorGrade {
@@ -1213,7 +1322,7 @@ impl ProjectEngine {
                             .tracks
                             .iter_mut()
                             .find(|t| t.id == tid)
-                            .ok_or(CoreError::TrackNotFound(tid))?;
+                            .ok_or_else(|| CoreError::TrackNotFound(tid.clone()))?;
                         let clip = track
                             .clips
                             .iter_mut()
@@ -1225,9 +1334,11 @@ impl ProjectEngine {
                             )));
                         }
                         clip.payload = ClipKind::Grade { grade };
+                        tracker.touch_track(&tid);
                     }
                     (None, None) => {
                         self.project.active_grade = grade;
+                        tracker.active_grade_changed = true;
                     }
                     _ => {
                         return Err(CoreError::InvalidOperation(
@@ -1277,8 +1388,10 @@ impl ProjectEngine {
                     }
                 }
                 clip.payload = ClipKind::Caption { caption };
+                let clip_label = clip.label.clone();
+                tracker.touch_track(&track_id);
                 Ok((
-                    format!("updated captions on '{}'", clip.label),
+                    format!("updated captions on '{clip_label}'"),
                     "captions.inspector".to_string(),
                 ))
             }
@@ -1325,8 +1438,10 @@ impl ProjectEngine {
                 track
                     .clips
                     .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+                let track_code = track.code.clone();
+                tracker.touch_track(&track_id);
                 Ok((
-                    format!("placed GFX '{label}' on {}", track.code),
+                    format!("placed GFX '{label}' on {track_code}"),
                     format!("timeline.track.{track_id}"),
                 ))
             }
@@ -1356,8 +1471,10 @@ impl ProjectEngine {
                         )));
                     }
                 }
+                let clip_label = clip.label.clone();
+                tracker.touch_track(&track_id);
                 Ok((
-                    format!("updated GFX props on '{}'", clip.label),
+                    format!("updated GFX props on '{clip_label}'"),
                     "program.stage".to_string(),
                 ))
             }
@@ -1379,8 +1496,10 @@ impl ProjectEngine {
                     .find(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
                 clip.audio = audio;
+                let clip_label = clip.label.clone();
+                tracker.touch_track(&track_id);
                 Ok((
-                    format!("updated audio mix on '{}'", clip.label),
+                    format!("updated audio mix on '{clip_label}'"),
                     "audio.mixer".to_string(),
                 ))
             }
@@ -1405,8 +1524,10 @@ impl ProjectEngine {
                 if let Some(l) = locked {
                     track.locked = l;
                 }
+                let track_code = track.code.clone();
+                tracker.touch_track(&track_id);
                 Ok((
-                    format!("updated flags on {}", track.code),
+                    format!("updated flags on {track_code}"),
                     format!("timeline.track.{track_id}"),
                 ))
             }
@@ -1417,6 +1538,7 @@ impl ProjectEngine {
                     ));
                 }
                 self.project.brand_playbook_id = brand_playbook_id.clone();
+                tracker.brand_playbook_changed = true;
                 Ok((
                     format!("switched brand playbook to '{brand_playbook_id}'"),
                     "brand.playbook".to_string(),
@@ -1438,6 +1560,7 @@ impl ProjectEngine {
                     canvas.width, canvas.height, canvas.aspect_preset
                 );
                 self.project.canvas = canvas;
+                tracker.canvas_changed = true;
                 Ok((summary, "program.stage".to_string()))
             }
             TimelineCommand::UpdateMediaRole {
@@ -1457,8 +1580,10 @@ impl ProjectEngine {
                     .find(|m| m.id == media_id)
                     .ok_or_else(|| CoreError::MediaNotFound(media_id.clone()))?;
                 asset.role_hint = cleaned.clone();
+                let asset_name = asset.name.clone();
+                tracker.upsert_media(&media_id);
                 Ok((
-                    format!("updated media role for '{}' to '{cleaned}'", asset.name),
+                    format!("updated media role for '{asset_name}' to '{cleaned}'"),
                     format!("media.pool.{media_id}"),
                 ))
             }
@@ -1467,7 +1592,8 @@ impl ProjectEngine {
                 let mut first_summary = String::new();
                 let mut distinct_anchors: Vec<String> = Vec::new();
                 for sub in commands {
-                    let (sub_summary, sub_anchor) = self.apply_inner(sub, displaced_intel)?;
+                    let (sub_summary, sub_anchor) =
+                        self.apply_inner(sub, displaced_intel, tracker)?;
                     if first_summary.is_empty() {
                         first_summary = sub_summary;
                     }
@@ -3162,16 +3288,6 @@ mod tests {
         #[derive(Serialize)]
         #[serde(tag = "event", rename_all = "snake_case")]
         enum LegacyEvent {
-            OpCommitted {
-                project_id: String,
-                revision: u64,
-                agent_id: String,
-                role: AgentRole,
-                command_kind: String,
-                summary: String,
-                ui_anchor: String,
-                project: Box<Project>,
-            },
             ProjectReset {
                 project_id: String,
                 revision: u64,
@@ -3193,20 +3309,11 @@ mod tests {
             )
             .expect("apply");
 
-        let legacy_op = LegacyEvent::OpCommitted {
-            project_id: engine.project().id.clone(),
-            revision: engine.project().revision,
-            agent_id: "user".to_string(),
-            role: AgentRole::User,
-            command_kind: "set_brand_playbook".to_string(),
-            summary: op_res.summary.clone(),
-            ui_anchor: op_res.ui_anchor.clone(),
-            project: Box::new(engine.project().clone()),
-        };
-        assert_eq!(
-            serde_json::to_string(&op_event).unwrap(),
-            serde_json::to_string(&legacy_op).unwrap()
-        );
+        let op_json: serde_json::Value =
+            serde_json::to_value(&op_event).expect("serialize op_event");
+        assert_eq!(op_json["event"], "op_committed");
+        assert_eq!(op_json["delta"]["brand_playbook_id"], "brand-x");
+        assert!(op_json.get("project").is_none());
 
         let reset_event = engine.undo().expect("undo");
         let legacy_reset = LegacyEvent::ProjectReset {
@@ -3580,5 +3687,355 @@ mod tests {
             std::mem::size_of::<HistoryMediaAsset>(),
             std::mem::size_of::<MediaAsset>() - std::mem::size_of::<MediaIntelligenceManifest>()
         );
+    }
+
+    #[test]
+    fn op_committed_delta_reproduces_server_state_across_all_command_types() {
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "Delta Parity",
+            crate::model::AspectPreset::Landscape16x9,
+        ));
+        let mut client_project = engine.project().clone();
+        let meta = CommandMeta::default();
+
+        let mut apply_and_verify = |cmd: TimelineCommand,
+                                    assert_no_media_pool_in_json: bool|
+         -> (String, usize) {
+            let (_, event) = engine.apply(cmd, meta.clone()).expect("apply command");
+            let json = serde_json::to_string(&event).expect("serialize event");
+            match event {
+                EngineEvent::OpCommitted { delta, .. } => {
+                    if assert_no_media_pool_in_json {
+                        assert!(
+                            delta.upserted_media.is_empty(),
+                            "clip/timeline command should not embed media assets"
+                        );
+                        assert!(
+                            !json.contains("waveform_peaks") && !json.contains("transcript"),
+                            "timeline OpCommitted JSON must omit media waveforms and transcripts"
+                        );
+                    }
+                    assert!(
+                        client_project.apply_delta(&delta),
+                        "delta should apply cleanly on matching base_revision"
+                    );
+                    assert_eq!(
+                        &client_project,
+                        engine.project(),
+                        "client project after applying ProjectDelta must match server state"
+                    );
+                }
+                other => panic!("expected OpCommitted, got {other:?}"),
+            }
+            let full_len = serde_json::to_string(engine.project())
+                .expect("serialize full project")
+                .len();
+            (json, full_len)
+        };
+
+        // 1. AddMedia
+        let asset = crate::model::MediaAsset {
+            id: "m1".to_string(),
+            name: "interview.mp4".to_string(),
+            kind: crate::model::MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: "/tmp/interview.mp4".to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        };
+        apply_and_verify(TimelineCommand::AddMedia { asset }, false);
+
+        // 2. UpdateMediaIntelligence with heavy waveform & transcript
+        let mut heavy_intel = MediaIntelligenceManifest {
+            analyzed: true,
+            duration_sec: 12.0,
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(30.0),
+            has_audio: true,
+            ..MediaIntelligenceManifest::default()
+        };
+        heavy_intel.waveform_peaks = vec![0.42; 2000];
+        heavy_intel.transcript = (0..200)
+            .map(|i| crate::model::TranscriptWord {
+                word: format!("word{i}"),
+                start_sec: i as f64 * 0.05,
+                end_sec: (i + 1) as f64 * 0.05,
+            })
+            .collect();
+        apply_and_verify(
+            TimelineCommand::UpdateMediaIntelligence {
+                media_id: "m1".to_string(),
+                intelligence: heavy_intel,
+            },
+            false,
+        );
+
+        // 3. UpdateMediaRole
+        apply_and_verify(
+            TimelineCommand::UpdateMediaRole {
+                media_id: "m1".to_string(),
+                role_hint: "b_roll".to_string(),
+            },
+            false,
+        );
+
+        // 4. PlaceClip (must exclude media_pool waveforms/transcripts)
+        let (clip_json, full_project_len) = apply_and_verify(
+            TimelineCommand::PlaceClip {
+                track_id: "v1".to_string(),
+                clip: Clip {
+                    id: "c1".to_string(),
+                    label: "Main Shot".to_string(),
+                    start_sec: 0.0,
+                    duration_sec: 6.0,
+                    source_in_sec: 0.0,
+                    transform: Transform2D::default(),
+                    audio: AudioSettings::default(),
+                    payload: ClipKind::Media {
+                        media_id: "m1".to_string(),
+                        ken_burns: false,
+                    },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
+                },
+            },
+            true,
+        );
+        assert!(
+            clip_json.len() * 5 < full_project_len,
+            "clip delta JSON ({} bytes) should be much smaller than full project JSON ({} bytes)",
+            clip_json.len(),
+            full_project_len
+        );
+
+        // 5. SplitClip, TrimClip, UpdateClipTransform, SetClipTransition, SetClipSpeed
+        apply_and_verify(
+            TimelineCommand::SplitClip {
+                track_id: "v1".to_string(),
+                clip_id: "c1".to_string(),
+                split_at_timeline_sec: 3.0,
+                right_clip_id: "c2".to_string(),
+            },
+            true,
+        );
+        apply_and_verify(
+            TimelineCommand::TrimClip {
+                track_id: "v1".to_string(),
+                clip_id: "c2".to_string(),
+                new_start_sec: Some(3.0),
+                new_duration_sec: Some(2.5),
+                new_source_in_sec: None,
+            },
+            true,
+        );
+        apply_and_verify(
+            TimelineCommand::UpdateClipTransform {
+                track_id: "v1".to_string(),
+                clip_id: "c1".to_string(),
+                transform: Transform2D {
+                    x: 10.0,
+                    y: -5.0,
+                    scale: 1.15,
+                    rotation_deg: 2.0,
+                    opacity: 0.95,
+                    smart_reframe: None,
+                },
+            },
+            true,
+        );
+        apply_and_verify(
+            TimelineCommand::SetClipTransition {
+                track_id: "v1".to_string(),
+                clip_id: "c2".to_string(),
+                transition_in: Some(TransitionSpec {
+                    kind: crate::model::TransitionKind::Crossfade,
+                    duration_sec: 0.5,
+                }),
+            },
+            true,
+        );
+        apply_and_verify(
+            TimelineCommand::SetClipSpeed {
+                track_id: "v1".to_string(),
+                clip_id: "c1".to_string(),
+                playback_rate: Some(1.5),
+                speed_ramp: Some(crate::model::SpeedRampPreset::Pulse),
+            },
+            true,
+        );
+
+        // 6. SetColorGrade (project-level active_grade)
+        let grade = ColorGrade {
+            contrast: 1.25,
+            ..ColorGrade::default()
+        };
+        apply_and_verify(
+            TimelineCommand::SetColorGrade {
+                grade,
+                track_id: None,
+                clip_id: None,
+            },
+            true,
+        );
+
+        // 7. PlaceGfx & UpdateGfxProps
+        apply_and_verify(
+            TimelineCommand::PlaceGfx {
+                track_id: "g1".to_string(),
+                clip_id: "g1_clip".to_string(),
+                label: "Lower Third".to_string(),
+                start_sec: 0.5,
+                duration_sec: 2.0,
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: serde_json::json!({ "title": "Hello" }),
+                    inline_html: None,
+                    motion_assertions: Vec::new(),
+                },
+            },
+            true,
+        );
+        apply_and_verify(
+            TimelineCommand::UpdateGfxProps {
+                track_id: "g1".to_string(),
+                clip_id: "g1_clip".to_string(),
+                props: serde_json::json!({ "title": "Updated" }),
+            },
+            true,
+        );
+
+        // 8. SetAudioSettings & SetTrackFlags
+        apply_and_verify(
+            TimelineCommand::SetAudioSettings {
+                track_id: "v1".to_string(),
+                clip_id: "c1".to_string(),
+                audio: AudioSettings {
+                    gain_db: -3.0,
+                    ..AudioSettings::default()
+                },
+            },
+            true,
+        );
+        apply_and_verify(
+            TimelineCommand::SetTrackFlags {
+                track_id: "a1".to_string(),
+                muted: Some(true),
+                solo: Some(false),
+                locked: None,
+            },
+            true,
+        );
+
+        // 9. SetCanvas & SetBrandPlaybook
+        apply_and_verify(
+            TimelineCommand::SetCanvas {
+                canvas: crate::model::CanvasConfig::from_preset(
+                    crate::model::AspectPreset::Vertical9x16,
+                ),
+            },
+            true,
+        );
+        apply_and_verify(
+            TimelineCommand::SetBrandPlaybook {
+                brand_playbook_id: "custom-brand".to_string(),
+            },
+            true,
+        );
+
+        // 10. Batch spanning multiple tracks + active grade
+        let batch_grade = ColorGrade {
+            saturation: 1.1,
+            ..ColorGrade::default()
+        };
+        apply_and_verify(
+            TimelineCommand::Batch {
+                commands: vec![
+                    TimelineCommand::SetTrackFlags {
+                        track_id: "a2".to_string(),
+                        muted: Some(true),
+                        solo: None,
+                        locked: None,
+                    },
+                    TimelineCommand::DeleteClip {
+                        track_id: "v1".to_string(),
+                        clip_id: "c2".to_string(),
+                    },
+                    TimelineCommand::SetColorGrade {
+                        grade: batch_grade,
+                        track_id: None,
+                        clip_id: None,
+                    },
+                ],
+                summary: Some("multi-op batch".to_string()),
+            },
+            true,
+        );
+
+        // 11. RemoveMedia (removes asset and referencing clips on v1)
+        apply_and_verify(
+            TimelineCommand::RemoveMedia {
+                media_id: "m1".to_string(),
+            },
+            false,
+        );
+        assert!(client_project.media_pool.is_empty());
+    }
+
+    #[test]
+    fn apply_delta_is_idempotent_and_detects_revision_gaps() {
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "Delta Gap",
+            crate::model::AspectPreset::Landscape16x9,
+        ));
+        let mut client_project = engine.project().clone();
+        let meta = CommandMeta::default();
+
+        let (_, ev1) = engine
+            .apply(
+                TimelineCommand::SetTrackFlags {
+                    track_id: "v1".to_string(),
+                    muted: Some(true),
+                    solo: None,
+                    locked: None,
+                },
+                meta.clone(),
+            )
+            .expect("op 1");
+        let (_, ev2) = engine
+            .apply(
+                TimelineCommand::SetTrackFlags {
+                    track_id: "v1".to_string(),
+                    muted: Some(false),
+                    solo: None,
+                    locked: None,
+                },
+                meta,
+            )
+            .expect("op 2");
+
+        let delta1 = match ev1 {
+            EngineEvent::OpCommitted { delta, .. } => delta,
+            _ => unreachable!(),
+        };
+        let delta2 = match ev2 {
+            EngineEvent::OpCommitted { delta, .. } => delta,
+            _ => unreachable!(),
+        };
+
+        // Skipping delta1 and applying delta2 directly detects revision gap
+        assert!(!client_project.apply_delta(&delta2));
+        assert_eq!(client_project.revision, 0);
+
+        // Applying delta1 succeeds, and re-applying delta1 is idempotent
+        assert!(client_project.apply_delta(&delta1));
+        let rev1_snapshot = client_project.clone();
+        assert!(client_project.apply_delta(&delta1));
+        assert_eq!(client_project, rev1_snapshot);
+
+        // Applying delta2 now succeeds and matches server
+        assert!(client_project.apply_delta(&delta2));
+        assert_eq!(&client_project, engine.project());
     }
 }

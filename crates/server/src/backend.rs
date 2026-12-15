@@ -145,9 +145,7 @@ impl SolarisBackend for AppState {
                 let (result, event) = engine
                     .apply(command, meta)
                     .map_err(|e| AgentError::ToolError(e.to_string()))?;
-                let project = event
-                    .project_snapshot()
-                    .expect("apply emits OpCommitted with project snapshot");
+                let project = engine.project_arc();
                 self.emit(event);
                 (result, project)
             };
@@ -297,7 +295,6 @@ impl SolarisBackend for AppState {
                 let engine = guard
                     .get_mut(&pid)
                     .ok_or_else(|| AgentError::ToolError(format!("project '{pid}' not found")))?;
-                let mut last_snapshot = None;
                 for chunk in assets.chunks(MAX_BATCH_COMMANDS) {
                     let cmd = if chunk.len() == 1 {
                         TimelineCommand::AddMedia {
@@ -317,10 +314,9 @@ impl SolarisBackend for AppState {
                     let (_, event) = engine
                         .apply(cmd, CommandMeta::default())
                         .map_err(|e| AgentError::ToolError(e.to_string()))?;
-                    last_snapshot = event.project_snapshot();
                     self.emit(event);
                 }
-                last_snapshot
+                (!assets.is_empty()).then(|| engine.project_arc())
             };
             if let Some(project) = project {
                 self.persist_project_locked(project).await;
@@ -480,20 +476,13 @@ impl SolarisBackend for AppState {
                     updated_intel.transcript = words.clone();
                     if let Ok((_, ev)) = engine.apply(
                         TimelineCommand::UpdateMediaIntelligence {
-                            media_id: mid.clone(),
-                            intelligence: updated_intel.clone(),
+                            media_id: mid,
+                            intelligence: updated_intel,
                         },
                         CommandMeta::default(),
                     ) {
-                        let project = ev
-                            .project_snapshot()
-                            .expect("apply emits OpCommitted with project snapshot");
+                        let project = engine.project_arc();
                         self.emit(ev);
-                        self.emit(EngineEvent::MediaAnalyzed {
-                            project_id: pid,
-                            media_id: mid,
-                            intelligence: updated_intel,
-                        });
                         Some(project)
                     } else {
                         None
@@ -1960,6 +1949,19 @@ mod tests {
     }
 
     #[test]
+    fn backend_transcription_does_not_emit_duplicate_media_analyzed() {
+        let src = include_str!("backend.rs");
+        let prod_section = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section before tests");
+        assert!(
+            !prod_section.contains("EngineEvent::MediaAnalyzed"),
+            "backend.rs must not emit duplicate EngineEvent::MediaAnalyzed alongside OpCommitted"
+        );
+    }
+
+    #[test]
     fn preview_timestamp_ms_key_deduplicates_at_ffmpeg_millisecond_precision() {
         use super::preview_timestamp_ms_key;
 
@@ -2280,19 +2282,20 @@ mod tests {
             .expect("import_media_paths");
         assert_eq!(imported.len(), 300);
 
-        let mut batch_pool_sizes = Vec::new();
-        while let Ok(env) = rx.try_recv() {
+        let mut batch_upserted_counts = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let env = frame.decode_envelope().expect("decode broadcast frame");
             if let EngineEvent::OpCommitted {
                 command_kind,
-                project,
+                delta,
                 ..
             } = env.payload
                 && command_kind == "batch"
             {
-                batch_pool_sizes.push(project.media_pool.len());
+                batch_upserted_counts.push(delta.upserted_media.len());
             }
         }
-        assert_eq!(batch_pool_sizes, vec![256, 300]);
+        assert_eq!(batch_upserted_counts, vec![256, 44]);
 
         let after_undo1 = state.undo(&created.id).await.expect("undo 1");
         assert_eq!(after_undo1.media_pool.len(), 256);

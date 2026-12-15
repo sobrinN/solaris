@@ -4,8 +4,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    AudioSettings, CaptionBlock, Clip, ColorGrade, GfxInstance, MediaAsset,
-    MediaIntelligenceManifest, Project, SpeedRampPreset, Transform2D, TransitionSpec,
+    AudioSettings, CanvasConfig, CaptionBlock, Clip, ColorGrade, GfxInstance, MediaAsset,
+    MediaIntelligenceManifest, OpLogEntry, Project, SpeedRampPreset, Track, Transform2D,
+    TransitionSpec,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +214,26 @@ pub struct OpResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectDelta {
+    pub base_revision: u64,
+    pub revision: u64,
+    pub updated_at: DateTime<Utc>,
+    pub activity_entry: OpLogEntry,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated_tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upserted_media: Vec<MediaAsset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_media_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_grade: Option<ColorGrade>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<CanvasConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand_playbook_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum EngineEvent {
     OpCommitted {
@@ -223,7 +244,7 @@ pub enum EngineEvent {
         command_kind: String,
         summary: String,
         ui_anchor: String,
-        project: Arc<Project>,
+        delta: ProjectDelta,
     },
     ProjectReset {
         project_id: String,
@@ -278,10 +299,25 @@ pub enum EngineEvent {
 impl EngineEvent {
     pub fn project_snapshot(&self) -> Option<Arc<Project>> {
         match self {
-            Self::OpCommitted { project, .. } | Self::ProjectReset { project, .. } => {
-                Some(Arc::clone(project))
-            }
+            Self::ProjectReset { project, .. } => Some(Arc::clone(project)),
             _ => None,
+        }
+    }
+
+    /// Returns the project ID this event is scoped to, or `None` for
+    /// workspace-global events (`AssetsChanged`, unscoped `LogEmitted`).
+    pub fn routing_project_id(&self) -> Option<&str> {
+        match self {
+            Self::OpCommitted { project_id, .. }
+            | Self::ProjectReset { project_id, .. }
+            | Self::MediaAnalyzed { project_id, .. }
+            | Self::TrackLockChanged { project_id, .. }
+            | Self::CursorPulse { project_id, .. }
+            | Self::ExportProgress { project_id, .. }
+            | Self::SwarmProgress { project_id, .. }
+            | Self::PlayheadSeek { project_id, .. } => Some(project_id.as_str()),
+            Self::LogEmitted { project_id, .. } => project_id.as_deref(),
+            Self::AssetsChanged { .. } => None,
         }
     }
 }
