@@ -695,35 +695,44 @@ pub(super) async fn inspect_playback_frames(
         }
         // Attach a 360px phone-legibility contact sheet when decodable PNGs exist (skipping mock stubs)
         if only_clip_ids.is_none() && captured.len() >= 2 {
-            let tiles: Vec<ReviewSheetTile> = captured
+            let sheet_frames: Vec<(f64, String)> = captured
                 .iter()
-                .filter_map(|frame| {
-                    let bytes = BASE64_STANDARD.decode(frame.png_base64.trim()).ok()?;
-                    decode_png_rgba(&bytes).ok()?;
-                    Some(ReviewSheetTile {
-                        label: format!("{:.2}s", frame.time_sec),
-                        time_sec: frame.time_sec,
-                        png_bytes: Some(bytes),
-                    })
-                })
+                .map(|frame| (frame.time_sec, frame.png_base64.clone()))
                 .collect();
-            if tiles.len() >= 2 {
+            let canvas_width = project.canvas.width;
+            let canvas_height = project.canvas.height;
+            if let Ok(Some(sheet_b64)) = tokio::task::spawn_blocking(move || {
+                let tiles: Vec<ReviewSheetTile> = sheet_frames
+                    .into_iter()
+                    .filter_map(|(time_sec, png_base64)| {
+                        let bytes = BASE64_STANDARD.decode(png_base64.trim()).ok()?;
+                        decode_png_rgba(&bytes).ok()?;
+                        Some(ReviewSheetTile {
+                            label: format!("{time_sec:.2}s"),
+                            time_sec,
+                            png_bytes: Some(bytes),
+                        })
+                    })
+                    .collect();
+                if tiles.len() < 2 {
+                    return None;
+                }
                 let cfg = ReviewSheetConfig::for_mode(
                     ReviewSheetMode::Phone360,
                     tiles.len(),
-                    project.canvas.width,
-                    project.canvas.height,
+                    canvas_width,
+                    canvas_height,
                 );
-                if let Ok((sheet_png, _, _)) = compose_review_sheet_png(&tiles, &cfg) {
-                    parts.push(ContentPart::ImageUrl {
-                        image_url: MediaUrlRef {
-                            url: format!(
-                                "data:image/png;base64,{}",
-                                BASE64_STANDARD.encode(&sheet_png)
-                            ),
-                        },
-                    });
-                }
+                let (sheet_png, _, _) = compose_review_sheet_png(&tiles, &cfg).ok()?;
+                Some(BASE64_STANDARD.encode(&sheet_png))
+            })
+            .await
+            {
+                parts.push(ContentPart::ImageUrl {
+                    image_url: MediaUrlRef {
+                        url: format!("data:image/png;base64,{sheet_b64}"),
+                    },
+                });
             }
         }
 
@@ -1302,6 +1311,258 @@ mod tests {
         assert!(
             times.iter().any(|t| (*t - 10.15).abs() < 1e-6),
             "expected cut-seam sample at 10.15s in {times:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_playback_frames_offloads_contact_sheet_on_single_worker_runtime() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use solaris_core_ir::{
+            AspectPreset, BrandPlaybook, CommandMeta, ExportJobStatus, ExportRequest, MediaAsset,
+            OpResult, SavedCodeAsset, TimelineCommand, TranscriptWord,
+        };
+
+        use crate::backend::{BoxFuture, CapturedFrame, KeyframeResult};
+        use crate::error::AgentError;
+        use crate::swarm::test_support::{chat_reply, spawn_openrouter_stub, stub_client};
+
+        struct VisionFrameMockBackend {
+            width: u32,
+            height: u32,
+            png_base64: String,
+        }
+
+        impl SolarisBackend for VisionFrameMockBackend {
+            fn list_projects(&self) -> BoxFuture<'_, Result<Vec<serde_json::Value>, AgentError>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn create_project(
+                &self,
+                _name: String,
+                _aspect: Option<AspectPreset>,
+                _brand: Option<String>,
+                _prompt: Option<String>,
+                _template: Option<String>,
+            ) -> BoxFuture<'_, Result<Project, AgentError>> {
+                Box::pin(async { Err(AgentError::Backend("unused".into())) })
+            }
+            fn get_project(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                Box::pin(async { Err(AgentError::Backend("unused".into())) })
+            }
+            fn apply_op(
+                &self,
+                _id: &str,
+                _cmd: TimelineCommand,
+                _meta: CommandMeta,
+            ) -> BoxFuture<'_, Result<(OpResult, Project), AgentError>> {
+                Box::pin(async { Err(AgentError::Backend("unused".into())) })
+            }
+            fn undo(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                Box::pin(async { Err(AgentError::Backend("unused".into())) })
+            }
+            fn redo(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                Box::pin(async { Err(AgentError::Backend("unused".into())) })
+            }
+            fn acquire_track_lock(
+                &self,
+                _pid: &str,
+                _tid: &str,
+                _aid: &str,
+                _role: AgentRole,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn release_track_lock(
+                &self,
+                _pid: &str,
+                _tid: &str,
+                _aid: &str,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn import_media_paths(
+                &self,
+                _pid: &str,
+                _paths: Vec<(String, Option<String>)>,
+            ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn transcribe_media(
+                &self,
+                _pid: &str,
+                _mid: &str,
+                _lang: Option<String>,
+            ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn extract_keyframes(
+                &self,
+                _pid: &str,
+                _mid: &str,
+                _ts: Vec<f64>,
+            ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn capture_preview_frame(
+                &self,
+                _pid: &str,
+                ts: f64,
+            ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
+                let width = self.width;
+                let height = self.height;
+                let png_base64 = self.png_base64.clone();
+                Box::pin(async move {
+                    Ok(CapturedFrame {
+                        time_sec: ts,
+                        width,
+                        height,
+                        png_base64,
+                        note: "vision-mock".to_string(),
+                    })
+                })
+            }
+            fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn get_brand(&self, _bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
+                Box::pin(async { Ok(BrandPlaybook::solaris_default()) })
+            }
+            fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn save_asset(
+                &self,
+                a: SavedCodeAsset,
+            ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
+                Box::pin(async { Ok(a) })
+            }
+            fn start_export(
+                &self,
+                _pid: &str,
+                _req: ExportRequest,
+            ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
+                Box::pin(async { Err(AgentError::Backend("unused".into())) })
+            }
+            fn emit_cursor_pulse(
+                &self,
+                _pid: &str,
+                _aid: &str,
+                _role: AgentRole,
+                _anchor: &str,
+                _label: &str,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn emit_playhead_seek(
+                &self,
+                _pid: &str,
+                _ts: f64,
+                _aid: &str,
+                _role: AgentRole,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let (width, height) = (1080u32, 1920u32);
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i / 11) % 251) as u8;
+            px[2] = ((i / 29) % 251) as u8;
+            px[3] = 255;
+        }
+        let png = solaris_media_engine::encode_png_rgba(width, height, &rgba).unwrap();
+        let png_base64 = BASE64_STANDARD.encode(&png);
+
+        let mut proj = Project::new_default("vision_nonblocking", AspectPreset::Vertical9x16);
+        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        for idx in 0..4 {
+            g1.clips.push(Clip {
+                id: format!("g1-c{idx}"),
+                label: format!("Scene {idx}"),
+                start_sec: (idx as f64) * 3.0,
+                duration_sec: 3.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Gfx {
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: json!({}),
+                        inline_html: Some("<div>Scene</div>".into()),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        }
+
+        let base_url = spawn_openrouter_stub(vec![chat_reply(
+            r#"{"summary":"Looks sharp.","issues":[],"warnings":[],"clip_fixes":[]}"#,
+        )])
+        .await;
+        let client = stub_client(base_url);
+        let backend = VisionFrameMockBackend {
+            width,
+            height,
+            png_base64,
+        };
+        let cancel = CancellationToken::new();
+        let mut checks = Vec::new();
+        let fallbacks: Vec<String> = Vec::new();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_timer = Arc::clone(&stop);
+        let tick = Duration::from_millis(5);
+        let timer_handle = tokio::spawn(async move {
+            let mut max_jitter = Duration::ZERO;
+            let mut ticks = 0usize;
+            while !stop_timer.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                tokio::time::sleep(tick).await;
+                let jitter = start.elapsed().saturating_sub(tick);
+                if jitter > max_jitter {
+                    max_jitter = jitter;
+                }
+                ticks += 1;
+            }
+            (max_jitter, ticks)
+        });
+
+        tokio::task::yield_now().await;
+
+        let res = inspect_playback_frames(
+            &backend,
+            Some(&client),
+            Some(("stub/vision-model", fallbacks.as_slice())),
+            false,
+            &proj,
+            None,
+            &cancel,
+            &mut checks,
+        )
+        .await;
+
+        stop.store(true, Ordering::Relaxed);
+        let (max_jitter, ticks) = timer_handle.await.unwrap();
+
+        eprintln!(
+            "inspect_playback_frames single-worker max timer jitter: {:?} across {ticks} ticks",
+            max_jitter
+        );
+
+        assert_eq!(res.frames_inspected, 4);
+        assert_eq!(res.multimodal_summary.as_deref(), Some("Looks sharp."));
+        assert!(
+            max_jitter < Duration::from_millis(40),
+            "inspect_playback_frames stalled single-worker Tokio runtime by {:?} (expected < 40ms)",
+            max_jitter
         );
     }
 }

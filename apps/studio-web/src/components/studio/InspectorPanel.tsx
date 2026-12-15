@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Captions, Loader2, Plus, RotateCcw, Volume2, VolumeX } from "lucide-react";
+import { AlertTriangle, Captions, Loader2, Lock, Plus, RotateCcw, Volume2, VolumeX } from "lucide-react";
 import type {
   AudioSettings,
   CaptionBlock,
@@ -29,6 +29,9 @@ import {
   SLIDER_COMMIT_KEYS,
 } from "../../lib/inspectorConstants";
 import type { SelectedClip } from "../../lib/timelineSelection";
+import { clampClipTimingEdit } from "../../lib/timelineKeyboard";
+import { CompactIconButton } from "../ui/CompactIconButton";
+import { CompactTabButton } from "../ui/CompactTabButton";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 import { SolarField } from "../ui/SolarField";
@@ -73,6 +76,17 @@ interface InspectorPanelProps {
     playbackRate: number | null,
     speedRamp: SpeedRampPreset | null,
   ) => void;
+  onTrimOrMoveClip?: (
+    trackId: string,
+    clipId: string,
+    patch: {
+      new_start_sec?: number;
+      new_duration_sec?: number;
+      new_source_in_sec?: number;
+    },
+  ) => void;
+  selectedClipLocked?: boolean;
+  selectedMediaDurationSec?: number | null;
   onUpdateCaptionClip?: (
     trackId: string,
     clipId: string,
@@ -108,6 +122,21 @@ const SPEED_RAMPS: Array<{ id: SpeedRampPreset; label: string }> = [
   { id: "pulse", label: "Pulse" },
 ];
 
+const TIMING_STEP_DELTAS: Array<{ delta: number; label: string }> = [
+  { delta: -1, label: "−1s" },
+  { delta: -0.1, label: "−0.1s" },
+  { delta: 0.1, label: "+0.1s" },
+  { delta: 1, label: "+1s" },
+];
+
+type TimingField = "start" | "duration" | "source_in";
+
+const TIMING_FIELD_LABELS: Record<TimingField, string> = {
+  start: "Start",
+  duration: "Duration",
+  source_in: "Trim In",
+};
+
 export function InspectorPanel({
   grade,
   gradeTargetLabel = "Master Grade",
@@ -125,6 +154,9 @@ export function InspectorPanel({
   onUpdateClipAudio,
   onUpdateClipTransition,
   onUpdateClipSpeed,
+  onTrimOrMoveClip,
+  selectedClipLocked = false,
+  selectedMediaDurationSec = null,
   onUpdateCaptionClip,
   onUpdateCaptionPreset,
   onApplyStyleToAllCaptions,
@@ -146,6 +178,13 @@ export function InspectorPanel({
   const [audioDraft, setAudioDraft] = useState<AudioSettings | null>(null);
   const [transitionDurDraft, setTransitionDurDraft] = useState<number | null>(null);
   const [speedDraft, setSpeedDraft] = useState<number | null>(null);
+  const [timingDrafts, setTimingDrafts] = useState<{
+    start: string;
+    duration: string;
+    source_in: string;
+  }>({ start: "0.00", duration: "0.00", source_in: "0.00" });
+  const [activeTimingField, setActiveTimingField] = useState<TimingField>("start");
+  const editingTimingFieldRef = useRef<TimingField | null>(null);
   const propDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const captionColorDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPropsClipIdRef = useRef<string | null>(null);
@@ -202,6 +241,13 @@ export function InspectorPanel({
       setAudioDraft(selectedClip?.clip.audio ?? null);
       setTransitionDurDraft(selectedClip?.clip.transition_in?.duration_sec ?? null);
       setSpeedDraft(selectedClip?.clip.playback_rate ?? null);
+      editingTimingFieldRef.current = null;
+      setActiveTimingField("start");
+      setTimingDrafts({
+        start: (selectedClip?.clip.start_sec ?? 0).toFixed(2),
+        duration: (selectedClip?.clip.duration_sec ?? 0).toFixed(2),
+        source_in: (selectedClip?.clip.source_in_sec ?? 0).toFixed(2),
+      });
       if (selectedCaption) {
         setCaptionTextDraft(
           selectedCaption.words.map((w) => w.text).join(" ") ||
@@ -234,6 +280,22 @@ export function InspectorPanel({
     if (!editingSpeedRef.current && selectedClip) {
       setSpeedDraft(selectedClip.clip.playback_rate ?? null);
     }
+    if (selectedClip) {
+      setTimingDrafts((prev) => ({
+        start:
+          editingTimingFieldRef.current === "start"
+            ? prev.start
+            : selectedClip.clip.start_sec.toFixed(2),
+        duration:
+          editingTimingFieldRef.current === "duration"
+            ? prev.duration
+            : selectedClip.clip.duration_sec.toFixed(2),
+        source_in:
+          editingTimingFieldRef.current === "source_in"
+            ? prev.source_in
+            : selectedClip.clip.source_in_sec.toFixed(2),
+      }));
+    }
     if (!captionTextareaFocusedRef.current && selectedCaption) {
       setCaptionTextDraft(
         selectedCaption.words.map((w) => w.text).join(" ") ||
@@ -251,6 +313,9 @@ export function InspectorPanel({
   }, [
     selectedClip?.clip.id,
     selectedClip?.clip.label,
+    selectedClip?.clip.start_sec,
+    selectedClip?.clip.duration_sec,
+    selectedClip?.clip.source_in_sec,
     selectedClip?.clip.transform,
     selectedClip?.clip.audio,
     selectedClip?.clip.transition_in,
@@ -354,6 +419,53 @@ export function InspectorPanel({
     onUpdateClipAudio(selectedClip.trackId, selectedClip.clip.id, next);
   };
 
+  const commitTimingField = (field: TimingField, rawValue: string) => {
+    if (!selectedClip || !onTrimOrMoveClip || selectedClipLocked) return;
+    const parsed = parseFloat(rawValue);
+    if (!Number.isFinite(parsed)) {
+      setTimingDrafts({
+        start: selectedClip.clip.start_sec.toFixed(2),
+        duration: selectedClip.clip.duration_sec.toFixed(2),
+        source_in: selectedClip.clip.source_in_sec.toFixed(2),
+      });
+      return;
+    }
+    const patch = clampClipTimingEdit(
+      selectedClip.clip,
+      field,
+      parsed,
+      selectedMediaDurationSec,
+    );
+    if (patch) {
+      onTrimOrMoveClip(selectedClip.trackId, selectedClip.clip.id, patch);
+    } else {
+      setTimingDrafts({
+        start: selectedClip.clip.start_sec.toFixed(2),
+        duration: selectedClip.clip.duration_sec.toFixed(2),
+        source_in: selectedClip.clip.source_in_sec.toFixed(2),
+      });
+    }
+  };
+
+  const stepTimingField = (field: TimingField, deltaSec: number) => {
+    if (!selectedClip || !onTrimOrMoveClip || selectedClipLocked) return;
+    const base =
+      field === "start"
+        ? selectedClip.clip.start_sec
+        : field === "duration"
+          ? selectedClip.clip.duration_sec
+          : selectedClip.clip.source_in_sec;
+    const patch = clampClipTimingEdit(
+      selectedClip.clip,
+      field,
+      base + deltaSec,
+      selectedMediaDurationSec,
+    );
+    if (patch) {
+      onTrimOrMoveClip(selectedClip.trackId, selectedClip.clip.id, patch);
+    }
+  };
+
   const effectiveTransform = transformDraft ?? selectedClip?.clip.transform ?? null;
   const effectiveAudio = audioDraft ?? selectedClip?.clip.audio ?? null;
 
@@ -385,9 +497,13 @@ export function InspectorPanel({
     selectedClip.clip.payload.kind === "media" &&
     selectedMediaKind !== "image";
 
+  const showTimingControls =
+    selectedClip !== null && onTrimOrMoveClip !== undefined;
+
   const hasClipControls = Boolean(
     selectedClip &&
-      (selectedGfx ||
+      (showTimingControls ||
+        selectedGfx ||
         (selectedCaption && onUpdateCaptionClip) ||
         showTransformControls ||
         showAudioControls ||
@@ -453,7 +569,7 @@ export function InspectorPanel({
         >
           <SolarTab
             value="color"
-            className={`rounded-full px-2.5 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
+            className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2.5 font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
               activeTab === "color"
                 ? "bg-laranja-criacao/25 text-areia"
                 : "text-areia/55 hover:text-areia"
@@ -463,7 +579,7 @@ export function InspectorPanel({
           </SolarTab>
           <SolarTab
             value="captions"
-            className={`rounded-full px-2.5 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
+            className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2.5 font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
               activeTab === "captions"
                 ? "bg-laranja-criacao/25 text-areia"
                 : "text-areia/55 hover:text-areia"
@@ -474,7 +590,7 @@ export function InspectorPanel({
           {hasClipControls && (
             <SolarTab
               value="clip"
-              className={`flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition-colors motion-reduce:transition-none ${
+              className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center gap-1 rounded-full px-2.5 font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
                 activeTab === "clip"
                   ? "bg-amarelo-ideias/20 text-amarelo-ideias"
                   : "text-areia/65 hover:text-areia"
@@ -494,6 +610,98 @@ export function InspectorPanel({
 
       <div className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
       <SolarTabPanel value="clip" className="flex flex-col gap-2">
+      {/* Single-pointer Timing Card */}
+      {showTimingControls && selectedClip && (
+        <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/65">
+              Timing
+            </span>
+            <span className="flex min-w-0 items-center gap-1 truncate text-[10px] font-medium text-amarelo-ideias/90">
+              {selectedClipLocked && <Lock className="h-3 w-3 shrink-0 text-amarelo-ideias" />}
+              <span className="truncate">{selectedClip.clip.label}</span>
+            </span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1.5">
+            {(
+              [
+                ["start", "Start", 0],
+                ["duration", "Duration", 0.15],
+                ["source_in", "Trim In", 0],
+              ] as const
+            ).map(([field, label, minVal]) => {
+              const isActive = activeTimingField === field;
+              return (
+                <label key={field} className="block space-y-1">
+                  <span
+                    className={`block text-[10px] ${
+                      isActive ? "font-medium text-amarelo-ideias" : "text-text-muted"
+                    }`}
+                  >
+                    {label}
+                  </span>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      step="0.1"
+                      min={minVal}
+                      disabled={selectedClipLocked}
+                      aria-label={`${label} seconds`}
+                      value={timingDrafts[field]}
+                      onFocus={() => {
+                        editingTimingFieldRef.current = field;
+                        setActiveTimingField(field);
+                      }}
+                      onChange={(e) =>
+                        setTimingDrafts((prev) => ({ ...prev, [field]: e.target.value }))
+                      }
+                      onBlur={(e) => {
+                        editingTimingFieldRef.current = null;
+                        commitTimingField(field, e.currentTarget.value);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          editingTimingFieldRef.current = null;
+                          commitTimingField(field, e.currentTarget.value);
+                        }
+                      }}
+                      className={`tabular-nums w-full rounded-lg border bg-carbono py-1 pr-4 pl-2 text-[11px] text-areia outline-none transition-colors disabled:opacity-45 motion-reduce:transition-none ${
+                        isActive
+                          ? "border-laranja-criacao/65 focus:border-laranja-criacao"
+                          : "border-border-control focus:border-laranja-criacao"
+                      }`}
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2 text-[9px] text-text-muted"
+                    >
+                      s
+                    </span>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-4 gap-1 pt-0.5">
+            {TIMING_STEP_DELTAS.map(({ delta, label }) => (
+              <button
+                key={label}
+                type="button"
+                disabled={selectedClipLocked}
+                onClick={() => stepTimingField(activeTimingField, delta)}
+                aria-label={`Adjust ${TIMING_FIELD_LABELS[activeTimingField]} by ${label}`}
+                title={`Adjust ${TIMING_FIELD_LABELS[activeTimingField]} by ${label}`}
+                className="tabular-nums rounded-lg border border-border-control bg-carbono px-1.5 py-1 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/55 hover:bg-accent disabled:opacity-40 motion-reduce:transition-none"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       {/* Contextual Selected GFX Prop Editor */}
       {selectedClip && selectedGfx && (
         <div
@@ -526,7 +734,7 @@ export function InspectorPanel({
                 field.kind === "boolean" ? (
                   <label
                     key={field.key}
-                    className="flex items-center justify-between rounded-lg border border-border-control bg-carbono px-2.5 py-1.5"
+                    className="flex min-h-8 cursor-pointer items-center justify-between rounded-lg border border-border-control bg-carbono px-2.5 py-1"
                   >
                     <span className="text-[10px] uppercase tracking-[0.1em] text-areia/65">
                       {field.label}
@@ -535,7 +743,7 @@ export function InspectorPanel({
                       type="checkbox"
                       checked={Boolean(field.value)}
                       onChange={(e) => handlePropChange(field.key, e.target.checked)}
-                      className="h-3.5 w-3.5 accent-laranja-criacao"
+                      className="solaris-checkbox"
                     />
                   </label>
                 ) : (
@@ -596,7 +804,7 @@ export function InspectorPanel({
                   title="Highlight color"
                   value={captionColorDraft}
                   onChange={(e) => handleCaptionColorChange(e.target.value)}
-                  className="h-4 w-5 cursor-pointer rounded border-0 bg-transparent p-0"
+                  className="solaris-target-24 h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0.5"
                 />
               )}
             </SolarField>
@@ -637,8 +845,8 @@ export function InspectorPanel({
         <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
           <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/65">
             <span className="truncate">Transform · {selectedClip.clip.label}</span>
-            <button
-              type="button"
+            <CompactTabButton
+              shape="rounded"
               onClick={() =>
                 commitTransform({
                   ...effectiveTransform,
@@ -649,10 +857,10 @@ export function InspectorPanel({
                   opacity: 1,
                 })
               }
-              className="text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
+              className="px-1.5 text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
             >
               Reset
-            </button>
+            </CompactTabButton>
           </div>
           <div className="grid grid-cols-2 gap-1.5 text-[10px]">
             {(
@@ -721,11 +929,11 @@ export function InspectorPanel({
       {/* Contextual AudioSettings Controls */}
       {showAudioControls && selectedClip && effectiveAudio && (
         <div className="space-y-2 rounded-xl border border-track-a1/30 bg-void/70 p-2.5">
-          <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-track-a1">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-track-a1">
             <span>Audio Mix</span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
+            <div className="flex flex-wrap items-center gap-1">
+              <CompactTabButton
+                shape="rounded"
                 onClick={() => {
                   const isMuted = effectiveAudio.gain_db <= -80;
                   commitAudio({
@@ -734,7 +942,7 @@ export function InspectorPanel({
                   });
                 }}
                 title={effectiveAudio.gain_db <= -80 ? "Unmute clip audio" : "Mute clip audio"}
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium normal-case transition-colors motion-reduce:transition-none ${
+                className={`gap-1 px-1.5 text-[10px] font-medium normal-case ${
                   effectiveAudio.gain_db <= -80
                     ? "border border-vermelho-foco/50 bg-vermelho-foco/20 text-areia"
                     : "border border-border-control bg-carbono text-areia/75 hover:text-areia"
@@ -751,8 +959,8 @@ export function InspectorPanel({
                     <span>Mute</span>
                   </>
                 )}
-              </button>
-              <label className="flex items-center gap-1 text-[10px] font-normal normal-case text-areia/80">
+              </CompactTabButton>
+              <label className="flex min-h-6 cursor-pointer items-center gap-0.5 text-[10px] font-normal normal-case text-areia/80">
                 <input
                   type="checkbox"
                   checked={effectiveAudio.ducking_enabled}
@@ -762,13 +970,13 @@ export function InspectorPanel({
                       ducking_enabled: e.target.checked,
                     })
                   }
-                  className="h-3 w-3 accent-laranja-criacao"
+                  className="solaris-checkbox"
                 />
                 <span>Duck</span>
               </label>
               <label
                 title="Carve 2.5–3.5 kHz presence band when A1 voice is active"
-                className="flex items-center gap-1 text-[10px] font-normal normal-case text-areia/80"
+                className="flex min-h-6 cursor-pointer items-center gap-0.5 text-[10px] font-normal normal-case text-areia/80"
               >
                 <input
                   type="checkbox"
@@ -779,13 +987,13 @@ export function InspectorPanel({
                       carve_against_voice: e.target.checked,
                     })
                   }
-                  className="h-3 w-3 accent-laranja-criacao"
+                  className="solaris-checkbox"
                 />
                 <span>Carve</span>
               </label>
               <label
                 title="Gentle broadcast voice compression"
-                className="flex items-center gap-1 text-[10px] font-normal normal-case text-areia/80"
+                className="flex min-h-6 cursor-pointer items-center gap-0.5 text-[10px] font-normal normal-case text-areia/80"
               >
                 <input
                   type="checkbox"
@@ -796,13 +1004,13 @@ export function InspectorPanel({
                       compress: e.target.checked,
                     })
                   }
-                  className="h-3 w-3 accent-laranja-criacao"
+                  className="solaris-checkbox"
                 />
                 <span>Comp</span>
               </label>
             </div>
           </div>
-          <div className="space-y-1.5 text-[10px]">
+          <div className="space-y-0 text-[10px]">
             {(
               [
                 ["gain_db", "Gain dB", -48, 12, 0.5],
@@ -973,17 +1181,17 @@ export function InspectorPanel({
             <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/65">
               <span>Transition In</span>
               {trans && (
-                <button
-                  type="button"
+                <CompactTabButton
+                  shape="rounded"
                   onClick={() => {
                     editingTransDurRef.current = false;
                     setTransitionDurDraft(null);
                     onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, null);
                   }}
-                  className="text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
+                  className="px-1.5 text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
                 >
                   Clear
-                </button>
+                </CompactTabButton>
               )}
             </div>
             <label className="flex items-center justify-between gap-2 text-[10px]">
@@ -1095,17 +1303,17 @@ export function InspectorPanel({
             <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/65">
               <span>Speed &amp; Ramp</span>
               {isSpeedModified && (
-                <button
-                  type="button"
+                <CompactTabButton
+                  shape="rounded"
                   onClick={() => {
                     editingSpeedRef.current = false;
                     setSpeedDraft(null);
                     onUpdateClipSpeed(selectedClip.trackId, selectedClip.clip.id, null, null);
                   }}
-                  className="text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
+                  className="px-1.5 text-[10px] font-normal normal-case text-amarelo-ideias/80 hover:underline"
                 >
                   Reset
-                </button>
+                </CompactTabButton>
               )}
             </div>
             <label className="flex items-center gap-2 text-[10px]">
@@ -1226,8 +1434,8 @@ export function InspectorPanel({
           <span>Master Wheels</span>
           <div className="flex items-center gap-1.5">
             {isGradeModified && (
-              <button
-                type="button"
+              <CompactTabButton
+                shape="rounded"
                 onClick={() => {
                   const resetGrade: ColorGrade = {
                     ...grade,
@@ -1247,21 +1455,20 @@ export function InspectorPanel({
                   onPreviewGrade(resetGrade);
                   onCommitGrade(resetGrade);
                 }}
-                className="text-[10px] font-medium normal-case tracking-normal text-areia/70 hover:text-amarelo-ideias"
+                className="px-1.5 text-[10px] font-medium normal-case tracking-normal text-areia/70 hover:text-amarelo-ideias"
               >
                 Reset
-              </button>
+              </CompactTabButton>
             )}
             {onAddFxGradeClip && (
-              <button
-                type="button"
+              <CompactTabButton
                 onClick={onAddFxGradeClip}
                 title="Add time-ranged FX adjustment clip on track FX"
-                className="inline-flex items-center gap-0.5 rounded-full border border-track-fx/45 bg-track-fx/15 px-2 py-0.5 text-[9px] font-semibold normal-case tracking-normal text-areia hover:bg-track-fx/30"
+                className="gap-0.5 border border-track-fx/45 bg-track-fx/15 px-2 text-[9px] font-semibold normal-case tracking-normal text-areia hover:bg-track-fx/30"
               >
                 <Plus className="h-2.5 w-2.5" />
                 <span>FX Clip</span>
-              </button>
+              </CompactTabButton>
             )}
             <span
               className={`truncate rounded-full px-2 py-0.5 text-[9px] font-semibold normal-case tracking-normal ${
@@ -1297,7 +1504,7 @@ export function InspectorPanel({
           />
         </div>
 
-        <div className="space-y-1.5 rounded-lg border border-areia/[0.07] bg-void/55 p-2">
+        <div className="space-y-0 rounded-lg border border-areia/[0.07] bg-void/55 px-2 py-1">
           {(
             [
               ["temp", "Temp", -1, 1, 0.02, 0],
@@ -1363,16 +1570,16 @@ export function InspectorPanel({
                 >
                   {val.toFixed(2)}
                 </span>
-                <button
-                  type="button"
+                <CompactIconButton
+                  shape="pill"
                   aria-label={`Reset ${label}`}
                   title={`Reset ${label}`}
                   disabled={!isChanged}
                   onClick={handleReset}
-                  className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-areia/10 bg-carbono/80 text-areia/60 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30 motion-reduce:transition-none"
+                  className="border border-areia/10 bg-carbono/80 text-areia/60 hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
                 >
                   <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
-                </button>
+                </CompactIconButton>
               </div>
             );
           })}
@@ -1439,16 +1646,16 @@ export function InspectorPanel({
                 >
                   {val.toFixed(2)}
                 </span>
-                <button
-                  type="button"
+                <CompactIconButton
+                  shape="pill"
                   aria-label={`Reset ${label}`}
                   title={`Reset ${label}`}
                   disabled={!isChanged}
                   onClick={handleReset}
-                  className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-areia/10 bg-carbono/80 text-areia/60 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30 motion-reduce:transition-none"
+                  className="border border-areia/10 bg-carbono/80 text-areia/60 hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
                 >
                   <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
-                </button>
+                </CompactIconButton>
               </div>
             );
           })}
@@ -1506,17 +1713,17 @@ export function InspectorPanel({
           <div className="flex items-center justify-between text-[9px] font-semibold uppercase tracking-[0.14em] text-areia/55">
             <span>Look Presets</span>
             {grade.look_preset ? (
-              <button
-                type="button"
+              <CompactTabButton
+                shape="rounded"
                 onClick={() => {
                   const next = { ...grade, look_preset: null };
                   onPreviewGrade(next);
                   onCommitGrade(next);
                 }}
-                className="text-[10px] font-medium normal-case tracking-normal text-amarelo-ideias/85 hover:underline"
+                className="px-1.5 text-[10px] font-medium normal-case tracking-normal text-amarelo-ideias/85 hover:underline"
               >
                 Clear look
-              </button>
+              </CompactTabButton>
             ) : (
               <span className="text-text-muted">1-click grade</span>
             )}
@@ -1534,7 +1741,7 @@ export function InspectorPanel({
                     onPreviewGrade(next);
                     onCommitGrade(next);
                   }}
-                  className={`flex items-center gap-2 rounded-lg border px-2 py-1 text-left transition-colors motion-reduce:transition-none ${
+                  className={`flex min-h-6 items-center gap-2 rounded-lg border px-2 py-1 text-left transition-colors motion-reduce:transition-none ${
                     active
                       ? "border-amarelo-ideias/55 bg-accent text-areia"
                       : "border-border-control bg-void/65 text-areia/75 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
@@ -1634,13 +1841,13 @@ export function InspectorPanel({
                   setCaptionColorDraft(e.target.value);
                   onApplyStyleToAllCaptions({ highlight_color: e.target.value });
                 }}
-                className="h-5 w-7 cursor-pointer rounded border-0 bg-transparent p-0"
+                className="solaris-target-24 h-6 w-7 cursor-pointer rounded border-0 bg-transparent p-0.5"
               />
             </div>
             <button
               type="button"
               onClick={() => onApplyStyleToAllCaptions({ preset: captionPreset })}
-              className="w-full rounded-md border border-border-control bg-carbono py-1 text-[10px] font-medium text-areia/85 hover:border-amarelo-ideias/45 hover:text-areia"
+              className="solaris-target-24 w-full rounded-md border border-border-control bg-carbono py-1 text-[10px] font-medium text-areia/85 hover:border-amarelo-ideias/45 hover:text-areia"
             >
               Apply Preset to All {captionTrackCode} Captions
             </button>

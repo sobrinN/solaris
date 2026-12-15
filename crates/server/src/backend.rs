@@ -1775,35 +1775,7 @@ fn resolve_effective_preview_grade(
         })
         && let ClipKind::Grade { grade: fx } = &fx_clip.payload
     {
-        let eff_base = solaris_media_engine::resolve_effective_color_grade(&project.active_grade);
-        let eff_fx = solaris_media_engine::resolve_effective_color_grade(fx);
-        effective_grade = eff_base;
-        effective_grade.lift.r += eff_fx.lift.r;
-        effective_grade.lift.g += eff_fx.lift.g;
-        effective_grade.lift.b += eff_fx.lift.b;
-        effective_grade.gamma.r += eff_fx.gamma.r;
-        effective_grade.gamma.g += eff_fx.gamma.g;
-        effective_grade.gamma.b += eff_fx.gamma.b;
-        effective_grade.gain.r += eff_fx.gain.r;
-        effective_grade.gain.g += eff_fx.gain.g;
-        effective_grade.gain.b += eff_fx.gain.b;
-        effective_grade.temp += eff_fx.temp;
-        effective_grade.tint += eff_fx.tint;
-        effective_grade.contrast *= eff_fx.contrast;
-        effective_grade.saturation *= eff_fx.saturation;
-        effective_grade.exposure += eff_fx.exposure;
-        effective_grade.brightness += eff_fx.brightness;
-        effective_grade.vignette = (effective_grade.vignette + eff_fx.vignette).clamp(0.0, 1.0);
-        effective_grade.grain = (effective_grade.grain + eff_fx.grain).clamp(0.0, 1.0);
-        effective_grade.look_preset = None;
-        if eff_fx
-            .lut_path
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            effective_grade.lut_path = eff_fx.lut_path;
-            effective_grade.lut_intensity = eff_fx.lut_intensity;
-        }
+        effective_grade = solaris_core_ir::compose_effective_grade(&project.active_grade, fx);
     }
 
     if effective_grade.lut_path.is_none() {

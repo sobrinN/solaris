@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { CaptionPreset, MediaAsset } from "@solaris/engine-client";
 import { formatCompactDuration } from "../../lib/timelineFormat";
+import { CompactIconButton } from "../ui/CompactIconButton";
 
 export interface MediaBinPanelProps {
   mediaPool: MediaAsset[];
@@ -201,18 +202,17 @@ export function MediaBinPanel({
                     </span>
                   </button>
 
-                  <button
-                    type="button"
+                  <CompactIconButton
                     onClick={(e) => {
                       e.stopPropagation();
                       void onDeleteMedia(media.id);
                     }}
                     aria-label={`Remove ${media.name} from project`}
                     title="Remove media from project"
-                    className="rounded-md p-1 text-icon-muted transition-colors hover:bg-vermelho-foco/20 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao motion-reduce:transition-none"
+                    className="rounded-md text-icon-muted hover:bg-vermelho-foco/20 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
+                  </CompactIconButton>
                 </div>
 
                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
