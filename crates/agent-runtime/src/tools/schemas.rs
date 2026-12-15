@@ -34,16 +34,10 @@ pub struct ToolOutput {
 
 impl ToolOutput {
     pub fn all_images_base64(&self) -> Vec<&str> {
-        let mut out = Vec::with_capacity(
-            usize::from(self.image_png_base64.is_some()) + self.images_png_base64.len(),
-        );
-        if let Some(ref img) = self.image_png_base64 {
-            out.push(img.as_str());
+        if !self.images_png_base64.is_empty() {
+            return self.images_png_base64.iter().map(String::as_str).collect();
         }
-        for img in &self.images_png_base64 {
-            out.push(img.as_str());
-        }
-        out
+        self.image_png_base64.as_deref().into_iter().collect()
     }
 }
 
@@ -1147,5 +1141,36 @@ mod tests {
                 spec.llm_name
             );
         }
+    }
+
+    #[test]
+    fn all_images_base64_does_not_duplicate_first_sheet_when_images_vec_is_populated() {
+        let sheets: Vec<String> = (0..6).map(|i| format!("sheet{i}")).collect();
+        let out = ToolOutput {
+            text: "Generated 6 review sheet(s)".to_string(),
+            structured: json!({}),
+            image_png_base64: sheets.first().cloned(),
+            images_png_base64: sheets,
+        };
+        assert_eq!(
+            out.all_images_base64(),
+            vec!["sheet0", "sheet1", "sheet2", "sheet3", "sheet4", "sheet5"]
+        );
+
+        let single = ToolOutput {
+            text: "Captured frame".to_string(),
+            structured: json!({}),
+            image_png_base64: Some("frame0".to_string()),
+            images_png_base64: Vec::new(),
+        };
+        assert_eq!(single.all_images_base64(), vec!["frame0"]);
+
+        let empty = ToolOutput {
+            text: "None".to_string(),
+            structured: json!({}),
+            image_png_base64: None,
+            images_png_base64: Vec::new(),
+        };
+        assert!(empty.all_images_base64().is_empty());
     }
 }

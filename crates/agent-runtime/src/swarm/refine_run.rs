@@ -21,7 +21,9 @@ use super::refine::{
 };
 use super::refine_plan::{RefineModels, build_refinement_plan, resolve_refine_models};
 use super::request::{NOTHING_TO_REFINE, SwarmRunMode, timeline_has_clips};
-use super::{SwarmRunRequest, TrackLockGuard, is_unrecoverable_openrouter_error};
+use super::{
+    SwarmRunRequest, TrackLockGuard, is_programmatic_visuals, is_unrecoverable_openrouter_error,
+};
 use crate::advisor::ModelAdvisor;
 use crate::backend::SolarisBackend;
 use crate::error::AgentError;
@@ -489,6 +491,7 @@ async fn run_refine_role(
     };
 
     let instruction = role_instruction(ctx, target, tracks);
+    let programmatic_visuals = is_programmatic_visuals(ctx.project);
     let result = run_llm_worker_loop(
         ctx.backend,
         ctx.openrouter,
@@ -496,7 +499,7 @@ async fn run_refine_role(
         &ctx.models.worker_fallbacks,
         ctx.models.worker_low_reasoning,
         ctx.run_id,
-        false,
+        programmatic_visuals,
         ctx.project.duration_sec(),
         ctx.project,
         ctx.brand,
