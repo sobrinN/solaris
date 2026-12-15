@@ -15,15 +15,16 @@ use axum::response::Response;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use solaris_agent_runtime::SolarisBackend;
+use solaris_agent_runtime::{GfxLintReport, SolarisBackend, lint_gfx_html};
 use solaris_mcp_server::{McpServer, mcp_delete_handler, mcp_post_handler};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use solaris_media_engine::ToolchainCapabilities;
 
-use crate::state::{AppState, constant_time_eq, validate_safe_id};
+use crate::state::{AppState, MAX_GFX_SANDBOX_BYTES, constant_time_eq, validate_safe_id};
 
 const MAX_UPLOAD_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_GFX_LINT_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state);
@@ -64,6 +65,10 @@ pub fn build_router(state: AppState) -> Router {
             post(agent::generate_captions_route),
         )
         .route("/api/v1/gfx/sandbox", post(register_gfx_sandbox))
+        .route(
+            "/api/v1/gfx/lint",
+            post(lint_gfx_html_route).layer(DefaultBodyLimit::max(MAX_GFX_LINT_BODY_BYTES)),
+        )
         .route("/api/v1/projects/{id}/export", post(exports::start_export))
         .route("/api/v1/exports/{job_id}", get(exports::get_export_job))
         .route(
@@ -560,6 +565,23 @@ async fn delete_session(State(state): State<AppState>, headers: HeaderMap) -> Re
         resp.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     resp
+}
+
+#[derive(Deserialize)]
+struct GfxLintRequest {
+    html: String,
+}
+
+async fn lint_gfx_html_route(
+    Json(req): Json<GfxLintRequest>,
+) -> Result<Json<GfxLintReport>, (StatusCode, String)> {
+    if req.html.len() > MAX_GFX_SANDBOX_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("GFX lint HTML exceeds maximum size of {MAX_GFX_SANDBOX_BYTES} bytes"),
+        ));
+    }
+    Ok(Json(lint_gfx_html(&req.html)))
 }
 
 #[derive(Deserialize)]
@@ -3213,6 +3235,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(&non_loopback_dir);
         let _ = std::fs::remove_dir_all(&explicit_dir);
         let _ = std::fs::remove_dir_all(&loopback_dir);
+    }
+
+    #[tokio::test]
+    async fn gfx_lint_route_returns_report_enforces_auth_and_bounds_body() {
+        let (app, dir) = test_app("gfx_lint_auth", Some("lint-secret-token"));
+
+        // Unauthenticated request is rejected by auth_guard
+        let unauth = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/lint")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"html":"<div>hi</div>"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid GFX HTML returns 200 OK matching lint_gfx_html
+        let clean_html = r#"<style>@keyframes fade { from { opacity: 0; } to { opacity: 1; } }</style><div data-start="0" data-duration="2" style="color:var(--brand-ink)">Clean</div>"#;
+        let expected_clean = serde_json::to_value(lint_gfx_html(clean_html)).unwrap();
+        let clean_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/lint")
+                    .header(header::AUTHORIZATION, "Bearer lint-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&serde_json::json!({ "html": clean_html })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clean_res.status(), StatusCode::OK);
+        let clean_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(clean_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(clean_json, expected_clean);
+        assert_eq!(clean_json["valid"], true);
+        assert_eq!(clean_json["errors"], serde_json::json!([]));
+        assert_eq!(clean_json["warnings"], serde_json::json!([]));
+
+        // Invalid GFX HTML returns 200 OK with valid=false, errors, warnings, and findings
+        let bad_html = r#"<div data-start="0" data-duration="2" style="color:var(--brand-ink)"><script>fetch("https://evil.test");</script></div>"#;
+        let expected_bad = serde_json::to_value(lint_gfx_html(bad_html)).unwrap();
+        let bad_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/lint")
+                    .header(header::AUTHORIZATION, "Bearer lint-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&serde_json::json!({ "html": bad_html })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::OK);
+        let bad_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_json, expected_bad);
+        assert_eq!(bad_json["valid"], false);
+        assert!(!bad_json["errors"].as_array().unwrap().is_empty());
+        assert!(
+            bad_json["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "no-fetch" && f["severity"] == "error")
+        );
+
+        // Oversized HTML exceeds MAX_GFX_SANDBOX_BYTES -> 413 Payload Too Large
+        let oversized_html = "a".repeat(MAX_GFX_SANDBOX_BYTES + 1);
+        let oversized_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/lint")
+                    .header(header::AUTHORIZATION, "Bearer lint-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&serde_json::json!({ "html": oversized_html }))
+                            .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Oversized HTTP body exceeds MAX_GFX_LINT_BODY_BYTES -> 413 Payload Too Large
+        let huge_body = "x".repeat(MAX_GFX_LINT_BODY_BYTES + 64);
+        let huge_res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/gfx/lint")
+                    .header(header::AUTHORIZATION, "Bearer lint-secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(huge_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(huge_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
