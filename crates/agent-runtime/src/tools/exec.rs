@@ -213,6 +213,61 @@ fn apply_rgb_patch(target: &mut RgbTriplet, obj: Option<&Value>) {
     }
 }
 
+fn apply_color_grade_patch(grade: &mut ColorGrade, args: &Value, trim_lut_path: bool) {
+    apply_rgb_patch(&mut grade.lift, args.get("lift"));
+    apply_rgb_patch(&mut grade.gamma, args.get("gamma"));
+    apply_rgb_patch(&mut grade.gain, args.get("gain"));
+
+    if let Some(v) = args.get("contrast").and_then(|v| v.as_f64()) {
+        grade.contrast = v;
+    }
+    if let Some(v) = args.get("saturation").and_then(|v| v.as_f64()) {
+        grade.saturation = v;
+    }
+    if let Some(v) = args.get("exposure").and_then(|v| v.as_f64()) {
+        grade.exposure = v;
+    }
+    if let Some(v) = args.get("brightness").and_then(|v| v.as_f64()) {
+        grade.brightness = v;
+    }
+    if let Some(v) = args.get("temp").and_then(|v| v.as_f64()) {
+        grade.temp = v;
+    }
+    if let Some(v) = args.get("tint").and_then(|v| v.as_f64()) {
+        grade.tint = v;
+    }
+    if let Some(lut_val) = args.get("lut_path") {
+        if lut_val.is_null() {
+            grade.lut_path = None;
+        } else if let Some(s) = lut_val.as_str() {
+            let trimmed = s.trim();
+            grade.lut_path = (!trimmed.is_empty()).then(|| {
+                if trim_lut_path {
+                    trimmed.to_string()
+                } else {
+                    s.to_string()
+                }
+            });
+        }
+    }
+    if let Some(v) = args.get("lut_intensity").and_then(|v| v.as_f64()) {
+        grade.lut_intensity = v;
+    }
+    if let Some(v) = args.get("vignette").and_then(|v| v.as_f64()) {
+        grade.vignette = v;
+    }
+    if let Some(v) = args.get("grain").and_then(|v| v.as_f64()) {
+        grade.grain = v;
+    }
+    if let Some(preset_val) = args.get("look_preset") {
+        if preset_val.is_null() {
+            grade.look_preset = None;
+        } else if let Some(s) = preset_val.as_str() {
+            grade.look_preset = (!s.trim().is_empty()).then(|| s.trim().to_string());
+        }
+    }
+}
+
 fn map_transcript_to_timeline(
     words: &[TranscriptWord],
     media_id: &str,
@@ -1317,51 +1372,7 @@ pub async fn execute_tool(
                 _ => proj.active_grade,
             };
 
-            apply_rgb_patch(&mut grade.lift, args.get("lift"));
-            apply_rgb_patch(&mut grade.gamma, args.get("gamma"));
-            apply_rgb_patch(&mut grade.gain, args.get("gain"));
-
-            if let Some(v) = args.get("contrast").and_then(|v| v.as_f64()) {
-                grade.contrast = v;
-            }
-            if let Some(v) = args.get("saturation").and_then(|v| v.as_f64()) {
-                grade.saturation = v;
-            }
-            if let Some(v) = args.get("exposure").and_then(|v| v.as_f64()) {
-                grade.exposure = v;
-            }
-            if let Some(v) = args.get("brightness").and_then(|v| v.as_f64()) {
-                grade.brightness = v;
-            }
-            if let Some(v) = args.get("temp").and_then(|v| v.as_f64()) {
-                grade.temp = v;
-            }
-            if let Some(v) = args.get("tint").and_then(|v| v.as_f64()) {
-                grade.tint = v;
-            }
-            if let Some(lut_val) = args.get("lut_path") {
-                if lut_val.is_null() {
-                    grade.lut_path = None;
-                } else if let Some(s) = lut_val.as_str() {
-                    grade.lut_path = (!s.trim().is_empty()).then(|| s.to_string());
-                }
-            }
-            if let Some(v) = args.get("lut_intensity").and_then(|v| v.as_f64()) {
-                grade.lut_intensity = v;
-            }
-            if let Some(v) = args.get("vignette").and_then(|v| v.as_f64()) {
-                grade.vignette = v;
-            }
-            if let Some(v) = args.get("grain").and_then(|v| v.as_f64()) {
-                grade.grain = v;
-            }
-            if let Some(preset_val) = args.get("look_preset") {
-                if preset_val.is_null() {
-                    grade.look_preset = None;
-                } else if let Some(s) = preset_val.as_str() {
-                    grade.look_preset = (!s.trim().is_empty()).then(|| s.trim().to_string());
-                }
-            }
+            apply_color_grade_patch(&mut grade, &args, false);
             let (res, _) = backend
                 .apply_op(
                     pid,
@@ -1483,51 +1494,7 @@ pub async fn execute_tool(
                 .unwrap_or("FX Grade")
                 .to_string();
             let mut grade = ColorGrade::default();
-            apply_rgb_patch(&mut grade.lift, args.get("lift"));
-            apply_rgb_patch(&mut grade.gamma, args.get("gamma"));
-            apply_rgb_patch(&mut grade.gain, args.get("gain"));
-            if let Some(v) = args.get("contrast").and_then(|v| v.as_f64()) {
-                grade.contrast = v;
-            }
-            if let Some(v) = args.get("saturation").and_then(|v| v.as_f64()) {
-                grade.saturation = v;
-            }
-            if let Some(v) = args.get("exposure").and_then(|v| v.as_f64()) {
-                grade.exposure = v;
-            }
-            if let Some(v) = args.get("brightness").and_then(|v| v.as_f64()) {
-                grade.brightness = v;
-            }
-            if let Some(v) = args.get("temp").and_then(|v| v.as_f64()) {
-                grade.temp = v;
-            }
-            if let Some(v) = args.get("tint").and_then(|v| v.as_f64()) {
-                grade.tint = v;
-            }
-            if let Some(s) = args
-                .get("lut_path")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                grade.lut_path = Some(s.to_string());
-            }
-            if let Some(v) = args.get("lut_intensity").and_then(|v| v.as_f64()) {
-                grade.lut_intensity = v;
-            }
-            if let Some(v) = args.get("vignette").and_then(|v| v.as_f64()) {
-                grade.vignette = v;
-            }
-            if let Some(v) = args.get("grain").and_then(|v| v.as_f64()) {
-                grade.grain = v;
-            }
-            if let Some(preset_val) = args.get("look_preset") {
-                if preset_val.is_null() {
-                    grade.look_preset = None;
-                } else if let Some(s) = preset_val.as_str() {
-                    grade.look_preset = (!s.trim().is_empty()).then(|| s.trim().to_string());
-                }
-            }
+            apply_color_grade_patch(&mut grade, &args, true);
             let clip = Clip {
                 id: clip_id,
                 label,
@@ -5344,5 +5311,74 @@ mod tests {
                 .get("scale_font_floor_warning")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn apply_color_grade_patch_preserves_lut_path_trim_contract() {
+        let mut set_grade = ColorGrade::default();
+        apply_color_grade_patch(
+            &mut set_grade,
+            &json!({
+                "lift": { "r": 0.05, "g": -0.02, "b": 0.01 },
+                "gamma": { "r": 0.02 },
+                "gain": { "b": -0.03 },
+                "contrast": 1.2,
+                "saturation": 0.9,
+                "exposure": 0.15,
+                "brightness": 0.05,
+                "temp": 0.3,
+                "tint": -0.1,
+                "lut_path": "  brands/demo/luts/film.cube  ",
+                "lut_intensity": 0.6,
+                "vignette": 0.25,
+                "grain": 0.1,
+                "look_preset": "  solar-warm  "
+            }),
+            false,
+        );
+        assert_eq!(set_grade.lift.r, 0.05);
+        assert_eq!(set_grade.lift.g, -0.02);
+        assert_eq!(set_grade.lift.b, 0.01);
+        assert_eq!(set_grade.gamma.r, 0.02);
+        assert_eq!(set_grade.gain.b, -0.03);
+        assert_eq!(set_grade.contrast, 1.2);
+        assert_eq!(set_grade.saturation, 0.9);
+        assert_eq!(set_grade.exposure, 0.15);
+        assert_eq!(set_grade.brightness, 0.05);
+        assert_eq!(set_grade.temp, 0.3);
+        assert_eq!(set_grade.tint, -0.1);
+        assert_eq!(
+            set_grade.lut_path.as_deref(),
+            Some("  brands/demo/luts/film.cube  ")
+        );
+        assert_eq!(set_grade.lut_intensity, 0.6);
+        assert_eq!(set_grade.vignette, 0.25);
+        assert_eq!(set_grade.grain, 0.1);
+        assert_eq!(set_grade.look_preset.as_deref(), Some("solar-warm"));
+
+        // Explicit null clears lut_path and look_preset
+        apply_color_grade_patch(
+            &mut set_grade,
+            &json!({ "lut_path": null, "look_preset": null }),
+            false,
+        );
+        assert_eq!(set_grade.lut_path, None);
+        assert_eq!(set_grade.look_preset, None);
+
+        // place_grade_clip trims lut_path strings
+        let mut clip_grade = ColorGrade::default();
+        apply_color_grade_patch(
+            &mut clip_grade,
+            &json!({ "lut_path": "  brands/demo/luts/film.cube  " }),
+            true,
+        );
+        assert_eq!(
+            clip_grade.lut_path.as_deref(),
+            Some("brands/demo/luts/film.cube")
+        );
+
+        // Whitespace-only lut_path clears to None
+        apply_color_grade_patch(&mut clip_grade, &json!({ "lut_path": "   " }), true);
+        assert_eq!(clip_grade.lut_path, None);
     }
 }
