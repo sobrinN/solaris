@@ -241,6 +241,8 @@ pub fn build_export_plan_with_options(
             base_chain: String,
             overlay_ox: i32,
             overlay_oy: i32,
+            has_rotation: bool,
+            needs_alpha: bool,
             start_sec: f64,
             duration_sec: f64,
             end_sec: f64,
@@ -383,6 +385,8 @@ pub fn build_export_plan_with_options(
                 base_chain,
                 overlay_ox,
                 overlay_oy,
+                has_rotation: tf.has_rotation,
+                needs_alpha: tf.has_rotation || tf.has_opacity || tf.scale < 1.0,
                 start_sec: cand.start_sec,
                 duration_sec: cand.duration_sec,
                 end_sec: cand.end_sec,
@@ -417,12 +421,51 @@ pub fn build_export_plan_with_options(
                 filters.push(chain);
                 current_v = next_v;
             } else {
-                let xfade_fmt = if is_alpha_format { "rgba" } else { "yuv420p" };
+                let group_needs_alpha = is_alpha_format
+                    || prepared[idx..group_end_idx]
+                        .iter()
+                        .any(|item| item.needs_alpha);
+                let xfade_fmt = if group_needs_alpha { "rgba" } else { "yuv420p" };
                 let group_start = prepared[idx].start_sec;
                 let mut xfade_parts: Vec<String> = Vec::new();
                 for item in &prepared[idx..group_end_idx] {
+                    // Normalize rotated or PiP-offset frames to exact canvas `w x h` before `xfade`,
+                    // baking `overlay_ox`/`overlay_oy` into transparent padding+crop so `xfade`
+                    // receives uniform canvas dimensions without dropping PiP offsets.
+                    let normalize_suffix = if item.has_rotation
+                        || item.overlay_ox != 0
+                        || item.overlay_oy != 0
+                    {
+                        let pad_extra_w = item.overlay_ox.unsigned_abs().saturating_mul(2);
+                        let pad_extra_h = item.overlay_oy.unsigned_abs().saturating_mul(2);
+                        let pad_w = if pad_extra_w == 0 {
+                            format!("max(iw\\,{w})")
+                        } else {
+                            format!("max(iw\\,{w})+{pad_extra_w}")
+                        };
+                        let pad_h = if pad_extra_h == 0 {
+                            format!("max(ih\\,{h})")
+                        } else {
+                            format!("max(ih\\,{h})+{pad_extra_h}")
+                        };
+                        let crop_x = if item.overlay_ox == 0 {
+                            format!("(iw-{w})/2")
+                        } else {
+                            format!("(iw-{w})/2-({})", item.overlay_ox)
+                        };
+                        let crop_y = if item.overlay_oy == 0 {
+                            format!("(ih-{h})/2")
+                        } else {
+                            format!("(ih-{h})/2-({})", item.overlay_oy)
+                        };
+                        format!(
+                            ",format=rgba,pad={pad_w}:{pad_h}:(ow-iw)/2:(oh-ih)/2:color=black@0.0,crop={w}:{h}:{crop_x}:{crop_y}"
+                        )
+                    } else {
+                        String::new()
+                    };
                     xfade_parts.push(format!(
-                        "{},format={xfade_fmt},fps={fps_expr}[{}]",
+                        "{}{normalize_suffix},format={xfade_fmt},fps={fps_expr}[{}]",
                         item.base_chain, item.clip_tag
                     ));
                 }
@@ -437,7 +480,7 @@ pub fn build_export_plan_with_options(
                         clamp_transition_duration(raw_trans_dur, running_dur, item.duration_sec)
                             .unwrap_or(0.005);
                     let offset = (running_dur - d).max(0.0);
-                    let xf_out = format!("[xf_{v_idx}_{offset_i}]");
+                    let xf_out = format!("[xf_{idx}_{v_idx}_{offset_i}]");
                     xfade_parts.push(format!(
                         "{running_tag}[{}]xfade=transition={trans_name}:duration={d:.3}:offset={offset:.3}{xf_out}",
                         item.clip_tag
@@ -446,11 +489,11 @@ pub fn build_export_plan_with_options(
                     running_dur = offset + item.duration_sec + item.pre_sec;
                 }
                 let group_end = group_start + running_dur;
-                let shifted_tag = format!("[xf_shift_{v_idx}]");
+                let shifted_tag = format!("[xf_shift_{idx}_{v_idx}]");
                 xfade_parts.push(format!(
                     "{running_tag}setpts=PTS-STARTPTS+{group_start:.3}/TB{shifted_tag}"
                 ));
-                let next_v = format!("[vxf_{v_idx}]");
+                let next_v = format!("[vxf_{idx}_{v_idx}]");
                 xfade_parts.push(format!(
                     "{current_v}{shifted_tag}overlay=(W-w)/2:(H-h)/2:enable='between(t,{group_start:.3},{group_end:.3})':eof_action=pass{ov_fmt}{next_v}"
                 ));
@@ -573,7 +616,9 @@ pub fn build_export_plan_with_options(
     let voice_muted = voice_track.is_some_and(|t| t.muted);
     let voice_clips: &[Clip] = voice_track.map(|t| t.clips.as_slice()).unwrap_or(&[]);
 
-    if !voice_muted && (!any_audio_solo || voice_track.is_some_and(|t| t.solo)) {
+    let voice_active = !voice_muted && (!any_audio_solo || voice_track.is_some_and(|t| t.solo));
+
+    if voice_active {
         for vc in voice_clips {
             if vc.duration_sec > 0.0 && vc.audio.gain_db > -80.0 {
                 active_voice_intervals.push((vc.start_sec, vc.start_sec + vc.duration_sec));
@@ -582,7 +627,7 @@ pub fn build_export_plan_with_options(
     }
 
     // Include V1 embedded audio whenever V1 is unmuted and solo permits, skipping individual V1
-    // clips whose timeline span is substantially overlapped (>= 50%) by an explicit A1 clip.
+    // clips whose timeline span is substantially overlapped (>= 50%) by an active A1 clip.
     if !a_roll_track.is_some_and(|t| t.muted)
         && (!any_audio_solo
             || a_roll_track.is_some_and(|t| t.solo)
@@ -591,6 +636,9 @@ pub fn build_export_plan_with_options(
         let filtered_a_roll: Vec<(usize, &Clip, bool, f64)> = a_roll_audio_sources
             .into_iter()
             .filter(|(_, clip, _, _)| {
+                if !voice_active {
+                    return true;
+                }
                 let clip_start = clip.start_sec;
                 let clip_end = clip.start_sec + clip.duration_sec;
                 let overlapped_by_a1 = voice_clips.iter().any(|vc| {
@@ -599,7 +647,7 @@ pub fn build_export_plan_with_options(
                     .max(0.0);
                     ov >= clip.duration_sec * 0.5
                 });
-                !(overlapped_by_a1 && (voice_muted || !voice_clips.is_empty()))
+                !overlapped_by_a1
             })
             .collect();
         for (_, clip, _, _) in &filtered_a_roll {
@@ -2055,11 +2103,21 @@ mod tests {
         // Short clip with fade_out > duration still emits clamped fade out
         assert!(plan.filter_complex.contains("afade=t=out:st=0.000:d=0.400"));
 
-        // Muting A1 must NOT fall back and unmute V1 embedded audio
+        // Muting A1 preserves V1 embedded audio ([0:a]); muting both A1 and V1 removes voice & ducking
         track_mut(&mut p, "a1").muted = true;
-        let muted_plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
-        assert!(!muted_plan.filter_complex.contains("[0:a]"));
-        assert!(!muted_plan.filter_complex.contains("sidechaincompress="));
+        let a1_muted_plan =
+            build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        assert!(a1_muted_plan.filter_complex.contains("[0:a]"));
+
+        track_mut(&mut p, "v1").muted = true;
+        let both_muted_plan =
+            build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        assert!(!both_muted_plan.filter_complex.contains("[vmain]"));
+        assert!(
+            !both_muted_plan
+                .filter_complex
+                .contains("sidechaincompress=")
+        );
     }
 
     #[test]
@@ -3719,6 +3777,334 @@ mod tests {
             last_rgb[2] > 200 && last_rgb[0] < 30 && last_rgb[1] < 30,
             "expected non-black blue final frame, got {:?}",
             last_rgb
+        );
+    }
+
+    #[test]
+    fn two_separate_xfade_groups_on_one_track_emit_unique_pad_labels() {
+        use solaris_core_ir::TransitionSpec;
+        let mut p = Project::new_default("two_xfade_groups", AspectPreset::Landscape16x9);
+        p.media_pool.push(MediaAsset {
+            id: "m1".into(),
+            name: "a.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".into(),
+            path: "/tmp/a.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 10.0,
+                has_audio: false,
+                ..Default::default()
+            },
+        });
+
+        let make_clip = |id: &str, start_sec: f64, trans: bool| Clip {
+            id: id.into(),
+            label: id.into(),
+            start_sec,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: if trans {
+                Some(TransitionSpec {
+                    kind: TransitionKind::Crossfade,
+                    duration_sec: 0.5,
+                })
+            } else {
+                None
+            },
+            playback_rate: None,
+            speed_ramp: None,
+        };
+
+        // Group 1: c1 (0..2) -> c2 (2..4) with xfade
+        // Gap / hard cut to Group 2: c3 (5..7) -> c4 (7..9) with xfade
+        let v1 = track_mut(&mut p, "v1");
+        v1.clips.push(make_clip("c1", 0.0, false));
+        v1.clips.push(make_clip("c2", 2.0, true));
+        v1.clips.push(make_clip("c3", 5.0, false));
+        v1.clips.push(make_clip("c4", 7.0, true));
+
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Draft,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .expect("export plan");
+
+        // Extract every output pad label (trailing `[label]` at the end of each filtergraph segment)
+        let mut output_pads = std::collections::HashSet::new();
+        for seg in plan.filter_complex.split(';') {
+            let trimmed = seg.trim();
+            if let Some(open) = trimmed.rfind('[')
+                && trimmed.ends_with(']')
+            {
+                let pad = &trimmed[open..];
+                assert!(
+                    output_pads.insert(pad.to_string()),
+                    "duplicate filtergraph output pad label {pad} in:\n{}",
+                    plan.filter_complex
+                );
+            }
+        }
+        assert!(
+            plan.filter_complex.contains("[xf_0_") && plan.filter_complex.contains("[xf_2_"),
+            "expected distinct group indices in xfade pads:\n{}",
+            plan.filter_complex
+        );
+        assert!(
+            plan.filter_complex.contains("[vxf_0_") && plan.filter_complex.contains("[vxf_2_"),
+            "expected distinct group indices in vxf pads:\n{}",
+            plan.filter_complex
+        );
+    }
+
+    #[test]
+    fn rotated_and_pip_offset_clips_in_xfade_group_normalize_to_canvas_dimensions() {
+        use solaris_core_ir::TransitionSpec;
+        let mut p = Project::new_default("rotated_xfade", AspectPreset::Vertical9x16);
+        p.media_pool.push(MediaAsset {
+            id: "m1".into(),
+            name: "a.mp4".into(),
+            kind: MediaKind::Video,
+            role_hint: "b_roll".into(),
+            path: "/tmp/a.mp4".into(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 10.0,
+                has_audio: false,
+                ..Default::default()
+            },
+        });
+
+        let v2 = track_mut(&mut p, "v2");
+        v2.clips.push(Clip {
+            id: "c1".into(),
+            label: "Rotated".into(),
+            start_sec: 0.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D {
+                rotation_deg: 15.0,
+                ..Transform2D::default()
+            },
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        v2.clips.push(Clip {
+            id: "c2".into(),
+            label: "PiP Offset".into(),
+            start_sec: 2.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D {
+                scale: 0.5,
+                x: 0.1,
+                y: -0.1,
+                ..Transform2D::default()
+            },
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: Some(TransitionSpec {
+                kind: TransitionKind::Crossfade,
+                duration_sec: 0.5,
+            }),
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Draft,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .expect("export plan");
+
+        // Both rotated and PiP-offset clips must be normalized to canvas 1080x1920 before xfade
+        assert!(
+            plan.filter_complex
+                .contains("pad=max(iw\\,1080):max(ih\\,1920):(ow-iw)/2:(oh-ih)/2:color=black@0.0,crop=1080:1920:(iw-1080)/2:(ih-1920)/2"),
+            "expected rotated clip canvas normalization in:\n{}",
+            plan.filter_complex
+        );
+        // PiP offset x=0.1 -> ox=108, y=-0.1 -> oy=-192
+        assert!(
+            plan.filter_complex
+                .contains("pad=max(iw\\,1080)+216:max(ih\\,1920)+384:(ow-iw)/2:(oh-ih)/2:color=black@0.0,crop=1080:1920:(iw-1080)/2-(108):(ih-1920)/2-(-192)"),
+            "expected PiP offset preservation in xfade normalization:\n{}",
+            plan.filter_complex
+        );
+        // Alpha format should be preserved across xfade for rotated/PiP clips
+        assert!(
+            plan.filter_complex.contains(",format=rgba,fps=30/1[vc1]")
+                && plan.filter_complex.contains(",format=rgba,fps=30/1[vc2]"),
+            "expected rgba xfade inputs for alpha-bearing group:\n{}",
+            plan.filter_complex
+        );
+    }
+
+    #[test]
+    fn muting_a1_or_soloing_v1_preserves_v1_embedded_audio() {
+        let build_project = |a1_muted: bool, v1_solo: bool| {
+            let mut p = Project::new_default("v1_a1_audio", AspectPreset::Landscape16x9);
+            p.media_pool.push(MediaAsset {
+                id: "v_src".into(),
+                name: "cam.mp4".into(),
+                kind: MediaKind::Video,
+                role_hint: "a_roll".into(),
+                path: "/tmp/cam.mp4".into(),
+                added_at: Utc::now(),
+                intelligence: MediaIntelligenceManifest {
+                    analyzed: true,
+                    duration_sec: 4.0,
+                    has_audio: true,
+                    ..Default::default()
+                },
+            });
+            p.media_pool.push(MediaAsset {
+                id: "a_src".into(),
+                name: "vo.wav".into(),
+                kind: MediaKind::Audio,
+                role_hint: "voice".into(),
+                path: "/tmp/vo.wav".into(),
+                added_at: Utc::now(),
+                intelligence: MediaIntelligenceManifest {
+                    analyzed: true,
+                    duration_sec: 4.0,
+                    has_audio: true,
+                    ..Default::default()
+                },
+            });
+            {
+                let v1 = track_mut(&mut p, "v1");
+                v1.solo = v1_solo;
+                v1.clips.push(Clip {
+                    id: "vc1".into(),
+                    label: "Cam".into(),
+                    start_sec: 0.0,
+                    duration_sec: 4.0,
+                    source_in_sec: 0.0,
+                    transform: Transform2D::default(),
+                    audio: AudioSettings::default(),
+                    payload: ClipKind::Media {
+                        media_id: "v_src".into(),
+                        ken_burns: false,
+                    },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
+                });
+            }
+            {
+                let a1 = track_mut(&mut p, "a1");
+                a1.muted = a1_muted;
+                a1.clips.push(Clip {
+                    id: "ac1".into(),
+                    label: "VO".into(),
+                    start_sec: 0.0,
+                    duration_sec: 4.0,
+                    source_in_sec: 0.0,
+                    transform: Transform2D::default(),
+                    audio: AudioSettings::default(),
+                    payload: ClipKind::Media {
+                        media_id: "a_src".into(),
+                        ken_burns: false,
+                    },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
+                });
+            }
+            p
+        };
+
+        let req = ExportRequest {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::Draft,
+            target_lufs: -14.0,
+            output_name: None,
+        };
+
+        // 1. Both unmuted, no solo: A1 is active and overlaps V1 -> V1 embedded audio ([0:a]) suppressed
+        let active_a1 = build_export_plan_with_options(
+            &build_project(false, false),
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .expect("plan active a1");
+        assert!(
+            !active_a1.filter_complex.contains("[0:a]"),
+            "expected V1 embedded audio to be suppressed when active A1 overlaps:\n{}",
+            active_a1.filter_complex
+        );
+        assert!(
+            active_a1.filter_complex.contains("[1:a]"),
+            "expected A1 voice audio to be present when active:\n{}",
+            active_a1.filter_complex
+        );
+
+        // 2. A1 muted: V1 embedded audio ([0:a]) MUST be preserved
+        let muted_a1 = build_export_plan_with_options(
+            &build_project(true, false),
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .expect("plan muted a1");
+        assert!(
+            muted_a1.filter_complex.contains("[0:a]"),
+            "expected V1 embedded audio when A1 is muted:\n{}",
+            muted_a1.filter_complex
+        );
+
+        // 3. V1 soloed (A1 not soloed): V1 embedded audio ([0:a]) MUST be preserved
+        let solo_v1 = build_export_plan_with_options(
+            &build_project(false, true),
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .expect("plan solo v1");
+        assert!(
+            solo_v1.filter_complex.contains("[0:a]"),
+            "expected V1 embedded audio when V1 is soloed:\n{}",
+            solo_v1.filter_complex
         );
     }
 }

@@ -190,6 +190,7 @@ impl S3Storage {
         let http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(config.timeout_secs.max(1)))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -251,6 +252,22 @@ impl S3Storage {
     /// never alias each other in the local cache directory.
     fn cache_relative_key(&self, full_key: &str) -> String {
         format!(".s3-cache/{full_key}")
+    }
+
+    fn invalidate_cached_object(&self, full_key: &str) {
+        let cached_path = self
+            .local_cache
+            .workspace_root()
+            .join(self.cache_relative_key(full_key));
+        if let Err(err) = std::fs::remove_file(&cached_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %cached_path.display(),
+                error = %err,
+                "failed to invalidate cached S3 object after upload"
+            );
+        }
     }
 
     fn evict_s3_cache_if_needed(&self) {
@@ -867,6 +884,7 @@ impl AssetStorage for S3Storage {
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
+        self.invalidate_cached_object(&full_key);
 
         if let Err(err) = std::fs::rename(&tmp, &dest) {
             let _ = std::fs::remove_file(&tmp);
@@ -878,6 +896,7 @@ impl AssetStorage for S3Storage {
     fn sync_file(&self, relative_key: &str, local_path: &Path) -> Result<String, MediaError> {
         let full_key = self.object_key(relative_key)?;
         self.put_file_stream_sync(&full_key, local_path.to_path_buf())?;
+        self.invalidate_cached_object(&full_key);
         Ok(format!("s3://{}/{full_key}", self.config.bucket))
     }
 }
@@ -1318,6 +1337,46 @@ mod tests {
             *get_count.lock().unwrap(),
             1,
             "expected .s3-cache hit on relative key"
+        );
+
+        // Overwriting via sync_file must invalidate stale .s3-cache so subsequent s3:// reads fetch new bytes
+        fs::write(&local_src, b"solaris-s3-updated-payload").unwrap();
+        let s3_sync2 = s3.clone();
+        let src_clone2 = local_src.clone();
+        tokio::task::spawn_blocking(move || s3_sync2.sync_file("uploads/p1/clip.bin", &src_clone2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !refetched.exists(),
+            "expected sync_file to invalidate cached file at {}",
+            refetched.display()
+        );
+        let s3_get3 = s3.clone();
+        let fresh_from_s3 = tokio::task::spawn_blocking(move || {
+            s3_get3.resolve_readable_path("s3://solaris-media/studio/uploads/p1/clip.bin")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fs::read(&fresh_from_s3).unwrap(),
+            b"solaris-s3-updated-payload"
+        );
+        assert_eq!(*get_count.lock().unwrap(), 2);
+
+        // Overwriting via save_bytes must also invalidate stale .s3-cache
+        let s3_save = s3.clone();
+        tokio::task::spawn_blocking(move || {
+            s3_save.save_bytes("uploads/p1/clip.bin", b"solaris-s3-saved-bytes")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !fresh_from_s3.exists(),
+            "expected save_bytes to invalidate cached file at {}",
+            fresh_from_s3.display()
         );
 
         // save_bytes must preserve pre-existing local file if S3 PUT fails

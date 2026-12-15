@@ -258,6 +258,70 @@ fn validate_intelligence(intel: &MediaIntelligenceManifest) -> Result<(), CoreEr
             )));
         }
     }
+    if let Some(bpm) = intel.bpm {
+        ensure_finite(bpm, "intelligence.bpm")?;
+        if bpm <= 0.0 {
+            return Err(CoreError::InvalidOperation(
+                "intelligence.bpm must be > 0".to_string(),
+            ));
+        }
+    }
+    if let Some(conf) = intel.bpm_confidence {
+        ensure_finite(conf, "intelligence.bpm_confidence")?;
+        if !(0.0..=1.0).contains(&conf) {
+            return Err(CoreError::InvalidOperation(
+                "intelligence.bpm_confidence must be between 0 and 1".to_string(),
+            ));
+        }
+    }
+    for (idx, &db) in intel.downbeats_sec.iter().enumerate() {
+        ensure_finite(db, &format!("intelligence.downbeats_sec[{idx}]"))?;
+        if db < 0.0 {
+            return Err(CoreError::InvalidOperation(format!(
+                "intelligence.downbeats_sec[{idx}] must be >= 0"
+            )));
+        }
+    }
+    for (idx, sec) in intel.energy_sections.iter().enumerate() {
+        ensure_finite(
+            sec.start_sec,
+            &format!("intelligence.energy_sections[{idx}].start_sec"),
+        )?;
+        ensure_finite(
+            sec.end_sec,
+            &format!("intelligence.energy_sections[{idx}].end_sec"),
+        )?;
+        ensure_finite(
+            sec.energy_level,
+            &format!("intelligence.energy_sections[{idx}].energy_level"),
+        )?;
+        if sec.start_sec < 0.0 || sec.end_sec < sec.start_sec {
+            return Err(CoreError::InvalidOperation(format!(
+                "intelligence.energy_sections[{idx}] requires 0 <= start_sec <= end_sec"
+            )));
+        }
+        if sec.energy_level < 0.0 {
+            return Err(CoreError::InvalidOperation(format!(
+                "intelligence.energy_sections[{idx}].energy_level must be >= 0"
+            )));
+        }
+    }
+    if let Some(onset) = intel.sfx_peak_onset_sec {
+        ensure_finite(onset, "intelligence.sfx_peak_onset_sec")?;
+        if onset < 0.0 {
+            return Err(CoreError::InvalidOperation(
+                "intelligence.sfx_peak_onset_sec must be >= 0".to_string(),
+            ));
+        }
+    }
+    if let Some(decay) = intel.sfx_tail_decay_sec {
+        ensure_finite(decay, "intelligence.sfx_tail_decay_sec")?;
+        if decay < 0.0 {
+            return Err(CoreError::InvalidOperation(
+                "intelligence.sfx_tail_decay_sec must be >= 0".to_string(),
+            ));
+        }
+    }
     for (idx, &c) in intel.scene_cuts.iter().enumerate() {
         ensure_finite(c, &format!("intelligence.scene_cuts[{idx}]"))?;
         if c < 0.0 {
@@ -407,8 +471,6 @@ impl HistoryMediaAsset {
 #[derive(Debug, Clone)]
 struct HistorySnapshot {
     id: String,
-    name: String,
-    prompt: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     revision: u64,
@@ -423,8 +485,6 @@ impl HistorySnapshot {
     fn from_project(project: &Project) -> Self {
         Self {
             id: project.id.clone(),
-            name: project.name.clone(),
-            prompt: project.prompt.clone(),
             created_at: project.created_at,
             updated_at: project.updated_at,
             revision: project.revision,
@@ -442,6 +502,8 @@ impl HistorySnapshot {
 
     fn into_project(
         self,
+        name: String,
+        prompt: String,
         activity_log: Vec<OpLogEntry>,
         live_intel: &mut HashMap<String, MediaIntelligenceManifest>,
         removed_intel: &mut HashMap<String, MediaIntelligenceManifest>,
@@ -459,8 +521,8 @@ impl HistorySnapshot {
             .collect();
         Project {
             id: self.id,
-            name: self.name,
-            prompt: self.prompt,
+            name,
+            prompt,
             created_at: self.created_at,
             updated_at: self.updated_at,
             revision: self.revision,
@@ -663,6 +725,35 @@ impl ProjectEngine {
                 }
                 Ok(())
             }
+            TimelineCommand::RemoveMedia { media_id } => {
+                for track in &self.project.tracks {
+                    let references_media = track.clips.iter().any(|c| {
+                        matches!(
+                            &c.payload,
+                            ClipKind::Media { media_id: mid, .. } if mid == media_id
+                        )
+                    });
+                    if !references_media {
+                        continue;
+                    }
+                    if track.locked {
+                        return Err(CoreError::TrackLocked {
+                            track_id: track.id.clone(),
+                            holder: "track_locked".to_string(),
+                        });
+                    }
+                    if meta.role != AgentRole::User
+                        && let Some(lock) = self.track_locks.get(&track.id)
+                        && lock.holder_agent_id != meta.agent_id
+                    {
+                        return Err(CoreError::TrackLocked {
+                            track_id: track.id.clone(),
+                            holder: lock.holder_agent_id.clone(),
+                        });
+                    }
+                }
+                Ok(())
+            }
             _ => {
                 if let Some(track_id) = command.target_track_id() {
                     let track_is_locked = self
@@ -718,6 +809,8 @@ impl ProjectEngine {
                 Ok(res) => res,
                 Err(err) => {
                     if let Some(snapshot) = before {
+                        let name = std::mem::take(&mut self.project.name);
+                        let prompt = std::mem::take(&mut self.project.prompt);
                         let log = std::mem::take(&mut self.project.activity_log);
                         let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
                             .project
@@ -729,6 +822,8 @@ impl ProjectEngine {
                             live_intel.insert(id, intel);
                         }
                         self.project = snapshot.into_project(
+                            name,
+                            prompt,
                             log,
                             &mut live_intel,
                             &mut self.removed_media_intel,
@@ -816,6 +911,8 @@ impl ProjectEngine {
             summary: entry.summary.clone(),
         });
         let next_rev = self.project.revision + 1;
+        let name = std::mem::take(&mut self.project.name);
+        let prompt = std::mem::take(&mut self.project.prompt);
         let log = std::mem::take(&mut self.project.activity_log);
         let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
             .project
@@ -823,10 +920,13 @@ impl ProjectEngine {
             .drain(..)
             .map(|m| (m.id, m.intelligence))
             .collect();
-        self.project =
-            entry
-                .snapshot
-                .into_project(log, &mut live_intel, &mut self.removed_media_intel);
+        self.project = entry.snapshot.into_project(
+            name,
+            prompt,
+            log,
+            &mut live_intel,
+            &mut self.removed_media_intel,
+        );
         for (id, intel) in live_intel {
             self.removed_media_intel.insert(id, intel);
         }
@@ -868,6 +968,8 @@ impl ProjectEngine {
             false
         };
         let next_rev = self.project.revision + 1;
+        let name = std::mem::take(&mut self.project.name);
+        let prompt = std::mem::take(&mut self.project.prompt);
         let log = std::mem::take(&mut self.project.activity_log);
         let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
             .project
@@ -875,10 +977,13 @@ impl ProjectEngine {
             .drain(..)
             .map(|m| (m.id, m.intelligence))
             .collect();
-        self.project =
-            entry
-                .snapshot
-                .into_project(log, &mut live_intel, &mut self.removed_media_intel);
+        self.project = entry.snapshot.into_project(
+            name,
+            prompt,
+            log,
+            &mut live_intel,
+            &mut self.removed_media_intel,
+        );
         for (id, intel) in live_intel {
             self.removed_media_intel.insert(id, intel);
         }
@@ -4037,5 +4142,371 @@ mod tests {
         // Applying delta2 now succeeds and matches server
         assert!(client_project.apply_delta(&delta2));
         assert_eq!(&client_project, engine.project());
+    }
+
+    #[test]
+    fn remove_media_respects_user_and_agent_track_locks() {
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "Lock Test",
+            crate::model::AspectPreset::Landscape16x9,
+        ));
+        let user_meta = CommandMeta {
+            agent_id: "user".to_string(),
+            role: AgentRole::User,
+            reason: None,
+        };
+        let agent_a = CommandMeta {
+            agent_id: "agent-a".to_string(),
+            role: AgentRole::Razor,
+            reason: None,
+        };
+        let agent_b = CommandMeta {
+            agent_id: "agent-b".to_string(),
+            role: AgentRole::Razor,
+            reason: None,
+        };
+
+        engine
+            .apply(
+                TimelineCommand::AddMedia {
+                    asset: MediaAsset {
+                        id: "m1".to_string(),
+                        name: "clip.mp4".to_string(),
+                        kind: crate::model::MediaKind::Video,
+                        role_hint: "a_roll".to_string(),
+                        path: "/tmp/clip.mp4".to_string(),
+                        added_at: Utc::now(),
+                        intelligence: MediaIntelligenceManifest::default(),
+                    },
+                },
+                user_meta.clone(),
+            )
+            .expect("add media");
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "v1".to_string(),
+                    clip: Clip {
+                        id: "c1".to_string(),
+                        label: "Shot 1".to_string(),
+                        start_sec: 0.0,
+                        duration_sec: 3.0,
+                        source_in_sec: 0.0,
+                        transform: Transform2D::default(),
+                        audio: AudioSettings::default(),
+                        payload: ClipKind::Media {
+                            media_id: "m1".to_string(),
+                            ken_burns: false,
+                        },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
+                    },
+                },
+                user_meta.clone(),
+            )
+            .expect("place clip");
+
+        // 1. User-locked track rejects RemoveMedia for both user and agents
+        engine
+            .apply(
+                TimelineCommand::SetTrackFlags {
+                    track_id: "v1".to_string(),
+                    muted: None,
+                    solo: None,
+                    locked: Some(true),
+                },
+                user_meta.clone(),
+            )
+            .expect("lock v1");
+
+        let user_err = engine
+            .apply(
+                TimelineCommand::RemoveMedia {
+                    media_id: "m1".to_string(),
+                },
+                user_meta.clone(),
+            )
+            .expect_err("user should not remove media referenced on locked track");
+        assert!(matches!(
+            user_err,
+            CoreError::TrackLocked { ref track_id, ref holder }
+            if track_id == "v1" && holder == "track_locked"
+        ));
+        assert_eq!(engine.project().media_pool.len(), 1);
+        assert_eq!(
+            engine
+                .project()
+                .tracks
+                .iter()
+                .find(|t| t.id == "v1")
+                .unwrap()
+                .clips
+                .len(),
+            1
+        );
+
+        // Unlock track for user, then acquire agent-a lock
+        engine
+            .apply(
+                TimelineCommand::SetTrackFlags {
+                    track_id: "v1".to_string(),
+                    muted: None,
+                    solo: None,
+                    locked: Some(false),
+                },
+                user_meta.clone(),
+            )
+            .expect("unlock v1");
+
+        engine
+            .acquire_track_lock("v1", "agent-a", AgentRole::Razor)
+            .expect("agent-a acquires lock");
+
+        // 2. Agent-b is rejected by agent-a's track lock
+        let agent_b_err = engine
+            .apply(
+                TimelineCommand::RemoveMedia {
+                    media_id: "m1".to_string(),
+                },
+                agent_b,
+            )
+            .expect_err("agent-b should be blocked by agent-a track lock");
+        assert!(matches!(
+            agent_b_err,
+            CoreError::TrackLocked { ref track_id, ref holder }
+            if track_id == "v1" && holder == "agent-a"
+        ));
+        assert_eq!(engine.project().media_pool.len(), 1);
+
+        // 3. Lock holder (agent-a) is allowed to remove the media
+        engine
+            .apply(
+                TimelineCommand::RemoveMedia {
+                    media_id: "m1".to_string(),
+                },
+                agent_a,
+            )
+            .expect("lock holder should be allowed to remove media");
+        assert!(engine.project().media_pool.is_empty());
+        assert!(
+            engine
+                .project()
+                .tracks
+                .iter()
+                .find(|t| t.id == "v1")
+                .unwrap()
+                .clips
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn undo_and_redo_preserve_updated_metadata_name_and_prompt() {
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "Initial Title",
+            crate::model::AspectPreset::Landscape16x9,
+        ));
+        let meta = CommandMeta::default();
+
+        // Perform a timeline mutation that pushes an undo snapshot
+        engine
+            .apply(
+                TimelineCommand::SetTrackFlags {
+                    track_id: "v1".to_string(),
+                    muted: Some(true),
+                    solo: None,
+                    locked: None,
+                },
+                meta,
+            )
+            .expect("mute v1");
+
+        // Update project metadata without pushing a timeline snapshot
+        engine
+            .update_metadata(
+                Some("Renamed Project".to_string()),
+                Some("Updated creative prompt".to_string()),
+            )
+            .expect("update metadata");
+        assert_eq!(engine.project().name, "Renamed Project");
+        assert_eq!(engine.project().prompt, "Updated creative prompt");
+
+        // Undo must revert v1.muted while preserving the updated name and prompt
+        engine.undo().expect("undo");
+        assert!(
+            !engine
+                .project()
+                .tracks
+                .iter()
+                .find(|t| t.id == "v1")
+                .unwrap()
+                .muted
+        );
+        assert_eq!(engine.project().name, "Renamed Project");
+        assert_eq!(engine.project().prompt, "Updated creative prompt");
+
+        // Redo must re-apply v1.muted while still preserving name and prompt
+        engine.redo().expect("redo");
+        assert!(
+            engine
+                .project()
+                .tracks
+                .iter()
+                .find(|t| t.id == "v1")
+                .unwrap()
+                .muted
+        );
+        assert_eq!(engine.project().name, "Renamed Project");
+        assert_eq!(engine.project().prompt, "Updated creative prompt");
+    }
+
+    #[test]
+    fn validate_intelligence_rejects_non_finite_and_invalid_newer_float_fields() {
+        use crate::model::AudioEnergySection;
+
+        let valid = MediaIntelligenceManifest {
+            bpm: Some(124.0),
+            bpm_confidence: Some(0.85),
+            downbeats_sec: vec![0.0, 1.935],
+            energy_sections: vec![AudioEnergySection {
+                start_sec: 0.0,
+                end_sec: 4.0,
+                energy_level: 0.6,
+                label: "build".to_string(),
+            }],
+            sfx_peak_onset_sec: Some(0.12),
+            sfx_tail_decay_sec: Some(0.85),
+            ..Default::default()
+        };
+        assert!(validate_intelligence(&valid).is_ok());
+
+        let cases: Vec<(&str, MediaIntelligenceManifest)> = vec![
+            (
+                "bpm NaN",
+                MediaIntelligenceManifest {
+                    bpm: Some(f64::NAN),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bpm <= 0",
+                MediaIntelligenceManifest {
+                    bpm: Some(0.0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bpm_confidence Inf",
+                MediaIntelligenceManifest {
+                    bpm_confidence: Some(f64::INFINITY),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bpm_confidence > 1",
+                MediaIntelligenceManifest {
+                    bpm_confidence: Some(1.5),
+                    ..Default::default()
+                },
+            ),
+            (
+                "downbeats_sec NaN",
+                MediaIntelligenceManifest {
+                    downbeats_sec: vec![0.5, f64::NAN],
+                    ..Default::default()
+                },
+            ),
+            (
+                "downbeats_sec negative",
+                MediaIntelligenceManifest {
+                    downbeats_sec: vec![-0.1],
+                    ..Default::default()
+                },
+            ),
+            (
+                "energy_sections start NaN",
+                MediaIntelligenceManifest {
+                    energy_sections: vec![AudioEnergySection {
+                        start_sec: f64::NAN,
+                        end_sec: 2.0,
+                        energy_level: 0.5,
+                        label: "intro".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "energy_sections end < start",
+                MediaIntelligenceManifest {
+                    energy_sections: vec![AudioEnergySection {
+                        start_sec: 3.0,
+                        end_sec: 1.0,
+                        energy_level: 0.5,
+                        label: "bad".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "energy_sections energy_level Inf",
+                MediaIntelligenceManifest {
+                    energy_sections: vec![AudioEnergySection {
+                        start_sec: 0.0,
+                        end_sec: 2.0,
+                        energy_level: f64::INFINITY,
+                        label: "bad".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "energy_sections energy_level negative",
+                MediaIntelligenceManifest {
+                    energy_sections: vec![AudioEnergySection {
+                        start_sec: 0.0,
+                        end_sec: 2.0,
+                        energy_level: -0.2,
+                        label: "bad".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "sfx_peak_onset_sec NaN",
+                MediaIntelligenceManifest {
+                    sfx_peak_onset_sec: Some(f64::NAN),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sfx_peak_onset_sec negative",
+                MediaIntelligenceManifest {
+                    sfx_peak_onset_sec: Some(-0.5),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sfx_tail_decay_sec Inf",
+                MediaIntelligenceManifest {
+                    sfx_tail_decay_sec: Some(f64::INFINITY),
+                    ..Default::default()
+                },
+            ),
+            (
+                "sfx_tail_decay_sec negative",
+                MediaIntelligenceManifest {
+                    sfx_tail_decay_sec: Some(-1.0),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (label, manifest) in cases {
+            assert!(
+                validate_intelligence(&manifest).is_err(),
+                "expected validate_intelligence to reject case: {label}"
+            );
+        }
     }
 }
