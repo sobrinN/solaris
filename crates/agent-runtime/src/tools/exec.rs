@@ -33,6 +33,36 @@ fn deep_merge_json(base: &Value, patch: &Value) -> Value {
     }
 }
 
+pub(crate) fn push_restore_clip_metadata(
+    commands: &mut Vec<TimelineCommand>,
+    track_id: &str,
+    clip_id: &str,
+    existing: &Clip,
+) {
+    if let Some(transition_in) = existing.transition_in.clone() {
+        commands.push(TimelineCommand::SetClipTransition {
+            track_id: track_id.to_string(),
+            clip_id: clip_id.to_string(),
+            transition_in: Some(transition_in),
+        });
+    }
+    if existing.playback_rate.is_some() || existing.speed_ramp.is_some() {
+        commands.push(TimelineCommand::SetClipSpeed {
+            track_id: track_id.to_string(),
+            clip_id: clip_id.to_string(),
+            playback_rate: existing.playback_rate,
+            speed_ramp: existing.speed_ramp,
+        });
+    }
+    if existing.audio != AudioSettings::default() {
+        commands.push(TimelineCommand::SetAudioSettings {
+            track_id: track_id.to_string(),
+            clip_id: clip_id.to_string(),
+            audio: existing.audio.clone(),
+        });
+    }
+}
+
 fn parse_optional_enum<T: serde::de::DeserializeOwned>(
     args: &Value,
     key: &str,
@@ -287,8 +317,12 @@ fn map_transcript_to_timeline(
     let mut mapped = Vec::new();
     let last_clip_idx = matching.len() - 1;
     for (idx, clip) in matching.iter().enumerate() {
+        let rate = clip
+            .playback_rate
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(1.0);
         let src_start = clip.source_in_sec;
-        let src_end = clip.source_in_sec + clip.duration_sec;
+        let src_end = clip.source_in_sec + clip.duration_sec * rate;
         for w in words {
             // Assign split-boundary words strictly by midpoint so no word is duplicated across adjacent split clips.
             let mid = 0.5 * (w.start_sec + w.end_sec);
@@ -303,8 +337,8 @@ fn map_transcript_to_timeline(
                 if clamped_e > clamped_s {
                     mapped.push(TranscriptWord {
                         word: w.word.clone(),
-                        start_sec: clip.start_sec + (clamped_s - src_start),
-                        end_sec: clip.start_sec + (clamped_e - src_start),
+                        start_sec: clip.start_sec + (clamped_s - src_start) / rate,
+                        end_sec: clip.start_sec + (clamped_e - src_start) / rate,
                     });
                 }
             }
@@ -1919,40 +1953,41 @@ pub async fn execute_tool(
                 ));
             }
 
+            let mut batch_cmds: Vec<TimelineCommand> = Vec::new();
             if replace_existing {
-                let existing_cap_ids: Vec<String> = target_track
+                for old_id in target_track
                     .clips
                     .iter()
                     .filter(|c| matches!(c.payload, ClipKind::Caption { .. }))
                     .map(|c| c.id.clone())
-                    .collect();
-                for old_id in existing_cap_ids {
-                    backend
-                        .apply_op(
-                            pid,
-                            TimelineCommand::DeleteClip {
-                                track_id: track_id.clone(),
-                                clip_id: old_id,
-                            },
-                            meta.clone(),
-                        )
-                        .await?;
+                {
+                    batch_cmds.push(TimelineCommand::DeleteClip {
+                        track_id: track_id.clone(),
+                        clip_id: old_id,
+                    });
                 }
             }
 
-            let mut placed = 0usize;
+            let placed = clips.len();
             for clip in clips {
+                batch_cmds.push(TimelineCommand::PlaceClip {
+                    track_id: track_id.clone(),
+                    clip,
+                });
+            }
+            for chunk in batch_cmds.chunks(256) {
                 backend
                     .apply_op(
                         pid,
-                        TimelineCommand::PlaceClip {
-                            track_id: track_id.clone(),
-                            clip,
+                        TimelineCommand::Batch {
+                            commands: chunk.to_vec(),
+                            summary: Some(format!(
+                                "Placed {placed} scripted caption burst(s) on {track_code}"
+                            )),
                         },
                         meta.clone(),
                     )
                     .await?;
-                placed += 1;
             }
 
             Ok(ToolOutput {
@@ -2139,29 +2174,31 @@ pub async fn execute_tool(
                 next_gfx.motion_assertions = ma;
             }
             // Replace in place under the SAME clip_id as one atomic, single-undo op.
+            let mut commands = vec![
+                TimelineCommand::DeleteClip {
+                    track_id: track_id.clone(),
+                    clip_id: clip_id.clone(),
+                },
+                TimelineCommand::PlaceGfx {
+                    track_id: track_id.clone(),
+                    clip_id: clip_id.clone(),
+                    label: label.clone(),
+                    start_sec,
+                    duration_sec,
+                    gfx: next_gfx,
+                },
+                TimelineCommand::UpdateClipTransform {
+                    track_id: track_id.clone(),
+                    clip_id: clip_id.clone(),
+                    transform: existing.transform.clone(),
+                },
+            ];
+            push_restore_clip_metadata(&mut commands, &track_id, &clip_id, &existing);
             let (res, updated_project) = backend
                 .apply_op(
                     pid,
                     TimelineCommand::Batch {
-                        commands: vec![
-                            TimelineCommand::DeleteClip {
-                                track_id: track_id.clone(),
-                                clip_id: clip_id.clone(),
-                            },
-                            TimelineCommand::PlaceGfx {
-                                track_id: track_id.clone(),
-                                clip_id: clip_id.clone(),
-                                label: label.clone(),
-                                start_sec,
-                                duration_sec,
-                                gfx: next_gfx,
-                            },
-                            TimelineCommand::UpdateClipTransform {
-                                track_id,
-                                clip_id: clip_id.clone(),
-                                transform: existing.transform.clone(),
-                            },
-                        ],
+                        commands,
                         summary: Some(format!("updated GFX '{label}'")),
                     },
                     meta.clone(),
@@ -5634,5 +5671,215 @@ mod tests {
         // Whitespace-only lut_path clears to None
         apply_color_grade_patch(&mut clip_grade, &json!({ "lut_path": "   " }), true);
         assert_eq!(clip_grade.lut_path, None);
+    }
+
+    #[test]
+    fn map_transcript_to_timeline_accounts_for_playback_rate() {
+        let words = vec![
+            TranscriptWord {
+                word: "hello".to_string(),
+                start_sec: 0.0,
+                end_sec: 1.5,
+            },
+            TranscriptWord {
+                word: "fast".to_string(),
+                start_sec: 3.0,
+                end_sec: 4.5,
+            },
+            TranscriptWord {
+                word: "tail".to_string(),
+                start_sec: 5.4,
+                end_sec: 6.0,
+            },
+        ];
+
+        // 1.5x speed: 4.0s timeline clip starting at 2.0s covers 6.0s of source [0.0, 6.0]
+        let fast_clip = Clip {
+            id: "c-fast".to_string(),
+            label: "Fast".to_string(),
+            start_sec: 2.0,
+            duration_sec: 4.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".to_string(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: Some(1.5),
+            speed_ramp: None,
+        };
+        let mapped_fast = map_transcript_to_timeline(&words, "m1", &[&fast_clip]);
+        assert_eq!(
+            mapped_fast.len(),
+            3,
+            "tail word must not be dropped at 1.5x"
+        );
+        assert!((mapped_fast[0].start_sec - 2.0).abs() < 1e-6);
+        assert!((mapped_fast[0].end_sec - 3.0).abs() < 1e-6);
+        assert!((mapped_fast[1].start_sec - 4.0).abs() < 1e-6);
+        assert!((mapped_fast[1].end_sec - 5.0).abs() < 1e-6);
+        assert!((mapped_fast[2].start_sec - 5.6).abs() < 1e-6);
+        assert!((mapped_fast[2].end_sec - 6.0).abs() < 1e-6);
+
+        // 0.5x speed: 6.0s timeline clip starting at 1.0s with source_in 2.0s covers 3.0s of source [2.0, 5.0]
+        let slow_clip = Clip {
+            id: "c-slow".to_string(),
+            label: "Slow".to_string(),
+            start_sec: 1.0,
+            duration_sec: 6.0,
+            source_in_sec: 2.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".to_string(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: Some(0.5),
+            speed_ramp: None,
+        };
+        let mapped_slow = map_transcript_to_timeline(&words, "m1", &[&slow_clip]);
+        assert_eq!(mapped_slow.len(), 1);
+        assert_eq!(mapped_slow[0].word, "fast");
+        assert!((mapped_slow[0].start_sec - 3.0).abs() < 1e-6);
+        assert!((mapped_slow[0].end_sec - 6.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn captions_place_script_replaces_and_places_in_single_atomic_batch() {
+        let mut proj = Project::new_default("script_batch", AspectPreset::Vertical9x16);
+        let pid = proj.id.clone();
+        // Seed an existing caption clip on T1
+        let t1 = proj.tracks.iter_mut().find(|t| t.id == "t1").unwrap();
+        t1.clips.push(Clip {
+            id: "old-cap-1".to_string(),
+            label: "Old".to_string(),
+            start_sec: 0.0,
+            duration_sec: 1.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Caption {
+                caption: CaptionBlock {
+                    words: Vec::new(),
+                    preset: CaptionPreset::NeonGlow,
+                    font_family: "Inter".to_string(),
+                    highlight_color: "#F7B733".to_string(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        let initial_rev = proj.revision;
+        let backend = ExecMockBackend {
+            engine: RwLock::new(ProjectEngine::new(proj)),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        };
+
+        let out = execute_tool(
+            &backend,
+            "captions.place_script",
+            json!({
+                "project_id": pid,
+                "replace_existing": true,
+                "segments": [
+                    { "start_sec": 0.0, "duration_sec": 2.0, "text": "First burst here" },
+                    { "start_sec": 2.0, "duration_sec": 2.0, "text": "Second burst here" }
+                ]
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .expect("captions.place_script should succeed");
+        assert_eq!(out.structured["placed_count"], 2);
+
+        let updated = backend.get_project(&pid).await.unwrap();
+        assert_eq!(
+            updated.revision,
+            initial_rev + 1,
+            "captions.place_script should commit delete+place in a single atomic batch op"
+        );
+        let t1_after = updated.tracks.iter().find(|t| t.id == "t1").unwrap();
+        assert!(t1_after.clips.iter().all(|c| c.id != "old-cap-1"));
+        assert_eq!(t1_after.clips.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn gfx_update_clip_preserves_transition_speed_and_audio_metadata() {
+        use solaris_core_ir::{SpeedRampPreset, TransitionKind, TransitionSpec};
+
+        let mut proj = Project::new_default("gfx_meta", AspectPreset::Vertical9x16);
+        let pid = proj.id.clone();
+        let expected_transition = TransitionSpec {
+            kind: TransitionKind::Crossfade,
+            duration_sec: 0.4,
+        };
+        let expected_audio = AudioSettings {
+            gain_db: -4.5,
+            fade_in_sec: 0.25,
+            ..AudioSettings::default()
+        };
+        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        g1.clips.push(Clip {
+            id: "gfx-meta-1".to_string(),
+            label: "Card".to_string(),
+            start_sec: 0.0,
+            duration_sec: 3.0,
+            source_in_sec: 0.0,
+            transform: Transform2D {
+                scale: 0.9,
+                ..Transform2D::default()
+            },
+            audio: expected_audio.clone(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: json!({ "title": "Before" }),
+                    inline_html: Some(r#"<div id="card">Before</div>"#.to_string()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: Some(expected_transition.clone()),
+            playback_rate: Some(1.25),
+            speed_ramp: Some(SpeedRampPreset::EaseOut),
+        });
+        let backend = ExecMockBackend {
+            engine: RwLock::new(ProjectEngine::new(proj)),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        };
+
+        execute_tool(
+            &backend,
+            "gfx.update_clip",
+            json!({
+                "project_id": pid,
+                "clip_id": "gfx-meta-1",
+                "props": { "title": "After" }
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .expect("gfx.update_clip should succeed");
+
+        let updated = backend.get_project(&pid).await.unwrap();
+        let clip = updated
+            .tracks
+            .iter()
+            .find(|t| t.id == "g1")
+            .unwrap()
+            .clips
+            .iter()
+            .find(|c| c.id == "gfx-meta-1")
+            .unwrap();
+        assert_eq!(clip.transform.scale, 0.9);
+        assert_eq!(clip.transition_in, Some(expected_transition));
+        assert_eq!(clip.playback_rate, Some(1.25));
+        assert_eq!(clip.speed_ramp, Some(SpeedRampPreset::EaseOut));
+        assert_eq!(clip.audio, expected_audio);
     }
 }

@@ -334,7 +334,9 @@ fn srcset_has_external_url(raw: &str) -> bool {
             break;
         }
         let url_start = i;
-        let is_data_uri = raw[i..].len() >= 5 && raw[i..i + 5].eq_ignore_ascii_case("data:");
+        let is_data_uri = bytes
+            .get(i..i + 5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"));
         let mut seen_data_comma = false;
         while i < len && !bytes[i].is_ascii_whitespace() {
             if bytes[i] == b',' {
@@ -1454,6 +1456,21 @@ fn resolve_target_selectors(
     if parts.is_empty() { None } else { Some(parts) }
 }
 
+fn advance_utf8_char(s: &str, i: usize) -> usize {
+    let bytes = s.as_bytes();
+    if i >= bytes.len() {
+        return bytes.len();
+    }
+    if bytes[i] < 0x80 {
+        i + 1
+    } else {
+        i + s
+            .get(i..)
+            .and_then(|rest| rest.chars().next())
+            .map_or(1, char::len_utf8)
+    }
+}
+
 fn collect_js_aliases_and_timelines(js: &str) -> (HashMap<String, String>, HashSet<String>) {
     let mut aliases = HashMap::new();
     let mut tl_vars = HashSet::new();
@@ -1467,19 +1484,19 @@ fn collect_js_aliases_and_timelines(js: &str) -> (HashMap<String, String>, HashS
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
+                    i = advance_utf8_char(js, i + 1);
                     continue;
                 }
                 if bytes[i] == q {
                     i += 1;
                     break;
                 }
-                i += 1;
+                i = advance_utf8_char(js, i);
             }
             continue;
         }
         let matched_kw = ["const", "let", "var"].iter().find(|&&kw| {
-            js[i..].starts_with(kw)
+            bytes[i..].starts_with(kw.as_bytes())
                 && (i == 0 || !is_js_ident_byte(bytes[i - 1]))
                 && i + kw.len() < len
                 && bytes[i + kw.len()].is_ascii_whitespace()
@@ -1493,7 +1510,11 @@ fn collect_js_aliases_and_timelines(js: &str) -> (HashMap<String, String>, HashS
             while cursor < len && is_js_ident_byte(bytes[cursor]) {
                 cursor += 1;
             }
-            let var_name = &js[var_start..cursor];
+            let var_name = if js.is_char_boundary(var_start) && js.is_char_boundary(cursor) {
+                &js[var_start..cursor]
+            } else {
+                ""
+            };
             while cursor < len && bytes[cursor].is_ascii_whitespace() {
                 cursor += 1;
             }
@@ -1502,31 +1523,33 @@ fn collect_js_aliases_and_timelines(js: &str) -> (HashMap<String, String>, HashS
                 while cursor < len && bytes[cursor].is_ascii_whitespace() {
                     cursor += 1;
                 }
-                let rhs = &js[cursor..];
-                if let Some(rest) = rhs
-                    .strip_prefix("gsap")
-                    .or_else(|| rhs.strip_prefix("window.gsap"))
-                {
-                    let r = rest.trim_start();
-                    if let Some(after_dot) = r.strip_prefix('.')
-                        && after_dot.trim_start().starts_with("timeline")
+                if js.is_char_boundary(cursor) {
+                    let rhs = &js[cursor..];
+                    if let Some(rest) = rhs
+                        .strip_prefix("gsap")
+                        .or_else(|| rhs.strip_prefix("window.gsap"))
                     {
-                        tl_vars.insert(var_name.to_string());
-                    }
-                } else if let Some(rest) = rhs
-                    .strip_prefix("document.querySelector(")
-                    .or_else(|| rhs.strip_prefix("document.getElementById("))
-                {
-                    let is_id = rhs.starts_with("document.getElementById(");
-                    if let Some(end_p) = rest.find(')') {
-                        let inner = rest[..end_p].trim();
-                        if let Some(sel) = unquote_js_str(inner) {
-                            let normalized = if is_id && !sel.starts_with('#') {
-                                format!("#{sel}")
-                            } else {
-                                sel
-                            };
-                            aliases.insert(var_name.to_string(), normalized);
+                        let r = rest.trim_start();
+                        if let Some(after_dot) = r.strip_prefix('.')
+                            && after_dot.trim_start().starts_with("timeline")
+                        {
+                            tl_vars.insert(var_name.to_string());
+                        }
+                    } else if let Some(rest) = rhs
+                        .strip_prefix("document.querySelector(")
+                        .or_else(|| rhs.strip_prefix("document.getElementById("))
+                    {
+                        let is_id = rhs.starts_with("document.getElementById(");
+                        if let Some(end_p) = rest.find(')') {
+                            let inner = rest[..end_p].trim();
+                            if let Some(sel) = unquote_js_str(inner) {
+                                let normalized = if is_id && !sel.starts_with('#') {
+                                    format!("#{sel}")
+                                } else {
+                                    sel
+                                };
+                                aliases.insert(var_name.to_string(), normalized);
+                            }
                         }
                     }
                 }
@@ -1534,7 +1557,7 @@ fn collect_js_aliases_and_timelines(js: &str) -> (HashMap<String, String>, HashS
             i = cursor;
             continue;
         }
-        i += 1;
+        i = advance_utf8_char(js, i);
     }
 
     (aliases, tl_vars)
@@ -1703,14 +1726,14 @@ fn scan_gsap_script(
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
+                    i = advance_utf8_char(js, i + 1);
                     continue;
                 }
                 if bytes[i] == q {
                     i += 1;
                     break;
                 }
-                i += 1;
+                i = advance_utf8_char(js, i);
             }
             chained_tl = None;
             continue;
@@ -1733,7 +1756,7 @@ fn scan_gsap_script(
         }
 
         // Track loop / callback starters
-        if js[i..].starts_with("forEach")
+        if bytes[i..].starts_with(b"forEach")
             && (i == 0 || !is_js_ident_byte(bytes[i - 1]))
             && i + 7 < len
             && !is_js_ident_byte(bytes[i + 7])
@@ -1742,11 +1765,16 @@ fn scan_gsap_script(
             i += 7;
             continue;
         }
-        if ((js[i..].starts_with("for") && (i + 3 == len || !is_js_ident_byte(bytes[i + 3])))
-            || (js[i..].starts_with("while") && (i + 5 == len || !is_js_ident_byte(bytes[i + 5]))))
+        if ((bytes[i..].starts_with(b"for") && (i + 3 == len || !is_js_ident_byte(bytes[i + 3])))
+            || (bytes[i..].starts_with(b"while")
+                && (i + 5 == len || !is_js_ident_byte(bytes[i + 5]))))
             && (i == 0 || !is_js_ident_byte(bytes[i - 1]))
         {
-            let kw_len = if js[i..].starts_with("while") { 5 } else { 3 };
+            let kw_len = if bytes[i..].starts_with(b"while") {
+                5
+            } else {
+                3
+            };
             let mut k = i + kw_len;
             while k < len && bytes[k].is_ascii_whitespace() {
                 k += 1;
@@ -1757,11 +1785,15 @@ fn scan_gsap_script(
                 continue;
             }
         }
-        if js[i..].starts_with("function")
+        if bytes[i..].starts_with(b"function")
             && (i == 0 || !is_js_ident_byte(bytes[i - 1]))
             && (i + 8 == len || !is_js_ident_byte(bytes[i + 8]))
         {
-            let before = js[..i].trim_end();
+            let before = if js.is_char_boundary(i) {
+                js[..i].trim_end()
+            } else {
+                ""
+            };
             if before.ends_with('(') {
                 pending_scope = Some(ScopeKind::Iife);
             } else {
@@ -1959,7 +1991,7 @@ fn scan_gsap_script(
         if !b.is_ascii_whitespace() {
             chained_tl = None;
         }
-        i += 1;
+        i = advance_utf8_char(js, i);
     }
 
     (
@@ -4565,6 +4597,53 @@ mod tests {
         assert!(
             ratio < 3.5,
             "expected near-linear scaling from N=60 ({ms_60:.2}ms) to N=120 ({ms_120:.2}ms), got {ratio:.2}x"
+        );
+    }
+
+    #[test]
+    fn gsap_scanners_handle_multibyte_utf8_outside_strings_without_panicking() {
+        let js = "\u{00A0}const π = 3.14;\n\
+            const re = /[—–]/g;\n\
+            const tl = gsap.timeline();\n\
+            const hero = document.querySelector('#hero');\n\
+            tl.to(hero, { opacity: 1, duration: 0.6 });\n\
+            (function() { const λ = 2; gsap.from('#sub', { y: 20, duration: 0.4 }); })();";
+        let (aliases, tl_vars) = collect_js_aliases_and_timelines(js);
+        assert_eq!(aliases.get("hero").map(String::as_str), Some("#hero"));
+        assert!(tl_vars.contains("tl"));
+
+        let mut defined_vars = HashSet::new();
+        let js_lines = LineIndex::new(js);
+        let (calls, _, _, _) = scan_gsap_script(js, js, 1, &js_lines, &mut defined_vars);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].timeline_var.as_deref(), Some("tl"));
+        assert_eq!(calls[1].resolved_targets, Some(vec!["#sub".to_string()]));
+
+        // Full HTML lint with NBSP, Unicode identifiers, and Unicode regex
+        let html = format!(
+            r#"<div id="hero" style="opacity:0">Hi</div><div id="sub">Sub</div><script>{js}</script>"#
+        );
+        let report = lint_gfx_html(&html);
+        assert!(report.valid, "unexpected errors: {:?}", report.findings);
+    }
+
+    #[test]
+    fn srcset_has_external_url_handles_multibyte_utf8_across_prefix_boundary() {
+        assert!(srcset_has_external_url("hellé.png 2x"));
+        assert!(srcset_has_external_url("ab🎉.png 1x"));
+        assert!(!srcset_has_external_url(
+            "data:image/svg+xml;utf8,<svg>é🎉</svg> 1x, data:image/png;base64,AAAA 2x"
+        ));
+
+        let html = r#"<img srcset="hellé.png 2x"><img srcset="ab🎉.png 1x">"#;
+        let report = lint_gfx_html(html);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "no-external-resource"),
+            "expected no-external-resource finding for srcset with multibyte UTF-8 filenames, got {:?}",
+            report.findings
         );
     }
 }

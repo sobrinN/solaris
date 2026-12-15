@@ -15,13 +15,13 @@ use crate::backend::SolarisBackend;
 use crate::error::AgentError;
 use crate::openrouter::OpenRouterClient;
 
-use super::TrackLockGuard;
 use super::llm::{emit_swarm_log, run_llm_worker_loop};
 use super::media_prep::collect_document_excerpts;
 use super::progress::{SwarmProgressTracker, lerp_progress};
 use super::qa::{QaPassOptions, qa_meets_contract, run_qa_pass_with_options};
 use super::refine::{refinement_agent_id, refinement_tracks};
 use super::request::SwarmRunMode;
+use super::{TrackLockGuard, is_programmatic_visuals};
 
 pub const MAX_INSPECTOR_ROUNDS: usize = 4;
 
@@ -581,6 +581,7 @@ pub(crate) async fn run_inspector_qa_loop_tracked(
                             .collect::<Vec<_>>()
                     )
                 );
+                let programmatic_visuals = is_programmatic_visuals(&project_snap);
                 let res = run_llm_worker_loop(
                     &backend,
                     openrouter,
@@ -588,7 +589,7 @@ pub(crate) async fn run_inspector_qa_loop_tracked(
                     worker_fallbacks,
                     worker_reasoning,
                     &rid,
-                    false,
+                    programmatic_visuals,
                     project_snap.duration_sec(),
                     &project_snap,
                     opts.brand,
@@ -1146,6 +1147,69 @@ mod tests {
                 }
             ),
             Some(AgentRole::Razor)
+        );
+    }
+
+    #[test]
+    fn programmatic_visuals_flag_reflects_visual_media_in_pool() {
+        use solaris_core_ir::{AspectPreset, MediaAsset, MediaIntelligenceManifest};
+
+        let mut proj = Project::new_default("prog_test", AspectPreset::Vertical9x16);
+        assert!(
+            is_programmatic_visuals(&proj),
+            "empty media pool should be programmatic visuals"
+        );
+
+        proj.media_pool.push(MediaAsset {
+            id: "a1".to_string(),
+            name: "vo.wav".to_string(),
+            path: "/tmp/vo.wav".to_string(),
+            kind: MediaKind::Audio,
+            role_hint: "voiceover".to_string(),
+            added_at: proj.created_at,
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        proj.media_pool.push(MediaAsset {
+            id: "d1".to_string(),
+            name: "brief.md".to_string(),
+            path: "/tmp/brief.md".to_string(),
+            kind: MediaKind::Document,
+            role_hint: "reference".to_string(),
+            added_at: proj.created_at,
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        assert!(
+            is_programmatic_visuals(&proj),
+            "audio/document-only media pool should remain programmatic visuals"
+        );
+
+        proj.media_pool.push(MediaAsset {
+            id: "img1".to_string(),
+            name: "still.png".to_string(),
+            path: "/tmp/still.png".to_string(),
+            kind: MediaKind::Image,
+            role_hint: "broll".to_string(),
+            added_at: proj.created_at,
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        assert!(
+            !is_programmatic_visuals(&proj),
+            "image media should disable programmatic visuals"
+        );
+
+        proj.media_pool.pop();
+        proj.media_pool.push(MediaAsset {
+            id: "v1".to_string(),
+            name: "clip.mp4".to_string(),
+            path: "/tmp/clip.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "aroll".to_string(),
+            added_at: proj.created_at,
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        assert!(
+            !is_programmatic_visuals(&proj),
+            "video media should disable programmatic visuals"
         );
     }
 }

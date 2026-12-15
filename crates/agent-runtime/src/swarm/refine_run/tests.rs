@@ -325,3 +325,33 @@ fn describe_targets_lists_each_role_with_its_instruction() {
     };
     assert_eq!(describe_targets(&plan), "caps-01: Shorten captions");
 }
+
+#[test]
+fn refine_programmatic_visuals_is_true_without_video_or_image_media() {
+    use solaris_core_ir::{MediaAsset, MediaIntelligenceManifest, MediaKind};
+
+    let mut project = Project::new_default("refine_prog", AspectPreset::Vertical9x16);
+    assert!(is_programmatic_visuals(&project));
+
+    project.media_pool.push(MediaAsset {
+        id: "audio-1".to_string(),
+        name: "narration.mp3".to_string(),
+        path: "/tmp/narration.mp3".to_string(),
+        kind: MediaKind::Audio,
+        role_hint: "voiceover".to_string(),
+        added_at: project.created_at,
+        intelligence: MediaIntelligenceManifest::default(),
+    });
+    assert!(is_programmatic_visuals(&project));
+
+    project.media_pool.push(MediaAsset {
+        id: "vid-1".to_string(),
+        name: "aroll.mp4".to_string(),
+        path: "/tmp/aroll.mp4".to_string(),
+        kind: MediaKind::Video,
+        role_hint: "aroll".to_string(),
+        added_at: project.created_at,
+        intelligence: MediaIntelligenceManifest::default(),
+    });
+    assert!(!is_programmatic_visuals(&project));
+}

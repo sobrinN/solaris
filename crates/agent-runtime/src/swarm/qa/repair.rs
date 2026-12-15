@@ -552,6 +552,12 @@ pub(super) async fn repair_gfx_clips_from_vision(
             clip_id: plan.clip.id.clone(),
             transform: plan.clip.transform.clone(),
         });
+        crate::tools::push_restore_clip_metadata(
+            &mut batch_commands,
+            &plan.track_id,
+            &plan.clip.id,
+            &plan.clip,
+        );
         ready_plans.push(plan);
     }
 
@@ -849,5 +855,86 @@ mod tests {
         let payload = build_repair_user_payload(&proj, None, &plan, 1, true);
         assert_eq!(payload["transform_scale"], 0.94);
         assert_eq!(payload["min_authored_font_px"], 15);
+    }
+
+    #[test]
+    fn qa_repair_restore_metadata_appends_non_default_commands() {
+        use solaris_core_ir::{SpeedRampPreset, TransitionKind, TransitionSpec};
+
+        let transition = TransitionSpec {
+            kind: TransitionKind::Crossfade,
+            duration_sec: 0.35,
+        };
+        let audio = AudioSettings {
+            gain_db: -6.0,
+            fade_out_sec: 0.2,
+            ..AudioSettings::default()
+        };
+        let clip = Clip {
+            id: "g1-card".into(),
+            label: "Card".into(),
+            start_sec: 1.0,
+            duration_sec: 3.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: audio.clone(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: json!({}),
+                    inline_html: Some(r#"<div>Hi</div>"#.into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: Some(transition.clone()),
+            playback_rate: Some(1.5),
+            speed_ramp: Some(SpeedRampPreset::EaseIn),
+        };
+
+        let mut cmds = Vec::new();
+        crate::tools::push_restore_clip_metadata(&mut cmds, "g1", &clip.id, &clip);
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            cmds[0],
+            TimelineCommand::SetClipTransition {
+                track_id: "g1".to_string(),
+                clip_id: "g1-card".to_string(),
+                transition_in: Some(transition),
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            TimelineCommand::SetClipSpeed {
+                track_id: "g1".to_string(),
+                clip_id: "g1-card".to_string(),
+                playback_rate: Some(1.5),
+                speed_ramp: Some(SpeedRampPreset::EaseIn),
+            }
+        );
+        assert_eq!(
+            cmds[2],
+            TimelineCommand::SetAudioSettings {
+                track_id: "g1".to_string(),
+                clip_id: "g1-card".to_string(),
+                audio,
+            }
+        );
+
+        // Default metadata emits no extra commands
+        let default_clip = Clip {
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+            audio: AudioSettings::default(),
+            ..clip
+        };
+        let mut default_cmds = Vec::new();
+        crate::tools::push_restore_clip_metadata(
+            &mut default_cmds,
+            "g1",
+            &default_clip.id,
+            &default_clip,
+        );
+        assert!(default_cmds.is_empty());
     }
 }

@@ -271,6 +271,13 @@ pub(crate) fn should_skip_caps_for_burned_in_subtitles(
     burned_in_subtitles && !prompt_explicitly_requests_captions(prompt)
 }
 
+pub(crate) fn is_programmatic_visuals(project: &solaris_core_ir::Project) -> bool {
+    !project
+        .media_pool
+        .iter()
+        .any(|m| matches!(m.kind, MediaKind::Video | MediaKind::Image))
+}
+
 fn is_unrecoverable_openrouter_error(err: &AgentError) -> bool {
     match err {
         AgentError::NotConfigured | AgentError::Transport(_) => true,
@@ -931,14 +938,11 @@ where
         return tracker.finish_cancelled();
     }
 
-    let has_visual_media = project
-        .media_pool
-        .iter()
-        .any(|m| matches!(m.kind, MediaKind::Video | MediaKind::Image));
+    let programmatic_visuals = is_programmatic_visuals(&project);
+    let has_visual_media = !programmatic_visuals;
     let has_audio_media = project.media_pool.iter().any(|m| {
         m.kind == MediaKind::Audio || (m.kind == MediaKind::Video && m.intelligence.has_audio)
     });
-    let programmatic_visuals = !has_visual_media;
     let inferred_duration_sec = req
         .approved_plan
         .as_ref()
