@@ -2584,8 +2584,13 @@ pub async fn execute_tool(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let mut images_b64: Vec<String> = Vec::new();
-            let mut sheets_meta: Vec<Value> = Vec::new();
+            struct PlannedReviewMode {
+                mode_str: String,
+                mode: solaris_media_engine::ReviewSheetMode,
+                timestamps: Vec<(f64, String)>,
+            }
+            let mut planned_modes: Vec<PlannedReviewMode> = Vec::with_capacity(modes.len());
+            let mut all_timestamps: Vec<f64> = Vec::new();
 
             for mode_str in &modes {
                 let (mode, mut timestamps): (
@@ -2630,9 +2635,40 @@ pub async fn execute_tool(
                         }
                     }
                 }
-                let mut tiles: Vec<solaris_media_engine::ReviewSheetTile> = Vec::new();
+                for &(t, _) in &timestamps {
+                    all_timestamps.push(t);
+                }
+                planned_modes.push(PlannedReviewMode {
+                    mode_str: mode_str.clone(),
+                    mode,
+                    timestamps,
+                });
+            }
+
+            let captured_results = if all_timestamps.is_empty() {
+                Vec::new()
+            } else {
+                backend.capture_preview_frames(pid, all_timestamps).await?
+            };
+            let mut results_iter = captured_results.into_iter();
+
+            let mut images_b64: Vec<String> = Vec::new();
+            let mut sheets_meta: Vec<Value> = Vec::new();
+
+            for PlannedReviewMode {
+                mode_str,
+                mode,
+                timestamps,
+            } in planned_modes
+            {
+                let mut tiles: Vec<solaris_media_engine::ReviewSheetTile> =
+                    Vec::with_capacity(timestamps.len());
                 for (t, label) in timestamps {
-                    let captured = backend.capture_preview_frame(pid, t).await?;
+                    let captured = results_iter.next().ok_or_else(|| {
+                        AgentError::Backend(format!(
+                            "batch preview capture returned fewer frames than requested (missing {t:.2}s)"
+                        ))
+                    })??;
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(&captured.png_base64)
                         .ok();
@@ -2682,6 +2718,7 @@ pub async fn execute_tool(
             })
         }
         "preview.compare_reference" => {
+            const REF_ACCESS_DENIED_ERR: &str = "reference_path is not accessible or not permitted (must be a readable file in the project media pool, brand reference media, or workspace media/exports directories)";
             let pid = req_str(&args, "project_id")?;
             let time_sec = req_f64(&args, "time_sec")?.max(0.0);
             let raw_ref = req_str(&args, "reference_path")?;
@@ -2692,54 +2729,32 @@ pub async fn execute_tool(
                 .unwrap_or(time_sec);
 
             let proj = backend.get_project(pid).await?;
-            // Confinement: must be in project media pool, brand reference_media, or workspace media/exports dirs
-            let raw_ref_owned = raw_ref.to_string();
-            let media_pool_paths: Vec<String> =
-                proj.media_pool.iter().map(|m| m.path.clone()).collect();
-            let (canonical_ref, in_media_pool) = tokio::task::spawn_blocking(move || {
-                let canonical_ref = std::fs::canonicalize(&raw_ref_owned).map_err(|e| {
-                    AgentError::ToolError(format!(
-                        "reference_path '{raw_ref_owned}' not accessible: {e}"
-                    ))
-                })?;
-                let in_media_pool = media_pool_paths.iter().any(|path| {
-                    std::fs::canonicalize(path)
-                        .map(|p| p == canonical_ref)
-                        .unwrap_or(false)
-                });
-                Ok::<_, AgentError>((canonical_ref, in_media_pool))
-            })
-            .await
-            .map_err(|e| {
-                AgentError::ToolError(format!("reference path check task failed: {e}"))
-            })??;
+            let canonical_ref = backend
+                .resolve_readable_path(raw_ref)
+                .await
+                .map_err(|_| AgentError::ToolError(REF_ACCESS_DENIED_ERR.to_string()))?;
 
-            let in_brand_refs = if in_media_pool {
-                false
-            } else if let Ok(brand) = backend.get_brand(&proj.brand_playbook_id).await {
-                if brand.reference_media.is_empty() {
-                    false
-                } else {
-                    let canonical_ref_clone = canonical_ref.clone();
-                    let brand_ref_paths: Vec<String> =
-                        brand.reference_media.into_iter().map(|r| r.path).collect();
-                    tokio::task::spawn_blocking(move || {
-                        brand_ref_paths.iter().any(|path| {
-                            std::fs::canonicalize(path)
-                                .map(|p| p == canonical_ref_clone)
-                                .unwrap_or(false)
-                        })
-                    })
-                    .await
-                    .map_err(|e| {
-                        AgentError::ToolError(format!(
-                            "brand reference path check task failed: {e}"
-                        ))
-                    })?
+            // Confinement: must be in project media pool, brand reference_media, or workspace media/exports dirs
+            let mut in_media_pool = false;
+            for m in &proj.media_pool {
+                if let Ok(p) = backend.resolve_readable_path(&m.path).await
+                    && p == canonical_ref
+                {
+                    in_media_pool = true;
+                    break;
                 }
-            } else {
-                false
-            };
+            }
+            let mut in_brand_refs = false;
+            if !in_media_pool && let Ok(brand) = backend.get_brand(&proj.brand_playbook_id).await {
+                for r in &brand.reference_media {
+                    if let Ok(p) = backend.resolve_readable_path(&r.path).await
+                        && p == canonical_ref
+                    {
+                        in_brand_refs = true;
+                        break;
+                    }
+                }
+            }
             let in_allowed_dirs = if in_media_pool || in_brand_refs {
                 false
             } else {
@@ -2764,10 +2779,7 @@ pub async fn execute_tool(
                 }
             };
             if !in_media_pool && !in_brand_refs && !in_allowed_dirs {
-                return Err(AgentError::ToolError(
-                    "reference_path must be in the project media pool, brand reference media, or workspace media/exports directories"
-                        .to_string(),
-                ));
+                return Err(AgentError::ToolError(REF_ACCESS_DENIED_ERR.to_string()));
             }
 
             let captured = backend.capture_preview_frame(pid, time_sec).await?;
@@ -3236,6 +3248,24 @@ mod tests {
             _role: AgentRole,
         ) -> BoxFuture<'_, Result<(), AgentError>> {
             Box::pin(async { Ok(()) })
+        }
+        fn resolve_readable_path(
+            &self,
+            raw_path: &str,
+        ) -> BoxFuture<'_, Result<std::path::PathBuf, AgentError>> {
+            let raw = raw_path.to_string();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    use solaris_media_engine::AssetStorage as _;
+                    solaris_media_engine::LocalFsStorage::new(std::env::temp_dir(), false)
+                        .resolve_readable_path(&raw)
+                        .map_err(|e| AgentError::ToolError(e.to_string()))
+                })
+                .await
+                .map_err(|e| {
+                    AgentError::ToolError(format!("resolve_readable_path task failed: {e}"))
+                })?
+            })
         }
     }
 
@@ -4586,6 +4616,12 @@ mod tests {
             ) -> BoxFuture<'_, Result<(), AgentError>> {
                 self.inner.emit_playhead_seek(pid, ts, aid, role)
             }
+            fn resolve_readable_path(
+                &self,
+                raw_path: &str,
+            ) -> BoxFuture<'_, Result<std::path::PathBuf, AgentError>> {
+                self.inner.resolve_readable_path(raw_path)
+            }
         }
 
         let (proj_w, proj_h) = (1080u32, 1920u32);
@@ -5311,6 +5347,224 @@ mod tests {
                 .get("scale_font_floor_warning")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn capture_review_sheets_uses_single_batch_capture_preview_frames_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BatchCountingBackend {
+            inner: ExecMockBackend,
+            single_calls: AtomicUsize,
+            batch_calls: AtomicUsize,
+            batch_timestamps_len: AtomicUsize,
+        }
+
+        impl SolarisBackend for BatchCountingBackend {
+            fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Value>, AgentError>> {
+                self.inner.list_projects()
+            }
+            fn create_project(
+                &self,
+                name: String,
+                aspect: Option<AspectPreset>,
+                brand: Option<String>,
+                prompt: Option<String>,
+                template: Option<String>,
+            ) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner
+                    .create_project(name, aspect, brand, prompt, template)
+            }
+            fn get_project(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.get_project(id)
+            }
+            fn apply_op(
+                &self,
+                id: &str,
+                cmd: TimelineCommand,
+                meta: CommandMeta,
+            ) -> BoxFuture<'_, Result<(OpResult, Project), AgentError>> {
+                self.inner.apply_op(id, cmd, meta)
+            }
+            fn undo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.undo(id)
+            }
+            fn redo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.redo(id)
+            }
+            fn acquire_track_lock(
+                &self,
+                pid: &str,
+                tid: &str,
+                aid: &str,
+                role: AgentRole,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.acquire_track_lock(pid, tid, aid, role)
+            }
+            fn release_track_lock(
+                &self,
+                pid: &str,
+                tid: &str,
+                aid: &str,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.release_track_lock(pid, tid, aid)
+            }
+            fn import_media_paths(
+                &self,
+                pid: &str,
+                paths: Vec<(String, Option<String>)>,
+            ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
+                self.inner.import_media_paths(pid, paths)
+            }
+            fn transcribe_media(
+                &self,
+                pid: &str,
+                mid: &str,
+                lang: Option<String>,
+            ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
+                self.inner.transcribe_media(pid, mid, lang)
+            }
+            fn extract_keyframes(
+                &self,
+                pid: &str,
+                mid: &str,
+                ts: Vec<f64>,
+            ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
+                self.inner.extract_keyframes(pid, mid, ts)
+            }
+            fn capture_preview_frame(
+                &self,
+                pid: &str,
+                ts: f64,
+            ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.capture_preview_frame(pid, ts)
+            }
+            fn capture_preview_frames(
+                &self,
+                pid: &str,
+                timestamps_sec: Vec<f64>,
+            ) -> BoxFuture<'_, Result<Vec<Result<CapturedFrame, AgentError>>, AgentError>>
+            {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                self.batch_timestamps_len
+                    .fetch_add(timestamps_sec.len(), Ordering::SeqCst);
+                let pid = pid.to_string();
+                Box::pin(async move {
+                    let mut out = Vec::with_capacity(timestamps_sec.len());
+                    for ts in timestamps_sec {
+                        out.push(self.inner.capture_preview_frame(&pid, ts).await);
+                    }
+                    Ok(out)
+                })
+            }
+            fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
+                self.inner.list_brands()
+            }
+            fn get_brand(&self, bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
+                self.inner.get_brand(bid)
+            }
+            fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
+                self.inner.list_assets()
+            }
+            fn save_asset(
+                &self,
+                a: SavedCodeAsset,
+            ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
+                self.inner.save_asset(a)
+            }
+            fn start_export(
+                &self,
+                pid: &str,
+                req: ExportRequest,
+            ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
+                self.inner.start_export(pid, req)
+            }
+            fn emit_cursor_pulse(
+                &self,
+                pid: &str,
+                aid: &str,
+                role: AgentRole,
+                anchor: &str,
+                label: &str,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.emit_cursor_pulse(pid, aid, role, anchor, label)
+            }
+            fn emit_playhead_seek(
+                &self,
+                pid: &str,
+                t: f64,
+                aid: &str,
+                role: AgentRole,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.emit_playhead_seek(pid, t, aid, role)
+            }
+        }
+
+        let proj = Project::new_default("review_sheets_batch", AspectPreset::Vertical9x16);
+        let pid = proj.id.clone();
+        let mut engine = ProjectEngine::new(proj);
+        let meta = CommandMeta::default();
+        for (idx, start) in [0.0, 3.0, 6.0].iter().enumerate() {
+            engine
+                .apply(
+                    TimelineCommand::PlaceGfx {
+                        track_id: "g1".into(),
+                        clip_id: format!("g1-scene-{idx}"),
+                        label: format!("Scene {idx}"),
+                        start_sec: *start,
+                        duration_sec: 3.0,
+                        gfx: GfxInstance {
+                            asset_id: None,
+                            props: json!({}),
+                            inline_html: Some(format!(r#"<div class="clip">Scene {idx}</div>"#)),
+                            motion_assertions: Vec::new(),
+                        },
+                    },
+                    meta.clone(),
+                )
+                .unwrap();
+        }
+
+        let backend = BatchCountingBackend {
+            inner: ExecMockBackend {
+                engine: RwLock::new(engine),
+                keyframes: Vec::new(),
+                assets: Vec::new(),
+            },
+            single_calls: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            batch_timestamps_len: AtomicUsize::new(0),
+        };
+
+        let out = execute_tool(
+            &backend,
+            "preview.capture_review_sheets",
+            json!({
+                "project_id": pid,
+                "modes": ["cut_seams", "beats", "phone_360"],
+                "include_hook": true
+            }),
+            meta,
+        )
+        .await
+        .expect("capture_review_sheets must succeed");
+
+        assert_eq!(
+            backend.single_calls.load(Ordering::SeqCst),
+            0,
+            "preview.capture_review_sheets must not call single-frame capture_preview_frame"
+        );
+        assert_eq!(
+            backend.batch_calls.load(Ordering::SeqCst),
+            1,
+            "preview.capture_review_sheets must invoke capture_preview_frames exactly once across all modes"
+        );
+        assert!(
+            backend.batch_timestamps_len.load(Ordering::SeqCst) > 10,
+            "expected flattened multi-mode timestamps in single batch"
+        );
+        assert_eq!(out.images_png_base64.len(), 3);
     }
 
     #[test]

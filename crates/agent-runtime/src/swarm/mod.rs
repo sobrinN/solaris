@@ -1,6 +1,7 @@
 mod deterministic;
 mod inspector;
 mod llm;
+mod media_prep;
 mod progress;
 mod qa;
 mod refine;
@@ -39,6 +40,7 @@ use llm::{
     run_programmatic_scene_worker,
 };
 pub(crate) use llm::{route_models, strip_json_fence};
+use media_prep::{SWARM_TRANSCRIBE_CONCURRENCY, collect_document_excerpts, transcribe_media_batch};
 use progress::{SwarmProgressTracker, lerp_progress};
 use request::timeline_has_clips;
 use speech::{is_music_or_sfx_asset, narrated_transcript_present, narration_expected};
@@ -861,15 +863,25 @@ where
             )),
         );
 
+        let outcomes = match transcribe_media_batch(
+            backend.as_ref(),
+            &project_id,
+            untranscribed_speech,
+            SWARM_TRANSCRIBE_CONCURRENCY,
+            &cancel,
+            |done, total| {
+                tracker.advance(lerp_progress(0.07, 0.12, done, total), None);
+            },
+        )
+        .await
+        {
+            Ok(outcomes) => outcomes,
+            Err(AgentError::Cancelled) => return tracker.finish_cancelled(),
+            Err(err) => return tracker.finish_failed(err.to_string()),
+        };
+
         let mut transcribed_any = false;
-        for (idx, mid) in untranscribed_speech.into_iter().enumerate() {
-            if cancel.is_cancelled() {
-                return tracker.finish_cancelled();
-            }
-            let tr_res = tokio::select! {
-                _ = cancel.cancelled() => return tracker.finish_cancelled(),
-                r = backend.transcribe_media(&project_id, &mid, None) => r,
-            };
+        for (mid, tr_res) in outcomes {
             match tr_res {
                 Ok(words) if !words.is_empty() => {
                     transcribed_any = true;
@@ -909,7 +921,6 @@ where
                     );
                 }
             }
-            tracker.advance(lerp_progress(0.07, 0.12, idx + 1, total_speech), None);
         }
         if transcribed_any && let Ok(updated) = backend.get_project(&project_id).await {
             project = updated;
@@ -1062,6 +1073,7 @@ where
         };
     });
 
+    let mut shared_documents: Option<Arc<[serde_json::Value]>> = None;
     let plan = if use_openrouter {
         match build_openrouter_director_plan(
             &backend,
@@ -1082,11 +1094,15 @@ where
             &assets,
             &req.prompt,
             req.approved_plan.as_ref(),
+            None,
             &cancel,
         )
         .await
         {
-            Ok(p) => p,
+            Ok((p, docs)) => {
+                shared_documents = Some(docs);
+                p
+            }
             Err(AgentError::Cancelled) => {
                 return tracker.finish_cancelled();
             }
@@ -1134,6 +1150,15 @@ where
         return tracker.finish_cancelled();
     }
 
+    if shared_documents.is_none() && use_openrouter && !openrouter_unrecoverable {
+        match collect_document_excerpts(backend.as_ref(), &project, &cancel).await {
+            Ok(docs) => shared_documents = Some(Arc::from(docs)),
+            Err(AgentError::Cancelled) => return tracker.finish_cancelled(),
+            Err(_) => shared_documents = Some(Arc::from(Vec::new())),
+        }
+    }
+    let shared_documents: Arc<[serde_json::Value]> =
+        shared_documents.unwrap_or_else(|| Arc::from(Vec::new()));
     let max_turns = req.max_turns_per_worker.unwrap_or(6).clamp(1, 14);
     let mut specialist_errors: Vec<String> = Vec::new();
 
@@ -1168,6 +1193,7 @@ where
             &brand,
             &assets,
             &plan,
+            shared_documents.as_ref(),
             max_turns,
             &cancel,
             &ops_counter,
@@ -1439,6 +1465,7 @@ where
                     brand.clone(),
                     assets.clone(),
                     plan.clone(),
+                    shared_documents.clone(),
                     &["v2"],
                     "broll-01",
                     AgentRole::BRoll,
@@ -1475,6 +1502,7 @@ where
                     brand.clone(),
                     assets.clone(),
                     plan.clone(),
+                    shared_documents.clone(),
                     &["fx"],
                     "grade-01",
                     AgentRole::Grade,
@@ -1511,6 +1539,7 @@ where
                     brand.clone(),
                     assets.clone(),
                     caps_plan,
+                    shared_documents.clone(),
                     &["t1"],
                     "caps-01",
                     AgentRole::Caps,
@@ -1571,6 +1600,7 @@ where
                     brand.clone(),
                     assets.clone(),
                     plan.clone(),
+                    shared_documents.clone(),
                     &["g1", "t2"],
                     "gfx-01",
                     AgentRole::Gfx,
@@ -1605,6 +1635,7 @@ where
                     brand.clone(),
                     assets.clone(),
                     plan.clone(),
+                    shared_documents.clone(),
                     &["a2"],
                     "mix-01",
                     AgentRole::Mix,
@@ -1688,6 +1719,7 @@ where
                 brand.clone(),
                 assets.clone(),
                 plan.clone(),
+                shared_documents.clone(),
                 &["g1"],
                 "gfx-01",
                 AgentRole::Gfx,
@@ -1781,6 +1813,7 @@ where
                 progress_range: (QA_START, QA_END),
             },
             Some(&tracker),
+            Some(shared_documents.clone()),
         )
         .await;
         if let Some(diag) = format_qa_diagnostics(&qa) {
@@ -2078,6 +2111,7 @@ async fn run_spine_stage(
     brand: &BrandPlaybook,
     assets: &[SavedCodeAsset],
     plan: &DirectorPlan,
+    attached_documents: &[serde_json::Value],
     max_turns: usize,
     cancel: &CancellationToken,
     ops_counter: &Arc<AtomicU32>,
@@ -2138,6 +2172,7 @@ async fn run_spine_stage(
             ),
             max_turns,
             SwarmRunMode::Generate,
+            Some(attached_documents),
             cancel,
             ops_counter,
         )
@@ -2503,6 +2538,7 @@ async fn run_specialist_with_locks(
     brand: BrandPlaybook,
     assets: Vec<SavedCodeAsset>,
     plan: DirectorPlan,
+    attached_documents: Arc<[serde_json::Value]>,
     lock_tracks: &[&'static str],
     agent_id: &'static str,
     role: AgentRole,
@@ -2594,6 +2630,7 @@ async fn run_specialist_with_locks(
             &instruction,
             max_turns,
             SwarmRunMode::Generate,
+            Some(attached_documents.as_ref()),
             &cancel,
             &ops_counter,
         )
