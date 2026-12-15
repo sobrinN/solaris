@@ -31,6 +31,7 @@ import { SolarDialog } from "./components/ui/SolarDialog";
 import { inferCanvasFromVideo } from "./lib/canvasMatch";
 import { PreEditorChat } from "./components/chat/PreEditorChat";
 import { SolarisWordmark } from "./components/SolarisBrand";
+import { SolarLiveRegion } from "./components/ui/SolarLiveRegion";
 import { createEngineClient } from "./lib/engineBridge";
 
 const StudioWorkspace = lazy(() => import("./components/studio/StudioWorkspace"));
@@ -915,15 +916,16 @@ export function App() {
                 value={authTokenInput}
                 onChange={(e) => setAuthTokenInput(e.target.value)}
                 placeholder="Enter SOLARIS_AUTH_TOKEN"
-                className="w-full rounded-xl border border-border-control bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-text-muted focus:border-laranja-criacao focus:outline-none"
+                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-text-muted"
               />
             </div>
           </div>
-          {authError && (
-            <div className="mt-3 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-xs text-areia">
-              {authError}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="mt-3 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-xs text-areia"
+          >
+            {authError}
+          </SolarLiveRegion>
           <div className="mt-5 flex justify-end">
             <button
               type="submit"

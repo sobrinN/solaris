@@ -20,6 +20,8 @@ import {
 import type { AspectPreset, Project, ProjectSummary } from "@solaris/engine-client";
 import { focusFirstInContainer } from "../../lib/focusManagement";
 import { usePopoverFocus } from "../../lib/usePopoverFocus";
+import { SolarLiveRegion } from "../ui/SolarLiveRegion";
+import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 const PROJECT_MANAGER_PANEL_ID = "solaris-project-manager-popover";
 
@@ -281,7 +283,7 @@ export function ProjectManagerPopover({
                   value={renameDraft}
                   onChange={(e) => setRenameDraft(e.target.value)}
                   disabled={busyId === "rename"}
-                  className="min-w-0 flex-1 rounded-lg border border-laranja-criacao/60 bg-carbono px-2.5 py-1 text-xs text-areia outline-none"
+                  className="solaris-focus-ring min-w-0 flex-1 rounded-lg border border-laranja-criacao/60 bg-carbono px-2.5 py-1 text-xs text-areia"
                   placeholder="Project name"
                 />
                 <button
@@ -372,8 +374,9 @@ export function ProjectManagerPopover({
               <Sparkles className="h-3.5 w-3.5 text-amarelo-ideias" />
               <span>New Project</span>
             </button>
-            <button
-              type="button"
+            <SolarToggleButton
+              mode="expanded"
+              active={creatingBlank}
               onClick={() => setCreatingBlank((v) => !v)}
               className={`flex h-8 items-center gap-1 rounded-full border px-3 text-xs transition-colors motion-reduce:transition-none ${
                 creatingBlank
@@ -381,9 +384,9 @@ export function ProjectManagerPopover({
                   : "border-border-control bg-void/65 text-areia/80 hover:bg-accent hover:text-areia"
               }`}
             >
-              <Plus className="h-3.5 w-3.5 text-laranja-criacao" />
+              <Plus className="h-3.5 w-3.5 text-laranja-criacao" aria-hidden="true" />
               <span>Blank</span>
-            </button>
+            </SolarToggleButton>
           </div>
 
           {/* Inline Quick Blank Project Creator */}
@@ -398,14 +401,14 @@ export function ProjectManagerPopover({
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder="Untitled project name..."
-                className="w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1.5 text-xs text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
+                className="solaris-focus-ring w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1.5 text-xs text-areia placeholder:text-text-muted"
               />
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1">
+                <SolarToggleGroup label="Aspect ratio" className="flex items-center gap-1">
                   {ASPECT_OPTIONS.map((opt) => (
-                    <button
+                    <SolarToggleButton
                       key={opt.value}
-                      type="button"
+                      active={newAspect === opt.value}
                       onClick={() => setNewAspect(opt.value)}
                       className={`rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums transition-colors motion-reduce:transition-none ${
                         newAspect === opt.value
@@ -414,9 +417,9 @@ export function ProjectManagerPopover({
                       }`}
                     >
                       {opt.label}
-                    </button>
+                    </SolarToggleButton>
                   ))}
-                </div>
+                </SolarToggleGroup>
                 <button
                   type="submit"
                   disabled={busyId === "create"}
@@ -428,11 +431,12 @@ export function ProjectManagerPopover({
             </form>
           )}
 
-          {errorMsg && (
-            <div className="mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-2.5 py-1.5 text-[11px] text-areia">
-              {errorMsg}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-2.5 py-1.5 text-[11px] text-areia"
+          >
+            {errorMsg}
+          </SolarLiveRegion>
 
           {/* Project List Header & Search */}
           <div className="mt-3 border-t border-areia/10 pt-2.5">
@@ -449,7 +453,7 @@ export function ProjectManagerPopover({
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Filter projects..."
-                  className="w-full rounded-xl border border-border-control bg-void/75 py-1.5 pr-3 pl-8 text-xs text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
+                  className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/75 py-1.5 pr-3 pl-8 text-xs text-areia placeholder:text-text-muted"
                 />
               </div>
             )}
@@ -473,13 +477,15 @@ export function ProjectManagerPopover({
                           : "border-transparent bg-void/45 text-areia/85 hover:border-areia/12 hover:bg-accent"
                       }`}
                     >
-                      <button
-                        type="button"
+                      <SolarToggleButton
+                        mode="current"
+                        active={isCurrent}
                         disabled={busyId !== null}
                         onClick={() => void handleSwitchProject(proj.id)}
                         className="flex min-w-0 flex-1 items-center gap-2 text-left"
                       >
                         <span
+                          aria-hidden="true"
                           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                             isCurrent ? "bg-laranja-criacao" : "bg-areia/20"
                           }`}
@@ -502,7 +508,7 @@ export function ProjectManagerPopover({
                             )}
                           </div>
                         </div>
-                      </button>
+                      </SolarToggleButton>
 
                       <div className="flex shrink-0 items-center gap-1">
                         {isConfirming ? (

@@ -50,9 +50,33 @@ samp {
   font-variant-numeric: tabular-nums;
 }
 
-:focus-visible {
-  outline: 2px solid var(--color-laranja-criacao);
-  outline-offset: 2px;
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--color-laranja-criacao);
+    outline-offset: 2px;
+  }
+}
+
+@utility solaris-focus-ring {
+  &:focus-visible {
+    outline: 2px solid var(--color-laranja-criacao);
+    outline-offset: 2px;
+  }
+}
+
+@utility solaris-focus-within {
+  &:has(:focus-visible) {
+    outline: 2px solid var(--color-laranja-criacao);
+    outline-offset: 2px;
+  }
+}
+
+@utility solaris-focus-inset {
+  &:focus-visible {
+    outline: 2px solid var(--color-areia);
+    outline-offset: -2px;
+    box-shadow: inset 0 0 0 4px var(--color-void);
+  }
 }
 
 /* Native <dialog> reset for SolarDialog modal & drawer overlays */
