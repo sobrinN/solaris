@@ -1,4 +1,5 @@
 import type { ColorGrade, RgbTriplet } from "@solaris/engine-client";
+import lookPresetsManifest from "../../../../crates/core-ir/data/look_presets.json" with { type: "json" };
 
 export interface ColorLookPreset {
   id: string;
@@ -8,142 +9,93 @@ export interface ColorLookPreset {
   grade: Omit<ColorGrade, "lut_path" | "lut_intensity">;
 }
 
+interface LookPresetUiMeta {
+  description: string;
+  swatchColors: [string, string, string];
+}
+
 const ZERO_RGB: RgbTriplet = { r: 0, g: 0, b: 0 };
 
+const LOOK_PRESET_UI_META: Readonly<Record<string, LookPresetUiMeta>> = {
+  "solar-warm": {
+    description: "Warm amber highlights with rich obsidian lows",
+    swatchColors: ["#1A0E0E", "#F05A00", "#F7B733"],
+  },
+  "teal-orange": {
+    description: "Cool teal shadows with warm skin-tone highlights",
+    swatchColors: ["#0F2933", "#38BDF8", "#F05A00"],
+  },
+  "noir-contrast": {
+    description: "Bold editorial contrast with controlled chroma and film grain",
+    swatchColors: ["#080404", "#525252", "#F7F5EF"],
+  },
+  "clean-editorial": {
+    description: "Clean skin tones and balanced Rec.709 punch",
+    swatchColors: ["#1F1F1F", "#60A5FA", "#34D399"],
+  },
+  "vintage-film": {
+    description: "Warm faded film print with organic grain and vignette",
+    swatchColors: ["#2A1B14", "#D97706", "#FDE68A"],
+  },
+};
+
+const NATURAL_LOOK_PRESET: ColorLookPreset = {
+  id: "natural",
+  label: "Natural",
+  description: "Neutral reference grade",
+  swatchColors: ["#1F1F1F", "#6B6560", "#F7F5EF"],
+  grade: {
+    lift: { ...ZERO_RGB },
+    gamma: { ...ZERO_RGB },
+    gain: { ...ZERO_RGB },
+    temp: 0,
+    tint: 0,
+    contrast: 1,
+    saturation: 1,
+    exposure: 0,
+    vignette: 0,
+    grain: 0,
+    look_preset: null,
+  },
+};
+
 /**
- * Canonical look presets unified with `crates/media-engine/src/export.rs` `NAMED_LOOK_PRESETS`.
+ * Canonical look presets loaded from `crates/core-ir/data/look_presets.json`
+ * (shared with `solaris_core_ir::NAMED_LOOK_PRESETS`).
  * Presets other than `"natural"` store their additive/multiplicative delta values in `grade`
  * so `resolveEffectiveColorGrade` and Rust's `resolve_effective_color_grade` stay 1:1.
  */
 export const COLOR_LOOK_PRESETS: readonly ColorLookPreset[] = [
-  {
-    id: "natural",
-    label: "Natural",
-    description: "Neutral reference grade",
-    swatchColors: ["#1F1F1F", "#6B6560", "#F7F5EF"],
-    grade: {
-      lift: { ...ZERO_RGB },
-      gamma: { ...ZERO_RGB },
-      gain: { ...ZERO_RGB },
-      temp: 0,
-      tint: 0,
-      contrast: 1,
-      saturation: 1,
-      exposure: 0,
-      vignette: 0,
-      grain: 0,
-      look_preset: null,
-    },
-  },
-  {
-    id: "solar-warm",
-    label: "Solar Warm",
-    description: "Warm amber highlights with rich obsidian lows",
-    swatchColors: ["#1A0E0E", "#F05A00", "#F7B733"],
-    grade: {
-      lift: { r: 0.01, g: 0, b: -0.02 },
-      gamma: { r: 0.02, g: 0.01, b: -0.02 },
-      gain: { r: 0.06, g: 0.02, b: -0.04 },
-      temp: 0.35,
-      tint: 0,
-      contrast: 1.06,
-      saturation: 1.1,
-      exposure: 0,
-      vignette: 0.15,
-      grain: 0,
-      look_preset: "solar-warm",
-    },
-  },
-  {
-    id: "teal-orange",
-    label: "Teal & Orange",
-    description: "Cool teal shadows with warm skin-tone highlights",
-    swatchColors: ["#0F2933", "#38BDF8", "#F05A00"],
-    grade: {
-      lift: { r: -0.05, g: 0.02, b: 0.06 },
-      gamma: { r: 0.01, g: 0, b: -0.01 },
-      gain: { r: 0.07, g: 0.01, b: -0.05 },
-      temp: 0.15,
-      tint: -0.05,
-      contrast: 1.1,
-      saturation: 1.12,
-      exposure: 0,
-      vignette: 0.2,
-      grain: 0,
-      look_preset: "teal-orange",
-    },
-  },
-  {
-    id: "noir-contrast",
-    label: "Noir Contrast",
-    description: "Bold editorial contrast with controlled chroma and film grain",
-    swatchColors: ["#080404", "#525252", "#F7F5EF"],
-    grade: {
-      lift: { r: -0.02, g: -0.02, b: -0.02 },
-      gamma: { ...ZERO_RGB },
-      gain: { r: 0.04, g: 0.04, b: 0.04 },
-      temp: 0,
-      tint: 0,
-      contrast: 1.32,
-      saturation: 0.12,
-      exposure: -0.08,
-      vignette: 0.45,
-      grain: 0.25,
-      look_preset: "noir-contrast",
-    },
-  },
-  {
-    id: "clean-editorial",
-    label: "Clean Editorial",
-    description: "Clean skin tones and balanced Rec.709 punch",
-    swatchColors: ["#1F1F1F", "#60A5FA", "#34D399"],
-    grade: {
-      lift: { ...ZERO_RGB },
-      gamma: { ...ZERO_RGB },
-      gain: { r: 0.01, g: 0.01, b: 0.01 },
-      temp: 0,
-      tint: 0,
-      contrast: 1.05,
-      saturation: 1.03,
-      exposure: 0.05,
-      vignette: 0.05,
-      grain: 0,
-      look_preset: "clean-editorial",
-    },
-  },
-  {
-    id: "vintage-film",
-    label: "Vintage Film",
-    description: "Warm faded film print with organic grain and vignette",
-    swatchColors: ["#2A1B14", "#D97706", "#FDE68A"],
-    grade: {
-      lift: { r: 0.03, g: 0.02, b: 0.01 },
-      gamma: { r: 0.03, g: 0.01, b: -0.02 },
-      gain: { r: 0.02, g: 0.01, b: -0.03 },
-      temp: 0.2,
-      tint: 0.05,
-      contrast: 0.94,
-      saturation: 0.85,
-      exposure: 0,
-      vignette: 0.3,
-      grain: 0.35,
-      look_preset: "vintage-film",
-    },
-  },
+  NATURAL_LOOK_PRESET,
+  ...lookPresetsManifest.presets.map((preset): ColorLookPreset => {
+    const uiMeta = LOOK_PRESET_UI_META[preset.id] ?? {
+      description: preset.label,
+      swatchColors: ["#1F1F1F", "#6B6560", "#F7F5EF"] as [string, string, string],
+    };
+    return {
+      id: preset.id,
+      label: preset.label,
+      description: uiMeta.description,
+      swatchColors: uiMeta.swatchColors,
+      grade: {
+        lift: { ...preset.lift },
+        gamma: { ...preset.gamma },
+        gain: { ...preset.gain },
+        temp: preset.temp,
+        tint: preset.tint,
+        contrast: preset.contrast_mul,
+        saturation: preset.saturation_mul,
+        exposure: preset.exposure_delta,
+        vignette: preset.vignette_default,
+        grain: preset.grain_default,
+        look_preset: preset.id,
+      },
+    };
+  }),
 ];
 
-export const LEGACY_LOOK_ALIASES: Readonly<Record<string, string | null>> = {
-  natural: null,
-  solar_warm: "solar-warm",
-  golden_hour: "solar-warm",
-  teal_orange: "teal-orange",
-  noir_contrast: "noir-contrast",
-  obsidian_film: "noir-contrast",
-  high_contrast: "noir-contrast",
-  clean_editorial: "clean-editorial",
-  crisp_broadcast: "clean-editorial",
-  vintage_film: "vintage-film",
-};
+export const LEGACY_LOOK_ALIASES: Readonly<Record<string, string | null>> =
+  lookPresetsManifest.legacy_aliases;
 
 const CANONICAL_LOOK_IDS = new Set(
   COLOR_LOOK_PRESETS.filter((preset) => preset.id !== "natural").map((preset) => preset.id),
