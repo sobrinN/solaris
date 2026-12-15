@@ -98,35 +98,20 @@ export function AiSettingsModal({
 
   const copyText = (id: string, text: string, label?: string) => {
     const announcement = label ? `${label} copied to clipboard` : "Copied to clipboard";
-    const fallbackCopy = () => {
-      try {
-        const area = document.createElement("textarea");
-        area.value = text;
-        area.style.position = "fixed";
-        area.style.opacity = "0";
-        document.body.appendChild(area);
-        area.select();
-        document.execCommand("copy");
-        area.remove();
+    if (!navigator.clipboard?.writeText) {
+      setErrorMsg("Clipboard access denied. Copy the command manually.");
+      return;
+    }
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
         setCopiedId(id);
         announce(announcement, "polite");
         setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
-      } catch {
+      })
+      .catch(() => {
         setErrorMsg("Clipboard access denied. Copy the command manually.");
-      }
-    };
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          setCopiedId(id);
-          announce(announcement, "polite");
-          setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
-        })
-        .catch(fallbackCopy);
-    } else {
-      fallbackCopy();
-    }
+      });
   };
 
   const handleSaveKey = async (e: FormEvent) => {
