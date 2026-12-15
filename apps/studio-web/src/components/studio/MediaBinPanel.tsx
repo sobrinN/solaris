@@ -209,7 +209,7 @@ export function MediaBinPanel({
                     }}
                     aria-label={`Remove ${media.name} from project`}
                     title="Remove media from project"
-                    className="rounded-md p-1 text-areia/40 transition-colors hover:bg-vermelho-foco/20 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao motion-reduce:transition-none"
+                    className="rounded-md p-1 text-icon-muted transition-colors hover:bg-vermelho-foco/20 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao motion-reduce:transition-none"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -221,7 +221,7 @@ export function MediaBinPanel({
                     value={media.role_hint}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) => void onUpdateRole(media.id, e.target.value)}
-                    className="h-6 rounded-md border border-areia/12 bg-carbono px-1.5 text-[10px] text-areia/85 focus:border-laranja-criacao focus:outline-none"
+                    className="solaris-focus-ring h-6 rounded-md border border-border-control bg-carbono px-1.5 text-[10px] text-areia/85"
                   >
                     {ROLE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>

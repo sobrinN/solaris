@@ -319,7 +319,7 @@ export function BroadcastScopes({
         <div className="flex min-h-0 flex-1 flex-col gap-1">
           <div className="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-areia/55">
             <span className="truncate">Waveform · Luma</span>
-            <span className="tabular-nums text-areia/40">IRE</span>
+            <span className="tabular-nums text-text-muted">IRE</span>
           </div>
           <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95">
             <canvas
@@ -411,7 +411,7 @@ export function BroadcastScopes({
               </div>
             </div>
           </div>
-          <div className="relative ml-11 h-2.5 tabular-nums text-[8px] text-areia/45">
+          <div className="relative ml-11 h-2.5 tabular-nums text-[8px] text-text-muted">
             <span className="absolute left-0">-36</span>
             <span className="absolute left-[33.3%] -translate-x-1/2">-24</span>
             <span className="absolute left-[61.1%] -translate-x-1/2 font-semibold text-amarelo-ideias/85">-14</span>

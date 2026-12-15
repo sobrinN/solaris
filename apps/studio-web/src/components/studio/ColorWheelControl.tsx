@@ -185,7 +185,7 @@ export function ColorWheelControl({
           draggedRef.current = false;
         }}
         title="Drag to grade · Arrow/Page keys to nudge · Home or double-click to reset"
-        className="relative h-16 w-16 cursor-crosshair select-none rounded-full border border-areia/15 shadow-[inset_0_2px_12px_rgba(0,0,0,0.88)] focus-visible:outline-2 focus-visible:outline-laranja-criacao xl:h-[70px] xl:w-[70px]"
+        className="relative h-16 w-16 cursor-crosshair select-none rounded-full border border-border-control shadow-[inset_0_2px_12px_rgba(0,0,0,0.88)] focus-visible:outline-2 focus-visible:outline-laranja-criacao xl:h-[70px] xl:w-[70px]"
         style={{
           background:
             "radial-gradient(circle at center, rgba(8,4,4,0.88) 0%, rgba(16,10,10,0.68) 46%, rgba(8,4,4,0.12) 100%), conic-gradient(from 90deg, #ff4d4d 0deg, #f7b733 60deg, #34d399 120deg, #38bdf8 180deg, #60a5fa 240deg, #a78bfa 300deg, #ff4d4d 360deg)",
@@ -204,10 +204,9 @@ export function ColorWheelControl({
           }}
         />
       </div>
-
       <span
         className={`tabular-nums text-[9px] leading-none ${
-          isOffset ? "font-medium text-amarelo-ideias" : "text-areia/40"
+          isOffset ? "font-medium text-amarelo-ideias" : "text-text-muted"
         }`}
       >
         {offsetMag.toFixed(2)}
@@ -270,7 +269,7 @@ export function ColorWheelControl({
                     onCommit?.(latestRef.current);
                   }
                 }}
-                className="h-5 w-full min-w-0 rounded border border-areia/12 bg-carbono/90 px-1 text-right text-[9px] tabular-nums text-areia focus:border-laranja-criacao focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                className="h-5 w-full min-w-0 rounded border border-border-control bg-carbono/90 px-1 text-right text-[9px] tabular-nums text-areia focus:border-laranja-criacao focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
               />
             </div>
           );

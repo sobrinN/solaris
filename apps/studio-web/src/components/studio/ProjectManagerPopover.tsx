@@ -11,6 +11,8 @@ import {
   X,
 } from "lucide-react";
 import type { AspectPreset, Project, ProjectSummary } from "@solaris/engine-client";
+import { SolarLiveRegion } from "../ui/SolarLiveRegion";
+import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 interface ProjectManagerPopoverProps {
   currentProject: Project;
@@ -214,7 +216,7 @@ export function ProjectManagerPopover({
         className={`flex h-7 max-w-[280px] items-center gap-1.5 rounded-full border px-2.5 text-[11px] transition-colors motion-reduce:transition-none ${
           open
             ? "border-laranja-criacao/65 bg-accent text-areia"
-            : "border-areia/10 bg-void/70 text-areia/90 hover:border-areia/28 hover:bg-accent"
+            : "border-border-control bg-void/70 text-areia/90 hover:border-areia/50 hover:bg-accent"
         }`}
       >
         <FolderKanban className="h-3 w-3 shrink-0 text-laranja-criacao" />
@@ -226,7 +228,7 @@ export function ProjectManagerPopover({
           r{currentProject.revision}
         </span>
         <ChevronDown
-          className={`h-3 w-3 shrink-0 text-areia/55 transition-transform duration-150 motion-reduce:transition-none ${
+          className={`h-3 w-3 shrink-0 text-icon-muted transition-transform duration-150 motion-reduce:transition-none ${
             open ? "rotate-180 text-areia" : ""
           }`}
         />
@@ -255,13 +257,13 @@ export function ProjectManagerPopover({
                   value={renameDraft}
                   onChange={(e) => setRenameDraft(e.target.value)}
                   disabled={busyId === "rename"}
-                  className="min-w-0 flex-1 rounded-lg border border-laranja-criacao/60 bg-carbono px-2.5 py-1 text-xs text-areia outline-none"
+                  className="solaris-focus-ring min-w-0 flex-1 rounded-lg border border-laranja-criacao/60 bg-carbono px-2.5 py-1 text-xs text-areia"
                   placeholder="Project name"
                 />
                 <button
                   type="submit"
                   disabled={busyId === "rename" || !renameDraft.trim()}
-                  className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-primary text-areia disabled:opacity-40"
+                  className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-primary text-primary-ink disabled:opacity-40"
                   aria-label="Save project name"
                 >
                   <Check className="h-3.5 w-3.5" />
@@ -272,7 +274,7 @@ export function ProjectManagerPopover({
                     setRenaming(false);
                     setRenameDraft(currentProject.name);
                   }}
-                  className="grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-areia/12 text-areia/65 hover:text-areia"
+                  className="grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-border-control text-areia/65 hover:text-areia"
                   aria-label="Cancel rename"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -291,7 +293,7 @@ export function ProjectManagerPopover({
                       setRenameDraft(currentProject.name);
                       setRenaming(true);
                     }}
-                    className="flex shrink-0 items-center gap-1 rounded-full border border-areia/12 px-2 py-0.5 text-[10px] text-areia/75 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia"
+                    className="flex shrink-0 items-center gap-1 rounded-full border border-border-control px-2 py-0.5 text-[10px] text-areia/75 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia"
                   >
                     <Pencil className="h-2.5 w-2.5 text-amarelo-ideias" />
                     <span>Rename</span>
@@ -311,7 +313,7 @@ export function ProjectManagerPopover({
                         disabled={busyId !== null}
                         onClick={() => setConfirmDeleteId(null)}
                         aria-label="Cancel delete"
-                        className="grid h-5 w-5 place-items-center rounded-full border border-areia/12 text-areia/65 hover:text-areia"
+                        className="grid h-5 w-5 place-items-center rounded-full border border-border-control text-areia/65 hover:text-areia"
                       >
                         <X className="h-2.5 w-2.5" />
                       </button>
@@ -323,7 +325,7 @@ export function ProjectManagerPopover({
                       onClick={() => setConfirmDeleteId(`header:${currentProject.id}`)}
                       title="Delete current project"
                       aria-label="Delete current project"
-                      className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-areia/12 text-areia/60 hover:border-vermelho-foco/60 hover:bg-vermelho-foco/15 hover:text-vermelho-foco disabled:opacity-40"
+                      className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-border-control text-icon-muted hover:border-vermelho-foco/60 hover:bg-vermelho-foco/15 hover:text-vermelho-foco disabled:opacity-40"
                     >
                       <Trash2 className="h-2.5 w-2.5" />
                     </button>
@@ -346,18 +348,19 @@ export function ProjectManagerPopover({
               <Sparkles className="h-3.5 w-3.5 text-amarelo-ideias" />
               <span>New Project</span>
             </button>
-            <button
-              type="button"
+            <SolarToggleButton
+              mode="expanded"
+              active={creatingBlank}
               onClick={() => setCreatingBlank((v) => !v)}
               className={`flex h-8 items-center gap-1 rounded-full border px-3 text-xs transition-colors motion-reduce:transition-none ${
                 creatingBlank
                   ? "border-laranja-criacao/60 bg-accent text-areia"
-                  : "border-areia/12 bg-void/65 text-areia/80 hover:bg-accent hover:text-areia"
+                  : "border-border-control bg-void/65 text-areia/80 hover:bg-accent hover:text-areia"
               }`}
             >
-              <Plus className="h-3.5 w-3.5 text-laranja-criacao" />
+              <Plus className="h-3.5 w-3.5 text-laranja-criacao" aria-hidden="true" />
               <span>Blank</span>
-            </button>
+            </SolarToggleButton>
           </div>
 
           {/* Inline Quick Blank Project Creator */}
@@ -372,14 +375,14 @@ export function ProjectManagerPopover({
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder="Untitled project name..."
-                className="w-full rounded-lg border border-areia/12 bg-carbono px-2.5 py-1.5 text-xs text-areia placeholder:text-areia/35 outline-none focus:border-laranja-criacao"
+                className="solaris-focus-ring w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1.5 text-xs text-areia placeholder:text-text-muted"
               />
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1">
+                <SolarToggleGroup label="Aspect ratio" className="flex items-center gap-1">
                   {ASPECT_OPTIONS.map((opt) => (
-                    <button
+                    <SolarToggleButton
                       key={opt.value}
-                      type="button"
+                      active={newAspect === opt.value}
                       onClick={() => setNewAspect(opt.value)}
                       className={`rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums transition-colors motion-reduce:transition-none ${
                         newAspect === opt.value
@@ -388,13 +391,13 @@ export function ProjectManagerPopover({
                       }`}
                     >
                       {opt.label}
-                    </button>
+                    </SolarToggleButton>
                   ))}
-                </div>
+                </SolarToggleGroup>
                 <button
                   type="submit"
                   disabled={busyId === "create"}
-                  className="rounded-full bg-primary px-3 py-1 text-[11px] font-medium text-areia hover:brightness-110 disabled:opacity-45"
+                  className="rounded-full bg-primary px-3 py-1 text-[11px] font-semibold text-primary-ink hover:brightness-110 disabled:opacity-45"
                 >
                   {busyId === "create" ? "Creating..." : "Create"}
                 </button>
@@ -402,35 +405,36 @@ export function ProjectManagerPopover({
             </form>
           )}
 
-          {errorMsg && (
-            <div className="mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-2.5 py-1.5 text-[11px] text-areia">
-              {errorMsg}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-2.5 py-1.5 text-[11px] text-areia"
+          >
+            {errorMsg}
+          </SolarLiveRegion>
 
           {/* Project List Header & Search */}
           <div className="mt-3 border-t border-areia/10 pt-2.5">
             <div className="mb-2 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/50">
               <span>All Projects</span>
-              <span className="tabular-nums text-areia/45">{projects.length}</span>
+              <span className="tabular-nums text-text-muted">{projects.length}</span>
             </div>
 
             {projects.length > 4 && (
               <div className="relative mb-2">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-areia/40" />
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-icon-muted" />
                 <input
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Filter projects..."
-                  className="w-full rounded-xl border border-areia/10 bg-void/75 py-1.5 pr-3 pl-8 text-xs text-areia placeholder:text-areia/35 outline-none focus:border-laranja-criacao/60"
+                  className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/75 py-1.5 pr-3 pl-8 text-xs text-areia placeholder:text-text-muted"
                 />
               </div>
             )}
 
             <div className="max-h-64 space-y-1 overflow-y-auto pr-0.5">
               {sortedProjects.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-areia/10 py-5 text-center text-[11px] text-areia/45">
+                <div className="rounded-xl border border-dashed border-areia/10 py-5 text-center text-[11px] text-text-muted">
                   No matching projects.
                 </div>
               ) : (
@@ -447,13 +451,15 @@ export function ProjectManagerPopover({
                           : "border-transparent bg-void/45 text-areia/85 hover:border-areia/12 hover:bg-accent"
                       }`}
                     >
-                      <button
-                        type="button"
+                      <SolarToggleButton
+                        mode="current"
+                        active={isCurrent}
                         disabled={busyId !== null}
                         onClick={() => void handleSwitchProject(proj.id)}
                         className="flex min-w-0 flex-1 items-center gap-2 text-left"
                       >
                         <span
+                          aria-hidden="true"
                           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                             isCurrent ? "bg-laranja-criacao" : "bg-areia/20"
                           }`}
@@ -476,7 +482,7 @@ export function ProjectManagerPopover({
                             )}
                           </div>
                         </div>
-                      </button>
+                      </SolarToggleButton>
 
                       <div className="flex shrink-0 items-center gap-1">
                         {isConfirming ? (
@@ -494,7 +500,7 @@ export function ProjectManagerPopover({
                               disabled={busyId !== null}
                               onClick={() => setConfirmDeleteId(null)}
                               aria-label="Cancel delete"
-                              className="grid h-6 w-6 place-items-center rounded-lg border border-areia/12 text-areia/65 hover:text-areia"
+                              className="grid h-6 w-6 place-items-center rounded-lg border border-border-control text-areia/65 hover:text-areia"
                             >
                               <X className="h-3 w-3" />
                             </button>
@@ -515,7 +521,7 @@ export function ProjectManagerPopover({
                               }}
                               title={`Delete ${proj.name}`}
                               aria-label={`Delete ${proj.name}`}
-                              className="grid h-6 w-6 place-items-center rounded-lg text-areia/35 opacity-70 transition-colors hover:bg-vermelho-foco/15 hover:text-vermelho-foco hover:opacity-100 group-hover:opacity-100 disabled:opacity-30 motion-reduce:transition-none"
+                              className="grid h-6 w-6 place-items-center rounded-lg text-icon-muted transition-colors hover:bg-vermelho-foco/15 hover:text-vermelho-foco disabled:opacity-30 motion-reduce:transition-none"
                             >
                               <Trash2 className="h-3 w-3" />
                             </button>
