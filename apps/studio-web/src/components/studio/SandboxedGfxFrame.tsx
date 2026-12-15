@@ -3,7 +3,6 @@ import type { SolarisEngineClient } from "@solaris/engine-client";
 
 interface SandboxedGfxFrameProps {
   client?: SolarisEngineClient;
-  ticketVersion?: number;
   doc: string;
   title: string;
   lazy?: boolean;
@@ -15,36 +14,27 @@ interface SandboxedGfxFrameProps {
   tabIndex?: number;
 }
 
-const MAX_CACHE_ENTRIES = 64;
-const sandboxUrlCache = new Map<string, Promise<string>>();
+const inFlightSandboxRegistrations = new Map<string, Promise<string>>();
 
 function getOrRegisterSandboxUrl(
   client: SolarisEngineClient,
-  ticketVersion: number,
   doc: string,
 ): Promise<string> {
-  const key = `${client.getBaseUrl()}:${ticketVersion}:${doc}`;
-  const cached = sandboxUrlCache.get(key);
-  if (cached) return cached;
+  const key = `${client.getBaseUrl()}:${doc}`;
+  const inFlight = inFlightSandboxRegistrations.get(key);
+  if (inFlight) return inFlight;
 
-  if (sandboxUrlCache.size >= MAX_CACHE_ENTRIES) {
-    const oldestKey = sandboxUrlCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      sandboxUrlCache.delete(oldestKey);
+  const pending = client.registerGfxSandbox(doc).finally(() => {
+    if (inFlightSandboxRegistrations.get(key) === pending) {
+      inFlightSandboxRegistrations.delete(key);
     }
-  }
-
-  const pending = client.registerGfxSandbox(doc).catch((err) => {
-    sandboxUrlCache.delete(key);
-    throw err;
   });
-  sandboxUrlCache.set(key, pending);
+  inFlightSandboxRegistrations.set(key, pending);
   return pending;
 }
 
 export function SandboxedGfxFrame({
   client,
-  ticketVersion = 0,
   doc,
   title,
   lazy = false,
@@ -59,12 +49,10 @@ export function SandboxedGfxFrame({
   const [visible, setVisible] = useState(!lazy);
   const [sandboxState, setSandboxState] = useState<{
     doc: string;
-    ticketVersion: number;
     url: string | null;
     fallbackSrcDoc: boolean;
   }>({
     doc,
-    ticketVersion,
     url: null,
     fallbackSrcDoc: !client,
   });
@@ -92,28 +80,27 @@ export function SandboxedGfxFrame({
   useEffect(() => {
     if (!visible) return;
     if (!client) {
-      setSandboxState({ doc, ticketVersion, url: null, fallbackSrcDoc: true });
+      setSandboxState({ doc, url: null, fallbackSrcDoc: true });
       return;
     }
     let cancelled = false;
-    void getOrRegisterSandboxUrl(client, ticketVersion, doc)
+    void getOrRegisterSandboxUrl(client, doc)
       .then((url) => {
         if (!cancelled) {
-          setSandboxState({ doc, ticketVersion, url, fallbackSrcDoc: false });
+          setSandboxState({ doc, url, fallbackSrcDoc: false });
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setSandboxState({ doc, ticketVersion, url: null, fallbackSrcDoc: true });
+          setSandboxState({ doc, url: null, fallbackSrcDoc: true });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [client, ticketVersion, doc, visible]);
+  }, [client, doc, visible]);
 
-  const isCurrent =
-    sandboxState.doc === doc && sandboxState.ticketVersion === ticketVersion;
+  const isCurrent = sandboxState.doc === doc;
   const resolvedUrl = isCurrent ? sandboxState.url : null;
   const useSrcDoc = !client || (isCurrent && sandboxState.fallbackSrcDoc);
 

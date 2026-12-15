@@ -77,7 +77,10 @@ export class SolarisEngineClient {
   private ticketExpiresAt = 0;
   private refreshTimer?: ReturnType<typeof setTimeout>;
   private readonly ticketListeners = new Set<() => void>();
-  private readonly gfxSandboxCache = new Map<string, { id: string; html: string }>();
+  private readonly gfxSandboxCache = new Map<
+    string,
+    { id: string; html: string; token?: string; expiresAt: number }
+  >();
   private readonly gfxLintCache = new Map<string, { html: string; report: GfxLintReport }>();
 
   constructor(options: EngineClientOptions = {}) {
@@ -136,6 +139,7 @@ export class SolarisEngineClient {
     this.authToken = trimmed || undefined;
     try {
       await this.establishSession(true);
+      this.gfxSandboxCache.clear();
     } catch (err) {
       this.authToken = prevToken;
       throw err;
@@ -348,19 +352,21 @@ export class SolarisEngineClient {
     return this.appendTicket(url);
   }
 
-  getGfxSandboxUrl(sandboxId: string): string {
-    return this.appendTicket(
-      `${this.baseUrl}/api/v1/gfx/sandbox/${encodeURIComponent(sandboxId)}`,
-    );
+  getGfxSandboxUrl(sandboxId: string, token?: string): string {
+    const base = `${this.baseUrl}/api/v1/gfx/sandbox/${encodeURIComponent(sandboxId)}`;
+    return token ? `${base}?token=${encodeURIComponent(token)}` : base;
   }
 
   async registerGfxSandbox(html: string): Promise<string> {
     const key = hashGfxHtml(html);
     const cached = this.gfxSandboxCache.get(key);
-    if (cached && cached.html === html) {
+    if (cached && cached.html === html && Date.now() < cached.expiresAt) {
       this.gfxSandboxCache.delete(key);
       this.gfxSandboxCache.set(key, cached);
-      return this.getGfxSandboxUrl(cached.id);
+      return this.getGfxSandboxUrl(cached.id, cached.token);
+    }
+    if (cached) {
+      this.gfxSandboxCache.delete(key);
     }
 
     const res = await this.request<GfxSandboxResponse>("/api/v1/gfx/sandbox", {
@@ -375,8 +381,18 @@ export class SolarisEngineClient {
         this.gfxSandboxCache.delete(oldestKey);
       }
     }
-    this.gfxSandboxCache.set(key, { id: res.id, html });
-    return this.getGfxSandboxUrl(res.id);
+    const ttlSec =
+      typeof res.expires_in_sec === "number" && res.expires_in_sec > 0
+        ? res.expires_in_sec
+        : 300;
+    const expiresAt = Date.now() + Math.floor(ttlSec * 1000 * 0.75);
+    this.gfxSandboxCache.set(key, {
+      id: res.id,
+      html,
+      token: res.token,
+      expiresAt,
+    });
+    return this.getGfxSandboxUrl(res.id, res.token);
   }
 
   getCachedGfxLint(html: string): GfxLintReport | undefined {

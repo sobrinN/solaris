@@ -575,6 +575,8 @@ export interface UpdateProjectMetadataRequest {
 export interface GfxSandboxResponse {
   id: string;
   path: string;
+  token?: string;
+  expires_in_sec?: number;
 }
 
 export type GfxLintSeverity = "error" | "warning";

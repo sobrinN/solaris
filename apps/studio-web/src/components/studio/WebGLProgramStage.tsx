@@ -224,7 +224,6 @@ interface CachedGL {
 
 export function WebGLProgramStage({
   client,
-  ticketVersion = 0,
   width,
   height,
   playheadStore,
@@ -1022,7 +1021,6 @@ export function WebGLProgramStage({
             >
               <SandboxedGfxFrame
                 client={client}
-                ticketVersion={ticketVersion}
                 doc={doc}
                 title={formatGfxOverlayTitle(clip.label)}
                 tabIndex={-1}

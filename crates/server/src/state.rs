@@ -26,6 +26,8 @@ use solaris_media_engine::{
 };
 
 const MAX_EPHEMERAL_TOKENS: usize = 256;
+const MAX_GFX_SANDBOX_TOKENS: usize = 512;
+const GFX_SANDBOX_TOKEN_TTL_SECS: u64 = 300;
 const MAX_GFX_SANDBOXES: usize = 128;
 const MAX_LOG_ENTRIES: usize = 500;
 const MAX_LOG_DETAILS_CHARS: usize = 12_000;
@@ -72,6 +74,13 @@ struct PersistedAgentCredentials {
 
 #[derive(Clone)]
 pub struct MediaTicketEntry {
+    pub expires_at: DateTime<Utc>,
+    pub session_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct GfxSandboxTokenEntry {
+    pub sandbox_id: String,
     pub expires_at: DateTime<Utc>,
     pub session_id: Option<String>,
 }
@@ -155,6 +164,7 @@ pub struct AppStateInner {
     pub swarm_runs: RwLock<HashMap<String, SwarmRunStatus>>,
     pub swarm_cancels: RwLock<HashMap<String, CancellationToken>>,
     pub media_tickets: RwLock<HashMap<String, MediaTicketEntry>>,
+    pub gfx_sandbox_tokens: RwLock<HashMap<String, GfxSandboxTokenEntry>>,
     pub sessions: RwLock<HashMap<String, DateTime<Utc>>>,
     pub gfx_sandboxes: RwLock<VecDeque<(String, String)>>,
     pub logs: std::sync::RwLock<VecDeque<LogEntry>>,
@@ -346,6 +356,7 @@ impl AppState {
                 swarm_runs: RwLock::new(HashMap::new()),
                 swarm_cancels: RwLock::new(HashMap::new()),
                 media_tickets: RwLock::new(HashMap::new()),
+                gfx_sandbox_tokens: RwLock::new(HashMap::new()),
                 sessions: RwLock::new(HashMap::new()),
                 gfx_sandboxes: RwLock::new(VecDeque::new()),
                 logs: std::sync::RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
@@ -952,6 +963,56 @@ impl AppState {
             .map(|(_, html)| html.clone())
     }
 
+    pub async fn issue_gfx_sandbox_token(
+        &self,
+        sandbox_id: &str,
+        session_id: Option<String>,
+    ) -> (String, u64) {
+        let now = Utc::now();
+        let token = generate_opaque_token();
+        let expires_at = now + Duration::seconds(GFX_SANDBOX_TOKEN_TTL_SECS as i64);
+        let mut guard = self.inner.gfx_sandbox_tokens.write().await;
+        guard.retain(|_, entry| entry.expires_at > now);
+        while guard.len() >= MAX_GFX_SANDBOX_TOKENS {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.insert(
+            token.clone(),
+            GfxSandboxTokenEntry {
+                sandbox_id: sandbox_id.to_string(),
+                expires_at,
+                session_id,
+            },
+        );
+        (token, GFX_SANDBOX_TOKEN_TTL_SECS)
+    }
+
+    pub async fn verify_gfx_sandbox_token(&self, sandbox_id: &str, candidate: &str) -> bool {
+        if sandbox_id.is_empty() || candidate.is_empty() {
+            return false;
+        }
+        let now = Utc::now();
+        let guard = self.inner.gfx_sandbox_tokens.read().await;
+        let mut matched = false;
+        for (token, entry) in guard.iter() {
+            if entry.expires_at > now
+                && entry.sandbox_id == sandbox_id
+                && constant_time_eq(token.as_bytes(), candidate.as_bytes())
+            {
+                matched = true;
+            }
+        }
+        matched
+    }
+
     pub async fn issue_media_ticket(&self, session_id: Option<String>) -> String {
         let now = Utc::now();
         let token = generate_opaque_token();
@@ -1053,6 +1114,14 @@ impl AppState {
         }
         let mut tickets = self.inner.media_tickets.write().await;
         tickets.retain(|_, entry| {
+            !entry
+                .session_id
+                .as_deref()
+                .is_some_and(|sid| constant_time_eq(sid.as_bytes(), candidate.as_bytes()))
+        });
+        drop(tickets);
+        let mut sandbox_tokens = self.inner.gfx_sandbox_tokens.write().await;
+        sandbox_tokens.retain(|_, entry| {
             !entry
                 .session_id
                 .as_deref()
@@ -1398,6 +1467,7 @@ pub fn map_storage_error(err: MediaError) -> (StatusCode, String) {
     let status = if lower.contains("escapes workspace")
         || lower.contains("not allowed")
         || lower.contains("bucket mismatch")
+        || lower.contains("denied")
     {
         StatusCode::FORBIDDEN
     } else if lower.contains("no such file") || lower.contains("not found") || lower.contains("404")
