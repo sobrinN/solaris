@@ -7,6 +7,7 @@ COPY packages/gfx-runtime/package.json packages/gfx-runtime/
 COPY apps/studio-web/package.json apps/studio-web/
 RUN npm ci
 COPY packages/ packages/
+COPY crates/core-ir/data/ crates/core-ir/data/
 COPY apps/studio-web/ apps/studio-web/
 RUN npm run build
 

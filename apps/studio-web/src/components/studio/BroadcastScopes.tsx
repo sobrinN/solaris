@@ -3,6 +3,11 @@ import { Activity } from "lucide-react";
 import type { ColorGrade } from "@solaris/engine-client";
 import type { LiveAudioLevels } from "../../lib/audioEngine";
 import type { PlayheadStore } from "../../lib/playheadStore";
+import {
+  formatLoudnessMeterText,
+  formatVectorscopeAriaLabel,
+  formatWaveformAriaLabel,
+} from "../../lib/studioAccessibility";
 
 export interface SampledPixelFrame {
   width: number;
@@ -314,13 +319,15 @@ export function BroadcastScopes({
         <div className="flex min-h-0 flex-1 flex-col gap-1">
           <div className="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-areia/55">
             <span className="truncate">Waveform · Luma</span>
-            <span className="tabular-nums text-areia/40">IRE</span>
+            <span className="tabular-nums text-text-muted">IRE</span>
           </div>
           <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95">
             <canvas
               ref={waveRef}
               width={320}
               height={150}
+              role="img"
+              aria-label={formatWaveformAriaLabel(hasLiveFrame)}
               className="h-full w-full"
             />
           </div>
@@ -341,6 +348,8 @@ export function BroadcastScopes({
               ref={vecRef}
               width={200}
               height={200}
+              role="img"
+              aria-label={formatVectorscopeAriaLabel(hasLiveFrame)}
               className="aspect-square h-full max-h-[152px] w-auto max-w-full"
             />
           </div>
@@ -359,7 +368,15 @@ export function BroadcastScopes({
           <div className="space-y-1.5 text-[9px] text-areia/70">
             <div className="flex items-center gap-2">
               <span className="w-9 font-medium tracking-wider text-areia/55">VOICE</span>
-              <div className="relative h-2 flex-1 overflow-hidden rounded-full bg-grafite">
+              <div
+                role="meter"
+                aria-label="Voice loudness level"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={clampedVoice}
+                aria-valuetext={formatLoudnessMeterText(clampedVoice, lufsText)}
+                className="relative h-2 flex-1 overflow-hidden rounded-full bg-grafite"
+              >
                 <div
                   className="h-full origin-left rounded-full bg-track-a1 transition-transform duration-150 motion-reduce:transition-none"
                   style={{ transform: `scaleX(${clampedVoice / 100})` }}
@@ -373,7 +390,15 @@ export function BroadcastScopes({
             </div>
             <div className="flex items-center gap-2">
               <span className="w-9 font-medium tracking-wider text-areia/55">MUSIC</span>
-              <div className="relative h-2 flex-1 overflow-hidden rounded-full bg-grafite">
+              <div
+                role="meter"
+                aria-label="Music loudness level"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={clampedMusic}
+                aria-valuetext={formatLoudnessMeterText(clampedMusic, lufsText)}
+                className="relative h-2 flex-1 overflow-hidden rounded-full bg-grafite"
+              >
                 <div
                   className="h-full origin-left rounded-full bg-track-a2 transition-transform duration-150 motion-reduce:transition-none"
                   style={{ transform: `scaleX(${clampedMusic / 100})` }}
@@ -386,7 +411,7 @@ export function BroadcastScopes({
               </div>
             </div>
           </div>
-          <div className="relative ml-11 h-2.5 tabular-nums text-[8px] text-areia/45">
+          <div className="relative ml-11 h-2.5 tabular-nums text-[8px] text-text-muted">
             <span className="absolute left-0">-36</span>
             <span className="absolute left-[33.3%] -translate-x-1/2">-24</span>
             <span className="absolute left-[61.1%] -translate-x-1/2 font-semibold text-amarelo-ideias/85">-14</span>
