@@ -1,6 +1,6 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -18,15 +18,15 @@ const MULTIPART_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 const MULTIPART_PART_SIZE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 
 fn shared_s3_runtime() -> Result<&'static tokio::runtime::Runtime, MediaError> {
-    static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
-    match RT.get_or_init(|| {
+    static RT: LazyLock<Result<tokio::runtime::Runtime, String>> = LazyLock::new(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("solaris-s3-io")
             .enable_all()
             .build()
             .map_err(|e| e.to_string())
-    }) {
+    });
+    match &*RT {
         Ok(rt) => Ok(rt),
         Err(e) => Err(MediaError::StorageError(format!(
             "S3 worker runtime init failed: {e}"
