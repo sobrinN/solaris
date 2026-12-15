@@ -375,5 +375,48 @@ test("lightweight subpath exports work without vendorAssets and match buildSandb
   assert.match(coreDoc, /<div>Subpath<\/div>/);
 });
 
+test("interpolateProps and safeDuration match Rust export parity for missing/null props and invalid durations", async () => {
+  const { interpolateProps, buildSandboxedGfxDocCore } = await import("@solaris/gfx-runtime/compile");
+
+  assert.equal(
+    interpolateProps("<div>{{title}}|{{subtitle}}|{{missing}}|{{a: 1}}</div>", {
+      title: "Solaris",
+      subtitle: null,
+    }),
+    "<div>Solaris|||{{a: 1}}</div>",
+  );
+
+  const brandTokens = {
+    bg: "#080404",
+    surface: "#1A0E0E",
+    ink: "#F7F5EF",
+    accent: "#F05A00",
+    accent_secondary: "#F7B733",
+    font_display: "Sora",
+    font_body: "Sora",
+  };
+
+  for (const invalidDur of [Number.NaN, -2, 0, Number.POSITIVE_INFINITY]) {
+    const doc = buildSandboxedGfxDocCore({
+      htmlSource: "<div>Hi</div>",
+      props: {},
+      brandTokens,
+      durationSec: invalidDur,
+      gsapSource: "",
+    });
+    assert.match(doc, /const DURATION = 3;/, `expected duration ${invalidDur} to fall back to 3`);
+  }
+
+  const tinyDoc = buildSandboxedGfxDocCore({
+    htmlSource: "<div>Hi</div>",
+    props: {},
+    brandTokens,
+    durationSec: 0.02,
+    gsapSource: "",
+  });
+  assert.match(tinyDoc, /const DURATION = 0\.1;/, "expected tiny positive duration to clamp to >= 0.1");
+});
+
+
 
 

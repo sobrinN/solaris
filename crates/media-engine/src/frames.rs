@@ -134,6 +134,48 @@ pub fn resolve_active_visual_clip<'a>(
         .map(|m| (m.id.as_str(), m))
         .collect();
     let any_visual_solo = has_any_visual_solo(project);
+    let resolve_match =
+        |clip: &'a Clip, asset: &'a MediaAsset| -> Result<ResolvedVisualClip<'a>, MediaError> {
+            if options.validate_media_path {
+                validate_local_media_path(&asset.path)?;
+            }
+            let local_time_sec = if asset.kind == MediaKind::Image {
+                0.0
+            } else {
+                let rate = clip
+                    .playback_rate
+                    .filter(|r| r.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.25, 4.0);
+                let src_in = if clip.source_in_sec.is_finite() {
+                    clip.source_in_sec.max(0.0)
+                } else {
+                    0.0
+                };
+                let raw_t = (src_in + (time_sec - clip.start_sec).max(0.0) * rate).max(0.0);
+                if options.clamp_to_media_eof {
+                    let media_dur = asset.intelligence.duration_sec;
+                    if media_dur.is_finite() && media_dur > 0.05 {
+                        raw_t.min((media_dur - 0.04).max(0.0))
+                    } else {
+                        raw_t
+                    }
+                } else {
+                    raw_t
+                }
+            };
+            Ok(ResolvedVisualClip {
+                clip,
+                asset,
+                local_time_sec,
+            })
+        };
+
+    // First pass: prefer half-open `[start_sec, start_sec + duration_sec)` so cut seams
+    // resolve to the incoming clip rather than the outgoing clip.
+    // Second pass: fall back to inclusive `time_sec == start_sec + duration_sec` only when
+    // no clip starts at `time_sec` (e.g., querying the exact end of the timeline).
+    let mut boundary_fallback: Option<(&'a Clip, &'a MediaAsset)> = None;
     for kind in [TrackKind::BRoll, TrackKind::ARoll] {
         if let Some(track) = project
             .tracks
@@ -150,42 +192,18 @@ pub fn resolve_active_visual_clip<'a>(
                     && let Some(asset) = media_map.get(media_id.as_str()).copied()
                     && matches!(asset.kind, MediaKind::Video | MediaKind::Image)
                 {
-                    if options.validate_media_path {
-                        validate_local_media_path(&asset.path)?;
+                    if time_sec < clip.start_sec + clip.duration_sec {
+                        return Ok(Some(resolve_match(clip, asset)?));
                     }
-                    let local_time_sec = if asset.kind == MediaKind::Image {
-                        0.0
-                    } else {
-                        let rate = clip
-                            .playback_rate
-                            .filter(|r| r.is_finite())
-                            .unwrap_or(1.0)
-                            .clamp(0.25, 4.0);
-                        let src_in = if clip.source_in_sec.is_finite() {
-                            clip.source_in_sec.max(0.0)
-                        } else {
-                            0.0
-                        };
-                        let raw_t = (src_in + (time_sec - clip.start_sec).max(0.0) * rate).max(0.0);
-                        if options.clamp_to_media_eof {
-                            let media_dur = asset.intelligence.duration_sec;
-                            if media_dur.is_finite() && media_dur > 0.05 {
-                                raw_t.min((media_dur - 0.04).max(0.0))
-                            } else {
-                                raw_t
-                            }
-                        } else {
-                            raw_t
-                        }
-                    };
-                    return Ok(Some(ResolvedVisualClip {
-                        clip,
-                        asset,
-                        local_time_sec,
-                    }));
+                    if boundary_fallback.is_none() {
+                        boundary_fallback = Some((clip, asset));
+                    }
                 }
             }
         }
+    }
+    if let Some((clip, asset)) = boundary_fallback {
+        return Ok(Some(resolve_match(clip, asset)?));
     }
     Ok(None)
 }
@@ -383,6 +401,7 @@ pub fn capture_graded_frame_png(
 
     cmd.args(["-frames:v", "1"]).arg(output_png);
 
+    let _ = std::fs::remove_file(output_png);
     let out = cmd.output()?;
     if !out.status.success() {
         return Err(MediaError::ProcessFailed(
@@ -2757,5 +2776,80 @@ mod tests {
 
         track_mut(&mut project, "v1").solo = true;
         assert!(has_any_visual_solo(&project));
+    }
+
+    #[test]
+    fn resolve_active_visual_clip_prefers_half_open_at_cut_seams_with_end_fallback() {
+        use chrono::Utc;
+        use solaris_core_ir::{AspectPreset, AudioSettings, MediaIntelligenceManifest};
+
+        let mut project = Project::new_default("cut_seam", AspectPreset::Landscape16x9);
+        for (id, path) in [("m1", "/tmp/a.mp4"), ("m2", "/tmp/b.mp4")] {
+            project.media_pool.push(MediaAsset {
+                id: id.into(),
+                name: format!("{id}.mp4"),
+                kind: MediaKind::Video,
+                role_hint: "a_roll".into(),
+                path: path.into(),
+                added_at: Utc::now(),
+                intelligence: MediaIntelligenceManifest {
+                    analyzed: true,
+                    duration_sec: 5.0,
+                    ..Default::default()
+                },
+            });
+        }
+        let v1 = track_mut(&mut project, "v1");
+        v1.clips.push(Clip {
+            id: "c1".into(),
+            label: "Clip 1".into(),
+            start_sec: 0.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        v1.clips.push(Clip {
+            id: "c2".into(),
+            label: "Clip 2".into(),
+            start_sec: 2.0,
+            duration_sec: 2.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m2".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let opts = ActiveVisualClipOptions {
+            validate_media_path: false,
+            clamp_to_media_eof: false,
+        };
+
+        // At cut seam t=2.0, must resolve to incoming clip c2 ([2.0, 4.0)), not outgoing c1
+        let at_seam = resolve_active_visual_clip(&project, 2.0, opts)
+            .expect("resolve at seam")
+            .expect("clip at seam");
+        assert_eq!(at_seam.clip.id, "c2");
+        assert!((at_seam.local_time_sec - 0.0).abs() < 1e-6);
+
+        // At timeline end t=4.0, no clip starts at 4.0 so inclusive fallback resolves c2
+        let at_end = resolve_active_visual_clip(&project, 4.0, opts)
+            .expect("resolve at end")
+            .expect("clip at end");
+        assert_eq!(at_end.clip.id, "c2");
+        assert!((at_end.local_time_sec - 2.0).abs() < 1e-6);
     }
 }

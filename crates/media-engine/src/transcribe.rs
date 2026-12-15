@@ -218,16 +218,19 @@ fn append_whisper_cpp_tokens(out: &mut Vec<TranscriptWord>, tokens: &[WhisperCpp
     let mut current_start: Option<f64> = None;
     let mut current_end: f64 = 0.0;
 
-    let flush =
-        |out: &mut Vec<TranscriptWord>, text: &mut String, start: &mut Option<f64>, end: f64| {
-            if let Some(st) = start.take() {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    push_word(out, trimmed, st, end);
-                }
+    let flush = |out: &mut Vec<TranscriptWord>,
+                 text: &mut String,
+                 start: &mut Option<f64>,
+                 end: &mut f64| {
+        if let Some(st) = start.take() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                push_word(out, trimmed, st, *end);
             }
-            text.clear();
-        };
+        }
+        text.clear();
+        *end = 0.0;
+    };
 
     for tok in tokens {
         let raw = tok.text.as_str();
@@ -245,7 +248,7 @@ fn append_whisper_cpp_tokens(out: &mut Vec<TranscriptWord>, tokens: &[WhisperCpp
         let en = (off.to / 1000.0).max(st);
         let starts_new_word = raw.starts_with(char::is_whitespace) || current_start.is_none();
         if starts_new_word && current_start.is_some() {
-            flush(out, &mut current_text, &mut current_start, current_end);
+            flush(out, &mut current_text, &mut current_start, &mut current_end);
         }
         if current_start.is_none() {
             current_start = Some(st);
@@ -253,7 +256,7 @@ fn append_whisper_cpp_tokens(out: &mut Vec<TranscriptWord>, tokens: &[WhisperCpp
         current_text.push_str(trimmed);
         current_end = en.max(current_end);
     }
-    flush(out, &mut current_text, &mut current_start, current_end);
+    flush(out, &mut current_text, &mut current_start, &mut current_end);
 }
 
 fn choose_word_text<'a>(a: &'a str, b: &'a str) -> &'a str {
@@ -689,5 +692,38 @@ mod tests {
         assert_eq!(words[1].word, "by");
         assert_eq!(words[2].word, "me");
         assert!((words[2].end_sec - 1.36).abs() < 1e-6);
+    }
+
+    #[test]
+    fn append_whisper_cpp_tokens_resets_current_end_between_words() {
+        let tokens = vec![
+            WhisperCppToken {
+                text: " First".to_string(),
+                offsets: Some(WhisperCppOffsets {
+                    from: 100.0,
+                    to: 900.0,
+                }),
+            },
+            WhisperCppToken {
+                text: " second".to_string(),
+                offsets: Some(WhisperCppOffsets {
+                    from: 500.0,
+                    to: 700.0,
+                }),
+            },
+        ];
+        let mut words = Vec::new();
+        append_whisper_cpp_tokens(&mut words, &tokens);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].word, "First");
+        assert!((words[0].start_sec - 0.1).abs() < 1e-6);
+        assert!((words[0].end_sec - 0.9).abs() < 1e-6);
+        assert_eq!(words[1].word, "second");
+        assert!((words[1].start_sec - 0.5).abs() < 1e-6);
+        assert!(
+            (words[1].end_sec - 0.7).abs() < 1e-6,
+            "expected second word end_sec 0.7, got {}",
+            words[1].end_sec
+        );
     }
 }

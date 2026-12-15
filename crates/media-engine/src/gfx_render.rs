@@ -1396,22 +1396,46 @@ pub fn interpolate_props(
         if let Some(end) = after.find("}}") {
             let key = after[..end].trim();
             if is_valid_prop_key(key) {
-                let val = resolve_prop_value(props, key).and_then(|v| match v {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Number(n) => Some(n.to_string()),
-                    serde_json::Value::Bool(b) => Some(b.to_string()),
-                    _ => None,
-                });
-                if let Some(s) = val {
-                    if options.escape_html {
-                        out.push_str(&escape_html(&s));
-                    } else {
-                        out.push_str(&s);
+                let resolved = resolve_prop_value(props, key);
+                match resolved {
+                    Some(serde_json::Value::String(s)) => {
+                        if options.escape_html {
+                            out.push_str(&escape_html(s));
+                        } else {
+                            out.push_str(s);
+                        }
                     }
-                } else {
-                    out.push_str("{{");
-                    out.push_str(&after[..end]);
-                    out.push_str("}}");
+                    Some(serde_json::Value::Number(n)) => {
+                        let s = n.to_string();
+                        if options.escape_html {
+                            out.push_str(&escape_html(&s));
+                        } else {
+                            out.push_str(&s);
+                        }
+                    }
+                    Some(serde_json::Value::Bool(b)) => {
+                        let s = b.to_string();
+                        if options.escape_html {
+                            out.push_str(&escape_html(&s));
+                        } else {
+                            out.push_str(&s);
+                        }
+                    }
+                    None | Some(serde_json::Value::Null) => {
+                        if options.skip_invalid_span {
+                            // QA unresolved-token mode: preserve unresolved `{{key}}` placeholders.
+                            out.push_str("{{");
+                            out.push_str(&after[..end]);
+                            out.push_str("}}");
+                        }
+                        // Render mode (`!options.skip_invalid_span`): replace missing/null props
+                        // with `""` to match browser `packages/gfx-runtime` `interpolateProps`.
+                    }
+                    Some(_) => {
+                        out.push_str("{{");
+                        out.push_str(&after[..end]);
+                        out.push_str("}}");
+                    }
                 }
                 rest = &after[end + 2..];
             } else if options.skip_invalid_span {
@@ -1451,11 +1475,12 @@ pub fn build_overlay_html(
     duration_sec: f64,
     seek_sec: f64,
 ) -> String {
-    let safe_duration = if duration_sec.is_finite() && duration_sec >= 0.0 {
+    let finite_duration = if duration_sec.is_finite() && duration_sec > 0.0 {
         duration_sec
     } else {
-        0.0
+        3.0
     };
+    let safe_duration = finite_duration.max(0.1);
     let safe_seek = if seek_sec.is_finite() {
         seek_sec.clamp(0.0, safe_duration)
     } else {
@@ -2911,6 +2936,7 @@ pub fn render_batch_frame_overlays_via_chromium(
                     }
                 }
                 Err(err) => {
+                    cdp = None;
                     let msg = err.to_string();
                     for &(ts_idx, _, _) in &job.samples {
                         if per_ts_errors[ts_idx].is_none() {
@@ -2959,6 +2985,7 @@ pub fn render_batch_frame_overlays_via_chromium(
                                 }
                             }
                             Err(err) => {
+                                cdp = None;
                                 let msg = err.to_string();
                                 if let Ok(mut guard) = errors_ref.lock() {
                                     for &(ts_idx, _, _) in &job.samples {
@@ -4482,8 +4509,10 @@ fn audit_clip_with_session(
 
 struct PreparedCdpAuditEnv<'a> {
     profile_root: PathBuf,
-    _profile_guard: TempDirGuard,
+    // Declare `session` before `_profile_guard` so Rust drops Chromium first and
+    // terminates/reaps the process before deleting `profile_root`.
     session: ChromiumCdpSession,
+    _profile_guard: TempDirGuard,
     aspect_str: String,
     is_portrait: bool,
     brand_bg_rgb: [u8; 3],
@@ -7017,8 +7046,8 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         let unresolved_clip = make_gfx_clip("g1-placeholder", 0.0, 3.0, card_html);
         let resolved_html = resolve_gfx_body_html(&unresolved_clip, &[]).unwrap();
         assert!(
-            resolved_html.contains("{{quote}}"),
-            "missing props must leave literal {{quote}} visible for DOM audit: {resolved_html}"
+            !resolved_html.contains("{{quote}}"),
+            "missing props must render as empty string in render mode (matching browser): {resolved_html}"
         );
 
         let sample = JsAuditSample {
@@ -7067,12 +7096,14 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         let mut proj =
             Project::new_default("unreplaced_placeholder_cdp", AspectPreset::Vertical9x16);
         let card_with_hidden_html = r#"<div class="clip" data-start="0" data-duration="3.0" style="display:grid;place-items:center;"><div id="quote-card" style="padding:18px 24px;border-radius:16px;background:#1A0E0E;color:#F7F5EF;font-size:20px;">"{{quote}}"</div><div id="hidden-ph" style="display:none;">{{hidden_token}}</div></div>"#;
-        track_mut(&mut proj, "g1").clips.push(make_gfx_clip(
-            "g1-placeholder",
-            0.0,
-            3.0,
-            card_with_hidden_html,
-        ));
+        let mut placeholder_clip = make_gfx_clip("g1-placeholder", 0.0, 3.0, card_with_hidden_html);
+        if let ClipKind::Gfx { ref mut gfx } = placeholder_clip.payload {
+            gfx.props = serde_json::json!({
+                "quote": "{{quote}}",
+                "hidden_token": "{{hidden_token}}"
+            });
+        }
+        track_mut(&mut proj, "g1").clips.push(placeholder_clip);
 
         let mut resolved_clip = make_gfx_clip("g1-resolved", 4.0, 3.0, card_html);
         if let ClipKind::Gfx { ref mut gfx } = resolved_clip.payload {
@@ -7339,7 +7370,7 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         );
         assert_eq!(
             escaped,
-            "<h1>&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;ok&#39;</h1><p>42 / true / direct / {{missing}} / {{nested.obj}}</p>"
+            "<h1>&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;ok&#39;</h1><p>42 / true / direct /  / {{nested.obj}}</p>"
         );
 
         let raw = interpolate_props(
@@ -7379,5 +7410,46 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             },
         );
         assert_eq!(qa_mode, "const obj = {{a: 1}}; {{bad {{stats.count}}}}");
+    }
+
+    #[test]
+    fn interpolate_props_and_build_overlay_html_match_browser_parity() {
+        let props = serde_json::json!({
+            "title": "Solaris",
+            "subtitle": null
+        });
+        let rendered = interpolate_props(
+            "<div>{{title}}|{{subtitle}}|{{missing}}|{{a: 1}}</div>",
+            &props,
+            PropInterpolationOptions {
+                escape_html: true,
+                skip_invalid_span: false,
+            },
+        );
+        assert_eq!(rendered, "<div>Solaris|||{{a: 1}}</div>");
+
+        let tokens = BrandTokens {
+            bg: "#080404".into(),
+            surface: "#1A0E0E".into(),
+            ink: "#F7F5EF".into(),
+            accent: "#F05A00".into(),
+            accent_secondary: "#F7B733".into(),
+            font_display: "Sora".into(),
+            font_body: "Sora".into(),
+        };
+
+        for invalid_dur in [f64::NAN, -2.0, 0.0, f64::INFINITY] {
+            let html = build_overlay_html("<div>Hi</div>", &tokens, &[], invalid_dur, 0.0);
+            assert!(
+                html.contains("const DURATION = 3.000;"),
+                "expected invalid duration {invalid_dur:?} to fall back to 3.0s"
+            );
+        }
+
+        let tiny_html = build_overlay_html("<div>Hi</div>", &tokens, &[], 0.02, 0.0);
+        assert!(
+            tiny_html.contains("const DURATION = 0.100;"),
+            "expected tiny positive duration to clamp to >= 0.1s"
+        );
     }
 }
