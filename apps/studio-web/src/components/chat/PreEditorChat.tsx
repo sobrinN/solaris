@@ -30,7 +30,9 @@ import { isOmniModalModel } from "../AiSettingsModal";
 import { SolarisWordmark } from "../SolarisBrand";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarSelect } from "../ui/SolarSelect";
+import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 interface PreEditorChatProps {
   health: HealthResponse | null;
@@ -287,14 +289,16 @@ export function PreEditorChat({
 
           {recentProjects.length > 0 && (
             <div ref={recentMenuRef} className="relative">
-              <button
-                type="button"
+              <SolarToggleButton
+                mode="expanded"
+                active={recentOpen}
+                aria-haspopup="menu"
                 onClick={() => setRecentOpen((v) => !v)}
                 className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-border-control bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
               >
-                <Clock className="h-3.5 w-3.5 text-amarelo-ideias" />
+                <Clock className="h-3.5 w-3.5 text-amarelo-ideias" aria-hidden="true" />
                 <span>Recent ({recentProjects.length})</span>
-              </button>
+              </SolarToggleButton>
               {recentOpen && (
                 <div className="absolute right-0 mt-2 w-72 rounded-2xl border border-areia/14 bg-carbono/95 p-2 shadow-2xl backdrop-blur-xl">
                   <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/55">
@@ -416,28 +420,37 @@ export function PreEditorChat({
 
         {/* Floating 24px Carbono Glass MediaComposer */}
         <section className="mt-8 w-full">
-          {errorMsg && (
-            <div className="mb-3 rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 px-3.5 py-2 text-xs text-areia">
-              {errorMsg}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="mb-3 rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 px-3.5 py-2 text-xs text-areia"
+          >
+            {errorMsg}
+          </SolarLiveRegion>
 
           {/* Background Media Indexing Live Progress Pill */}
-          {(draftUploading || (files.length > 0 && indexingStats.total > 0)) && (
-            <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-2xl border border-amarelo-ideias/25 bg-carbono/80 px-3.5 py-2 text-[11px] text-areia/85 backdrop-blur-md">
-              {draftUploading || indexingStats.analyzed < indexingStats.total ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-amarelo-ideias motion-reduce:animate-none" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5 text-amarelo-ideias" />
-              )}
-              <span className="tabular-nums">
-                Indexed {indexingStats.analyzed}/{Math.max(indexingStats.total, files.length)} clips
-                {indexingStats.words > 0 ? ` · ${indexingStats.words} words` : ""}
-                {indexingStats.silences > 0 ? ` · ${indexingStats.silences} silences` : ""}
-                {!draftUploading && indexingStats.analyzed >= indexingStats.total ? " · Ready" : ""}
-              </span>
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="status"
+            className="mb-2.5 flex flex-wrap items-center gap-2 rounded-2xl border border-amarelo-ideias/25 bg-carbono/80 px-3.5 py-2 text-[11px] text-areia/85 backdrop-blur-md"
+          >
+            {(draftUploading || (files.length > 0 && indexingStats.total > 0)) && (
+              <>
+                {draftUploading || indexingStats.analyzed < indexingStats.total ? (
+                  <Loader2
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5 animate-spin text-amarelo-ideias motion-reduce:animate-none"
+                  />
+                ) : (
+                  <Sparkles aria-hidden="true" className="h-3.5 w-3.5 text-amarelo-ideias" />
+                )}
+                <span className="tabular-nums">
+                  Indexed {indexingStats.analyzed}/{Math.max(indexingStats.total, files.length)} clips
+                  {indexingStats.words > 0 ? ` · ${indexingStats.words} words` : ""}
+                  {indexingStats.silences > 0 ? ` · ${indexingStats.silences} silences` : ""}
+                  {!draftUploading && indexingStats.analyzed >= indexingStats.total ? " · Ready" : ""}
+                </span>
+              </>
+            )}
+          </SolarLiveRegion>
 
 
           <div
@@ -446,7 +459,7 @@ export function PreEditorChat({
               e.preventDefault();
               handleFilesAdded(e.dataTransfer.files);
             }}
-            className="rounded-[24px] border border-areia/14 bg-carbono/82 shadow-[0_24px_64px_-24px_rgba(0,0,0,0.85)] backdrop-blur-xl"
+            className="solaris-focus-within rounded-[24px] border border-areia/14 bg-carbono/82 shadow-[0_24px_64px_-24px_rgba(0,0,0,0.85)] backdrop-blur-xl"
           >
             {/* Integrated Top Mode & Model Context Strip */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-areia/[0.08] px-4 py-2">
@@ -514,9 +527,12 @@ export function PreEditorChat({
                 )}
               </div>
 
-              <div className="inline-flex shrink-0 items-center rounded-full border border-border-control bg-void/70 p-0.5 text-[10px]">
-                <button
-                  type="button"
+              <SolarToggleGroup
+                label="Agent mode"
+                className="inline-flex shrink-0 items-center rounded-full border border-border-control bg-void/70 p-0.5 text-[10px]"
+              >
+                <SolarToggleButton
+                  active={agentMode === "openrouter"}
                   onClick={() => setAgentMode("openrouter")}
                   className={`flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition-colors motion-reduce:transition-none ${
                     agentMode === "openrouter"
@@ -524,11 +540,11 @@ export function PreEditorChat({
                       : "text-areia/55 hover:text-areia/85"
                   }`}
                 >
-                  <Cpu className="h-3 w-3 text-amarelo-ideias" />
+                  <Cpu className="h-3 w-3 text-amarelo-ideias" aria-hidden="true" />
                   <span>Swarm</span>
-                </button>
-                <button
-                  type="button"
+                </SolarToggleButton>
+                <SolarToggleButton
+                  active={agentMode === "mcp"}
                   onClick={() => setAgentMode("mcp")}
                   className={`rounded-full px-2.5 py-1 font-medium transition-colors motion-reduce:transition-none ${
                     agentMode === "mcp"
@@ -537,8 +553,8 @@ export function PreEditorChat({
                   }`}
                 >
                   MCP
-                </button>
-              </div>
+                </SolarToggleButton>
+              </SolarToggleGroup>
             </div>
 
             <div className="p-3.5">
@@ -660,16 +676,19 @@ export function PreEditorChat({
 
         {/* Starter Templates neatly tucked below the Composer */}
         {templates.length > 0 && (
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+          <SolarToggleGroup
+            label="Starter templates"
+            className="mt-4 flex flex-wrap items-center justify-center gap-2"
+          >
             <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-text-muted">
               Templates
             </span>
             {templates.map((tpl) => {
               const active = selectedTemplateId === tpl.id;
               return (
-                <button
+                <SolarToggleButton
                   key={tpl.id}
-                  type="button"
+                  active={active}
                   onClick={() => {
                     if (active) {
                       setSelectedTemplateId(null);
@@ -688,7 +707,7 @@ export function PreEditorChat({
                       : "border-border-control bg-carbono/65 text-areia/80 hover:border-amarelo-ideias/45 hover:bg-accent"
                   }`}
                 >
-                  <Sparkles className="h-3 w-3 text-amarelo-ideias" />
+                  <Sparkles className="h-3 w-3 text-amarelo-ideias" aria-hidden="true" />
                   <span>{tpl.name}</span>
                   <span className="tabular-nums text-[10px] text-areia/50">
                     {tpl.aspect_preset === "vertical9x16"
@@ -697,10 +716,10 @@ export function PreEditorChat({
                         ? "1:1"
                         : "16:9"}
                   </span>
-                </button>
+                </SolarToggleButton>
               );
             })}
-          </div>
+          </SolarToggleGroup>
         )}
       </main>
     </div>

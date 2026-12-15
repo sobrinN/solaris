@@ -754,7 +754,7 @@ export function TimelinePanel({
           }
         }}
         onDrop={() => setDraggingPayload(null)}
-        className={`relative flex min-h-0 flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll ${
+        className={`relative flex min-h-0 flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-44 scroll-pt-6 ${
           zoom > 1 ? "overflow-x-auto solaris-scroll-no-x" : "overflow-x-hidden"
         }`}
       >
@@ -1084,7 +1084,7 @@ export function TimelinePanel({
                         }
                       }}
                       title={`${clip.label} (${effectiveStart.toFixed(2)}s · ${effectiveDur.toFixed(2)}s)`}
-                      className={`group absolute top-[1px] bottom-[1px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-[10px] text-areia/95 transition-colors motion-reduce:transition-none ${
+                      className={`solaris-focus-inset group absolute top-[1px] bottom-[1px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-[10px] text-areia/95 transition-colors motion-reduce:transition-none ${
                         track.locked
                           ? "cursor-not-allowed opacity-75"
                           : "cursor-grab active:cursor-grabbing"

@@ -64,6 +64,7 @@ import {
 import { ExportModal } from "./ExportModal";
 import { InspectorPanel } from "./InspectorPanel";
 import { LogsDrawer } from "./LogsDrawer";
+import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { MediaBinPanel } from "./MediaBinPanel";
 import { SourceMonitor } from "./SourceMonitor";
 import { StudioHeader } from "./StudioHeader";
@@ -232,18 +233,28 @@ export function StudioWorkspace({
     [client, project.id],
   );
 
-  const showErrorToast = useCallback((err: unknown, fallback: string) => {
-    const msg = typeof err === "string" ? err : err instanceof Error ? err.message : fallback;
-    setOpErrorToast(msg);
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setOpErrorToast(null), 5000);
-  }, []);
+  const { announce } = useLiveAnnouncer();
 
-  const showStatusToast = useCallback((message: string) => {
-    setStatusToast(message);
-    if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
-    statusToastTimerRef.current = setTimeout(() => setStatusToast(null), 6000);
-  }, []);
+  const showErrorToast = useCallback(
+    (err: unknown, fallback: string) => {
+      const msg = typeof err === "string" ? err : err instanceof Error ? err.message : fallback;
+      setOpErrorToast(msg);
+      announce(msg, "assertive");
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(() => setOpErrorToast(null), 5000);
+    },
+    [announce],
+  );
+
+  const showStatusToast = useCallback(
+    (message: string) => {
+      setStatusToast(message);
+      announce(message, "polite");
+      if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
+      statusToastTimerRef.current = setTimeout(() => setStatusToast(null), 6000);
+    },
+    [announce],
+  );
 
   const handleExportDelivered = useCallback(
     (savedPath: string, browserDownload: boolean) => {
@@ -1784,7 +1795,6 @@ export function StudioWorkspace({
 
       {statusToast && !opErrorToast && (
         <div
-          role="status"
           className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-amarelo-ideias/45 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
         >
           <span className="flex-1 truncate" title={statusToast}>
@@ -1803,7 +1813,6 @@ export function StudioWorkspace({
 
       {opErrorToast && (
         <div
-          role="alert"
           className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-vermelho-foco/55 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
         >
           <span className="flex-1">{opErrorToast}</span>

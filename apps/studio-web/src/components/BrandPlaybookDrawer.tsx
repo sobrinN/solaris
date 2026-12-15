@@ -18,6 +18,7 @@ import type {
   BrandReferenceKind,
   SolarisEngineClient,
 } from "@solaris/engine-client";
+import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
 
 interface BrandPlaybookDrawerProps {
@@ -61,6 +62,7 @@ export function BrandPlaybookDrawer({
   const [uploading, setUploading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
     if (open) {
@@ -128,14 +130,23 @@ export function BrandPlaybookDrawer({
 
   const handleUploadFiles = async (incoming: FileList | null) => {
     if (!incoming || incoming.length === 0) return;
+    const count = incoming.length;
     setUploading(true);
     setErrorMsg(null);
+    announce(
+      `Uploading and analyzing ${count} reference ${count === 1 ? "file" : "files"}`,
+      "polite",
+    );
     try {
       const updated = await client.uploadBrandMedia(
         draft.id,
         Array.from(incoming),
       );
       mergeServerMediaFields(updated);
+      announce(
+        `Uploaded ${count} reference ${count === 1 ? "file" : "files"}`,
+        "polite",
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to upload reference media");
     } finally {
@@ -222,11 +233,12 @@ export function BrandPlaybookDrawer({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
-          {errorMsg && (
-            <div className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia">
-              {errorMsg}
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="alert"
+            className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia"
+          >
+            {errorMsg}
+          </SolarLiveRegion>
 
           <div>
             <label className="mb-1.5 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
@@ -235,7 +247,7 @@ export function BrandPlaybookDrawer({
             <input
               value={draft.name}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              className="w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-sm text-areia outline-none focus:border-laranja-criacao"
+              className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-sm text-areia"
             />
           </div>
 
@@ -349,7 +361,7 @@ export function BrandPlaybookDrawer({
                               void handleNoteBlur(savedItem, e.target.value);
                             }
                           }}
-                          className="w-full rounded-lg border border-border-control bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-text-muted outline-none focus:border-laranja-criacao"
+                          className="solaris-focus-ring w-full rounded-lg border border-border-control bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-text-muted"
                         />
                       </div>
 
@@ -376,7 +388,7 @@ export function BrandPlaybookDrawer({
               rows={6}
               value={draft.brand_md}
               onChange={(e) => setDraft({ ...draft, brand_md: e.target.value })}
-              className="w-full rounded-xl border border-border-control bg-void/70 p-3 text-xs leading-relaxed text-areia outline-none focus:border-laranja-criacao"
+              className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 p-3 text-xs leading-relaxed text-areia"
             />
           </div>
 
@@ -387,7 +399,7 @@ export function BrandPlaybookDrawer({
             <input
               value={draft.pacing_rules}
               onChange={(e) => setDraft({ ...draft, pacing_rules: e.target.value })}
-              className="w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-xs text-areia outline-none focus:border-laranja-criacao"
+              className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-2 text-xs text-areia"
             />
           </div>
 
@@ -464,7 +476,7 @@ export function BrandPlaybookDrawer({
                     })
                   }
                   placeholder="Sora"
-                  className="w-full rounded-xl border border-border-control bg-void/70 px-3 py-1.5 text-xs text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
+                  className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-1.5 text-xs text-areia placeholder:text-text-muted"
                 />
               </label>
               <label className="block space-y-1">
@@ -480,7 +492,7 @@ export function BrandPlaybookDrawer({
                     })
                   }
                   placeholder="Sora"
-                  className="w-full rounded-xl border border-border-control bg-void/70 px-3 py-1.5 text-xs text-areia placeholder:text-text-muted outline-none focus:border-laranja-criacao"
+                  className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/70 px-3 py-1.5 text-xs text-areia placeholder:text-text-muted"
                 />
               </label>
             </div>

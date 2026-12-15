@@ -18,6 +18,7 @@ import {
   lockedClipCount,
   type SelectedClip,
 } from "../../lib/timelineSelection";
+import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 interface BatchInspectorProps {
   selection: SelectedClip[];
@@ -339,13 +340,13 @@ export function BatchInspector({
               />
             </label>
           </div>
-          <div className="grid grid-cols-2 gap-1.5">
+          <SolarToggleGroup label="Batch caption style presets" className="grid grid-cols-2 gap-1.5">
             {CAPTION_PRESETS.map((preset) => {
               const active = !captionPresetMixed.mixed && captionPresetMixed.value === preset.id;
               return (
-                <button
+                <SolarToggleButton
                   key={preset.id}
-                  type="button"
+                  active={active}
                   onClick={() =>
                     dispatchBatch(buildCaptionStyleBatch(selection, { preset: preset.id }))
                   }
@@ -356,10 +357,10 @@ export function BatchInspector({
                   }`}
                 >
                   {preset.label}
-                </button>
+                </SolarToggleButton>
               );
             })}
-          </div>
+          </SolarToggleGroup>
         </div>
       )}
       </div>
