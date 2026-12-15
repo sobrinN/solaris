@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Captions, Loader2, Plus, Volume2, VolumeX } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Captions, Loader2, Plus, RotateCcw, Volume2, VolumeX } from "lucide-react";
 import type {
   AudioSettings,
   CaptionBlock,
@@ -141,6 +141,7 @@ export function InspectorPanel({
   const [localProps, setLocalProps] = useState<Record<string, unknown>>({});
   const [captionTextDraft, setCaptionTextDraft] = useState("");
   const [captionColorDraft, setCaptionColorDraft] = useState("#F7B733");
+  const colorSliderIdPrefix = useId();
   const [transformDraft, setTransformDraft] = useState<Transform2D | null>(null);
   const [audioDraft, setAudioDraft] = useState<AudioSettings | null>(null);
   const [transitionDurDraft, setTransitionDurDraft] = useState<number | null>(null);
@@ -1310,20 +1311,24 @@ export function InspectorPanel({
             const val = grade[field] ?? neutral;
             const isChanged = Math.abs(val - neutral) > 0.005;
             const trackBg = sliderTrackGradient(val, min, max, neutral);
+            const sliderId = `${colorSliderIdPrefix}-color-${field}`;
+            const handleReset = () => {
+              const next = { ...grade, [field]: neutral };
+              onPreviewGrade(next);
+              onCommitGrade(next);
+            };
             return (
-              <label key={field} className="flex items-center gap-2 text-[11px]">
-                <span
-                  onDoubleClick={() => {
-                    const next = { ...grade, [field]: neutral };
-                    onPreviewGrade(next);
-                    onCommitGrade(next);
-                  }}
+              <div key={field} className="flex items-center gap-1.5 text-[11px]">
+                <label
+                  htmlFor={sliderId}
+                  onDoubleClick={handleReset}
                   title="Double-click label to reset"
-                  className="w-16 cursor-pointer select-none text-[10px] text-areia/65 hover:text-areia"
+                  className="w-14 shrink-0 cursor-pointer select-none text-[10px] text-areia/65 hover:text-areia"
                 >
                   {label}
-                </span>
+                </label>
                 <input
+                  id={sliderId}
                   type="range"
                   min={min}
                   max={max}
@@ -1349,16 +1354,26 @@ export function InspectorPanel({
                       [field]: parseFloat(e.currentTarget.value),
                     });
                   }}
-                  className="solaris-slider flex-1 cursor-pointer"
+                  className="solaris-slider min-w-0 flex-1 cursor-pointer"
                 />
                 <span
-                  className={`w-9 text-right tabular-nums text-[10px] ${
+                  className={`w-8 shrink-0 text-right tabular-nums text-[10px] ${
                     isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
                   }`}
                 >
                   {val.toFixed(2)}
                 </span>
-              </label>
+                <button
+                  type="button"
+                  aria-label={`Reset ${label}`}
+                  title={`Reset ${label}`}
+                  disabled={!isChanged}
+                  onClick={handleReset}
+                  className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-areia/10 bg-carbono/80 text-areia/60 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30 motion-reduce:transition-none"
+                >
+                  <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
+                </button>
+              </div>
             );
           })}
 
@@ -1372,20 +1387,24 @@ export function InspectorPanel({
             const val = rawVal > 0.001 ? rawVal : (effectiveGrade[field] ?? 0);
             const isChanged = Math.abs(val) > 0.005;
             const trackBg = sliderTrackGradient(val, 0, 1, 0);
+            const sliderId = `${colorSliderIdPrefix}-color-${field}`;
+            const handleReset = () => {
+              const next = { ...grade, [field]: 0 };
+              onPreviewGrade(next);
+              onCommitGrade(next);
+            };
             return (
-              <label key={field} className="flex items-center gap-2 text-[11px]">
-                <span
-                  onDoubleClick={() => {
-                    const next = { ...grade, [field]: 0 };
-                    onPreviewGrade(next);
-                    onCommitGrade(next);
-                  }}
+              <div key={field} className="flex items-center gap-1.5 text-[11px]">
+                <label
+                  htmlFor={sliderId}
+                  onDoubleClick={handleReset}
                   title="Double-click label to reset"
-                  className="w-16 cursor-pointer select-none text-[10px] text-areia/65 hover:text-areia"
+                  className="w-14 shrink-0 cursor-pointer select-none text-[10px] text-areia/65 hover:text-areia"
                 >
                   {label}
-                </span>
+                </label>
                 <input
+                  id={sliderId}
                   type="range"
                   min={0}
                   max={1}
@@ -1411,16 +1430,26 @@ export function InspectorPanel({
                       [field]: parseFloat(e.currentTarget.value),
                     });
                   }}
-                  className="solaris-slider flex-1 cursor-pointer"
+                  className="solaris-slider min-w-0 flex-1 cursor-pointer"
                 />
                 <span
-                  className={`w-9 text-right tabular-nums text-[10px] ${
+                  className={`w-8 shrink-0 text-right tabular-nums text-[10px] ${
                     isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
                   }`}
                 >
                   {val.toFixed(2)}
                 </span>
-              </label>
+                <button
+                  type="button"
+                  aria-label={`Reset ${label}`}
+                  title={`Reset ${label}`}
+                  disabled={!isChanged}
+                  onClick={handleReset}
+                  className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-areia/10 bg-carbono/80 text-areia/60 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30 motion-reduce:transition-none"
+                >
+                  <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
+                </button>
+              </div>
             );
           })}
 
