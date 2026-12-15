@@ -564,7 +564,7 @@ export function ExportModal({
                       setWebSaveMode("downloads");
                       setSubmitError(null);
                     }}
-                    className={`rounded-full px-2 py-0.5 font-medium transition-colors disabled:opacity-50 motion-reduce:transition-none ${
+                    className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2 font-medium transition-colors focus-visible:outline-offset-0 disabled:opacity-50 motion-reduce:transition-none ${
                       webSaveMode === "downloads"
                         ? "bg-laranja-criacao/25 text-areia"
                         : "text-areia/55 hover:text-areia"
@@ -579,7 +579,7 @@ export function ExportModal({
                       setWebSaveMode("save_as");
                       setSubmitError(null);
                     }}
-                    className={`rounded-full px-2 py-0.5 font-medium transition-colors disabled:opacity-50 motion-reduce:transition-none ${
+                    className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2 font-medium transition-colors focus-visible:outline-offset-0 disabled:opacity-50 motion-reduce:transition-none ${
                       webSaveMode === "save_as"
                         ? "bg-amarelo-ideias/25 text-amarelo-ideias"
                         : "text-areia/55 hover:text-areia"

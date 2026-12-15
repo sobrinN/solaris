@@ -7,6 +7,7 @@ import {
   parseRgbChannelInput,
   stepColorWheelByKey,
 } from "../../lib/studioAccessibility";
+import { CompactTabButton } from "../ui/CompactTabButton";
 
 interface ColorWheelControlProps {
   label: string;
@@ -119,15 +120,15 @@ export function ColorWheelControl({
         <span className="text-[9px] font-semibold tracking-[0.14em] text-areia/70">
           {label}
         </span>
-        <button
-          type="button"
+        <CompactTabButton
+          shape="rounded"
           disabled={!isOffset}
           onClick={resetWheel}
           aria-label={`Reset ${label} color wheel`}
-          className="rounded px-1 py-0.5 text-[8px] font-medium text-areia/65 transition-colors hover:bg-areia/10 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30 motion-reduce:transition-none"
+          className="px-1 text-[8px] font-medium text-areia/65 hover:bg-areia/10 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
         >
           Reset
-        </button>
+        </CompactTabButton>
       </div>
 
       <div
@@ -212,7 +213,7 @@ export function ColorWheelControl({
         {offsetMag.toFixed(2)}
       </span>
 
-      <div className="w-full space-y-1">
+      <div className="w-full space-y-0.5">
         {CHANNELS.map(({ key, short, name, tint }) => {
           const inputId = `${idPrefix}-${key}`;
           const displayValue = drafts[key] ?? value[key].toFixed(2);
@@ -269,7 +270,7 @@ export function ColorWheelControl({
                     onCommit?.(latestRef.current);
                   }
                 }}
-                className="h-5 w-full min-w-0 rounded border border-border-control bg-carbono/90 px-1 text-right text-[9px] tabular-nums text-areia focus:border-laranja-criacao focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                className="solaris-target-24 h-6 w-full min-w-0 rounded border border-border-control bg-carbono/90 px-1 text-right text-[9px] tabular-nums text-areia focus:border-laranja-criacao focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
               />
             </div>
           );
