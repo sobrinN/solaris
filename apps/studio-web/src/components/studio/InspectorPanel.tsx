@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Captions, Loader2, Lock, Plus, Volume2, VolumeX } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Captions, Loader2, Lock, Plus, RotateCcw, Volume2, VolumeX } from "lucide-react";
 import type {
   AudioSettings,
   CaptionBlock,
@@ -32,6 +32,7 @@ import type { SelectedClip } from "../../lib/timelineSelection";
 import { clampClipTimingEdit } from "../../lib/timelineKeyboard";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
+import { SolarField } from "../ui/SolarField";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
@@ -170,6 +171,7 @@ export function InspectorPanel({
   const [localProps, setLocalProps] = useState<Record<string, unknown>>({});
   const [captionTextDraft, setCaptionTextDraft] = useState("");
   const [captionColorDraft, setCaptionColorDraft] = useState("#F7B733");
+  const colorSliderIdPrefix = useId();
   const [transformDraft, setTransformDraft] = useState<Transform2D | null>(null);
   const [audioDraft, setAudioDraft] = useState<AudioSettings | null>(null);
   const [transitionDurDraft, setTransitionDurDraft] = useState<number | null>(null);
@@ -780,7 +782,7 @@ export function InspectorPanel({
             selectedClip.trackId === "t2" ? "border-track-t2/35" : "border-track-t1/35"
           }`}
         >
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span
               className={`text-[10px] font-semibold uppercase tracking-[0.14em] ${
                 selectedClip.trackId === "t2" ? "text-track-t2" : "text-track-t1"
@@ -788,34 +790,51 @@ export function InspectorPanel({
             >
               Caption Clip · {selectedClip.trackId.toUpperCase()}
             </span>
-            <input
-              type="color"
-              title="Highlight color"
-              value={captionColorDraft}
-              onChange={(e) => handleCaptionColorChange(e.target.value)}
-              className="h-4 w-5 cursor-pointer rounded border-0 bg-transparent p-0"
-            />
+            <SolarField
+              label="Highlight Color"
+              className="flex items-center gap-1.5"
+              labelClassName="mb-0 text-[10px] tracking-[0.1em]"
+            >
+              {(field) => (
+                <input
+                  {...field}
+                  type="color"
+                  title="Highlight color"
+                  value={captionColorDraft}
+                  onChange={(e) => handleCaptionColorChange(e.target.value)}
+                  className="h-4 w-5 cursor-pointer rounded border-0 bg-transparent p-0"
+                />
+              )}
+            </SolarField>
           </div>
-          <textarea
-            rows={2}
-            value={captionTextDraft}
-            onFocus={() => {
-              captionTextareaFocusedRef.current = true;
-            }}
-            onChange={(e) => setCaptionTextDraft(e.target.value)}
-            onBlur={() => {
-              captionTextareaFocusedRef.current = false;
-              commitCaptionText();
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                commitCaptionText();
-              }
-            }}
-            placeholder="Edit caption words..."
-            className="solaris-focus-ring w-full resize-none rounded-lg border border-border-control bg-carbono px-2 py-1 text-[11px] text-areia placeholder:text-text-muted"
-          />
+          <SolarField
+            label="Caption Text"
+            labelClassName="mb-1 text-[10px] tracking-[0.14em]"
+          >
+            {(field) => (
+              <textarea
+                {...field}
+                rows={2}
+                value={captionTextDraft}
+                onFocus={() => {
+                  captionTextareaFocusedRef.current = true;
+                }}
+                onChange={(e) => setCaptionTextDraft(e.target.value)}
+                onBlur={() => {
+                  captionTextareaFocusedRef.current = false;
+                  commitCaptionText();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    commitCaptionText();
+                  }
+                }}
+                placeholder="Edit caption words..."
+                className="solaris-focus-ring w-full resize-none rounded-lg border border-border-control bg-carbono px-2 py-1 text-[11px] text-areia placeholder:text-text-muted"
+              />
+            )}
+          </SolarField>
         </div>
       )}
 
@@ -1498,20 +1517,24 @@ export function InspectorPanel({
             const val = grade[field] ?? neutral;
             const isChanged = Math.abs(val - neutral) > 0.005;
             const trackBg = sliderTrackGradient(val, min, max, neutral);
+            const sliderId = `${colorSliderIdPrefix}-color-${field}`;
+            const handleReset = () => {
+              const next = { ...grade, [field]: neutral };
+              onPreviewGrade(next);
+              onCommitGrade(next);
+            };
             return (
-              <label key={field} className="flex items-center gap-2 text-[11px]">
-                <span
-                  onDoubleClick={() => {
-                    const next = { ...grade, [field]: neutral };
-                    onPreviewGrade(next);
-                    onCommitGrade(next);
-                  }}
+              <div key={field} className="flex items-center gap-1.5 text-[11px]">
+                <label
+                  htmlFor={sliderId}
+                  onDoubleClick={handleReset}
                   title="Double-click label to reset"
-                  className="w-16 cursor-pointer select-none text-[10px] text-areia/65 hover:text-areia"
+                  className="w-14 shrink-0 cursor-pointer select-none text-[10px] text-areia/65 hover:text-areia"
                 >
                   {label}
-                </span>
+                </label>
                 <input
+                  id={sliderId}
                   type="range"
                   min={min}
                   max={max}
@@ -1537,16 +1560,26 @@ export function InspectorPanel({
                       [field]: parseFloat(e.currentTarget.value),
                     });
                   }}
-                  className="solaris-slider flex-1 cursor-pointer"
+                  className="solaris-slider min-w-0 flex-1 cursor-pointer"
                 />
                 <span
-                  className={`w-9 text-right tabular-nums text-[10px] ${
+                  className={`w-8 shrink-0 text-right tabular-nums text-[10px] ${
                     isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
                   }`}
                 >
                   {val.toFixed(2)}
                 </span>
-              </label>
+                <button
+                  type="button"
+                  aria-label={`Reset ${label}`}
+                  title={`Reset ${label}`}
+                  disabled={!isChanged}
+                  onClick={handleReset}
+                  className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-areia/10 bg-carbono/80 text-areia/60 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30 motion-reduce:transition-none"
+                >
+                  <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
+                </button>
+              </div>
             );
           })}
 
@@ -1560,20 +1593,24 @@ export function InspectorPanel({
             const val = rawVal > 0.001 ? rawVal : (effectiveGrade[field] ?? 0);
             const isChanged = Math.abs(val) > 0.005;
             const trackBg = sliderTrackGradient(val, 0, 1, 0);
+            const sliderId = `${colorSliderIdPrefix}-color-${field}`;
+            const handleReset = () => {
+              const next = { ...grade, [field]: 0 };
+              onPreviewGrade(next);
+              onCommitGrade(next);
+            };
             return (
-              <label key={field} className="flex items-center gap-2 text-[11px]">
-                <span
-                  onDoubleClick={() => {
-                    const next = { ...grade, [field]: 0 };
-                    onPreviewGrade(next);
-                    onCommitGrade(next);
-                  }}
+              <div key={field} className="flex items-center gap-1.5 text-[11px]">
+                <label
+                  htmlFor={sliderId}
+                  onDoubleClick={handleReset}
                   title="Double-click label to reset"
-                  className="w-16 cursor-pointer select-none text-[10px] text-areia/65 hover:text-areia"
+                  className="w-14 shrink-0 cursor-pointer select-none text-[10px] text-areia/65 hover:text-areia"
                 >
                   {label}
-                </span>
+                </label>
                 <input
+                  id={sliderId}
                   type="range"
                   min={0}
                   max={1}
@@ -1599,16 +1636,26 @@ export function InspectorPanel({
                       [field]: parseFloat(e.currentTarget.value),
                     });
                   }}
-                  className="solaris-slider flex-1 cursor-pointer"
+                  className="solaris-slider min-w-0 flex-1 cursor-pointer"
                 />
                 <span
-                  className={`w-9 text-right tabular-nums text-[10px] ${
+                  className={`w-8 shrink-0 text-right tabular-nums text-[10px] ${
                     isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
                   }`}
                 >
                   {val.toFixed(2)}
                 </span>
-              </label>
+                <button
+                  type="button"
+                  aria-label={`Reset ${label}`}
+                  title={`Reset ${label}`}
+                  disabled={!isChanged}
+                  onClick={handleReset}
+                  className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-areia/10 bg-carbono/80 text-areia/60 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30 motion-reduce:transition-none"
+                >
+                  <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
+                </button>
+              </div>
             );
           })}
 

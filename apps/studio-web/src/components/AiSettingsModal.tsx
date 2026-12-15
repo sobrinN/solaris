@@ -22,6 +22,8 @@ import {
   isDesktopTauri,
   saveDesktopOpenRouterKey,
 } from "../lib/engineBridge";
+import { SolarDialog } from "./ui/SolarDialog";
+import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
 import { SolarToggleButton, SolarToggleGroup } from "./ui/SolarToggleGroup";
@@ -92,46 +94,24 @@ export function AiSettingsModal({
     if (!open) return;
     setErrorMsg(null);
     setSuccessMsg(null);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
-  if (!open) return null;
+  }, [open]);
 
   const copyText = (id: string, text: string, label?: string) => {
     const announcement = label ? `${label} copied to clipboard` : "Copied to clipboard";
-    const fallbackCopy = () => {
-      try {
-        const area = document.createElement("textarea");
-        area.value = text;
-        area.style.position = "fixed";
-        area.style.opacity = "0";
-        document.body.appendChild(area);
-        area.select();
-        document.execCommand("copy");
-        area.remove();
+    if (!navigator.clipboard?.writeText) {
+      setErrorMsg("Clipboard access denied. Copy the command manually.");
+      return;
+    }
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
         setCopiedId(id);
         announce(announcement, "polite");
         setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
-      } catch {
+      })
+      .catch(() => {
         setErrorMsg("Clipboard access denied. Copy the command manually.");
-      }
-    };
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          setCopiedId(id);
-          announce(announcement, "polite");
-          setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
-        })
-        .catch(fallbackCopy);
-    } else {
-      fallbackCopy();
-    }
+      });
   };
 
   const handleSaveKey = async (e: FormEvent) => {
@@ -249,14 +229,12 @@ export function AiSettingsModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <SolarDialog
+      open={open}
+      onClose={onClose}
+      variant="modal"
       aria-labelledby="ai-settings-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="fixed inset-0 z-50 grid place-items-center bg-void/80 p-4 backdrop-blur-md"
+      className="bg-void/80 p-4 backdrop-blur-md"
     >
       <div className="flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-areia/14 bg-carbono shadow-2xl">
         {/* Header */}
@@ -339,33 +317,40 @@ export function AiSettingsModal({
               stored in <code className="font-sans tabular-nums text-areia/85">localStorage</code> or echoed back to the browser.
             </p>
 
-            <form onSubmit={(e) => void handleSaveKey(e)} className="flex flex-wrap items-center gap-2">
-              <input
-                type="password"
-                autoComplete="off"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="sk-or-v1-..."
-                className="solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border border-border-control bg-carbono px-3 text-xs text-areia placeholder:text-text-muted"
-              />
-              <button
-                type="submit"
-                disabled={savingKey || !apiKeyInput.trim()}
-                className="btn-solar-outline h-9 px-4 text-xs font-medium text-areia disabled:opacity-45"
-              >
-                {savingKey ? "Saving..." : "Save Key"}
-              </button>
-              {agentStatus?.openrouter_configured && (
-                <button
-                  type="button"
-                  disabled={savingKey}
-                  onClick={() => void handleClearKey()}
-                  className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco/45 px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
-                >
-                  <Trash2 className="h-3.5 w-3.5 text-vermelho-foco" />
-                  <span>Clear</span>
-                </button>
-              )}
+            <form onSubmit={(e) => void handleSaveKey(e)}>
+              <SolarField label="API Key">
+                {(field) => (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      {...field}
+                      type="password"
+                      autoComplete="off"
+                      value={apiKeyInput}
+                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      placeholder="sk-or-v1-..."
+                      className="solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border border-border-control bg-carbono px-3 text-xs text-areia placeholder:text-text-muted"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingKey || !apiKeyInput.trim()}
+                      className="btn-solar-outline h-9 px-4 text-xs font-medium text-areia disabled:opacity-45"
+                    >
+                      {savingKey ? "Saving..." : "Save Key"}
+                    </button>
+                    {agentStatus?.openrouter_configured && (
+                      <button
+                        type="button"
+                        disabled={savingKey}
+                        onClick={() => void handleClearKey()}
+                        className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco/45 px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-vermelho-foco" />
+                        <span>Clear</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </SolarField>
             </form>
           </section>
 
@@ -553,6 +538,6 @@ export function AiSettingsModal({
           </button>
         </div>
       </div>
-    </div>
+    </SolarDialog>
   );
 }

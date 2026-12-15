@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   Check,
   ChevronDown,
@@ -11,8 +18,13 @@ import {
   X,
 } from "lucide-react";
 import type { AspectPreset, Project, ProjectSummary } from "@solaris/engine-client";
+import { focusFirstInContainer } from "../../lib/focusManagement";
+import { usePopoverFocus } from "../../lib/usePopoverFocus";
+import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
+
+const PROJECT_MANAGER_PANEL_ID = "solaris-project-manager-popover";
 
 interface ProjectManagerPopoverProps {
   currentProject: Project;
@@ -72,6 +84,8 @@ export function ProjectManagerPopover({
   onNewProjectInChat,
 }: ProjectManagerPopoverProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const [search, setSearch] = useState("");
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(currentProject.name);
@@ -87,6 +101,14 @@ export function ProjectManagerPopover({
     setRenaming(false);
   }, [currentProject.id, currentProject.name]);
 
+  usePopoverFocus({
+    open,
+    onClose: () => onOpenChange(false),
+    containerRef,
+    panelRef,
+    triggerRef,
+  });
+
   useEffect(() => {
     if (!open) {
       setSearch("");
@@ -94,34 +116,34 @@ export function ProjectManagerPopover({
       setCreatingBlank(false);
       setConfirmDeleteId(null);
       setErrorMsg(null);
-      return;
     }
-    const onPointerDown = (e: PointerEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        onOpenChange(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (confirmDeleteId) {
-          setConfirmDeleteId(null);
-        } else if (renaming) {
-          setRenaming(false);
-          setRenameDraft(currentProject.name);
-        } else if (creatingBlank) {
-          setCreatingBlank(false);
-        } else {
-          onOpenChange(false);
+  }, [open]);
+
+  const handleContainerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!open || e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const restorePanelFocus = () => {
+      queueMicrotask(() => {
+        if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
+          focusFirstInContainer(panelRef.current);
         }
-      }
+      });
     };
-    window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, confirmDeleteId, renaming, creatingBlank, currentProject.name, onOpenChange]);
+    if (confirmDeleteId) {
+      setConfirmDeleteId(null);
+      restorePanelFocus();
+    } else if (renaming) {
+      setRenaming(false);
+      setRenameDraft(currentProject.name);
+      restorePanelFocus();
+    } else if (creatingBlank) {
+      setCreatingBlank(false);
+      restorePanelFocus();
+    } else {
+      onOpenChange(false);
+    }
+  };
 
   const sortedProjects = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -206,12 +228,14 @@ export function ProjectManagerPopover({
   const currentAspectLabel = ASPECT_LABELS[currentProject.canvas.aspect_preset];
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} onKeyDown={handleContainerKeyDown} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => onOpenChange(!open)}
         aria-expanded={open}
         aria-haspopup="dialog"
+        aria-controls={PROJECT_MANAGER_PANEL_ID}
         title={`Switch or manage projects (${currentProject.name})`}
         className={`flex h-7 max-w-[280px] items-center gap-1.5 rounded-full border px-2.5 text-[11px] transition-colors motion-reduce:transition-none ${
           open
@@ -236,8 +260,11 @@ export function ProjectManagerPopover({
 
       {open && (
         <div
+          ref={panelRef}
+          id={PROJECT_MANAGER_PANEL_ID}
           role="dialog"
           aria-label="Project Manager"
+          tabIndex={-1}
           className="absolute left-0 z-50 mt-2 w-[340px] rounded-2xl border border-areia/14 bg-carbono/96 p-3 shadow-[0_24px_64px_-16px_rgba(0,0,0,0.92)] backdrop-blur-xl sm:w-[376px]"
         >
           {/* Active Project Header & Inline Rename */}
@@ -251,15 +278,24 @@ export function ProjectManagerPopover({
 
             {renaming ? (
               <form onSubmit={(e) => void handleRenameSubmit(e)} className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  autoFocus
-                  value={renameDraft}
-                  onChange={(e) => setRenameDraft(e.target.value)}
-                  disabled={busyId === "rename"}
-                  className="solaris-focus-ring min-w-0 flex-1 rounded-lg border border-laranja-criacao/60 bg-carbono px-2.5 py-1 text-xs text-areia"
-                  placeholder="Project name"
-                />
+                <SolarField
+                  label="Project name"
+                  labelVisibility="sr-only"
+                  className="min-w-0 flex-1"
+                >
+                  {(field) => (
+                    <input
+                      {...field}
+                      type="text"
+                      autoFocus
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      disabled={busyId === "rename"}
+                      className="solaris-focus-ring w-full rounded-lg border border-laranja-criacao/60 bg-carbono px-2.5 py-1 text-xs text-areia"
+                      placeholder="Project name"
+                    />
+                  )}
+                </SolarField>
                 <button
                   type="submit"
                   disabled={busyId === "rename" || !renameDraft.trim()}
@@ -369,14 +405,22 @@ export function ProjectManagerPopover({
               onSubmit={(e) => void handleCreateBlankSubmit(e)}
               className="mt-2.5 space-y-2 rounded-xl border border-laranja-criacao/30 bg-void/80 p-2.5"
             >
-              <input
-                type="text"
-                autoFocus
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="Untitled project name..."
-                className="solaris-focus-ring w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1.5 text-xs text-areia placeholder:text-text-muted"
-              />
+              <SolarField
+                label="Project Name"
+                labelClassName="mb-1 text-[10px] tracking-[0.14em]"
+              >
+                {(field) => (
+                  <input
+                    {...field}
+                    type="text"
+                    autoFocus
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="Untitled project name..."
+                    className="solaris-focus-ring w-full rounded-lg border border-border-control bg-carbono px-2.5 py-1.5 text-xs text-areia placeholder:text-text-muted"
+                  />
+                )}
+              </SolarField>
               <div className="flex items-center justify-between gap-2">
                 <SolarToggleGroup label="Aspect ratio" className="flex items-center gap-1">
                   {ASPECT_OPTIONS.map((opt) => (
@@ -420,16 +464,28 @@ export function ProjectManagerPopover({
             </div>
 
             {projects.length > 4 && (
-              <div className="relative mb-2">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-icon-muted" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Filter projects..."
-                  className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/75 py-1.5 pr-3 pl-8 text-xs text-areia placeholder:text-text-muted"
-                />
-              </div>
+              <SolarField
+                label="Filter projects"
+                labelVisibility="sr-only"
+                className="relative mb-2"
+              >
+                {(field) => (
+                  <>
+                    <Search
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-icon-muted"
+                    />
+                    <input
+                      {...field}
+                      type="text"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder="Filter projects..."
+                      className="solaris-focus-ring w-full rounded-xl border border-border-control bg-void/75 py-1.5 pr-3 pl-8 text-xs text-areia placeholder:text-text-muted"
+                    />
+                  </>
+                )}
+              </SolarField>
             )}
 
             <div className="max-h-64 space-y-1 overflow-y-auto pr-0.5">

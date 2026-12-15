@@ -27,6 +27,7 @@ import { REFINEMENT_CHIPS } from "../../lib/refinementChips";
 import { resolveSwarmProgress } from "../../lib/swarmProgress";
 import type { PlayheadStore } from "../../lib/playheadStore";
 import type { SelectedClip } from "../../lib/timelineSelection";
+import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarProgressBar } from "../ui/SolarProgressBar";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
@@ -172,6 +173,7 @@ export function SwarmActivityPanel({
   const recordedRunIdRef = useRef<string | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Load per-project history and reset context overrides on project switch
   useEffect(() => {
@@ -579,34 +581,38 @@ export function SwarmActivityPanel({
 
             {/* Multi-line Composer */}
             <div className="solaris-focus-within rounded-lg border border-border-control bg-void/85 p-2">
-              <textarea
-                ref={composerRef}
-                rows={3}
-                disabled={isRunning}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isRunning && !busy) {
-                    e.preventDefault();
-                    void handleRun();
-                  }
-                }}
-                placeholder={
-                  effectiveMode === "refine"
-                    ? "Describe what to adjust (⌘/Ctrl+Enter)..."
-                    : agentStatus?.openrouter_configured
-                      ? `Direct swarm (${activeModelLabel ?? "OpenRouter"})...`
-                      : "Direct swarm (Local mode)..."
-                }
-                className="w-full resize-none bg-transparent text-[11px] leading-snug text-areia placeholder:text-text-muted outline-none disabled:opacity-50"
-              />
+              <SolarField label="Director prompt" labelVisibility="sr-only">
+                {(field) => (
+                  <textarea
+                    {...field}
+                    ref={composerRef}
+                    rows={3}
+                    disabled={isRunning}
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isRunning && !busy) {
+                        e.preventDefault();
+                        void handleRun();
+                      }
+                    }}
+                    placeholder={
+                      effectiveMode === "refine"
+                        ? "Describe what to adjust (⌘/Ctrl+Enter)..."
+                        : agentStatus?.openrouter_configured
+                          ? `Direct swarm (${activeModelLabel ?? "OpenRouter"})...`
+                          : "Direct swarm (Local mode)..."
+                    }
+                    className="w-full resize-none bg-transparent text-[11px] leading-snug text-areia placeholder:text-text-muted outline-none disabled:opacity-50"
+                  />
+                )}
+              </SolarField>
               <div className="mt-1.5 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   {onAttachFiles && (
-                    <label className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border-control bg-carbono/80 px-2 text-[10px] text-areia/80 transition-colors hover:border-laranja-criacao/45 hover:text-areia motion-reduce:transition-none">
-                      <Paperclip className="h-3 w-3 text-laranja-criacao" />
-                      <span>Attach</span>
+                    <>
                       <input
+                        ref={fileInputRef}
                         type="file"
                         multiple
                         accept="video/*,image/*,audio/*,.pdf,.md,.txt"
@@ -618,7 +624,15 @@ export function SwarmActivityPanel({
                           e.currentTarget.value = "";
                         }}
                       />
-                    </label>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border-control bg-carbono/80 px-2 text-[10px] text-areia/80 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao motion-reduce:transition-none"
+                      >
+                        <Paperclip className="h-3 w-3 text-laranja-criacao" aria-hidden="true" />
+                        <span>Attach</span>
+                      </button>
+                    </>
                   )}
                   <span className="text-[10px] text-text-muted">⌘/Ctrl+Enter</span>
                 </div>
