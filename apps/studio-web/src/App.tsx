@@ -14,7 +14,6 @@ import {
   type AgentStatusResponse,
   type AspectPreset,
   type BrandPlaybook,
-  type EngineEventEnvelope,
   type ExportJobStatus,
   type HealthResponse,
   type LogEntry,
@@ -33,6 +32,11 @@ import { PreEditorChat } from "./components/chat/PreEditorChat";
 import { SolarisWordmark } from "./components/SolarisBrand";
 import { SolarLiveRegion } from "./components/ui/SolarLiveRegion";
 import { createEngineClient } from "./lib/engineBridge";
+import {
+  applyProjectDelta,
+  toLightweightStudioEvent,
+  type LightweightStudioEvent,
+} from "./lib/projectDelta";
 
 const StudioWorkspace = lazy(() => import("./components/studio/StudioWorkspace"));
 
@@ -90,7 +94,7 @@ export function App() {
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [draftProject, setDraftProject] = useState<Project | null>(null);
   const [draftUploading, setDraftUploading] = useState(false);
-  const [events, setEvents] = useState<EngineEventEnvelope[]>([]);
+  const [events, setEvents] = useState<LightweightStudioEvent[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [brandDrawerOpen, setBrandDrawerOpen] = useState(false);
@@ -118,6 +122,8 @@ export function App() {
   const draftUploadCountRef = useRef(0);
   const draftFileMediaMapRef = useRef<Map<File, string>>(new Map());
   const removedDraftFilesRef = useRef<WeakSet<File>>(new WeakSet());
+  const activeProjectRef = useRef<Project | null>(null);
+  activeProjectRef.current = activeProject;
   const activeProjectIdRef = useRef<string | null>(null);
   activeProjectIdRef.current = activeProject?.id ?? null;
   const wsConnectedRef = useRef(false);
@@ -177,10 +183,14 @@ export function App() {
 
   const applyProjectIfNewer = useCallback((next: Project | null) => {
     setActiveProject((prev) => {
-      if (!next) return null;
+      if (!next) {
+        activeProjectRef.current = null;
+        return null;
+      }
       if (prev && prev.id === next.id && next.revision < prev.revision) {
         return prev;
       }
+      activeProjectRef.current = next;
       return next;
     });
   }, []);
@@ -262,15 +272,48 @@ export function App() {
   // Subscribe to background media analysis updates while user is still in PreEditorChat
   useEffect(() => {
     if (!client || activeProject || !draftProject?.id) return;
-    const unsubscribe = client.subscribeEvents(draftProject.id, (envelope) => {
-      if (
-        envelope.payload.event === "op_committed" ||
-        envelope.payload.event === "project_reset"
-      ) {
-        const proj = envelope.payload.project;
-        setDraftProject((prev) =>
-          prev && prev.id === proj.id && proj.revision < prev.revision ? prev : proj,
+    const draftId = draftProject.id;
+    let resyncInFlight = false;
+    const triggerDraftResync = () => {
+      if (resyncInFlight) return;
+      resyncInFlight = true;
+      void client
+        .getProject(draftId)
+        .then((fresh) => {
+          setDraftProject((prev) => {
+            if (prev && prev.id === fresh.id && fresh.revision < prev.revision) {
+              return prev;
+            }
+            draftProjectRef.current = fresh;
+            return fresh;
+          });
+        })
+        .catch(() => {})
+        .finally(() => {
+          resyncInFlight = false;
+        });
+    };
+    const unsubscribe = client.subscribeEvents(draftId, (envelope) => {
+      if (envelope.payload.event === "op_committed") {
+        const { project, needsResync } = applyProjectDelta(
+          draftProjectRef.current,
+          envelope.payload.delta,
         );
+        if (needsResync) {
+          triggerDraftResync();
+        } else if (project) {
+          draftProjectRef.current = project;
+          setDraftProject(project);
+        }
+      } else if (envelope.payload.event === "project_reset") {
+        const proj = envelope.payload.project;
+        setDraftProject((prev) => {
+          if (prev && prev.id === proj.id && proj.revision < prev.revision) {
+            return prev;
+          }
+          draftProjectRef.current = proj;
+          return proj;
+        });
       } else if (envelope.payload.event === "media_analyzed") {
         const { media_id, intelligence } = envelope.payload;
         setDraftProject((prev) =>
@@ -322,16 +365,40 @@ export function App() {
       })
       .catch(() => {});
 
+    let resyncInFlight = false;
+    const triggerActiveResync = () => {
+      if (resyncInFlight) return;
+      resyncInFlight = true;
+      void client
+        .getProject(pid)
+        .then((fresh) => {
+          if (active) applyProjectIfNewer(fresh);
+        })
+        .catch(() => {})
+        .finally(() => {
+          resyncInFlight = false;
+        });
+    };
+
     const unsubscribe = client.subscribeEvents(
       pid,
       (envelope) => {
-        if (envelope.payload.event !== "log_emitted") {
-          setEvents((prev) => [...prev.slice(-120), envelope]);
+        const lightEvent = toLightweightStudioEvent(envelope);
+        if (lightEvent) {
+          setEvents((prev) => [...prev.slice(-119), lightEvent]);
         }
-        if (
-          envelope.payload.event === "op_committed" ||
-          envelope.payload.event === "project_reset"
-        ) {
+        if (envelope.payload.event === "op_committed") {
+          const { project, needsResync } = applyProjectDelta(
+            activeProjectRef.current,
+            envelope.payload.delta,
+          );
+          if (needsResync) {
+            triggerActiveResync();
+          } else if (project) {
+            activeProjectRef.current = project;
+            setActiveProject(project);
+          }
+        } else if (envelope.payload.event === "project_reset") {
           applyProjectIfNewer(envelope.payload.project);
         } else if (envelope.payload.event === "media_analyzed") {
           const { media_id, intelligence } = envelope.payload;

@@ -247,9 +247,7 @@ pub async fn apply_op(
         .apply(req.command, req.meta)
         .map_err(map_core_error)?;
 
-    let project = event
-        .project_snapshot()
-        .expect("apply emits OpCommitted with project snapshot");
+    let project = engine.project_arc();
     state.emit(event);
     drop(guard);
 

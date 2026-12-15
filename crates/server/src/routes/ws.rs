@@ -6,8 +6,6 @@ use axum::response::IntoResponse;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
-use solaris_core_ir::EngineEvent;
-
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -34,30 +32,11 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, project_filter: Optio
         tokio::select! {
             recv_res = rx.recv() => {
                 match recv_res {
-                    Ok(envelope) => {
-                        if let Some(filter) = &project_filter {
-                            let matches = match &envelope.payload {
-                                EngineEvent::OpCommitted { project_id, .. }
-                                | EngineEvent::ProjectReset { project_id, .. }
-                                | EngineEvent::MediaAnalyzed { project_id, .. }
-                                | EngineEvent::TrackLockChanged { project_id, .. }
-                                | EngineEvent::CursorPulse { project_id, .. }
-                                | EngineEvent::ExportProgress { project_id, .. }
-                                | EngineEvent::SwarmProgress { project_id, .. }
-                                | EngineEvent::PlayheadSeek { project_id, .. } => project_id == filter,
-                                EngineEvent::LogEmitted { project_id, .. } => {
-                                    project_id.as_deref().is_none_or(|pid| pid == filter)
-                                }
-                                // Workspace-global GFX library changes reach every Studio client.
-                                EngineEvent::AssetsChanged { .. } => true,
-                            };
-                            if !matches {
-                                continue;
-                            }
+                    Ok(event) => {
+                        if !event.matches_project(project_filter.as_deref()) {
+                            continue;
                         }
-                        if let Ok(text) = serde_json::to_string(&envelope)
-                            && socket.send(Message::Text(text.into())).await.is_err()
-                        {
+                        if socket.send(Message::Text(event.json.clone())).await.is_err() {
                             break;
                         }
                     }
@@ -97,5 +76,21 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, project_filter: Optio
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn handle_ws_does_not_reserialize_envelopes_per_subscriber() {
+        let src = include_str!("ws.rs");
+        let handler_section = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("handler section before tests");
+        assert!(
+            !handler_section.contains("serde_json::to_string"),
+            "handle_ws must forward pre-serialized BroadcastEvent frames without calling serde_json::to_string"
+        );
     }
 }
