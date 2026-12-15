@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Body;
@@ -13,8 +14,8 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use solaris_core_ir::{
-    CommandMeta, EngineEvent, MediaAsset, MediaIntelligenceManifest, MediaKind, Project,
-    TimelineCommand,
+    CommandMeta, EngineEvent, MAX_BATCH_COMMANDS, MediaAsset, MediaIntelligenceManifest, MediaKind,
+    Project, TimelineCommand,
 };
 use solaris_media_engine::{generate_proxy_with_encoders, probe_and_analyze_fast};
 
@@ -212,28 +213,44 @@ pub async fn import_media(
         }
     }
 
-    let mut added = Vec::with_capacity(pending_assets.len());
+    let added: Vec<MediaAsset> = pending_assets
+        .iter()
+        .map(|(asset, _)| asset.clone())
+        .collect();
     let project_snapshot = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
             .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
 
-        for (asset, _) in &pending_assets {
+        let mut last_snapshot = None;
+        for chunk in pending_assets.chunks(MAX_BATCH_COMMANDS) {
+            let cmd = if chunk.len() == 1 {
+                TimelineCommand::AddMedia {
+                    asset: chunk[0].0.clone(),
+                }
+            } else {
+                TimelineCommand::Batch {
+                    commands: chunk
+                        .iter()
+                        .map(|(asset, _)| TimelineCommand::AddMedia {
+                            asset: asset.clone(),
+                        })
+                        .collect(),
+                    summary: Some(format!("imported {} media files", chunk.len())),
+                }
+            };
             let (_, event) = engine
-                .apply(
-                    TimelineCommand::AddMedia {
-                        asset: asset.clone(),
-                    },
-                    CommandMeta::default(),
-                )
+                .apply(cmd, CommandMeta::default())
                 .map_err(map_core_error)?;
+            last_snapshot = event.project_snapshot();
             state.emit(event);
-            added.push(asset.clone());
         }
-        engine.project().clone()
+        last_snapshot
     };
-    state.persist_project_locked(&project_snapshot).await;
+    if let Some(project_snapshot) = project_snapshot {
+        state.persist_project_locked(project_snapshot).await;
+    }
 
     // Two-stage background analysis: fast probe/peaks/silences/beats/LUFS first, then proxy video.
     for (asset, path) in pending_assets {
@@ -246,7 +263,7 @@ pub async fn import_media(
 pub async fn delete_media(
     State(state): State<AppState>,
     AxumPath((id, media_id)): AxumPath<(String, String)>,
-) -> Result<Json<Project>, (StatusCode, String)> {
+) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
     validate_safe_id(&media_id)?;
 
@@ -269,12 +286,14 @@ pub async fn delete_media(
                 CommandMeta::default(),
             )
             .map_err(map_core_error)?;
-        let project = engine.project().clone();
+        let project = event
+            .project_snapshot()
+            .expect("apply emits OpCommitted with project snapshot");
         state.emit(event);
         (project, existing)
     };
 
-    state.persist_project_locked(&project).await;
+    state.persist_project_locked(Arc::clone(&project)).await;
 
     if let Some(asset) = removed_asset {
         let uploads_dir = state.inner.workspace_dir.join("uploads");
@@ -336,12 +355,14 @@ pub async fn update_media_role(
                 CommandMeta::default(),
             )
             .map_err(map_core_error)?;
-        let snapshot = engine.project().clone();
+        let snapshot = event
+            .project_snapshot()
+            .expect("apply emits OpCommitted with project snapshot");
         state.emit(event);
         (res, snapshot)
     };
 
-    state.persist_project_locked(&project_snapshot).await;
+    state.persist_project_locked(project_snapshot).await;
     Ok(Json(result))
 }
 
@@ -389,7 +410,9 @@ pub fn spawn_media_analysis_task(
                     },
                     CommandMeta::default(),
                 ) {
-                    let project = engine.project().clone();
+                    let project = op_event
+                        .project_snapshot()
+                        .expect("apply emits OpCommitted with project snapshot");
                     state_bg.emit(op_event);
                     state_bg.emit(EngineEvent::MediaAnalyzed {
                         project_id: project_id.clone(),
@@ -405,7 +428,7 @@ pub fn spawn_media_analysis_task(
             }
         };
         if let Some(project) = snap1 {
-            state_bg.persist_project_locked(&project).await;
+            state_bg.persist_project_locked(project).await;
         }
 
         if kind == MediaKind::Video && fast_intel.analyzed {
@@ -444,7 +467,9 @@ pub fn spawn_media_analysis_task(
                             },
                             CommandMeta::default(),
                         ) {
-                            let project = engine.project().clone();
+                            let project = op_event
+                                .project_snapshot()
+                                .expect("apply emits OpCommitted with project snapshot");
                             state_bg.emit(op_event);
                             state_bg.emit(EngineEvent::MediaAnalyzed {
                                 project_id,
@@ -460,7 +485,7 @@ pub fn spawn_media_analysis_task(
                     }
                 };
                 if let Some(project) = snap2 {
-                    state_bg.persist_project_locked(&project).await;
+                    state_bg.persist_project_locked(project).await;
                 }
             }
         }

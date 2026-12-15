@@ -427,7 +427,7 @@ impl AppState {
             .clone()
     }
 
-    pub async fn persist_project_locked(&self, project: &Project) {
+    pub async fn persist_project_locked(&self, project: Arc<Project>) {
         let lock = self.project_persist_lock(&project.id);
         let mut state = lock.lock().await;
         if state.deleted {
@@ -440,11 +440,10 @@ impl AppState {
             return;
         }
         let path = self.project_file_path(&project.id);
-        let project_clone = project.clone();
         let project_id = project.id.clone();
         let revision = project.revision;
         let res =
-            tokio::task::spawn_blocking(move || save_project_atomic(&project_clone, &path)).await;
+            tokio::task::spawn_blocking(move || save_project_atomic(project.as_ref(), &path)).await;
         match res {
             Ok(Ok(())) => {
                 state.last_revision = Some(revision);
@@ -458,18 +457,17 @@ impl AppState {
         }
     }
 
-    pub async fn force_persist_project(&self, project: &Project) {
+    pub async fn force_persist_project(&self, project: Arc<Project>) {
         let lock = self.project_persist_lock(&project.id);
         let mut state = lock.lock().await;
         if state.deleted {
             return;
         }
         let path = self.project_file_path(&project.id);
-        let project_clone = project.clone();
         let project_id = project.id.clone();
         let revision = project.revision;
         let res =
-            tokio::task::spawn_blocking(move || save_project_atomic(&project_clone, &path)).await;
+            tokio::task::spawn_blocking(move || save_project_atomic(project.as_ref(), &path)).await;
         match res {
             Ok(Ok(())) => {
                 state.last_revision = Some(revision);
@@ -1921,14 +1919,16 @@ mod tests {
         project_b.revision = 1;
 
         // Seed Project B's per-project lock entry and hold it across Project A's save.
-        state.persist_project_locked(&project_b).await;
+        state
+            .persist_project_locked(Arc::new(project_b.clone()))
+            .await;
         let lock_b = state.project_persist_lock(&project_b.id);
         let guard_b = lock_b.lock().await;
 
         // Project A must complete immediately without waiting for Project B's lock.
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            state.persist_project_locked(&project_a),
+            state.persist_project_locked(Arc::new(project_a.clone())),
         )
         .await
         .expect("Project A persistence must not block on Project B's lock");
@@ -1960,7 +1960,7 @@ mod tests {
             axum::extract::State(state.clone()),
             axum::extract::Path(project_b.id.clone()),
         );
-        let persist_a_fut = state.persist_project_locked(&project_a);
+        let persist_a_fut = state.persist_project_locked(Arc::new(project_a.clone()));
         let (delete_res, ()) = tokio::join!(delete_fut, persist_a_fut);
         assert_eq!(
             delete_res.expect("delete project B"),
@@ -1994,7 +1994,9 @@ mod tests {
             solaris_core_ir::AspectPreset::Vertical9x16,
         );
         project_b.revision = 1;
-        state.persist_project_locked(&project_b).await;
+        state
+            .persist_project_locked(Arc::new(project_b.clone()))
+            .await;
         assert!(state.project_file_path(&project_b.id).is_file());
 
         let lock_b = state.project_persist_lock(&project_b.id);
@@ -2004,7 +2006,9 @@ mod tests {
         project_b_rev2.revision = 2;
         let state_save = state.clone();
         let save_handle = tokio::spawn(async move {
-            state_save.persist_project_locked(&project_b_rev2).await;
+            state_save
+                .persist_project_locked(Arc::new(project_b_rev2))
+                .await;
         });
 
         // Wait until save_handle has cloned lock_b from the map and is waiting on lock_b.
@@ -2071,12 +2075,15 @@ mod tests {
         }
         let mut project_b_rev3 = project_b.clone();
         project_b_rev3.revision = 3;
-        state.persist_project_locked(&project_b_rev3).await;
+        let project_b_rev3 = Arc::new(project_b_rev3);
+        state
+            .persist_project_locked(Arc::clone(&project_b_rev3))
+            .await;
         assert!(
             !state.project_file_path(&project_b.id).exists(),
             "persist_project_locked must not recreate a deleted project's JSON file"
         );
-        state.force_persist_project(&project_b_rev3).await;
+        state.force_persist_project(project_b_rev3).await;
         assert!(
             !state.project_file_path(&project_b.id).exists(),
             "force_persist_project must not recreate a deleted project's JSON file"
@@ -2118,7 +2125,9 @@ mod tests {
             solaris_core_ir::AspectPreset::Vertical9x16,
         );
         project.revision = 5;
-        state.persist_project_locked(&project).await;
+        state
+            .persist_project_locked(Arc::new(project.clone()))
+            .await;
 
         let path = state.project_file_path(&project.id);
         let loaded = load_project(&path).expect("load rev 5");
@@ -2129,7 +2138,7 @@ mod tests {
         let mut stale = project.clone();
         stale.revision = 3;
         stale.name = "stale-rev-3".to_string();
-        state.persist_project_locked(&stale).await;
+        state.persist_project_locked(Arc::new(stale)).await;
 
         let after_stale = load_project(&path).expect("load after stale");
         assert_eq!(after_stale.revision, 5);
@@ -2139,7 +2148,7 @@ mod tests {
         let mut duplicate = project.clone();
         duplicate.revision = 5;
         duplicate.name = "dup-rev-5".to_string();
-        state.persist_project_locked(&duplicate).await;
+        state.persist_project_locked(Arc::new(duplicate)).await;
 
         let after_dup = load_project(&path).expect("load after dup");
         assert_eq!(after_dup.revision, 5);
@@ -2149,7 +2158,7 @@ mod tests {
         let mut newer = project.clone();
         newer.revision = 6;
         newer.name = "fresh-rev-6".to_string();
-        state.persist_project_locked(&newer).await;
+        state.persist_project_locked(Arc::new(newer)).await;
 
         let after_newer = load_project(&path).expect("load after newer");
         assert_eq!(after_newer.revision, 6);
@@ -2159,7 +2168,7 @@ mod tests {
         let mut forced = project.clone();
         forced.revision = 4;
         forced.name = "forced-rev-4".to_string();
-        state.force_persist_project(&forced).await;
+        state.force_persist_project(Arc::new(forced)).await;
 
         let after_forced = load_project(&path).expect("load after forced");
         assert_eq!(after_forced.revision, 4);
@@ -2191,7 +2200,7 @@ mod tests {
 
         // Warmup
         for p in &base_projects {
-            state.persist_project_locked(p).await;
+            state.persist_project_locked(Arc::new(p.clone())).await;
         }
 
         let start = std::time::Instant::now();
@@ -2201,7 +2210,7 @@ mod tests {
             join_set.spawn(async move {
                 for r in 1..=rounds {
                     project.revision = r as u64;
-                    st.persist_project_locked(&project).await;
+                    st.persist_project_locked(Arc::new(project.clone())).await;
                 }
             });
         }
