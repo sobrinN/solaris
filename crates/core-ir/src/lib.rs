@@ -10,7 +10,7 @@ pub mod templates;
 pub use commands::{
     AgentRole, CommandMeta, EngineEvent, EngineEventEnvelope, OpResult, TimelineCommand,
 };
-pub use engine::{ProjectEngine, TrackLock, load_project, save_project_atomic};
+pub use engine::{MAX_BATCH_COMMANDS, ProjectEngine, TrackLock, load_project, save_project_atomic};
 pub use error::CoreError;
 pub use grade::{
     LookPresetSpec, NAMED_LOOK_PRESETS, compose_effective_grade, resolve_effective_color_grade,
