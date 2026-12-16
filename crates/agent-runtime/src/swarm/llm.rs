@@ -405,7 +405,8 @@ pub(crate) async fn build_openrouter_director_plan(
             "Populate `footage_palette` with 3-5 harmonious `#RRGGBB` hex colors sampled directly from the scene's lighting, wardrobe, and environment."
         };
         format!(
-            "PRODUCTION MODE: FOOTAGE EDIT. Visually inspect ALL attached video proxies, extracted keyframes, and images before planning cuts, color grade, captions, GFX (G1 transparent overlays + optional T2 kinetic titles), and audio mix grounded in the supplied media_pool. {broll_rule} {captions_rule} \
+            "PRODUCTION MODE: FOOTAGE EDIT. Visually inspect ALL attached video proxies, extracted keyframes, and images before planning edits, color grade, captions, GFX (G1 transparent overlays + optional T2 kinetic titles), and audio mix grounded in the supplied media_pool. {broll_rule} {captions_rule} \
+             CUTTING DISCIPLINE: ONLY plan A-roll cuts, silence removal, trims, or punch-in zooms in `spine_notes` when the user's prompt explicitly asks to cut, trim, remove silences/pauses, tighten pacing, shorten, or make jump cuts. If the user did NOT ask for cuts (e.g., they asked for captions, color grade, graphics, titles, or audio mix), instruct Razor in `spine_notes` to place the full A-roll clip intact from 0.0s at scale 1.0 with ZERO splits, trims, or silence cuts. \
              Populate these visual-inspection fields accurately: \
              - `burned_in_subtitles`: boolean — `true` if raw baked-in/hardcoded captions or subtitles are already visible in the source video frames, otherwise `false`. When `true`, inspect the visible burned-in captions in video frames to verify proper-noun spellings (people, pets, songs) rather than trusting raw STT phonetic guesses. \
              - `burned_in_subtitle_region`: \"bottom-center\", \"bottom\", or \"none\" describing where any raw burned-in subtitles appear. \
@@ -1495,7 +1496,7 @@ pub(crate) async fn run_llm_worker_loop(
                  - Adjust `exposure`, `brightness`, `contrast`, `saturation`, `temp`, `tint`, and `lift`/`gamma`/`gain` with restraint while preserving natural skin tones. Use `color_place_grade_clip` on `fx` if different scenes need different grades."
                 .to_string(),
             AgentRole::Razor => "\n\n## FOOTAGE SPINE EDITING MODE\n\
-                 Inspect `subject_safe_regions` and `burned_in_subtitles` in your context JSON when assembling `V1`/`A1`. Avoid punch-in scale crops that slice off faces/eyes or clip raw burned-in subtitles at the frame edge, and follow the user's pacing intent."
+                 STRICT CUTTING DISCIPLINE: ONLY split, trim, cut silences, shorten, or apply punch-in scale zooms on `V1`/`A1` when the user prompt or `spine_notes` explicitly asks for cuts, trims, silence removal, jump cuts, or tighter pacing. Otherwise, place the full A-roll/voice media intact from `source_in_sec: 0.0` at `scale: 1.0` with ZERO unsolicited cuts or silence removals. When cuts ARE requested, inspect `subject_safe_regions` and `burned_in_subtitles` in your context JSON to avoid punch-in scale crops that slice off faces/eyes or clip raw burned-in subtitles at the frame edge."
                 .to_string(),
             _ => String::new(),
         }

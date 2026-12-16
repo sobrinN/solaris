@@ -177,16 +177,21 @@ describe("timeline height presets and splitter keyboard resize", () => {
 });
 
 describe("shortcut guards", () => {
-  it("ignores Space on buttons, sliders, tabs, separators, and inputs", () => {
-    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "DIV", getAttribute: () => "button" }), true);
-    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "DIV", getAttribute: () => "slider" }), true);
-    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "BUTTON", getAttribute: () => "tab" }), true);
-    assert.equal(
-      shouldIgnoreSpaceShortcut({ tagName: "DIV", getAttribute: () => "separator" }),
-      true,
-    );
+  it("ignores Space on text inputs, selects, checkboxes/radios, contentEditable, and native media elements", () => {
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT" }), true);
-    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "DIV", getAttribute: () => null }), false);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "text" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "checkbox" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "radio" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "TEXTAREA" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "SELECT" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "DIV", isContentEditable: true }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "VIDEO" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "AUDIO" }), true);
+    // Timeline clips, ruler sliders, toolbar buttons, tabs, separators, and range/color inputs allow Space play/pause
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "range" }), false);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "color" }), false);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "BUTTON" }), false);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "DIV" }), false);
   });
 
   it("requires Shift+S by default and allows S only when single-key shortcuts are enabled", () => {

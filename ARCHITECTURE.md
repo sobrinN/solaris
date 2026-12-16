@@ -1,7 +1,7 @@
 # Solaris Architecture
 
 **Version:** 1.5.0  
-**Status:** Phases 1–4 + HyperFrames M1–M6 Upgrades Complete (Linter Parity, CDP DOM/WCAG Audit, 26 Starter Assets, Audio Rhythm/Carving, Transitions/Speed Ramps/Looks, Elastic Timing & Reference Diff)
+**Status:** Phases 1–4 + HyperFrames M1–M6 Upgrades Complete (Linter Parity, CDP DOM/WCAG Audit, 30 Starter Assets, Audio Rhythm/Carving, Transitions/Speed Ramps/Looks, Elastic Timing & Reference Diff)
 
 ---
 

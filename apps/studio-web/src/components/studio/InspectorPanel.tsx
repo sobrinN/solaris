@@ -26,6 +26,7 @@ import {
 import {
   CAPTION_PRESETS,
   getCaptionFontOptions,
+  resolveCaptionFontForPreset,
   resolveSelectedCaptionFont,
   SLIDER_COMMIT_KEYS,
 } from "../../lib/inspectorConstants";
@@ -51,6 +52,8 @@ interface InspectorPanelProps {
   onApplyBatchCommand?: (command: TimelineCommand, lockedSkipped?: number) => void;
   onClearSelection?: () => void;
   activeCaptionPreset?: CaptionPreset | null;
+  activeCaptionFont?: string | null;
+  activeCaptionHighlightColor?: string | null;
   activeCaptionTrackId?: string;
   onUpdateGfxProps: (
     trackId: string,
@@ -151,6 +154,8 @@ export function InspectorPanel({
   onApplyBatchCommand,
   onClearSelection,
   activeCaptionPreset,
+  activeCaptionFont,
+  activeCaptionHighlightColor,
   activeCaptionTrackId = "t1",
   onUpdateGfxProps,
   onUpdateClipTransform,
@@ -175,6 +180,9 @@ export function InspectorPanel({
   const [inspectorTab, setInspectorTab] = useState<"color" | "captions" | "clip">("color");
   const [localProps, setLocalProps] = useState<Record<string, unknown>>({});
   const [captionTextDraft, setCaptionTextDraft] = useState("");
+  const [captionFontDraft, setCaptionFontDraft] = useState<string>(() =>
+    resolveSelectedCaptionFont(activeCaptionFont, activeCaptionPreset),
+  );
   const [captionColorDraft, setCaptionColorDraft] = useState("#F7B733");
   const colorSliderIdPrefix = useId();
   const [transformDraft, setTransformDraft] = useState<Transform2D | null>(null);
@@ -331,10 +339,34 @@ export function InspectorPanel({
   useEffect(() => {
     if (selectedCaption) {
       setCaptionPreset(selectedCaption.preset);
-    } else if (activeCaptionPreset) {
-      setCaptionPreset(activeCaptionPreset);
+      setCaptionFontDraft(
+        resolveSelectedCaptionFont(selectedCaption.font_family, selectedCaption.preset),
+      );
+    } else if (
+      activeCaptionPreset == null &&
+      activeCaptionFont == null &&
+      activeCaptionHighlightColor == null
+    ) {
+      setCaptionPreset("neon_glow");
+      setCaptionFontDraft("Sora");
+      setCaptionColorDraft("#F7B733");
+    } else {
+      if (activeCaptionPreset) {
+        setCaptionPreset(activeCaptionPreset);
+      }
+      if (activeCaptionFont != null || activeCaptionPreset != null) {
+        setCaptionFontDraft(
+          resolveSelectedCaptionFont(activeCaptionFont, activeCaptionPreset),
+        );
+      }
+      if (
+        activeCaptionHighlightColor &&
+        /^#[0-9a-fA-F]{6}$/.test(activeCaptionHighlightColor)
+      ) {
+        setCaptionColorDraft(activeCaptionHighlightColor);
+      }
     }
-  }, [activeCaptionPreset, selectedCaption]);
+  }, [activeCaptionFont, activeCaptionHighlightColor, activeCaptionPreset, selectedCaption]);
 
   const gfxFields = selectedGfx ? extractPropFields({}, localProps) : [];
   const selectedGfxHtml = selectedGfx?.inline_html ?? null;
@@ -1833,6 +1865,10 @@ export function InspectorPanel({
               active={captionPreset === preset.id}
               onClick={() => {
                 setCaptionPreset(preset.id);
+                const presetFont = resolveCaptionFontForPreset(captionFontDraft, preset.id);
+                if (presetFont) {
+                  setCaptionFontDraft(presetFont);
+                }
                 onUpdateCaptionPreset?.(preset.id);
               }}
               className={`rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition-colors motion-reduce:transition-none ${
@@ -1847,7 +1883,9 @@ export function InspectorPanel({
         </SolarToggleGroup>
 
         {onApplyStyleToAllCaptions && (() => {
-          const selectedCaptionFont = resolveSelectedCaptionFont(selectedCaption?.font_family);
+          const selectedCaptionFont = selectedCaption
+            ? resolveSelectedCaptionFont(selectedCaption.font_family, selectedCaption.preset)
+            : captionFontDraft;
           const captionFontOptions = getCaptionFontOptions(selectedCaptionFont);
           return (
           <div className="space-y-2 rounded-lg border border-areia/[0.08] bg-void/55 p-2.5">
@@ -1856,9 +1894,11 @@ export function InspectorPanel({
               <select
                 aria-label="Caption font family"
                 value={selectedCaptionFont}
-                onChange={(e) =>
-                  onApplyStyleToAllCaptions({ font_family: e.target.value })
-                }
+                onChange={(e) => {
+                  const nextFont = e.target.value;
+                  setCaptionFontDraft(nextFont);
+                  onApplyStyleToAllCaptions({ font_family: nextFont });
+                }}
                 className="solaris-focus-ring h-6 rounded border border-border-control bg-carbono px-2 text-[10px] text-areia"
               >
                 {captionFontOptions.map((f) => (
@@ -1873,10 +1913,21 @@ export function InspectorPanel({
               <input
                 type="color"
                 aria-label="Caption highlight color"
-                value={selectedCaption?.highlight_color ?? captionColorDraft}
+                value={
+                  selectedCaption && /^#[0-9a-fA-F]{6}$/.test(selectedCaption.highlight_color)
+                    ? selectedCaption.highlight_color
+                    : captionColorDraft
+                }
                 onChange={(e) => {
-                  setCaptionColorDraft(e.target.value);
-                  onApplyStyleToAllCaptions({ highlight_color: e.target.value });
+                  const nextColor = e.target.value;
+                  setCaptionColorDraft(nextColor);
+                  if (captionColorDebounceRef.current) {
+                    clearTimeout(captionColorDebounceRef.current);
+                  }
+                  captionColorDebounceRef.current = setTimeout(() => {
+                    captionColorDebounceRef.current = null;
+                    onApplyStyleToAllCaptions({ highlight_color: nextColor });
+                  }, 180);
                 }}
                 className="solaris-target-24 h-6 w-7 cursor-pointer rounded border-0 bg-transparent p-0.5"
               />

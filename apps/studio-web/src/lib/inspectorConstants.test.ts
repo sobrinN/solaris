@@ -102,6 +102,9 @@ describe("resolveCaptionFontForPreset and legacy select options", () => {
   it("retains legacy font strings as a fallback <option> so <select> never loses its value", () => {
     assert.equal(resolveSelectedCaptionFont(undefined), "Sora");
     assert.equal(resolveSelectedCaptionFont("  "), "Sora");
+    assert.equal(resolveSelectedCaptionFont("Sora", "editorial_serif"), "Instrument Serif");
+    assert.equal(resolveSelectedCaptionFont(undefined, "editorial_serif"), "Instrument Serif");
+    assert.equal(resolveSelectedCaptionFont("Inter", "editorial_serif"), "Inter");
     assert.equal(resolveSelectedCaptionFont("Space Grotesk"), "Space Grotesk");
     assert.deepEqual(getCaptionFontOptions("Space Grotesk"), [
       "Space Grotesk",

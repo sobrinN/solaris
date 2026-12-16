@@ -24,7 +24,7 @@ Before placing clips, lock in **one Storyline Device × Camera Form** (`skill://
 
 ## 3. Spine & Visual Density Contract (`A1` + `V1` + `V2` or Full-Canvas `G1`)
 
-- **Audio Spine First (`A1`)**: Place voiceover on **`a1`** (never `a2`, which is reserved for ducked music). Trim dead air `> 0.35s` with `0.12s` breath pads while keeping a natural documentary cadence.
+- **Audio Spine First (`A1`)**: Place voiceover on **`a1`** (never `a2`, which is reserved for ducked music). Only trim dead air (`> 0.35s` with `0.12s` breath pads) when the user explicitly requests cuts, trimming, or tighter pacing; otherwise keep the full voiceover clip intact from `0.0s`.
 - **Zero Static Stretches (`<= 3.5s` Rule)**: Never hold a single unchanged visual on screen for more than **`3.5s`**. Change camera angle, cut to a fresh `V1`/`V2` clip, or trigger a living `G1` visual beat every `0.5–0.8s` (bar fills, sparkline draws, card lifts, specular sheen sweeps).
 - **Mandatory Ken Burns on Stills**: Whenever placing a `MediaKind::Image` asset via `timeline.place_clip`, always set **`ken_burns: true`** so Solaris applies smooth centered zoom/pan motion in both WebGL2 preview and FFmpeg export.
 - **Zero Visual Gaps**: Keep `V1` (or full-canvas `G1` in zero-asset mode) continuously covered from `0.0s` through the end of narration (`first visual <= 0.50s`, no uncovered gaps `> 0.40s`). Clamp `A2` music duration to the narration/visual end with a clean `0.8s` fade-out.

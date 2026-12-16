@@ -6,6 +6,13 @@
 
 ## Completed
 
+### 6. Global Space Play/Pause, Caption Font Sync, Opt-In AI Cuts, `meta/muse-ember-1.1` Default & Health Audit
+- [x] **Global `Space` play/pause hotkey (`apps/studio-web/`)**: Relaxed `shouldIgnoreSpaceShortcut` so `Space` toggles playback after clicking timeline clips, ruler, splitter, tabs, range/color inputs, and buttons (preserving text inputs, selects, checkboxes/radios, modals, and Source Monitor media); moved timeline clip keyboard selection to `Enter`.
+- [x] **Captions Inspector font & highlight sync (`apps/studio-web/`)**: Passed `activeCaptionFont` / `activeCaptionHighlightColor` from the active caption track to `InspectorPanel`, resolved `editorial_serif` default font (`Instrument Serif`), reset drafts on caption-free projects, and debounced/validated Captions tab color edits.
+- [x] **Opt-in AI cutting discipline (`crates/agent-runtime/`, `skills/`)**: Added negation-aware `prompt_requests_cuts()` gating deterministic spine cuts/punch-ins, and updated Director/Razor/Refinement prompts and embedded skills so A-roll stays intact from `0.0s` at `scale: 1.0` unless the user explicitly asks for cuts/trims/silence removal.
+- [x] **Default OpenRouter model (`crates/agent-runtime/src/advisor.rs`, `stt.rs`, `AiSettingsModal.tsx`)**: Promoted `meta/muse-ember-1.1` (and removed unavailable `:free` slug) to #1 in Director/Worker curated rosters, offline fallbacks, STT audio fallback, and UI auto-recommendation label.
+- [x] **Health-check cleanup & docs sync**: Removed unused `canvasLabel` prop and `ShortcutTargetLike.getAttribute`, and synced stale asset/track/preset counts in `ARCHITECTURE.md`, `docs/MCP_AND_SKILLS.md`, `docs/ROADMAP.md`, and `tasks/lessons.md`.
+
 ### 1. Fix QA Black-Frame & "Opaque Backdrop" False Positives (`crates/media-engine`, `crates/server`, `crates/agent-runtime`)
 - [x] **Normalize `[0:v]` PTS in QA composited frame capture (`crates/media-engine/src/frames.rs`)**:
   - Prepended `setpts=PTS-STARTPTS` on `[0:v]` and every overlay PNG input in `build_composite_frame_filter_complex`, bypassed `color=c=black[base]` for full-frame opaque transforms (`format=rgb24` directly), used `format=rgb24` + `:format=rgb` when `base` is needed, and validated non-empty PNG output in `capture_composited_frame_png` / `capture_overlay_only_frame_png`.

@@ -77,8 +77,18 @@ export function resolveCaptionFontForPreset(
 }
 
 /** Normalizes a caption's stored font family for the Inspector font selector. */
-export function resolveSelectedCaptionFont(fontFamily?: string | null): string {
+export function resolveSelectedCaptionFont(
+  fontFamily?: string | null,
+  preset?: CaptionPreset | null,
+): string {
   const trimmed = fontFamily?.trim();
+  const lower = trimmed?.toLowerCase() ?? "";
+  if (
+    preset === "editorial_serif" &&
+    (!trimmed || lower === "sora" || lower === "sora variable")
+  ) {
+    return "Instrument Serif";
+  }
   return trimmed ? trimmed : "Sora";
 }
 

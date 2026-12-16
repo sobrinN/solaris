@@ -218,6 +218,7 @@ async fn transcribe_audio_via_chat_input_audio(
     }
     if audio_models.is_empty() {
         for fallback in [
+            "meta/muse-ember-1.1",
             "google/gemini-4-hydrogen",
             "google/gemini-4-neon",
             "xiaomi/mimo-v2.6-pro",

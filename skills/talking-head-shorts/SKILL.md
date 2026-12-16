@@ -18,14 +18,16 @@ Use this skill whenever the primary spine is a human speaker on `V1` (typically 
 
 ## 2. 0–3s Retention Hook
 
-- **Frame 0 starts on speech or motion**: Set the opening `V1` clip's `source_in_sec` directly to the first spoken word onset (minus `0.08–0.12s` breath lead) so there is zero dead air and zero lead gap (`start_sec: 0.0`).
+- **Frame 0 starts cleanly**: Place the opening `V1` clip at `start_sec: 0.0`. **ONLY trim leading dead air (`source_in_sec`) or apply a `1.08–1.12` punch-in when the user explicitly requests cuts, trimming, silence removal, or tighter pacing**; otherwise preserve the full source footage intact from `source_in_sec: 0.0` at `scale: 1.0`.
 - **Visual emphasis**: Pair the opening `0.0–2.6s` hook with either:
-  - A **`1.08–1.12` punch-in** via `timeline.set_transform` on `v1`, OR
+  - A **`1.08–1.12` punch-in** via `timeline.set_transform` on `v1` (only when cuts/punch-ins are requested), OR
   - An editorial borderless headline (`editorial-headline-split` on **`t2`** via `gfx.place(..., track_id: "t2")` offset to upper headroom `y: -0.25`) or `magazine-frame-border` / `chapter-title-solar` on `g1`.
 
-## 3. Breath-Safe Jump-Cut Math (`V1`)
+## 3. Breath-Safe Jump-Cut Math (`V1` — Opt-In Only)
 
-Remove dead pauses while keeping delivery natural—never chop consonants or leave `> 0.40s` gaps on `V1`:
+**ONLY cut, split, trim, or remove silences when the user's prompt explicitly asks for cuts, trimming, silence/pause removal, jump cuts, shortening, or faster pacing.** When the user does NOT ask for cuts (e.g., they only asked for captions, color grading, titles, or audio mix), place the full `V1`/`A1` clip intact from `source_in_sec: 0.0` at `scale: 1.0` with ZERO splits or silence cuts.
+
+When cuts ARE requested, remove dead pauses while keeping delivery natural—never chop consonants or leave `> 0.40s` gaps on `V1`:
 
 1. Read `silences` (`[{ start_sec, end_sec }]`) from `media.get_manifest`.
 2. **Cut threshold**: Remove any silence with `duration_sec > 0.25`.
@@ -52,7 +54,7 @@ Remove dead pauses while keeping delivery natural—never chop consonants or lea
 
 ## 7. BANNED Talking-Head Defaults
 
-- Leaving `> 0.35s` silences or throat-clearing at `0.0s`, or `> 0.40s` black gaps between `V1` clips.
+- Leaving `> 0.40s` black gaps between `V1` clips, or making unsolicited cuts/trims/silence removals when the user did not ask for cuts.
 - Fabricating muted `V2` duplicate clones of `V1` A-roll when no separate B-roll/still media exists.
 - Stamping repetitive dark-orange translucent boxes on every beat instead of alternating palette-cohesive visual forms.
 - Placing `G1`/`T2` cards dead-center (`y: 0.0`) over faces, eyes, microphones, or hands, letting floating `G1`/`T2` hooks or callout pills bleed past a `V1`/`V2` or `scene_cuts` boundary into a tight close-up, or stacking two cards within `4.0s`.

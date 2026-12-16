@@ -16,10 +16,10 @@ const CATALOG_ERROR_COOLDOWN: Duration = Duration::from_secs(60);
 /// - Tier 1: Native Omni-Modal (video + audio + image + text + tools)
 /// - Tier 2: Fast, low-cost Programmatic / Vision editors (image + text + tools)
 const CURATED_DIRECTOR_MODELS: &[&str] = &[
+    "meta/muse-ember-1.1",
     "google/gemini-4-hydrogen",
     "google/gemini-4-neon",
     "xiaomi/mimo-v2.6-pro",
-    "meta/muse-ember-1.1:free",
     "anthropic/claude-haiku-5.5",
     "moonshotai/kimi-k3.1-pro",
     "tencent/hy4",
@@ -29,7 +29,7 @@ const CURATED_DIRECTOR_MODELS: &[&str] = &[
 /// Curated roster for parallel specialist tool workers, prioritizing low-latency, low-cost
 /// high-reliability tool-callers first while keeping flagship omni-modal models available.
 const CURATED_WORKER_MODELS: &[&str] = &[
-    "meta/muse-ember-1.1:free",
+    "meta/muse-ember-1.1",
     "anthropic/claude-haiku-5.5",
     "deepseek/deepseek-v4.1-flash-1017",
     "xiaomi/mimo-v2.6-pro",
@@ -260,7 +260,7 @@ impl ModelAdvisor {
         let primary = fallbacks
             .first()
             .cloned()
-            .unwrap_or_else(|| "google/gemini-4-hydrogen".to_string());
+            .unwrap_or_else(|| "meta/muse-ember-1.1".to_string());
         ModelRecommendation {
             role,
             primary,
@@ -378,12 +378,12 @@ impl ModelAdvisor {
 fn default_fallbacks(role: ModelRoleKind) -> Vec<String> {
     match role {
         ModelRoleKind::DirectorMultimodal => vec![
+            "meta/muse-ember-1.1".to_string(),
             "google/gemini-4-hydrogen".to_string(),
             "xiaomi/mimo-v2.6-pro".to_string(),
-            "meta/muse-ember-1.1:free".to_string(),
         ],
         ModelRoleKind::SpecialistToolWorker => vec![
-            "meta/muse-ember-1.1:free".to_string(),
+            "meta/muse-ember-1.1".to_string(),
             "anthropic/claude-haiku-5.5".to_string(),
             "deepseek/deepseek-v4.1-flash-1017".to_string(),
         ],
@@ -1060,9 +1060,9 @@ mod tests {
                 "0.0000001",
             ),
             mk(
-                "meta/muse-ember-1.1:free",
+                "meta/muse-ember-1.1",
                 &["text", "image", "video", "audio"],
-                "0",
+                "0.0000002",
             ),
             mk(
                 "xiaomi/mimo-v2.6-pro",
@@ -1086,10 +1086,10 @@ mod tests {
         assert_eq!(
             dir_ids,
             vec![
+                "meta/muse-ember-1.1",
                 "google/gemini-4-hydrogen",
                 "google/gemini-4-neon",
                 "xiaomi/mimo-v2.6-pro",
-                "meta/muse-ember-1.1:free",
                 "anthropic/claude-haiku-5.5",
                 "moonshotai/kimi-k3.1-pro",
                 "tencent/hy4",
@@ -1105,7 +1105,7 @@ mod tests {
         assert_eq!(
             worker_ids,
             vec![
-                "meta/muse-ember-1.1:free",
+                "meta/muse-ember-1.1",
                 "anthropic/claude-haiku-5.5",
                 "deepseek/deepseek-v4.1-flash-1017",
                 "xiaomi/mimo-v2.6-pro",

@@ -34,7 +34,9 @@ use crate::backend::SolarisBackend;
 use crate::error::AgentError;
 use crate::openrouter::OpenRouterClient;
 use crate::planner::CreativePlan;
-use deterministic::{execute_deterministic_specialist, execute_deterministic_spine};
+use deterministic::{
+    execute_deterministic_specialist, execute_deterministic_spine, prompt_requests_cuts,
+};
 use llm::{
     build_openrouter_director_plan, emit_swarm_log, run_llm_worker_loop,
     run_programmatic_scene_worker,
@@ -2067,8 +2069,13 @@ pub(crate) fn build_deterministic_plan(
             brand.tokens.bg, brand.tokens.ink, brand.tokens.accent
         ),
         spine_notes: if has_visual {
-            "Assemble A-Roll/Voice on V1/A1, cut >0.25s silences with 0.12s pad, 1.08x hook zoom."
-                .to_string()
+            if prompt_requests_cuts(prompt) {
+                "Assemble A-Roll/Voice on V1/A1, cut >0.25s silences with 0.12s pad, 1.08x hook zoom."
+                    .to_string()
+            } else {
+                "Place full A-Roll/Voice intact on V1/A1 from 0.0s at scale 1.0 without cutting, trimming, removing silences, or punch-in zooms."
+                    .to_string()
+            }
         } else {
             "Zero-asset programmatic mode: full-canvas HTML/GSAP scenes on G1 and no captions (T1 stays empty without narration audio).".to_string()
         },
@@ -2151,6 +2158,19 @@ async fn run_spine_stage(
         )
     });
 
+    let allow_cuts = prompt_requests_cuts(prompt);
+    let razor_task = if allow_cuts {
+        format!(
+            "You own tracks v1 and a1. User request: \"{}\". Plan: {}. Place A-roll video/voice clips from media_pool and apply the requested cuts/trimming/pacing cleanly.",
+            prompt, plan.spine_notes
+        )
+    } else {
+        format!(
+            "You own tracks v1 and a1. User request: \"{}\". Plan: {}. STRICT NO-CUT RULE: The user did NOT ask for cuts, trims, silence removal, or punch-in zooms. Place the primary A-roll/voice clip(s) intact from source_in_sec: 0.0 for their full duration at scale: 1.0. Do NOT split, trim, delete segments, remove silences, or add alternating punch-in zooms.",
+            prompt, plan.spine_notes
+        )
+    };
+
     let mut used_fallback = !use_llm;
     let mut openrouter_fatal = false;
     let res = if use_llm {
@@ -2170,10 +2190,7 @@ async fn run_spine_stage(
             "razor-01",
             AgentRole::Razor,
             &["v1", "a1"],
-            &format!(
-                "You own tracks v1 and a1. User request: \"{}\". Plan: {}. Place A-roll video/voice clips from media_pool; follow the user's pacing/cut intent (keep musical performances or continuous moments intact unless asked to trim silences or punch in).",
-                prompt, plan.spine_notes
-            ),
+            &razor_task,
             max_turns,
             SwarmRunMode::Generate,
             Some(attached_documents),
@@ -2187,7 +2204,7 @@ async fn run_spine_stage(
                     "Razor LLM loop committed 0 ops on empty spine; falling back to deterministic spine"
                 );
                 used_fallback = true;
-                execute_deterministic_spine(backend, project, cancel, ops_counter).await
+                execute_deterministic_spine(backend, project, allow_cuts, cancel, ops_counter).await
             }
             Ok(0) if v1_empty && has_visual_or_voice => Err(AgentError::ToolError(
                 "Razor LLM worker committed 0 ops on empty timeline spine".to_string(),
@@ -2198,14 +2215,16 @@ async fn run_spine_stage(
                 if is_unrecoverable_openrouter_error(&err) {
                     openrouter_fatal = true;
                 }
-                tracing::warn!("Razor LLM loop failed ({err}); falling back to deterministic spine");
+                tracing::warn!(
+                    "Razor LLM loop failed ({err}); falling back to deterministic spine"
+                );
                 used_fallback = true;
-                execute_deterministic_spine(backend, project, cancel, ops_counter).await
+                execute_deterministic_spine(backend, project, allow_cuts, cancel, ops_counter).await
             }
             Err(err) => Err(err),
         }
     } else {
-        execute_deterministic_spine(backend, project, cancel, ops_counter).await
+        execute_deterministic_spine(backend, project, allow_cuts, cancel, ops_counter).await
     };
 
     lock_guard.release().await;
@@ -2813,7 +2832,7 @@ mod tests {
             pid,
             "run-1".into(),
             SwarmRunRequest {
-                prompt: "Edit a 9:16 hook reel".into(),
+                prompt: "Edit a 9:16 hook reel and cut silences".into(),
                 model_override: None,
                 allow_local_fallback: true,
                 max_turns_per_worker: Some(2),
@@ -2875,6 +2894,86 @@ mod tests {
                 .is_empty()
         );
         assert!((p.active_grade.contrast - 1.18).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn deterministic_swarm_preserves_intact_footage_without_cut_prompt() {
+        let mut proj = Project::new_default("keep_intact_test", AspectPreset::Landscape16x9);
+        let pid = proj.id.clone();
+        proj.media_pool.push(MediaAsset {
+            id: "m1".to_string(),
+            name: "scene.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: "/tmp/scene.mp4".to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 10.0,
+                has_audio: true,
+                silences: vec![TimeSpan {
+                    start_sec: 2.0,
+                    end_sec: 3.5,
+                }],
+                transcript: vec![
+                    TranscriptWord {
+                        word: "Olá".into(),
+                        start_sec: 0.4,
+                        end_sec: 0.9,
+                    },
+                    TranscriptWord {
+                        word: "mundo".into(),
+                        start_sec: 4.0,
+                        end_sec: 4.6,
+                    },
+                ],
+                ..MediaIntelligenceManifest::default()
+            },
+        });
+
+        let backend = InMemBackend::new(proj, Vec::new());
+        let client = OpenRouterClient::new(OpenRouterConfig::default());
+        let advisor = Arc::new(ModelAdvisor::new(client.clone()));
+
+        let status = run_swarm(
+            backend.clone(),
+            client,
+            advisor,
+            pid,
+            "run-no-cut".into(),
+            SwarmRunRequest {
+                prompt: "Quero que gere legendas e ajuste a cor".into(),
+                model_override: None,
+                allow_local_fallback: true,
+                max_turns_per_worker: Some(2),
+                skip_qa: true,
+                approved_plan: None,
+                mode: SwarmRunMode::Auto,
+                selected_clip_ids: Vec::new(),
+                playhead_sec: None,
+                conversation_history: Vec::new(),
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(status.state, SwarmRunState::Completed);
+        let guard = backend.engine.read().await;
+        let v1 = guard
+            .project()
+            .tracks
+            .iter()
+            .find(|t| t.id == "v1")
+            .unwrap();
+        assert_eq!(
+            v1.clips.len(),
+            1,
+            "V1 must remain a single uncut clip when prompt does not ask for cuts"
+        );
+        assert!((v1.clips[0].source_in_sec - 0.0).abs() <= 1e-6);
+        assert!((v1.clips[0].duration_sec - 10.0).abs() <= 1e-6);
+        assert!((v1.clips[0].transform.scale - 1.0).abs() <= 1e-6);
     }
 
     #[tokio::test]

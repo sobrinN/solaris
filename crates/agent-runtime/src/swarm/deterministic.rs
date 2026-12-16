@@ -17,6 +17,121 @@ use crate::tools::execute_tool;
 const BREATH_PAD_SEC: f64 = 0.12;
 const MIN_SILENCE_CUT_SEC: f64 = 0.25;
 
+/// Returns `true` only when the user's prompt explicitly asks for cuts, trims,
+/// silence/pause removal, jump cuts, shortening, or faster pacing edits.
+pub(crate) fn prompt_requests_cuts(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    const NEGATION_PHRASES: &[&str] = &[
+        "don't cut",
+        "dont cut",
+        "do not cut",
+        "no cut",
+        "no cuts",
+        "without cut",
+        "without cuts",
+        "without cutting",
+        "don't trim",
+        "dont trim",
+        "do not trim",
+        "don't split",
+        "do not split",
+        "don't remove silence",
+        "do not remove silence",
+        "keep silence",
+        "keep silences",
+        "keep pause",
+        "keep pauses",
+        "sem corte",
+        "sem cortes",
+        "não corte",
+        "nao corte",
+        "não cortar",
+        "nao cortar",
+        "não recorte",
+        "nao recorte",
+        "não tire silêncio",
+        "nao tire silencio",
+        "manter pausas",
+        "manter silêncios",
+        "manter silencios",
+    ];
+    if NEGATION_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return false;
+    }
+
+    const CUT_PHRASES: &[&str] = &[
+        "jump cut",
+        "jump-cut",
+        "jumpcut",
+        "dead air",
+        "remove silence",
+        "cut silence",
+        "trim silence",
+        "remove pause",
+        "cut pause",
+        "trim pause",
+        "punch in",
+        "punch-in",
+        "fast-paced",
+        "fast paced",
+        "fast pacing",
+        "faster pacing",
+        "snappy pacing",
+        "tighten pacing",
+        "tighten the pacing",
+        "highlight reel",
+        "best moments",
+        "melhores momentos",
+        "tirar silêncio",
+        "tirar silencio",
+        "remover silêncio",
+        "remover silencio",
+        "tirar pausa",
+        "remover pausa",
+        "acelerar ritmo",
+        "ritmo rápido",
+        "ritmo rapido",
+        "ritmo dinâmico",
+        "ritmo dinamico",
+    ];
+    if CUT_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+
+    const CUT_WORDS: &[&str] = &[
+        "cut",
+        "cuts",
+        "cutting",
+        "trim",
+        "trims",
+        "trimming",
+        "split",
+        "shorten",
+        "tighten",
+        "silence",
+        "silences",
+        "pause",
+        "pauses",
+        "snappy",
+        "montage",
+        "highlights",
+        "cortar",
+        "corte",
+        "cortes",
+        "recortar",
+        "encurtar",
+        "silêncio",
+        "silencio",
+        "silêncios",
+        "silencios",
+        "pausa",
+        "pausas",
+    ];
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| !word.is_empty() && CUT_WORDS.contains(&word))
+}
+
 fn is_voice_asset(asset: &MediaAsset) -> bool {
     if asset.kind != MediaKind::Audio {
         return false;
@@ -88,6 +203,7 @@ fn spine_duration_sec(project: &Project) -> f64 {
 pub(crate) async fn execute_deterministic_spine(
     backend: &Arc<dyn SolarisBackend>,
     project: &Project,
+    allow_cuts: bool,
     cancel: &CancellationToken,
     ops_counter: &Arc<AtomicU32>,
 ) -> Result<(), AgentError> {
@@ -117,13 +233,29 @@ pub(crate) async fn execute_deterministic_spine(
         let mut a1_cursor = 0.0_f64;
         let mut a1_idx = 0usize;
         for asset in voice_assets.iter().take(4) {
-            for (src_in, seg_dur) in compute_speech_segments(asset, 24.0) {
+            let full_dur = if asset.intelligence.duration_sec.is_finite()
+                && asset.intelligence.duration_sec > 0.2
+            {
+                asset.intelligence.duration_sec.min(180.0)
+            } else {
+                4.0
+            };
+            let segments = if allow_cuts {
+                compute_speech_segments(asset, 24.0)
+            } else {
+                vec![(0.0, full_dur)]
+            };
+            for (src_in, seg_dur) in segments {
                 if cancel.is_cancelled() {
                     return Err(AgentError::Cancelled);
                 }
                 let clip = Clip {
                     id: format!("swarm-a1-{a1_idx}-{}", uuid::Uuid::new_v4().simple()),
-                    label: format!("{} · VO {}", asset.name, a1_idx + 1),
+                    label: if allow_cuts {
+                        format!("{} · VO {}", asset.name, a1_idx + 1)
+                    } else {
+                        asset.name.clone()
+                    },
                     start_sec: a1_cursor,
                     duration_sec: seg_dur,
                     source_in_sec: src_in,
@@ -190,18 +322,31 @@ pub(crate) async fn execute_deterministic_spine(
                 } else {
                     14.0
                 };
-                for (src_in, seg_dur) in compute_speech_segments(asset, target_dur) {
+                let segments = if allow_cuts {
+                    compute_speech_segments(asset, target_dur)
+                } else {
+                    vec![(0.0, target_dur)]
+                };
+                for (src_in, seg_dur) in segments {
                     if cancel.is_cancelled() {
                         return Err(AgentError::Cancelled);
                     }
                     let clip = Clip {
                         id: format!("swarm-v1-{cut_idx}-{}", uuid::Uuid::new_v4().simple()),
-                        label: format!("{} · Cut {}", asset.name, cut_idx + 1),
+                        label: if allow_cuts {
+                            format!("{} · Cut {}", asset.name, cut_idx + 1)
+                        } else {
+                            asset.name.clone()
+                        },
                         start_sec: timeline_cursor,
                         duration_sec: seg_dur,
                         source_in_sec: src_in,
                         transform: Transform2D {
-                            scale: if cut_idx.is_multiple_of(2) { 1.08 } else { 1.0 },
+                            scale: if allow_cuts && cut_idx.is_multiple_of(2) {
+                                1.08
+                            } else {
+                                1.0
+                            },
                             ..Transform2D::default()
                         },
                         audio: AudioSettings::default(),
@@ -1234,5 +1379,37 @@ mod tests {
             (g1_end - 9.0).abs() <= 0.02,
             "expected G1 to span voiceover spine_dur=9.0s, got {g1_end}"
         );
+    }
+
+    #[test]
+    fn prompt_requests_cuts_only_matches_explicit_cut_intent() {
+        assert!(!prompt_requests_cuts(
+            "quero que gere legendas em portugues"
+        ));
+        assert!(!prompt_requests_cuts(
+            "Add clean editorial captions and warm cinematic color grade"
+        ));
+        assert!(!prompt_requests_cuts(
+            "Add kinetic title cards and background music"
+        ));
+        assert!(!prompt_requests_cuts("Não corte o vídeo, só gere legendas"));
+        assert!(!prompt_requests_cuts(
+            "Don't cut or remove silences, just add captions"
+        ));
+        assert!(!prompt_requests_cuts(
+            "Coloque música com ritmo animado e legendas"
+        ));
+        assert!(prompt_requests_cuts(
+            "Cut silences and tighten the pacing for a snappy short"
+        ));
+        assert!(prompt_requests_cuts(
+            "Quero cortar os silêncios e deixar o ritmo mais dinâmico"
+        ));
+        assert!(prompt_requests_cuts(
+            "Make jump cuts and trim dead air from the video"
+        ));
+        assert!(prompt_requests_cuts(
+            "Shorten this clip to the best moments"
+        ));
     }
 }

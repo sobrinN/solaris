@@ -166,7 +166,7 @@ Reject and fix any of these before delivering. **Growing BANNED List Discipline*
 
 - **Empty frame 0 / slow fade-in**: Starting with black frames, dead air, or a `>0.5s` lead gap before the hook lands.
 - **Centered text on a plain gradient**: A type-only scene with no kinetic rhythm, lighting, or architectural world.
-- **Unedited dead air or static holds `>3.5s`**: Leaving pauses `>0.35s` in a talking-head spine, or holding an unchanged still (`ken_burns: false`) or static graphic with no new beat.
+- **Unsolicited cuts or unrequested trims**: Splitting, trimming, or cutting silences out of `V1`/`A1` footage when the user did NOT ask for cuts (e.g., when they only asked for captions, grading, or graphics). When cuts ARE requested on a talking-head spine, avoid leaving dead pauses `>0.35s` or static holds `>3.5s` on unchanged stills (`ken_burns: false`).
 - **Linear spatial motion or opacity-only major state changes**: Moving elements on `linear` / `none` ease (reads robotic) or swapping major cards/states with `opacity` alone without paired transform, clip, or secondary reaction.
 - **Everything fading and sliding up on the same ease**: Robotic uniform motion with no role-based easing (`expo.out` vs `power3.in` vs `back.out`).
 - **Breathing, floating, or pulsing loops on titles or UI**: Landed text must stay dead still; replace idle sine wobble with one of the 5 Sustained-Motion Routes.

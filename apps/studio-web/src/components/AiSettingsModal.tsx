@@ -451,7 +451,7 @@ export function AiSettingsModal({
                 className="bg-carbono"
               >
                 <option value="" className="bg-carbono">
-                  Auto Recommended ({modelAdvisor?.director.primary ?? "google/gemini-4-hydrogen"})
+                  Auto Recommended ({modelAdvisor?.director.primary ?? "meta/muse-ember-1.1"})
                 </option>
                 {directorCandidates.map((cand) => {
                   const badge = isOmniModalModel(cand)

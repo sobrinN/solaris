@@ -53,7 +53,6 @@ interface TimelinePanelProps {
   playheadStore: PlayheadStore;
   totalDurationSec: number;
   fps?: number;
-  canvasLabel?: string;
   heightPx?: number;
   heightPresetLabel?: string;
   onCycleHeight?: () => void;
@@ -1235,7 +1234,7 @@ export function TimelinePanel({
                       onPointerCancel={finishClipDrag}
                       onClick={(e) => handleClipClick(e, clip.id)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
+                        if (e.key === "Enter") {
                           e.preventDefault();
                           e.stopPropagation();
                           if (e.shiftKey || e.metaKey || e.ctrlKey) {

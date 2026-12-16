@@ -280,28 +280,38 @@ export function computeSplitterKeyHeight(
   }
 }
 
-const SPACE_EXCLUDED_ROLES = new Set(["button", "slider", "tab", "separator"]);
 const TEXT_INPUT_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
-const INTERACTIVE_TAGS = new Set(["BUTTON", "A"]);
+const NON_TEXT_INPUT_TYPES = new Set(["range", "color", "checkbox", "radio", "button", "submit", "reset"]);
+const SPACE_TOGGLED_INPUT_TYPES = new Set(["checkbox", "radio"]);
+const MEDIA_ELEMENT_TAGS = new Set(["VIDEO", "AUDIO"]);
 
 export interface ShortcutTargetLike {
   tagName?: string;
+  type?: string;
   isContentEditable?: boolean;
-  getAttribute?: (name: string) => string | null;
 }
 
 export function isTextInputTarget(target: ShortcutTargetLike | null): boolean {
   if (!target) return false;
   if (target.isContentEditable) return true;
-  return Boolean(target.tagName && TEXT_INPUT_TAGS.has(target.tagName));
+  if (!target.tagName || !TEXT_INPUT_TAGS.has(target.tagName)) return false;
+  if (target.tagName === "INPUT" && target.type && NON_TEXT_INPUT_TYPES.has(target.type.toLowerCase())) {
+    return false;
+  }
+  return true;
 }
 
 export function shouldIgnoreSpaceShortcut(target: ShortcutTargetLike | null): boolean {
   if (!target) return false;
   if (isTextInputTarget(target)) return true;
-  if (target.tagName && INTERACTIVE_TAGS.has(target.tagName)) return true;
-  const role = target.getAttribute?.("role");
-  if (role && SPACE_EXCLUDED_ROLES.has(role)) return true;
+  if (
+    target.tagName === "INPUT" &&
+    target.type &&
+    SPACE_TOGGLED_INPUT_TYPES.has(target.type.toLowerCase())
+  ) {
+    return true;
+  }
+  if (target.tagName && MEDIA_ELEMENT_TAGS.has(target.tagName)) return true;
   return false;
 }
 

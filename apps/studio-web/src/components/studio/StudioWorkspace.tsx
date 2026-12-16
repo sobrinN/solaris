@@ -651,6 +651,15 @@ export function StudioWorkspace({
     [selectedClip, activeCaptionClips],
   );
 
+  const activeCaptionStyleSource = useMemo(() => {
+    if (activeCaptionEntry?.clip.payload.kind === "caption") {
+      return activeCaptionEntry.clip.payload.caption;
+    }
+    const track = project.tracks.find((t) => t.id === targetCaptionTrackId);
+    const firstCaption = track?.clips.find((c) => c.payload.kind === "caption");
+    return firstCaption?.payload.kind === "caption" ? firstCaption.payload.caption : null;
+  }, [activeCaptionEntry, project.tracks, targetCaptionTrackId]);
+
   // Composite V1 (bottom) and V2 (top); memoize by active clip signature so boundary commits keep stable array identity
   const activeVisualLayers = useMemo<StageVisualLayer[]>(() => {
     const currentSec = playheadStore.getTime();
@@ -1424,7 +1433,7 @@ export function StudioWorkspace({
     setSelectionAnchorId(null);
   }, [handleApplyBatchCommand, selectedClips, showStatusToast]);
 
-  // Global keyboard shortcuts (disabled when modals/drawers are open or interactive elements are focused)
+  // Global keyboard shortcuts (disabled when modals/drawers are open or text/media/toggle inputs are focused)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (exportModalOpen || logsDrawerOpen || projectManagerOpen || modalsOpen) return;
@@ -1433,18 +1442,13 @@ export function StudioWorkspace({
         return;
       }
       if (e.code === "Space") {
-        if (
-          shouldIgnoreSpaceShortcut(target) ||
-          Boolean(
-            target?.closest(
-              'button, a, [role="button"], [role="slider"], [role="tab"], [role="separator"]',
-            ),
-          )
-        ) {
+        if (e.metaKey || e.ctrlKey || e.altKey || shouldIgnoreSpaceShortcut(target)) {
           return;
         }
         e.preventDefault();
-        handleTogglePlay();
+        if (!e.repeat) {
+          handleTogglePlay();
+        }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) {
@@ -2125,11 +2129,9 @@ export function StudioWorkspace({
               setSelectedClipIds([]);
               setSelectionAnchorId(null);
             }}
-            activeCaptionPreset={
-              activeCaptionEntry?.clip.payload.kind === "caption"
-                ? activeCaptionEntry.clip.payload.caption.preset
-                : null
-            }
+            activeCaptionPreset={activeCaptionStyleSource?.preset ?? null}
+            activeCaptionFont={activeCaptionStyleSource?.font_family ?? null}
+            activeCaptionHighlightColor={activeCaptionStyleSource?.highlight_color ?? null}
             activeCaptionTrackId={targetCaptionTrackId}
             onUpdateGfxProps={(trackId, clipId, props) =>
               void handleUpdateGfxProps(trackId, clipId, props)
