@@ -27,7 +27,7 @@ export interface SolarDialogProps {
 }
 
 const VARIANT_CLASSES: Record<NonNullable<SolarDialogProps["variant"]>, string> = {
-  modal: "open:grid open:place-items-center",
+  modal: "open:grid open:grid-cols-[minmax(0,1fr)] open:place-items-center-safe",
   drawer: "open:flex open:justify-end",
 };
 
@@ -160,7 +160,7 @@ export function SolarDialog({
       onKeyDown={handleKeyDown}
       onPointerDown={handlePointerDown}
       onClick={handleClick}
-      className={`solar-dialog fixed inset-0 z-50 ${VARIANT_CLASSES[variant]} ${className}`}
+      className={`solar-dialog fixed inset-0 z-50 overflow-x-hidden overflow-y-auto ${VARIANT_CLASSES[variant]} ${className}`}
     >
       <DialogLiveRegions active={open} />
       {open ? children : null}

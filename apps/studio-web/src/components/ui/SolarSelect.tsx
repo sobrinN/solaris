@@ -39,14 +39,14 @@ export function SolarSelect({
 
   const selectControl = (
     <div
-      className={`relative ${
+      className={`relative min-w-0 max-w-full ${
         label !== undefined ? "flex w-full items-center" : `inline-flex items-center ${wrapperClassName}`
       }`.trim()}
     >
       <select
         {...rest}
         id={selectId}
-        className={`solaris-focus-ring appearance-none truncate transition-colors motion-reduce:transition-none disabled:opacity-45 ${VARIANT_CLASSES[variant]} ${className}`}
+        className={`solaris-focus-ring min-w-0 max-w-full appearance-none truncate transition-colors motion-reduce:transition-none disabled:opacity-45 ${VARIANT_CLASSES[variant]} ${className}`}
       >
         {children}
       </select>
@@ -61,7 +61,7 @@ export function SolarSelect({
 
   if (label !== undefined) {
     return (
-      <div className={wrapperClassName || undefined}>
+      <div className={`min-w-0 max-w-full ${wrapperClassName}`.trim()}>
         <label
           htmlFor={selectId}
           className={`block font-medium uppercase text-areia/60 ${
