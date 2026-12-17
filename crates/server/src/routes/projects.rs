@@ -272,7 +272,7 @@ pub async fn apply_op(
     };
 
     state
-        .persist_project_with_lock(persist_lock, Arc::clone(&project))
+        .enqueue_project_persist(persist_lock, Arc::clone(&project))
         .await;
     Ok(Json(ApplyOpResponse { result, project }))
 }
@@ -298,7 +298,7 @@ pub async fn undo_project(
     };
 
     state
-        .persist_project_with_lock(persist_lock, Arc::clone(&project))
+        .enqueue_project_persist(persist_lock, Arc::clone(&project))
         .await;
     Ok(Json(project))
 }
@@ -324,7 +324,7 @@ pub async fn redo_project(
     };
 
     state
-        .persist_project_with_lock(persist_lock, Arc::clone(&project))
+        .enqueue_project_persist(persist_lock, Arc::clone(&project))
         .await;
     Ok(Json(project))
 }

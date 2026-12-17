@@ -13,7 +13,7 @@ use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use solaris_agent_runtime::{ModelAdvisor, OpenRouterClient, OpenRouterConfig, lint_gfx_html};
 use solaris_mcp_server::McpSessionStore;
-use tokio::sync::{Mutex, RwLock, Semaphore, broadcast};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -39,6 +39,8 @@ const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 2;
 const AGENT_CREDENTIALS_FILE: &str = "agent_credentials.json";
 const DISMISSED_STARTERS_FILE: &str = ".dismissed_starters.json";
 const MAX_BATCH_COMMANDS: usize = 256;
+const DEFAULT_PROJECT_PERSIST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+const DEFAULT_PROJECT_PERSIST_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn load_dismissed_starters(assets_dir: &Path) -> (HashSet<String>, Option<String>) {
     let path = assets_dir.join(DISMISSED_STARTERS_FILE);
@@ -145,10 +147,50 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Default)]
 pub struct ProjectPersistState {
     pub last_revision: Option<u64>,
     pub deleted: bool,
+    pub pending: Option<Arc<Project>>,
+    pub first_dirty_at: Option<tokio::time::Instant>,
+    pub last_dirty_at: Option<tokio::time::Instant>,
+    pub worker_active: bool,
+    pub flush_requested: bool,
+    pub in_flight_write: bool,
+    pub notify: Arc<Notify>,
+    pub flushed_tx: watch::Sender<u64>,
+    pub io_lock: Arc<Mutex<()>>,
+}
+
+impl Default for ProjectPersistState {
+    fn default() -> Self {
+        let (flushed_tx, _flushed_rx) = watch::channel(0u64);
+        Self {
+            last_revision: None,
+            deleted: false,
+            pending: None,
+            first_dirty_at: None,
+            last_dirty_at: None,
+            worker_active: false,
+            flush_requested: false,
+            in_flight_write: false,
+            notify: Arc::new(Notify::new()),
+            flushed_tx,
+            io_lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProjectPersistState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectPersistState")
+            .field("last_revision", &self.last_revision)
+            .field("deleted", &self.deleted)
+            .field("has_pending", &self.pending.is_some())
+            .field("worker_active", &self.worker_active)
+            .field("flush_requested", &self.flush_requested)
+            .field("in_flight_write", &self.in_flight_write)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -211,6 +253,9 @@ pub struct AppStateInner {
     pub gfx_sandboxes: RwLock<VecDeque<(String, String)>>,
     pub logs: std::sync::RwLock<VecDeque<LogEntry>>,
     pub project_persist_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<ProjectPersistState>>>>,
+    pub persist_debounce: std::time::Duration,
+    pub persist_max_wait: std::time::Duration,
+    pub project_disk_flushes: AtomicU64,
     pub brand_persist_lock: Mutex<()>,
     pub asset_persist_lock: Mutex<()>,
     pub credentials_persist_lock: Mutex<()>,
@@ -407,6 +452,9 @@ impl AppState {
                 gfx_sandboxes: RwLock::new(VecDeque::new()),
                 logs: std::sync::RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
                 project_persist_locks: std::sync::Mutex::new(HashMap::new()),
+                persist_debounce: DEFAULT_PROJECT_PERSIST_DEBOUNCE,
+                persist_max_wait: DEFAULT_PROJECT_PERSIST_MAX_WAIT,
+                project_disk_flushes: AtomicU64::new(0),
                 brand_persist_lock: Mutex::new(()),
                 asset_persist_lock: Mutex::new(()),
                 credentials_persist_lock: Mutex::new(()),
@@ -542,6 +590,10 @@ impl AppState {
         }
     }
 
+    pub fn project_disk_flushes(&self) -> u64 {
+        self.inner.project_disk_flushes.load(Ordering::Relaxed)
+    }
+
     pub fn project_persist_lock(&self, project_id: &str) -> Arc<Mutex<ProjectPersistState>> {
         let mut locks = self
             .inner
@@ -554,29 +606,330 @@ impl AppState {
             .clone()
     }
 
+    /// Records the latest dirty `Arc<Project>` snapshot for debounced background persistence
+    /// without waiting for disk serialization or `file.sync_all()`.
+    pub async fn enqueue_project_persist(
+        &self,
+        lock: Arc<Mutex<ProjectPersistState>>,
+        project: Arc<Project>,
+    ) {
+        let now = tokio::time::Instant::now();
+        let should_spawn = {
+            let mut state = lock.lock().await;
+            if state.deleted {
+                return;
+            }
+            if state
+                .last_revision
+                .is_some_and(|last_rev| project.revision <= last_rev)
+            {
+                return;
+            }
+            let is_newer_than_pending = state
+                .pending
+                .as_ref()
+                .is_none_or(|existing| project.revision > existing.revision);
+            if is_newer_than_pending {
+                state.pending = Some(project);
+                state.last_dirty_at = Some(now);
+                if state.first_dirty_at.is_none() {
+                    state.first_dirty_at = Some(now);
+                }
+            }
+            state.notify.notify_one();
+            if !state.worker_active {
+                state.worker_active = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_spawn {
+            let state_bg = self.clone();
+            self.spawn_background_task(async move {
+                state_bg.run_project_persist_worker(lock).await;
+            });
+        }
+    }
+
+    async fn run_project_persist_worker(&self, lock: Arc<Mutex<ProjectPersistState>>) {
+        enum WorkerAction {
+            Exit,
+            Sleep {
+                until: tokio::time::Instant,
+                notify: Arc<Notify>,
+            },
+            Write {
+                project: Arc<Project>,
+                io_lock: Arc<Mutex<()>>,
+            },
+        }
+
+        let shutdown = self.inner.shutdown.clone();
+        loop {
+            let action = {
+                let mut state = lock.lock().await;
+                if state.deleted {
+                    state.pending = None;
+                    state.first_dirty_at = None;
+                    state.last_dirty_at = None;
+                    state.flush_requested = false;
+                    state.worker_active = false;
+                    state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                    WorkerAction::Exit
+                } else {
+                    if let Some(ref pending) = state.pending
+                        && state
+                            .last_revision
+                            .is_some_and(|last_rev| pending.revision <= last_rev)
+                    {
+                        state.pending = None;
+                        state.first_dirty_at = None;
+                        state.last_dirty_at = None;
+                    }
+
+                    if state.pending.is_none() {
+                        state.flush_requested = false;
+                        state.worker_active = false;
+                        state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        WorkerAction::Exit
+                    } else {
+                        let now = tokio::time::Instant::now();
+                        let last_dirty = state.last_dirty_at.unwrap_or(now);
+                        let first_dirty = state.first_dirty_at.unwrap_or(now);
+                        let target_deadline = (last_dirty + self.inner.persist_debounce)
+                            .min(first_dirty + self.inner.persist_max_wait);
+
+                        if state.flush_requested
+                            || shutdown.is_cancelled()
+                            || now >= target_deadline
+                        {
+                            let project = state.pending.take().expect("checked pending Some");
+                            state.first_dirty_at = None;
+                            state.last_dirty_at = None;
+                            state.in_flight_write = true;
+                            let io_lock = state.io_lock.clone();
+                            WorkerAction::Write { project, io_lock }
+                        } else {
+                            WorkerAction::Sleep {
+                                until: target_deadline,
+                                notify: state.notify.clone(),
+                            }
+                        }
+                    }
+                }
+            };
+
+            match action {
+                WorkerAction::Exit => return,
+                WorkerAction::Sleep { until, notify } => {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(until) => {}
+                        _ = notify.notified() => {}
+                        _ = shutdown.cancelled() => {}
+                    }
+                }
+                WorkerAction::Write { project, io_lock } => {
+                    // Hold only the per-project I/O lock across spawn_blocking so new mutations
+                    // can update `ProjectPersistState` without blocking on disk fsync.
+                    let _io_guard = io_lock.lock().await;
+                    let should_write = {
+                        let state = lock.lock().await;
+                        !state.deleted
+                            && !state
+                                .last_revision
+                                .is_some_and(|last_rev| project.revision <= last_rev)
+                    };
+
+                    if should_write {
+                        let path = self.project_file_path(&project.id);
+                        let project_id = project.id.clone();
+                        let revision = project.revision;
+                        let res = tokio::task::spawn_blocking(move || {
+                            save_project_atomic(project.as_ref(), &path)
+                        })
+                        .await;
+                        let mut state = lock.lock().await;
+                        state.in_flight_write = false;
+                        match res {
+                            Ok(Ok(())) => {
+                                self.inner
+                                    .project_disk_flushes
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if !state.deleted {
+                                    state.last_revision = Some(
+                                        state
+                                            .last_revision
+                                            .map_or(revision, |prev| prev.max(revision)),
+                                    );
+                                    if state
+                                        .pending
+                                        .as_ref()
+                                        .is_some_and(|p| p.revision <= revision)
+                                    {
+                                        state.pending = None;
+                                        state.first_dirty_at = None;
+                                        state.last_dirty_at = None;
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                tracing::error!(
+                                    project_id = %project_id,
+                                    "failed to persist project in background: {err}"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    project_id = %project_id,
+                                    "background project persist task failed: {err}"
+                                );
+                            }
+                        }
+                        if state.pending.is_none() || state.deleted {
+                            state.flush_requested = false;
+                            state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        }
+                    } else {
+                        let mut state = lock.lock().await;
+                        state.in_flight_write = false;
+                        if state.pending.is_none() || state.deleted {
+                            state.flush_requested = false;
+                            state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn flush_project_with_lock(&self, lock: Arc<Mutex<ProjectPersistState>>) {
+        loop {
+            let (mut rx, should_spawn) = {
+                let mut state = lock.lock().await;
+                if state.deleted || (state.pending.is_none() && !state.in_flight_write) {
+                    return;
+                }
+                state.flush_requested = true;
+                let should_spawn = if !state.worker_active && state.pending.is_some() {
+                    state.worker_active = true;
+                    true
+                } else {
+                    false
+                };
+                state.notify.notify_one();
+                (state.flushed_tx.subscribe(), should_spawn)
+            };
+            if should_spawn {
+                let state_bg = self.clone();
+                let lock_bg = lock.clone();
+                self.spawn_background_task(async move {
+                    state_bg.run_project_persist_worker(lock_bg).await;
+                });
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Flushes any pending or in-flight background persistence for a single project.
+    pub async fn flush_project(&self, project_id: &str) {
+        let lock = {
+            let locks = self
+                .inner
+                .project_persist_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            locks.get(project_id).cloned()
+        };
+        if let Some(lock) = lock {
+            self.flush_project_with_lock(lock).await;
+        }
+    }
+
+    /// Flushes all pending or in-flight background persistence across all projects concurrently.
+    pub async fn flush_all_pending_projects(&self) {
+        let locks: Vec<Arc<Mutex<ProjectPersistState>>> = {
+            let map = self
+                .inner
+                .project_persist_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.values().cloned().collect()
+        };
+        if locks.is_empty() {
+            return;
+        }
+        let mut join_set = tokio::task::JoinSet::new();
+        for lock in locks {
+            let state = self.clone();
+            join_set.spawn(async move {
+                state.flush_project_with_lock(lock).await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+
     pub async fn persist_project_with_lock(
         &self,
         lock: Arc<Mutex<ProjectPersistState>>,
         project: Arc<Project>,
     ) {
-        let mut state = lock.lock().await;
-        if state.deleted {
-            return;
-        }
-        if state
-            .last_revision
-            .is_some_and(|last_rev| project.revision <= last_rev)
+        let io_lock = {
+            let state = lock.lock().await;
+            if state.deleted {
+                return;
+            }
+            if state
+                .last_revision
+                .is_some_and(|last_rev| project.revision <= last_rev)
+            {
+                return;
+            }
+            state.io_lock.clone()
+        };
+        let _io_guard = io_lock.lock().await;
         {
-            return;
+            let state = lock.lock().await;
+            if state.deleted {
+                return;
+            }
+            if state
+                .last_revision
+                .is_some_and(|last_rev| project.revision <= last_rev)
+            {
+                return;
+            }
         }
         let path = self.project_file_path(&project.id);
         let project_id = project.id.clone();
         let revision = project.revision;
         let res =
             tokio::task::spawn_blocking(move || save_project_atomic(project.as_ref(), &path)).await;
+        let mut state = lock.lock().await;
         match res {
             Ok(Ok(())) => {
-                state.last_revision = Some(revision);
+                self.inner
+                    .project_disk_flushes
+                    .fetch_add(1, Ordering::Relaxed);
+                if !state.deleted {
+                    state.last_revision = Some(
+                        state
+                            .last_revision
+                            .map_or(revision, |prev| prev.max(revision)),
+                    );
+                    if state
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.revision <= revision)
+                    {
+                        state.pending = None;
+                        state.first_dirty_at = None;
+                        state.last_dirty_at = None;
+                    }
+                }
             }
             Ok(Err(err)) => {
                 tracing::error!(project_id = %project_id, "failed to persist project: {err}");
@@ -597,18 +950,43 @@ impl AppState {
         lock: Arc<Mutex<ProjectPersistState>>,
         project: Arc<Project>,
     ) {
-        let mut state = lock.lock().await;
-        if state.deleted {
-            return;
+        let io_lock = {
+            let state = lock.lock().await;
+            if state.deleted {
+                return;
+            }
+            state.io_lock.clone()
+        };
+        let _io_guard = io_lock.lock().await;
+        {
+            let state = lock.lock().await;
+            if state.deleted {
+                return;
+            }
         }
         let path = self.project_file_path(&project.id);
         let project_id = project.id.clone();
         let revision = project.revision;
         let res =
             tokio::task::spawn_blocking(move || save_project_atomic(project.as_ref(), &path)).await;
+        let mut state = lock.lock().await;
         match res {
             Ok(Ok(())) => {
-                state.last_revision = Some(revision);
+                self.inner
+                    .project_disk_flushes
+                    .fetch_add(1, Ordering::Relaxed);
+                if !state.deleted {
+                    state.last_revision = Some(revision);
+                    if state
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.revision <= revision)
+                    {
+                        state.pending = None;
+                        state.first_dirty_at = None;
+                        state.last_dirty_at = None;
+                    }
+                }
             }
             Ok(Err(err)) => {
                 state.last_revision = None;
@@ -626,9 +1004,9 @@ impl AppState {
         self.force_persist_project_with_lock(lock, project).await;
     }
 
-    /// Removes the project's persistence lock entry from the outer map, acquires that
-    /// project's lock to mark it deleted and serialize against any in-flight save, and
-    /// deletes `projects/<project_id>.json` in `spawn_blocking`.
+    /// Removes the project's persistence lock entry from the outer map, marks it deleted
+    /// (canceling any pending debounced save), serializes against any in-flight save via
+    /// `io_lock`, and deletes `projects/<project_id>.json` in `spawn_blocking`.
     pub async fn delete_project_file_locked(&self, project_id: &str) {
         let lock = {
             let mut locks = self
@@ -638,12 +1016,22 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner());
             locks.remove(project_id)
         };
-        let _guard = match lock.as_ref() {
+        let io_lock = match lock.as_ref() {
             Some(lock) => {
                 let mut guard = lock.lock().await;
                 guard.deleted = true;
-                Some(guard)
+                guard.pending = None;
+                guard.first_dirty_at = None;
+                guard.last_dirty_at = None;
+                guard.flush_requested = false;
+                guard.notify.notify_one();
+                guard.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                Some(guard.io_lock.clone())
             }
+            None => None,
+        };
+        let _io_guard = match io_lock.as_ref() {
+            Some(io_lock) => Some(io_lock.lock().await),
             None => None,
         };
         let project_file = self.project_file_path(project_id);
