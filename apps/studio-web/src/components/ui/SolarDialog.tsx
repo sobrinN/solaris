@@ -12,6 +12,7 @@ import {
   getFocusableElements,
   restoreFocus,
 } from "../../lib/focusManagement";
+import { DialogLiveRegions } from "./SolarLiveRegion";
 
 export interface SolarDialogProps {
   open: boolean;
@@ -161,6 +162,7 @@ export function SolarDialog({
       onClick={handleClick}
       className={`solar-dialog fixed inset-0 z-50 ${VARIANT_CLASSES[variant]} ${className}`}
     >
+      <DialogLiveRegions active={open} />
       {open ? children : null}
     </dialog>
   );

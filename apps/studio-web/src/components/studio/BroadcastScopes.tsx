@@ -80,7 +80,7 @@ export const BroadcastScopes = memo(function BroadcastScopes({
       ctx.lineTo(w - padR, y);
       ctx.stroke();
       if (ire === "50") ctx.setLineDash([]);
-      ctx.fillStyle = "rgba(247,245,239,0.38)";
+      ctx.fillStyle = "#968f86";
       ctx.fillText(ire, padL - 5, y);
     }
 
@@ -297,12 +297,12 @@ export const BroadcastScopes = memo(function BroadcastScopes({
     >
       {/* Unified h-9 Header */}
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-areia/[0.08] px-2.5">
-        <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/75">
+        <div className="flex items-center gap-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/75">
           <Activity className="h-3 w-3 text-amarelo-ideias" />
           <span>Scopes</span>
         </div>
         <span
-          className={`tabular-nums rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider ${
+          className={`tabular-nums rounded-full border px-2 py-0.5 text-3xs font-semibold uppercase tracking-wider ${
             hasLiveFrame
               ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
               : "border-areia/12 bg-void/70 text-areia/55"
@@ -315,7 +315,7 @@ export const BroadcastScopes = memo(function BroadcastScopes({
 
       <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
         <div className="flex min-h-0 flex-1 flex-col gap-1">
-          <div className="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-areia/55">
+          <div className="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55">
             <span className="truncate">Waveform · Luma</span>
             <span className="tabular-nums text-text-muted">IRE</span>
           </div>
@@ -332,7 +332,7 @@ export const BroadcastScopes = memo(function BroadcastScopes({
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col gap-1">
-          <div className="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-areia/55">
+          <div className="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55">
             <span className="truncate">Vectorscope</span>
             <span
               className="shrink-0 text-amarelo-ideias/80"
@@ -357,13 +357,13 @@ export const BroadcastScopes = memo(function BroadcastScopes({
           data-cursor-anchor="audio.mixer"
           className="shrink-0 space-y-1.5 rounded-lg border border-areia/[0.08] bg-void/85 p-2"
         >
-          <div className="flex items-center justify-between text-[9px] font-semibold uppercase tracking-[0.14em] text-areia/60">
+          <div className="flex items-center justify-between text-3xs font-semibold uppercase tracking-[0.14em] text-areia/60">
             <span>Loudness</span>
-            <span className="tabular-nums rounded-full border border-amarelo-ideias/30 bg-amarelo-ideias/10 px-1.5 py-0.5 text-[9px] font-semibold text-amarelo-ideias">
+            <span className="tabular-nums rounded-full border border-amarelo-ideias/30 bg-amarelo-ideias/10 px-1.5 py-0.5 text-3xs font-semibold text-amarelo-ideias">
               {lufsText}
             </span>
           </div>
-          <div className="space-y-1.5 text-[9px] text-areia/70">
+          <div className="space-y-1.5 text-3xs text-areia/70">
             <div className="flex items-center gap-2">
               <span className="w-9 font-medium tracking-wider text-areia/55">VOICE</span>
               <div
@@ -409,7 +409,7 @@ export const BroadcastScopes = memo(function BroadcastScopes({
               </div>
             </div>
           </div>
-          <div className="relative ml-11 h-2.5 tabular-nums text-[8px] text-text-muted">
+          <div className="relative ml-11 h-2.5 tabular-nums text-4xs text-text-muted">
             <span className="absolute left-0">-36</span>
             <span className="absolute left-[33.3%] -translate-x-1/2">-24</span>
             <span className="absolute left-[61.1%] -translate-x-1/2 font-semibold text-amarelo-ideias/85">-14</span>

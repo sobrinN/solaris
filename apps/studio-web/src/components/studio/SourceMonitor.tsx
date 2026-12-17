@@ -178,7 +178,7 @@ export function SourceMonitor({
         ) : media?.kind === "audio" ? (
           <div className="flex w-full flex-col items-center gap-2 px-3 text-track-a1">
             <Music className="h-5 w-5" />
-            <span className="max-w-full truncate text-[10px] text-areia/80">{media.name}</span>
+            <span className="max-w-full truncate text-2xs text-areia/80">{media.name}</span>
             {streamUrl && (
               <audio
                 ref={(el) => {
@@ -198,7 +198,7 @@ export function SourceMonitor({
             )}
           </div>
         ) : (
-          <span className="px-4 text-center text-[11px] text-text-muted">
+          <span className="px-4 text-center text-caption text-text-muted">
             {media
               ? "No preview available for this clip."
               : "Select a clip in Media to preview and trim it here."}
@@ -209,7 +209,7 @@ export function SourceMonitor({
             className="pointer-events-none absolute inset-y-2 rounded border border-dashed border-amarelo-ideias/75"
             style={{ width: `${computedReframeWidthPct}%` }}
           >
-            <span className="bg-amarelo-ideias px-1 text-[10px] font-semibold text-void">
+            <span className="bg-amarelo-ideias px-1 text-2xs font-semibold text-void">
               REFRAME {aspectBadge}
             </span>
           </div>
@@ -217,7 +217,7 @@ export function SourceMonitor({
       </div>
 
       {media && media.kind !== "document" && (
-        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 text-2xs">
           {media.kind !== "image" && (
             <div className="flex items-center gap-1">
               <button
