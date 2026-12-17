@@ -40,6 +40,115 @@ export function computeAudioTrackSoloState(
   };
 }
 
+export interface IndexedAudioTrack {
+  readonly clips: readonly Clip[];
+  readonly starts: Float64Array;
+  readonly ends: Float64Array;
+  readonly prefixMaxEnd: Float64Array;
+}
+
+export interface AudioTrackIndex {
+  readonly a1: IndexedAudioTrack | null;
+  readonly v1: IndexedAudioTrack | null;
+  readonly v2: IndexedAudioTrack | null;
+  readonly a2: IndexedAudioTrack | null;
+  readonly v1Solo: boolean;
+  readonly timelineClipIds: ReadonlySet<string>;
+}
+
+function buildIndexedAudioTrack(track: Track | undefined): IndexedAudioTrack | null {
+  if (!track || track.clips.length === 0) return null;
+  const entries: { clip: Clip; order: number }[] = [];
+  for (let i = 0; i < track.clips.length; i += 1) {
+    const clip = track.clips[i];
+    if (clip.audio.gain_db > -80 && clip.duration_sec > 0) {
+      entries.push({ clip, order: i });
+    }
+  }
+  if (entries.length === 0) return null;
+
+  entries.sort(
+    (a, b) => a.clip.start_sec - b.clip.start_sec || a.order - b.order,
+  );
+
+  const count = entries.length;
+  const clips: Clip[] = new Array(count);
+  const starts = new Float64Array(count);
+  const ends = new Float64Array(count);
+  const prefixMaxEnd = new Float64Array(count);
+
+  let maxEnd = -Infinity;
+  for (let i = 0; i < count; i += 1) {
+    const clip = entries[i].clip;
+    const start = clip.start_sec;
+    const end = start + clip.duration_sec;
+    clips[i] = clip;
+    starts[i] = start;
+    ends[i] = end;
+    if (end > maxEnd) maxEnd = end;
+    prefixMaxEnd[i] = maxEnd;
+  }
+
+  return { clips, starts, ends, prefixMaxEnd };
+}
+
+function collectActiveClipsAt(
+  track: IndexedAudioTrack | null,
+  playheadSec: number,
+  out: Clip[],
+): void {
+  out.length = 0;
+  if (!track) return;
+  const starts = track.starts;
+  let lo = 0;
+  let hi = starts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (starts[mid] <= playheadSec) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const right = lo - 1;
+  if (right < 0) return;
+
+  const prefixMaxEnd = track.prefixMaxEnd;
+  const ends = track.ends;
+  const clips = track.clips;
+  for (let i = right; i >= 0; i -= 1) {
+    if (prefixMaxEnd[i] <= playheadSec) break;
+    if (playheadSec < ends[i]) {
+      out.push(clips[i]);
+    }
+  }
+  if (out.length > 1) {
+    out.reverse();
+  }
+}
+
+export function compileAudioTrackIndex(tracks: readonly Track[]): AudioTrackIndex {
+  const { a1, v1, v2, a2, isAudible } = computeAudioTrackSoloState(tracks);
+  const timelineClipIds = new Set<string>();
+  const audioTracks = [a1, a2, v1, v2];
+  for (let tIdx = 0; tIdx < audioTracks.length; tIdx += 1) {
+    const t = audioTracks[tIdx];
+    if (!t) continue;
+    for (let cIdx = 0; cIdx < t.clips.length; cIdx += 1) {
+      timelineClipIds.add(t.clips[cIdx].id);
+    }
+  }
+
+  return {
+    a1: isAudible(a1) ? buildIndexedAudioTrack(a1) : null,
+    v1: isAudible(v1) ? buildIndexedAudioTrack(v1) : null,
+    v2: isAudible(v2) ? buildIndexedAudioTrack(v2) : null,
+    a2: isAudible(a2) ? buildIndexedAudioTrack(a2) : null,
+    v1Solo: Boolean(v1?.solo),
+    timelineClipIds,
+  };
+}
+
 interface ClipAudioSlot {
   clipId: string;
   bus: "voice" | "music";
@@ -49,6 +158,8 @@ interface ClipAudioSlot {
   gainNode: GainNode;
   pendingSeekSec: number | null;
   onLoadedMetadata: () => void;
+  isSilenced: boolean;
+  lastLinearGain: number;
 }
 
 function dbToLinear(db: number): number {
@@ -86,6 +197,14 @@ export class SolarisAudioEngine {
   private voiceBuf: Float32Array<ArrayBuffer> | null = null;
   private musicBuf: Float32Array<ArrayBuffer> | null = null;
   private readonly slots = new Map<string, ClipAudioSlot>();
+  private readonly activeSlotIds = new Set<string>();
+  private readonly nextActiveSlotIds = new Set<string>();
+  private readonly activeSourcesBuf: AudioBusSource[] = [];
+  private readonly activeClipsBuf: Clip[] = [];
+  private lastTracksRef: readonly Track[] | null = null;
+  private cachedAudioIndex: AudioTrackIndex | null = null;
+  private lastMediaPoolRef: readonly MediaAsset[] | null = null;
+  private cachedMediaById: ReadonlyMap<string, MediaAsset> = new Map();
   private disposed = false;
 
   private ensureContext(): boolean {
@@ -163,6 +282,8 @@ export class SolarisAudioEngine {
         sourceNode,
         gainNode,
         pendingSeekSec: null,
+        isSilenced: true,
+        lastLinearGain: 0,
         onLoadedMetadata: () => {
           if (slot.pendingSeekSec === null || el.seeking) return;
           const raw = slot.pendingSeekSec;
@@ -187,6 +308,20 @@ export class SolarisAudioEngine {
     }
   }
 
+  private silenceSlot(slot: ClipAudioSlot, currentAudioTime: number): void {
+    if (!slot.isSilenced) {
+      if (this.ctx) {
+        slot.gainNode.gain.cancelScheduledValues(currentAudioTime);
+        slot.gainNode.gain.setTargetAtTime(0, currentAudioTime, 0.015);
+      }
+      slot.isSilenced = true;
+      slot.lastLinearGain = 0;
+    }
+    if (!slot.el.paused) {
+      slot.el.pause();
+    }
+  }
+
   private destroySlot(clipId: string): void {
     const slot = this.slots.get(clipId);
     if (!slot) return;
@@ -201,39 +336,73 @@ export class SolarisAudioEngine {
       // Ignore cleanup errors
     }
     this.slots.delete(clipId);
+    this.activeSlotIds.delete(clipId);
+  }
+
+  private resolveMediaMap(
+    mediaById: ReadonlyMap<string, MediaAsset> | undefined,
+    mediaPool: readonly MediaAsset[] | undefined,
+  ): ReadonlyMap<string, MediaAsset> {
+    if (mediaById) return mediaById;
+    if (!mediaPool) return this.cachedMediaById;
+    if (mediaPool !== this.lastMediaPoolRef) {
+      this.lastMediaPoolRef = mediaPool;
+      const map = new Map<string, MediaAsset>();
+      for (let i = 0; i < mediaPool.length; i += 1) {
+        map.set(mediaPool[i].id, mediaPool[i]);
+      }
+      this.cachedMediaById = map;
+    }
+    return this.cachedMediaById;
   }
 
   sync(params: {
     tracks: Track[];
-    mediaPool: MediaAsset[];
+    mediaPool?: MediaAsset[];
+    mediaById?: ReadonlyMap<string, MediaAsset>;
+    audioIndex?: AudioTrackIndex;
     playheadSec: number;
     isPlaying: boolean;
     getStreamUrl: (mediaId: string) => string;
   }): void {
-    const { tracks, mediaPool, playheadSec, isPlaying, getStreamUrl } = params;
-    const { a1, v1, v2, a2, isAudible: trackAudible } =
-      computeAudioTrackSoloState(tracks);
+    const { tracks, mediaPool, mediaById, playheadSec, isPlaying, getStreamUrl } = params;
 
-    const activeSources: AudioBusSource[] = [];
-    const activeAt = (t: Track | undefined) =>
-      trackAudible(t)
-        ? (t?.clips.filter(
-            (c) =>
-              playheadSec >= c.start_sec &&
-              playheadSec < c.start_sec + c.duration_sec &&
-              c.audio.gain_db > -80,
-          ) ?? [])
-        : [];
+    if (
+      tracks !== this.lastTracksRef ||
+      (params.audioIndex !== undefined && params.audioIndex !== this.cachedAudioIndex)
+    ) {
+      this.lastTracksRef = tracks;
+      this.cachedAudioIndex = params.audioIndex ?? compileAudioTrackIndex(tracks);
+      if (this.slots.size > 0) {
+        const validIds = this.cachedAudioIndex.timelineClipIds;
+        for (const clipId of Array.from(this.slots.keys())) {
+          if (!validIds.has(clipId)) {
+            this.destroySlot(clipId);
+          }
+        }
+      }
+    }
 
-    const activeA1 = activeAt(a1);
-    const activeV1 = activeAt(v1);
-    const activeV2 = activeAt(v2);
-    const activeA2 = activeAt(a2);
+    if (!isPlaying) {
+      if (this.activeSlotIds.size > 0) {
+        const currentAudioTime = this.ctx?.currentTime ?? 0;
+        for (const clipId of this.activeSlotIds) {
+          const slot = this.slots.get(clipId);
+          if (slot) {
+            this.silenceSlot(slot, currentAudioTime);
+          }
+        }
+        this.activeSlotIds.clear();
+      }
+      return;
+    }
+
+    const audioIndex = this.cachedAudioIndex ?? compileAudioTrackIndex(tracks);
+    const mediaMap = this.resolveMediaMap(mediaById, mediaPool);
 
     const resolvePlayableMedia = (clip: Clip): MediaAsset | null => {
       if (clip.payload.kind !== "media") return null;
-      const mediaId = clip.payload.media_id;
-      const asset = mediaPool.find((m) => m.id === mediaId);
+      const asset = mediaMap.get(clip.payload.media_id);
       if (!asset || !asset.path) return null;
       if (asset.kind === "image" || asset.kind === "document") return null;
       if (asset.kind === "video" && asset.intelligence.has_audio === false) {
@@ -242,9 +411,16 @@ export class SolarisAudioEngine {
       return asset;
     };
 
+    const activeSources = this.activeSourcesBuf;
+    activeSources.length = 0;
+    const activeClips = this.activeClipsBuf;
+
     let hasActiveA1Voice = false;
     let hasActiveVoice = false;
-    for (const clip of activeA1) {
+
+    collectActiveClipsAt(audioIndex.a1, playheadSec, activeClips);
+    for (let i = 0; i < activeClips.length; i += 1) {
+      const clip = activeClips[i];
       const asset = resolvePlayableMedia(clip);
       if (asset) {
         hasActiveA1Voice = true;
@@ -258,8 +434,10 @@ export class SolarisAudioEngine {
     }
 
     // Deduplicate overlapping V1 audio when an explicit A1 voice clip is active (unless V1 is soloed)
-    if (!hasActiveA1Voice || Boolean(v1?.solo)) {
-      for (const clip of activeV1) {
+    if (!hasActiveA1Voice || audioIndex.v1Solo) {
+      collectActiveClipsAt(audioIndex.v1, playheadSec, activeClips);
+      for (let i = 0; i < activeClips.length; i += 1) {
+        const clip = activeClips[i];
         const asset = resolvePlayableMedia(clip);
         if (asset) {
           hasActiveVoice = true;
@@ -272,7 +450,9 @@ export class SolarisAudioEngine {
       }
     }
 
-    for (const clip of activeV2) {
+    collectActiveClipsAt(audioIndex.v2, playheadSec, activeClips);
+    for (let i = 0; i < activeClips.length; i += 1) {
+      const clip = activeClips[i];
       const asset = resolvePlayableMedia(clip);
       if (asset) {
         activeSources.push({
@@ -283,7 +463,9 @@ export class SolarisAudioEngine {
       }
     }
 
-    for (const clip of activeA2) {
+    collectActiveClipsAt(audioIndex.a2, playheadSec, activeClips);
+    for (let i = 0; i < activeClips.length; i += 1) {
+      const clip = activeClips[i];
       const asset = resolvePlayableMedia(clip);
       if (asset) {
         activeSources.push({
@@ -294,42 +476,32 @@ export class SolarisAudioEngine {
       }
     }
 
-    // Pause and prune inactive slots cleanly (cancel scheduled AudioParam curves first)
-    const activeIds = new Set(activeSources.map((s) => s.clip.id));
-    const currentAudioTime = this.ctx?.currentTime ?? 0;
-    for (const [clipId, slot] of this.slots.entries()) {
-      if (!activeIds.has(clipId)) {
-        if (this.ctx) {
-          slot.gainNode.gain.cancelScheduledValues(currentAudioTime);
-          slot.gainNode.gain.setTargetAtTime(0, currentAudioTime, 0.015);
-        }
-        if (!slot.el.paused) slot.el.pause();
-        // Garbage-collect slots removed from timeline
-        const stillInTimeline = [a1, a2, v1, v2].some((t) =>
-          t?.clips.some((c) => c.id === clipId),
-        );
-        if (!stillInTimeline) {
-          this.destroySlot(clipId);
-        }
-      }
+    // Silence only slots transitioning from active to inactive
+    const nextActiveIds = this.nextActiveSlotIds;
+    nextActiveIds.clear();
+    for (let i = 0; i < activeSources.length; i += 1) {
+      nextActiveIds.add(activeSources[i].clip.id);
     }
 
-    if (!isPlaying) {
-      for (const slot of this.slots.values()) {
-        if (this.ctx) {
-          slot.gainNode.gain.cancelScheduledValues(currentAudioTime);
-          slot.gainNode.gain.setTargetAtTime(0, currentAudioTime, 0.015);
+    if (this.activeSlotIds.size > 0) {
+      const currentAudioTime = this.ctx?.currentTime ?? 0;
+      for (const clipId of this.activeSlotIds) {
+        if (!nextActiveIds.has(clipId)) {
+          const slot = this.slots.get(clipId);
+          if (slot) {
+            this.silenceSlot(slot, currentAudioTime);
+          }
+          this.activeSlotIds.delete(clipId);
         }
-        if (!slot.el.paused) slot.el.pause();
       }
-      return;
     }
 
     if (activeSources.length === 0) return;
     if (!this.ensureContext() || !this.ctx) return;
 
     const now = this.ctx.currentTime;
-    for (const item of activeSources) {
+    for (let i = 0; i < activeSources.length; i += 1) {
+      const item = activeSources[i];
       const slot = this.getOrCreateSlot(item);
       if (!slot) continue;
 
@@ -343,9 +515,8 @@ export class SolarisAudioEngine {
       const targetSec = dur !== null ? Math.min(rawTarget, Math.max(0, dur - 0.05)) : rawTarget;
 
       if (dur !== null && rawTarget >= dur) {
-        slot.gainNode.gain.cancelScheduledValues(now);
-        slot.gainNode.gain.setTargetAtTime(0, now, 0.015);
-        if (!slot.el.paused) slot.el.pause();
+        this.silenceSlot(slot, now);
+        this.activeSlotIds.delete(item.clip.id);
         continue;
       }
 
@@ -380,8 +551,13 @@ export class SolarisAudioEngine {
         gainDb = Math.min(gainDb, duckTarget);
       }
       const linearGain = dbToLinear(gainDb) * env;
-      slot.gainNode.gain.cancelScheduledValues(now);
-      slot.gainNode.gain.setTargetAtTime(linearGain, now, 0.03);
+      if (slot.isSilenced || Math.abs(linearGain - slot.lastLinearGain) > 1e-6) {
+        slot.gainNode.gain.cancelScheduledValues(now);
+        slot.gainNode.gain.setTargetAtTime(linearGain, now, 0.03);
+        slot.isSilenced = false;
+        slot.lastLinearGain = linearGain;
+      }
+      this.activeSlotIds.add(item.clip.id);
 
       if (slot.el.paused) {
         void slot.el.play().catch(() => {});
@@ -429,6 +605,14 @@ export class SolarisAudioEngine {
     for (const clipId of Array.from(this.slots.keys())) {
       this.destroySlot(clipId);
     }
+    this.activeSlotIds.clear();
+    this.nextActiveSlotIds.clear();
+    this.activeSourcesBuf.length = 0;
+    this.activeClipsBuf.length = 0;
+    this.lastTracksRef = null;
+    this.cachedAudioIndex = null;
+    this.lastMediaPoolRef = null;
+    this.cachedMediaById = new Map();
     if (this.ctx) {
       void this.ctx.close().catch(() => {});
       this.ctx = null;

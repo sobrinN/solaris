@@ -309,32 +309,6 @@ export interface ProjectTemplateInfo {
   tags: string[];
 }
 
-export interface CodeAssetPackManifest {
-  schema_version: string;
-  pack_id: string;
-  name: string;
-  version: string;
-  author: string;
-  license: string;
-  description: string;
-  assets: SavedCodeAsset[];
-}
-
-export interface AssetPackImportResponse {
-  imported_count: number;
-  assets: SavedCodeAsset[];
-}
-
-export interface AssetDeleteResponse {
-  deleted: boolean;
-  asset_id: string;
-}
-
-export interface AssetRestoreResponse {
-  restored_count: number;
-  assets: SavedCodeAsset[];
-}
-
 export type SwarmRunMode = "auto" | "generate" | "refine";
 
 export interface SwarmChatTurn {
@@ -390,16 +364,6 @@ export interface CreativePlan {
   used_local_fallback: boolean;
 }
 
-export interface GeneratePlanRequest {
-  prompt: string;
-  aspect_preset?: AspectPreset;
-  brand_playbook_id?: string;
-  project_id?: string;
-  model_override?: string;
-  refinement_note?: string;
-  previous_plan?: CreativePlan;
-}
-
 export interface SwarmRunRequest {
   prompt: string;
   model_override?: string;
@@ -453,12 +417,6 @@ export interface ModelAdvisorResponse {
   stt: ModelRecommendation;
 }
 
-export interface SkillSummary {
-  name: string;
-  description: string;
-  uri: string;
-}
-
 export interface ExportRequest {
   format: ExportFormat;
   quality: ExportQuality;
@@ -490,18 +448,6 @@ export interface ParsedCubeLut {
   domain_min: [number, number, number];
   domain_max: [number, number, number];
   data: number[];
-}
-
-export interface SavedCodeAsset {
-  id: string;
-  name: string;
-  category: string;
-  tags: string[];
-  props_schema: Record<string, unknown>;
-  default_props: Record<string, unknown>;
-  html_source: string;
-  default_duration_sec: number;
-  created_at: string;
 }
 
 export type LogLevel = "debug" | "info" | "warn" | "error";

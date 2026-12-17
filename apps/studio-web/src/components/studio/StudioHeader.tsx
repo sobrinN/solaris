@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   Cpu,
   Download,
@@ -56,7 +57,7 @@ const PRESENCE_DOTS: Array<{ role: AgentRole; colorClass: string; label: string 
   { role: "caps", colorClass: "bg-track-t1", label: "Audio/Caps" },
 ];
 
-export function StudioHeader({
+export const StudioHeader = memo(function StudioHeader({
   project,
   projects,
   projectManagerOpen,
@@ -251,4 +252,4 @@ export function StudioHeader({
       </div>
     </header>
   );
-}
+});

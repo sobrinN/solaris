@@ -3,6 +3,8 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,6 +13,8 @@ import {
 } from "react";
 import {
   LiveAnnouncerController,
+  LiveSinkRegistry,
+  type LiveAnnouncementSink,
   type LivePoliteness,
   type ProgressAnnouncementOptions,
 } from "../../lib/liveAnnouncer";
@@ -34,10 +38,145 @@ const NOOP_ANNOUNCER: LiveAnnouncerContextValue = {
 
 const LiveAnnouncerContext = createContext<LiveAnnouncerContextValue>(NOOP_ANNOUNCER);
 
+interface LiveSinkRegistryContextValue {
+  registerLiveSink: (id: string, sink: LiveAnnouncementSink) => void;
+  unregisterLiveSink: (id: string) => void;
+}
+
+const NOOP_SINK_REGISTRY: LiveSinkRegistryContextValue = {
+  registerLiveSink: () => {},
+  unregisterLiveSink: () => {},
+};
+
+const LiveSinkRegistryContext =
+  createContext<LiveSinkRegistryContextValue>(NOOP_SINK_REGISTRY);
+
+type LiveAnnouncerScope = "root" | "dialog";
+
+function useLiveRegionSink() {
+  const [politeText, setPoliteText] = useState("");
+  const [assertiveText, setAssertiveText] = useState("");
+  const politeFrameRef = useRef<number | null>(null);
+  const assertiveFrameRef = useRef<number | null>(null);
+
+  const cancelPendingFrames = useCallback(() => {
+    if (politeFrameRef.current !== null) {
+      cancelAnimationFrame(politeFrameRef.current);
+      politeFrameRef.current = null;
+    }
+    if (assertiveFrameRef.current !== null) {
+      cancelAnimationFrame(assertiveFrameRef.current);
+      assertiveFrameRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingFrames();
+    };
+  }, [cancelPendingFrames]);
+
+  const commit = useCallback((politeness: LivePoliteness, message: string) => {
+    const setText = politeness === "assertive" ? setAssertiveText : setPoliteText;
+    const frameRef = politeness === "assertive" ? assertiveFrameRef : politeFrameRef;
+
+    if (frameRef.current !== null) {
+      cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
+    }
+
+    // Clear then set on the next animation frame so identical consecutive messages
+    // (such as clicking Copy twice) still trigger a DOM text mutation for AT.
+    setText("");
+    frameRef.current = requestAnimationFrame(() => {
+      frameRef.current = null;
+      setText(message);
+    });
+  }, []);
+
+  const clear = useCallback(() => {
+    cancelPendingFrames();
+    setPoliteText("");
+    setAssertiveText("");
+  }, [cancelPendingFrames]);
+
+  const sink = useMemo<LiveAnnouncementSink>(
+    () => ({ commit, clear }),
+    [commit, clear],
+  );
+
+  return { politeText, assertiveText, sink };
+}
+
+interface LiveAnnouncerRegionsProps {
+  scope: LiveAnnouncerScope;
+  politeText: string;
+  assertiveText: string;
+}
+
+function LiveAnnouncerRegions({
+  scope,
+  politeText,
+  assertiveText,
+}: LiveAnnouncerRegionsProps) {
+  return (
+    <>
+      <SolarLiveRegion
+        variant="status"
+        data-live-announcer="polite"
+        data-live-announcer-scope={scope}
+        className="sr-only"
+      >
+        {politeText}
+      </SolarLiveRegion>
+      <SolarLiveRegion
+        variant="alert"
+        data-live-announcer="assertive"
+        data-live-announcer-scope={scope}
+        className="sr-only"
+      >
+        {assertiveText}
+      </SolarLiveRegion>
+    </>
+  );
+}
+
+/**
+ * Pre-mounted visually hidden polite (ARIA22) and assertive (ARIA19) live regions
+ * scoped to a native <dialog>. Always stays mounted inside <dialog> so the regions
+ * exist in the accessibility tree before showModal() promotes the dialog to the top
+ * layer; registers with LiveAnnouncerProvider only while `active` is true and clears
+ * stale announcements when deactivated or unmounted.
+ */
+export function DialogLiveRegions({ active }: { active: boolean }) {
+  const sinkId = useId();
+  const { registerLiveSink, unregisterLiveSink } = useContext(LiveSinkRegistryContext);
+  const { politeText, assertiveText, sink } = useLiveRegionSink();
+
+  useLayoutEffect(() => {
+    if (!active) return;
+    registerLiveSink(sinkId, sink);
+    return () => {
+      unregisterLiveSink(sinkId);
+      sink.clear();
+    };
+  }, [active, sinkId, sink, registerLiveSink, unregisterLiveSink]);
+
+  return (
+    <LiveAnnouncerRegions
+      scope="dialog"
+      politeText={politeText}
+      assertiveText={assertiveText}
+    />
+  );
+}
+
 /**
  * Renders always-mounted visually hidden polite (ARIA22) and assertive (ARIA19)
  * live regions so conditionally mounted toasts and transient notices are reliably
- * announced by screen readers without shifting focus.
+ * announced by screen readers without shifting focus. When a SolarDialog is open,
+ * announcements route to the topmost active dialog's live regions so top-layer
+ * inertness does not silence them.
  */
 export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
   const controllerRef = useRef<LiveAnnouncerController | null>(null);
@@ -45,37 +184,27 @@ export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
     controllerRef.current = new LiveAnnouncerController();
   }
 
-  const [politeText, setPoliteText] = useState("");
-  const [assertiveText, setAssertiveText] = useState("");
-  const politeFrameRef = useRef<number | null>(null);
-  const assertiveFrameRef = useRef<number | null>(null);
+  const sinkRegistryRef = useRef<LiveSinkRegistry | null>(null);
+  if (!sinkRegistryRef.current) {
+    sinkRegistryRef.current = new LiveSinkRegistry();
+  }
 
-  useEffect(() => {
-    return () => {
-      if (politeFrameRef.current !== null) cancelAnimationFrame(politeFrameRef.current);
-      if (assertiveFrameRef.current !== null) cancelAnimationFrame(assertiveFrameRef.current);
-    };
+  const { politeText, assertiveText, sink: rootSink } = useLiveRegionSink();
+
+  const registerLiveSink = useCallback((id: string, sink: LiveAnnouncementSink) => {
+    sinkRegistryRef.current?.register(id, sink);
+  }, []);
+
+  const unregisterLiveSink = useCallback((id: string) => {
+    sinkRegistryRef.current?.unregister(id);
   }, []);
 
   const commitAnnouncement = useCallback(
     (politeness: LivePoliteness, message: string) => {
-      const setText = politeness === "assertive" ? setAssertiveText : setPoliteText;
-      const frameRef = politeness === "assertive" ? assertiveFrameRef : politeFrameRef;
-
-      if (frameRef.current !== null) {
-        cancelAnimationFrame(frameRef.current);
-        frameRef.current = null;
-      }
-
-      // Clear then set on the next animation frame so identical consecutive messages
-      // (such as clicking Copy twice) still trigger a DOM text mutation for AT.
-      setText("");
-      frameRef.current = requestAnimationFrame(() => {
-        frameRef.current = null;
-        setText(message);
-      });
+      const targetSink = sinkRegistryRef.current?.getActiveSink(rootSink) ?? rootSink;
+      targetSink.commit(politeness, message);
     },
-    [],
+    [rootSink],
   );
 
   const announce = useCallback(
@@ -112,28 +241,22 @@ export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
     [announce, announceProgress, resetProgress],
   );
 
+  const registryValue = useMemo<LiveSinkRegistryContextValue>(
+    () => ({ registerLiveSink, unregisterLiveSink }),
+    [registerLiveSink, unregisterLiveSink],
+  );
+
   return (
-    <LiveAnnouncerContext.Provider value={value}>
-      {children}
-      <div
-        role="status"
-        aria-live="polite"
-        aria-atomic="true"
-        data-live-announcer="polite"
-        className="sr-only"
-      >
-        {politeText}
-      </div>
-      <div
-        role="alert"
-        aria-live="assertive"
-        aria-atomic="true"
-        data-live-announcer="assertive"
-        className="sr-only"
-      >
-        {assertiveText}
-      </div>
-    </LiveAnnouncerContext.Provider>
+    <LiveSinkRegistryContext.Provider value={registryValue}>
+      <LiveAnnouncerContext.Provider value={value}>
+        {children}
+        <LiveAnnouncerRegions
+          scope="root"
+          politeText={politeText}
+          assertiveText={assertiveText}
+        />
+      </LiveAnnouncerContext.Provider>
+    </LiveSinkRegistryContext.Provider>
   );
 }
 

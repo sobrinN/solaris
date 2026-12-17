@@ -35,6 +35,45 @@ export function isRgbOffset(value: RgbTriplet): boolean {
   );
 }
 
+function formatSignedRgbChannel(value: number): string {
+  const clamped = clampRgbChannel(value);
+  const rounded = Number(clamped.toFixed(2));
+  if (rounded === 0) return "0.00";
+  return `${rounded > 0 ? "+" : ""}${rounded.toFixed(2)}`;
+}
+
+export function getColorWheelAriaValueNow(value: RgbTriplet): number {
+  const r = Math.abs(clampRgbChannel(value.r));
+  const g = Math.abs(clampRgbChannel(value.g));
+  const b = Math.abs(clampRgbChannel(value.b));
+  return Math.max(r, g, b);
+}
+
+export function formatColorWheelValueText(value: RgbTriplet): string {
+  const clamped: RgbTriplet = {
+    r: clampRgbChannel(value.r),
+    g: clampRgbChannel(value.g),
+    b: clampRgbChannel(value.b),
+  };
+  if (!isRgbOffset(clamped)) {
+    return "Neutral (Red 0.00, Green 0.00, Blue 0.00)";
+  }
+  return `Red ${formatSignedRgbChannel(clamped.r)}, Green ${formatSignedRgbChannel(clamped.g)}, Blue ${formatSignedRgbChannel(clamped.b)}`;
+}
+
+export function formatColorWheelAnnouncement(
+  label: string,
+  value: RgbTriplet,
+  options?: { reset?: boolean },
+): string {
+  const trimmedLabel = label.trim();
+  const prefix = trimmedLabel ? `${trimmedLabel} color wheel` : "Color wheel";
+  if (options?.reset) {
+    return `${prefix} reset to neutral`;
+  }
+  return `${prefix}: ${formatColorWheelValueText(value)}`;
+}
+
 export function stepColorWheelByKey(
   value: RgbTriplet,
   key: string,
