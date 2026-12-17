@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Sparkles } from "lucide-react";
 import type {
   BrandTokens,
@@ -222,7 +222,7 @@ interface CachedGL {
   uniforms: Record<string, WebGLUniformLocation | null>;
 }
 
-export function WebGLProgramStage({
+export const WebGLProgramStage = memo(function WebGLProgramStage({
   client,
   width,
   height,
@@ -1095,7 +1095,7 @@ export function WebGLProgramStage({
       </div>
     </div>
   );
-}
+});
 
 export { resolveCaptionFontFamily };
 

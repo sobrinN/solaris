@@ -59,6 +59,75 @@ export function marqueeHits(rects: readonly MarqueeRect[], box: MarqueeBox): str
     .map((rect) => rect.id);
 }
 
+export function areClipIdListsEqual(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export interface MarqueeClipNodeLike {
+  dataset: { timelineClipId?: string };
+  getBoundingClientRect: () => { left: number; top: number; width: number; height: number };
+}
+
+export interface MarqueeContainerLike {
+  scrollLeft: number;
+  scrollTop: number;
+  getBoundingClientRect: () => { left: number; top: number; width: number; height: number };
+  querySelectorAll: (selector: string) => Iterable<MarqueeClipNodeLike>;
+}
+
+/**
+ * Snapshots all `[data-timeline-clip-id]` clip bounding rects once in the
+ * container's scroll coordinate space so marquee pointermove hit testing does
+ * not trigger per-clip DOM layout reads.
+ */
+export function snapshotMarqueeClipRects(container: MarqueeContainerLike): {
+  containerRect: { left: number; top: number; width: number; height: number };
+  clipRects: MarqueeRect[];
+} {
+  const containerRect = container.getBoundingClientRect();
+  const clipRects: MarqueeRect[] = [];
+  for (const node of container.querySelectorAll("[data-timeline-clip-id]")) {
+    const id = node.dataset.timelineClipId;
+    if (!id) continue;
+    const r = node.getBoundingClientRect();
+    clipRects.push({
+      id,
+      x: r.left - containerRect.left + container.scrollLeft,
+      y: r.top - containerRect.top + container.scrollTop,
+      width: r.width,
+      height: r.height,
+    });
+  }
+  return { containerRect, clipRects };
+}
+
+/**
+ * Computes the next marquee selection from cached clip rects and returns `null`
+ * when the resulting clip ID list is identical to `currentIds`.
+ */
+export function computeNextMarqueeSelection(
+  cachedRects: readonly MarqueeRect[],
+  box: MarqueeBox,
+  additive: boolean,
+  baseIds: readonly string[],
+  currentIds: readonly string[],
+): { ids: string[]; anchorId: string | null } | null {
+  const hits = marqueeHits(cachedRects, box);
+  const nextIds = additive ? Array.from(new Set([...baseIds, ...hits])) : hits;
+  if (areClipIdListsEqual(currentIds, nextIds)) {
+    return null;
+  }
+  return { ids: nextIds, anchorId: nextIds[0] ?? null };
+}
+
 export function clampGroupDelta(
   clips: readonly Pick<Clip, "start_sec">[],
   deltaSec: number,
