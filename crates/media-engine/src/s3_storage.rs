@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -521,6 +522,227 @@ impl S3Storage {
         self.evict_s3_cache_if_needed();
         Ok(())
     }
+
+    fn validate_readable_paths_slice<S: AsRef<str>>(
+        &self,
+        raw_paths: &[S],
+    ) -> Result<(), MediaError> {
+        struct PendingHeadCheck {
+            url: String,
+            host: String,
+            canonical_uri: String,
+            local_fallback_error: Option<String>,
+        }
+
+        let mut seen_keys = HashSet::new();
+        let mut pending: Vec<PendingHeadCheck> = Vec::new();
+
+        for raw in raw_paths {
+            let raw_path = raw.as_ref();
+            if raw_path.starts_with("s3://") {
+                let (_bucket, clean_key) = self.parse_s3_uri(raw_path)?;
+                let cache_rel = self.cache_relative_key(&clean_key);
+                if self.local_cache.resolve_readable_path(&cache_rel).is_ok() {
+                    continue;
+                }
+                if seen_keys.insert(clean_key.clone()) {
+                    let (url, host, canonical_uri) = self.build_object_url(&clean_key)?;
+                    pending.push(PendingHeadCheck {
+                        url,
+                        host,
+                        canonical_uri,
+                        local_fallback_error: None,
+                    });
+                }
+                continue;
+            }
+
+            match self.local_cache.resolve_readable_path(raw_path) {
+                Ok(_) => {}
+                Err(local_err) => {
+                    if !should_fallback_to_s3(raw_path, &local_err) {
+                        return Err(local_err);
+                    }
+                    let full_key = self.object_key(raw_path)?;
+                    let cache_rel = self.cache_relative_key(&full_key);
+                    if self.local_cache.resolve_readable_path(&cache_rel).is_ok() {
+                        continue;
+                    }
+                    if seen_keys.insert(full_key.clone()) {
+                        let (url, host, canonical_uri) = self.build_object_url(&full_key)?;
+                        pending.push(PendingHeadCheck {
+                            url,
+                            host,
+                            canonical_uri,
+                            local_fallback_error: Some(local_err.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let config = Arc::new(self.config.clone());
+        let client = self.http_client.clone();
+        let concurrency = self
+            .config
+            .multipart_concurrency
+            .clamp(MIN_MULTIPART_CONCURRENCY, MAX_MULTIPART_CONCURRENCY);
+
+        run_blocking_http(move || async move {
+            if pending.len() == 1 {
+                let item = pending.into_iter().next().unwrap();
+                return head_object_async(
+                    &client,
+                    &config,
+                    &item.url,
+                    &item.host,
+                    &item.canonical_uri,
+                )
+                .await
+                .map_err(|s3_err| wrap_local_fallback_error(item.local_fallback_error, s3_err));
+            }
+
+            let semaphore = Arc::new(Semaphore::new(concurrency));
+            let mut join_set: JoinSet<Result<(), MediaError>> = JoinSet::new();
+
+            for item in pending {
+                let permit = loop {
+                    if join_set.is_empty() {
+                        break semaphore.clone().acquire_owned().await.map_err(|_| {
+                            MediaError::StorageError(
+                                "S3 HEAD validation semaphore closed".to_string(),
+                            )
+                        })?;
+                    }
+                    tokio::select! {
+                        biased;
+                        Some(res) = join_set.join_next() => {
+                            match res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    join_set.abort_all();
+                                    while join_set.join_next().await.is_some() {}
+                                    return Err(err);
+                                }
+                                Err(join_err) => {
+                                    join_set.abort_all();
+                                    while join_set.join_next().await.is_some() {}
+                                    return Err(MediaError::StorageError(format!(
+                                        "S3 HEAD validation task failed: {join_err}"
+                                    )));
+                                }
+                            }
+                        }
+                        permit_res = semaphore.clone().acquire_owned() => {
+                            break permit_res.map_err(|_| {
+                                MediaError::StorageError(
+                                    "S3 HEAD validation semaphore closed".to_string(),
+                                )
+                            })?;
+                        }
+                    }
+                };
+
+                let task_client = client.clone();
+                let task_config = Arc::clone(&config);
+                join_set.spawn(async move {
+                    let _permit = permit;
+                    head_object_async(
+                        &task_client,
+                        &task_config,
+                        &item.url,
+                        &item.host,
+                        &item.canonical_uri,
+                    )
+                    .await
+                    .map_err(|s3_err| wrap_local_fallback_error(item.local_fallback_error, s3_err))
+                });
+            }
+
+            while let Some(res) = join_set.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(err);
+                    }
+                    Err(join_err) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(MediaError::StorageError(format!(
+                            "S3 HEAD validation task failed: {join_err}"
+                        )));
+                    }
+                }
+            }
+
+            Ok(())
+        })
+    }
+}
+
+fn should_fallback_to_s3(raw_path: &str, local_err: &MediaError) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains("://") || !Path::new(raw_path).is_relative() {
+        return false;
+    }
+    let detail = match local_err {
+        MediaError::StorageError(inner) => inner.as_str(),
+        _ => return false,
+    };
+    let lower = detail.to_ascii_lowercase();
+    !(lower.contains("escapes workspace")
+        || lower.contains("not allowed")
+        || lower.contains("denied")
+        || lower.contains("is not a regular file")
+        || lower.contains("must not be empty")
+        || lower.contains("workspace root"))
+}
+
+fn wrap_local_fallback_error(local_err: Option<String>, s3_err: MediaError) -> MediaError {
+    match local_err {
+        Some(local_msg) => MediaError::StorageError(format!(
+            "local lookup failed ({local_msg}); S3 fallback failed ({s3_err})"
+        )),
+        None => s3_err,
+    }
+}
+
+async fn head_object_async(
+    client: &reqwest::Client,
+    config: &S3StorageConfig,
+    url: &str,
+    host: &str,
+    canonical_uri: &str,
+) -> Result<(), MediaError> {
+    let now = Utc::now();
+    let signed = sign_s3_request(config, "HEAD", host, canonical_uri, b"", now);
+    let req = attach_signed_headers(client.head(url), config, host, &signed);
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| MediaError::StorageError(format!("S3 HEAD failed: {e}")))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    match status.as_u16() {
+        404 => Err(MediaError::StorageError(format!(
+            "S3 HEAD returned HTTP {status}: object not found"
+        ))),
+        403 => Err(MediaError::StorageError(format!(
+            "S3 HEAD returned HTTP {status}: access denied"
+        ))),
+        _ => Err(MediaError::StorageError(format!(
+            "S3 HEAD returned HTTP {status}"
+        ))),
+    }
 }
 
 fn attach_signed_headers(
@@ -1000,6 +1222,14 @@ impl AssetStorage for S3Storage {
         }
     }
 
+    fn validate_readable_path(&self, raw_path: &str) -> Result<(), MediaError> {
+        self.validate_readable_paths_slice(&[raw_path])
+    }
+
+    fn validate_readable_paths(&self, raw_paths: &[String]) -> Result<(), MediaError> {
+        self.validate_readable_paths_slice(raw_paths)
+    }
+
     fn save_bytes(&self, relative_key: &str, bytes: &[u8]) -> Result<PathBuf, MediaError> {
         let (root, dest) = self
             .local_cache
@@ -1323,9 +1553,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
         let get_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+        let head_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+        let bytes_transferred: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
         let mp_parts: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
         let store_bg = store.clone();
         let get_bg = get_count.clone();
+        let head_bg = head_count.clone();
+        let bytes_bg = bytes_transferred.clone();
         let mp_bg = mp_parts.clone();
 
         tokio::spawn(async move {
@@ -1335,6 +1569,8 @@ mod tests {
                 };
                 let store_conn = store_bg.clone();
                 let get_conn = get_bg.clone();
+                let head_conn = head_bg.clone();
+                let bytes_conn = bytes_bg.clone();
                 let mp_conn = mp_bg.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
@@ -1416,12 +1652,26 @@ mod tests {
                         *get_conn.lock().unwrap() += 1;
                         let data = store_conn.lock().unwrap().get(&path).cloned();
                         if let Some(bytes) = data {
+                            *bytes_conn.lock().unwrap() += bytes.len();
                             let hdr = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 bytes.len()
                             );
                             let _ = sock.write_all(hdr.as_bytes()).await;
                             let _ = sock.write_all(&bytes).await;
+                        } else {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    } else if method == "HEAD" {
+                        *head_conn.lock().unwrap() += 1;
+                        let len = store_conn.lock().unwrap().get(&path).map(Vec::len);
+                        if let Some(byte_len) = len {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {byte_len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
                         } else {
                             let _ = sock
                                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -1461,8 +1711,21 @@ mod tests {
             Some(b"solaris-s3-stream-payload".as_slice())
         );
 
-        // Delete local file to force S3 GET into .s3-cache, then verify relative-key cache hit avoids 2nd GET
+        // Delete local file to force S3 validation via HEAD without populating .s3-cache or triggering GET
         fs::remove_file(&local_src).unwrap();
+        let s3_head = s3.clone();
+        tokio::task::spawn_blocking(move || {
+            s3_head.validate_readable_path("s3://solaris-media/studio/uploads/p1/clip.bin")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(*head_count.lock().unwrap(), 1);
+        assert_eq!(*get_count.lock().unwrap(), 0);
+        assert_eq!(*bytes_transferred.lock().unwrap(), 0);
+        assert!(!temp.join(".s3-cache").exists());
+
+        // Now resolve_readable_path forces S3 GET into .s3-cache, then verify relative-key cache hit avoids 2nd GET
         let s3_get1 = s3.clone();
         let refetched = tokio::task::spawn_blocking(move || {
             s3_get1.resolve_readable_path("uploads/p1/clip.bin")
@@ -2116,5 +2379,438 @@ mod tests {
 
         server_task.abort();
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn validate_readable_paths_checks_local_and_cache_first_and_maps_head_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let head_count = Arc::new(AtomicUsize::new(0));
+        let bytes_transferred = Arc::new(AtomicUsize::new(0));
+        let slow_abort_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        {
+            let mut map = store.lock().unwrap();
+            map.insert(
+                "/solaris-media/studio/uploads/remote_ok.mp4".to_string(),
+                vec![1u8; 4096],
+            );
+            for i in 0..12 {
+                if i != 1 {
+                    map.insert(
+                        format!("/solaris-media/studio/uploads/abort_{i}.mp4"),
+                        vec![2u8; 1024],
+                    );
+                }
+            }
+        }
+
+        let store_bg = store.clone();
+        let get_bg = get_count.clone();
+        let head_bg = head_count.clone();
+        let bytes_bg = bytes_transferred.clone();
+        let slow_bg = slow_abort_mode.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let store_c = store_bg.clone();
+                let get_c = get_bg.clone();
+                let head_c = head_bg.clone();
+                let bytes_c = bytes_bg.clone();
+                let slow_c = slow_bg.clone();
+                tokio::spawn(async move {
+                    let Some((method, path, _body)) = read_mock_http_request(&mut sock).await
+                    else {
+                        return;
+                    };
+                    if method == "HEAD" {
+                        head_c.fetch_add(1, Ordering::SeqCst);
+                        if path.contains("forbidden") {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            let maybe_len = store_c.lock().unwrap().get(&path).map(Vec::len);
+                            if let Some(len) = maybe_len {
+                                if slow_c.load(Ordering::SeqCst) {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                }
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                    } else if method == "GET" {
+                        get_c.fetch_add(1, Ordering::SeqCst);
+                        let maybe_bytes = store_c.lock().unwrap().get(&path).cloned();
+                        if let Some(bytes) = maybe_bytes {
+                            bytes_c.fetch_add(bytes.len(), Ordering::SeqCst);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&bytes).await;
+                        } else {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let base = std::env::temp_dir().join(format!("solaris_s3_val_{}", Uuid::new_v4()));
+        let workspace = base.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let outside = base.join("outside.txt");
+        fs::write(&outside, b"secret-outside").unwrap();
+
+        let cfg = sample_config(Some(format!("http://{addr}")));
+        let s3 = S3Storage::new(cfg, &workspace, false);
+
+        // Local file and pre-populated .s3-cache file
+        let local_file = workspace.join("uploads/local.mp4");
+        fs::create_dir_all(local_file.parent().unwrap()).unwrap();
+        fs::write(&local_file, b"local").unwrap();
+
+        let cached_file = workspace.join(".s3-cache/studio/uploads/cached.mp4");
+        fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+        fs::write(&cached_file, b"cached").unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(300);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&cached_file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let recorded_mtime = fs::metadata(&cached_file).unwrap().modified().unwrap();
+
+        let cred_file = workspace.join("agent_credentials.json");
+        fs::write(&cred_file, b"{}").unwrap();
+
+        // 1) Local and cached paths validate with 0 HEAD and 0 GET, without bumping cache mtime
+        let s3_c = s3.clone();
+        tokio::task::spawn_blocking(move || {
+            s3_c.validate_readable_paths(&[
+                "uploads/local.mp4".to_string(),
+                "s3://solaris-media/studio/uploads/cached.mp4".to_string(),
+                "uploads/cached.mp4".to_string(),
+            ])
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(head_count.load(Ordering::SeqCst), 0);
+        assert_eq!(get_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fs::metadata(&cached_file).unwrap().modified().unwrap(),
+            recorded_mtime,
+            "validate_readable_paths must not bump cache file mtime"
+        );
+
+        // 2) Local-first failures happen before any network call even when mixed with uncached S3 URI
+        let invalid_cases = [
+            ("../outside.txt", "escapes workspace"),
+            ("agent_credentials.json", "denied"),
+            ("http://169.254.169.254/latest/meta-data/", "not allowed"),
+            (
+                "s3://other-bucket/studio/uploads/remote_ok.mp4",
+                "bucket mismatch",
+            ),
+            ("uploads", "not a regular file"),
+            ("   ", "must not be empty"),
+        ];
+        for (bad_path, expected_substr) in invalid_cases {
+            let s3_c = s3.clone();
+            let bad = bad_path.to_string();
+            let err = tokio::task::spawn_blocking(move || {
+                s3_c.validate_readable_paths(&[
+                    "s3://solaris-media/studio/uploads/remote_ok.mp4".to_string(),
+                    bad,
+                ])
+            })
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .to_ascii_lowercase()
+                    .contains(expected_substr),
+                "path '{bad_path}' expected substring '{expected_substr}', got: {err}"
+            );
+        }
+        assert_eq!(
+            head_count.load(Ordering::SeqCst),
+            0,
+            "local-first failures must never trigger S3 HEAD requests"
+        );
+
+        // 3) Deduplicated valid uncached S3 key via s3:// and relative path triggers exactly 1 HEAD, 0 GET
+        let s3_c = s3.clone();
+        tokio::task::spawn_blocking(move || {
+            s3_c.validate_readable_paths(&[
+                "s3://solaris-media/studio/uploads/remote_ok.mp4".to_string(),
+                "uploads/remote_ok.mp4".to_string(),
+                "s3://solaris-media/studio/uploads/remote_ok.mp4".to_string(),
+            ])
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(head_count.load(Ordering::SeqCst), 1);
+        assert_eq!(get_count.load(Ordering::SeqCst), 0);
+        assert_eq!(bytes_transferred.load(Ordering::SeqCst), 0);
+        assert!(
+            !workspace
+                .join(".s3-cache/studio/uploads/remote_ok.mp4")
+                .exists()
+        );
+
+        // 4) 404 and 403 HEAD error mapping for direct s3:// URIs and relative-path fallbacks
+        let s3_c = s3.clone();
+        let err_404 = tokio::task::spawn_blocking(move || {
+            s3_c.validate_readable_path("s3://solaris-media/studio/uploads/missing.mp4")
+        })
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .to_ascii_lowercase();
+        assert!(
+            err_404.contains("404") && err_404.contains("not found"),
+            "got: {err_404}"
+        );
+
+        let s3_c = s3.clone();
+        let err_403 = tokio::task::spawn_blocking(move || {
+            s3_c.validate_readable_path("s3://solaris-media/studio/uploads/forbidden.mp4")
+        })
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .to_ascii_lowercase();
+        assert!(err_403.contains("access denied"), "got: {err_403}");
+
+        let s3_c = s3.clone();
+        let err_rel_404 =
+            tokio::task::spawn_blocking(move || s3_c.validate_readable_path("uploads/missing.mp4"))
+                .await
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .to_ascii_lowercase();
+        assert!(
+            err_rel_404.contains("local lookup failed")
+                && err_rel_404.contains("s3 fallback failed")
+                && err_rel_404.contains("404")
+                && err_rel_404.contains("not found"),
+            "got: {err_rel_404}"
+        );
+
+        let s3_c = s3.clone();
+        let err_rel_403 = tokio::task::spawn_blocking(move || {
+            s3_c.validate_readable_path("uploads/forbidden.mp4")
+        })
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .to_ascii_lowercase();
+        assert!(
+            err_rel_403.contains("local lookup failed")
+                && err_rel_403.contains("s3 fallback failed")
+                && err_rel_403.contains("access denied"),
+            "got: {err_rel_403}"
+        );
+
+        // 5) First failure aborts remaining pending HEAD requests
+        head_count.store(0, Ordering::SeqCst);
+        slow_abort_mode.store(true, Ordering::SeqCst);
+        let batch: Vec<String> = (0..12)
+            .map(|i| format!("s3://solaris-media/studio/uploads/abort_{i}.mp4"))
+            .collect();
+        let s3_c = s3.clone();
+        let abort_err = tokio::task::spawn_blocking(move || s3_c.validate_readable_paths(&batch))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(abort_err.to_string().contains("404"));
+        let started_heads = head_count.load(Ordering::SeqCst);
+        assert!(
+            started_heads < 12,
+            "expected remaining HEAD tasks to abort after first 404, but {started_heads}/12 started"
+        );
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn benchmark_validate_readable_paths_vs_resolve_readable_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = Arc::new(vec![0x5Au8; 1024 * 1024]); // 1 MiB
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let head_count = Arc::new(AtomicUsize::new(0));
+        let bytes_transferred = Arc::new(AtomicUsize::new(0));
+
+        let payload_bg = payload.clone();
+        let get_bg = get_count.clone();
+        let head_bg = head_count.clone();
+        let bytes_bg = bytes_transferred.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload_c = payload_bg.clone();
+                let get_c = get_bg.clone();
+                let head_c = head_bg.clone();
+                let bytes_c = bytes_bg.clone();
+                tokio::spawn(async move {
+                    let Some((method, path, _body)) = read_mock_http_request(&mut sock).await
+                    else {
+                        return;
+                    };
+                    if path.starts_with("/solaris-media/studio/uploads/bench_") {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        if method == "GET" {
+                            get_c.fetch_add(1, Ordering::SeqCst);
+                            bytes_c.fetch_add(payload_c.len(), Ordering::SeqCst);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload_c.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&payload_c).await;
+                        } else if method == "HEAD" {
+                            head_c.fetch_add(1, Ordering::SeqCst);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload_c.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        // 16 paths: 12 unique uncached 1 MiB S3 objects + 4 duplicates
+        let mut paths: Vec<String> = (0..12)
+            .map(|i| format!("s3://solaris-media/studio/uploads/bench_{i}.bin"))
+            .collect();
+        for i in 0..4 {
+            paths.push(format!("s3://solaris-media/studio/uploads/bench_{i}.bin"));
+        }
+        assert_eq!(paths.len(), 16);
+
+        // Baseline: sequential resolve_readable_path
+        let temp_base =
+            std::env::temp_dir().join(format!("solaris_s3_bench_base_{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&temp_base);
+        let mut cfg = sample_config(Some(format!("http://{addr}")));
+        cfg.multipart_concurrency = 4;
+        let s3_base = S3Storage::new(cfg.clone(), &temp_base, false);
+        let paths_base = paths.clone();
+        let t0 = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            for p in &paths_base {
+                s3_base.resolve_readable_path(p).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let baseline_elapsed = t0.elapsed();
+        let baseline_gets = get_count.swap(0, Ordering::SeqCst);
+        let baseline_heads = head_count.swap(0, Ordering::SeqCst);
+        let baseline_bytes = bytes_transferred.swap(0, Ordering::SeqCst);
+        let mut baseline_cache_files = Vec::new();
+        collect_cache_files(&temp_base.join(".s3-cache"), &mut baseline_cache_files);
+
+        assert_eq!(baseline_gets, 12);
+        assert_eq!(baseline_heads, 0);
+        assert_eq!(baseline_bytes, 12 * 1024 * 1024);
+        assert_eq!(baseline_cache_files.len(), 12);
+
+        // Post-fix: batched validate_readable_paths with bounded concurrent HEAD (concurrency=4)
+        let temp_post =
+            std::env::temp_dir().join(format!("solaris_s3_bench_post_{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&temp_post);
+        let s3_post = S3Storage::new(cfg, &temp_post, false);
+        let paths_post = paths.clone();
+        let t1 = Instant::now();
+        tokio::task::spawn_blocking(move || s3_post.validate_readable_paths(&paths_post))
+            .await
+            .unwrap()
+            .unwrap();
+        let postfix_elapsed = t1.elapsed();
+        let postfix_gets = get_count.load(Ordering::SeqCst);
+        let postfix_heads = head_count.load(Ordering::SeqCst);
+        let postfix_bytes = bytes_transferred.load(Ordering::SeqCst);
+        let mut postfix_cache_files = Vec::new();
+        collect_cache_files(&temp_post.join(".s3-cache"), &mut postfix_cache_files);
+
+        let speedup = baseline_elapsed.as_secs_f64() / postfix_elapsed.as_secs_f64().max(1e-6);
+        eprintln!(
+            "S3 validation benchmark (16 paths, 12 unique 1 MiB objects, 20ms latency, concurrency=4): \
+             baseline resolve_readable_path={baseline_elapsed:?} (GET={baseline_gets}, bytes={baseline_bytes}, cache_files={}), \
+             post-fix validate_readable_paths={postfix_elapsed:?} (GET={postfix_gets}, HEAD={postfix_heads}, bytes={postfix_bytes}, cache_files={}), \
+             speedup={speedup:.2}x",
+            baseline_cache_files.len(),
+            postfix_cache_files.len()
+        );
+
+        assert_eq!(postfix_gets, 0, "validate_readable_paths must issue 0 GETs");
+        assert_eq!(
+            postfix_heads, 12,
+            "validate_readable_paths must deduplicate 16 paths to 12 HEADs"
+        );
+        assert_eq!(
+            postfix_bytes, 0,
+            "validate_readable_paths must transfer 0 body bytes"
+        );
+        assert_eq!(
+            postfix_cache_files.len(),
+            0,
+            "validate_readable_paths must create 0 .s3-cache files"
+        );
+        assert!(
+            !temp_post.join(".s3-cache").exists(),
+            ".s3-cache directory must not be created during validation"
+        );
+        assert!(
+            speedup >= 2.0,
+            "expected at least 2.0x speedup over sequential resolve_readable_path, got {speedup:.2}x (baseline={baseline_elapsed:?}, postfix={postfix_elapsed:?})"
+        );
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&temp_base);
+        let _ = fs::remove_dir_all(&temp_post);
     }
 }

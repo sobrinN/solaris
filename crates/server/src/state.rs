@@ -705,6 +705,19 @@ impl AppState {
             .map_err(|e| MediaError::StorageError(format!("storage task error: {e}")))?
     }
 
+    pub async fn validate_readable_paths_async(
+        &self,
+        raw_paths: Vec<String>,
+    ) -> Result<(), MediaError> {
+        if raw_paths.is_empty() {
+            return Ok(());
+        }
+        let storage = self.inner.storage.clone();
+        tokio::task::spawn_blocking(move || storage.validate_readable_paths(&raw_paths))
+            .await
+            .map_err(|e| MediaError::StorageError(format!("storage task error: {e}")))?
+    }
+
     pub fn project_file_path(&self, project_id: &str) -> PathBuf {
         self.inner
             .workspace_dir
@@ -1455,6 +1468,7 @@ impl AppState {
         &self,
         cmd: &TimelineCommand,
     ) -> Result<(), (StatusCode, String)> {
+        let mut paths = Vec::new();
         if let TimelineCommand::Batch { commands, .. } = cmd {
             if commands.is_empty() {
                 return Err((
@@ -1475,80 +1489,14 @@ impl AppState {
                         "nested batch commands are not allowed".to_string(),
                     ));
                 }
-                Box::pin(self.validate_timeline_command(sub)).await?;
+                collect_timeline_command_validation(sub, &mut paths)?;
             }
-            return Ok(());
+        } else {
+            collect_timeline_command_validation(cmd, &mut paths)?;
         }
-        match cmd {
-            TimelineCommand::AddMedia { asset } => {
-                if !asset.path.trim().is_empty() {
-                    self.resolve_readable_path_async(asset.path.clone())
-                        .await
-                        .map_err(map_storage_error)?;
-                }
-                if let Some(proxy) = &asset.intelligence.proxy_path
-                    && !proxy.trim().is_empty()
-                {
-                    self.resolve_readable_path_async(proxy.clone())
-                        .await
-                        .map_err(map_storage_error)?;
-                }
-            }
-            TimelineCommand::UpdateMediaIntelligence { intelligence, .. } => {
-                if let Some(proxy) = &intelligence.proxy_path
-                    && !proxy.trim().is_empty()
-                {
-                    self.resolve_readable_path_async(proxy.clone())
-                        .await
-                        .map_err(map_storage_error)?;
-                }
-            }
-            TimelineCommand::SetColorGrade { grade, .. } => {
-                if let Some(lut) = &grade.lut_path
-                    && !lut.trim().is_empty()
-                {
-                    self.resolve_readable_path_async(lut.clone())
-                        .await
-                        .map_err(map_storage_error)?;
-                }
-            }
-            TimelineCommand::PlaceClip { clip, .. } => match &clip.payload {
-                ClipKind::Grade { grade } => {
-                    if let Some(lut) = &grade.lut_path
-                        && !lut.trim().is_empty()
-                    {
-                        self.resolve_readable_path_async(lut.clone())
-                            .await
-                            .map_err(map_storage_error)?;
-                    }
-                }
-                ClipKind::Gfx { gfx } => {
-                    if let Some(html) = &gfx.inline_html {
-                        let lint = lint_gfx_html(html);
-                        if !lint.valid {
-                            return Err((
-                                StatusCode::BAD_REQUEST,
-                                format!("GFX HTML failed lint: {}", lint.errors.join("; ")),
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            },
-            TimelineCommand::PlaceGfx { gfx, .. } => {
-                if let Some(html) = &gfx.inline_html {
-                    let lint = lint_gfx_html(html);
-                    if !lint.valid {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            format!("GFX HTML failed lint: {}", lint.errors.join("; ")),
-                        ));
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(())
+        self.validate_readable_paths_async(paths)
+            .await
+            .map_err(map_storage_error)
     }
 
     pub async fn load_brand_metadata(
@@ -2289,9 +2237,79 @@ pub fn map_core_error(err: solaris_core_ir::CoreError) -> (StatusCode, String) {
     (status, err.to_string())
 }
 
+fn collect_timeline_command_validation(
+    cmd: &TimelineCommand,
+    paths: &mut Vec<String>,
+) -> Result<(), (StatusCode, String)> {
+    match cmd {
+        TimelineCommand::AddMedia { asset } => {
+            if !asset.path.trim().is_empty() {
+                paths.push(asset.path.clone());
+            }
+            if let Some(proxy) = &asset.intelligence.proxy_path
+                && !proxy.trim().is_empty()
+            {
+                paths.push(proxy.clone());
+            }
+        }
+        TimelineCommand::UpdateMediaIntelligence { intelligence, .. } => {
+            if let Some(proxy) = &intelligence.proxy_path
+                && !proxy.trim().is_empty()
+            {
+                paths.push(proxy.clone());
+            }
+        }
+        TimelineCommand::SetColorGrade { grade, .. } => {
+            if let Some(lut) = &grade.lut_path
+                && !lut.trim().is_empty()
+            {
+                paths.push(lut.clone());
+            }
+        }
+        TimelineCommand::PlaceClip { clip, .. } => match &clip.payload {
+            ClipKind::Grade { grade } => {
+                if let Some(lut) = &grade.lut_path
+                    && !lut.trim().is_empty()
+                {
+                    paths.push(lut.clone());
+                }
+            }
+            ClipKind::Gfx { gfx } => {
+                if let Some(html) = &gfx.inline_html {
+                    let lint = lint_gfx_html(html);
+                    if !lint.valid {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!("GFX HTML failed lint: {}", lint.errors.join("; ")),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        },
+        TimelineCommand::PlaceGfx { gfx, .. } => {
+            if let Some(html) = &gfx.inline_html {
+                let lint = lint_gfx_html(html);
+                if !lint.valid {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("GFX HTML failed lint: {}", lint.errors.join("; ")),
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn map_storage_error(err: MediaError) -> (StatusCode, String) {
     let msg = err.to_string();
-    let lower = msg.to_ascii_lowercase();
+    let detail = match &err {
+        MediaError::StorageError(inner) => inner.as_str(),
+        _ => msg.as_str(),
+    };
+    let lower = detail.to_ascii_lowercase();
     let status = if lower.contains("escapes workspace")
         || lower.contains("not allowed")
         || lower.contains("bucket mismatch")

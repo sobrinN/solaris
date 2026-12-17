@@ -17,6 +17,19 @@ pub trait AssetStorage: Send + Sync {
     fn resolve_existing_readable_path(&self, raw_path: &str) -> Result<PathBuf, MediaError> {
         self.resolve_readable_path(raw_path)
     }
+    /// Validates that a path is confined, permitted, and readable without
+    /// downloading remote object bodies or mutating caches.
+    fn validate_readable_path(&self, raw_path: &str) -> Result<(), MediaError> {
+        self.resolve_readable_path(raw_path).map(|_| ())
+    }
+    /// Validates a batch of readable paths without downloading remote object
+    /// bodies or mutating caches.
+    fn validate_readable_paths(&self, raw_paths: &[String]) -> Result<(), MediaError> {
+        for raw_path in raw_paths {
+            self.validate_readable_path(raw_path)?;
+        }
+        Ok(())
+    }
     fn save_bytes(&self, relative_key: &str, bytes: &[u8]) -> Result<PathBuf, MediaError>;
     fn sync_file(&self, _relative_key: &str, local_path: &Path) -> Result<String, MediaError> {
         Ok(local_path.to_string_lossy().to_string())
