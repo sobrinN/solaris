@@ -534,12 +534,25 @@ pub fn spawn_media_analysis_task(
         let media_id = asset.id.clone();
         let path_fast = path.clone();
 
-        let fast_handle = tokio::task::spawn_blocking(move || {
-            probe_and_analyze_fast(&toolchain, &path_fast, kind)
-        });
-        let fast_intel = tokio::select! {
-            res = fast_handle => res.unwrap_or_default(),
-            _ = shutdown.cancelled() => return,
+        let fast_intel = {
+            let _analysis_permit = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                res = state_runner.inner.analysis_semaphore.clone().acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+            };
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let fast_handle = tokio::task::spawn_blocking(move || {
+                probe_and_analyze_fast(&toolchain, &path_fast, kind)
+            });
+            tokio::select! {
+                res = fast_handle => res.unwrap_or_default(),
+                _ = shutdown.cancelled() => return,
+            }
         };
 
         if shutdown.is_cancelled() {
@@ -603,13 +616,27 @@ pub fn spawn_media_analysis_task(
             let proxy_path_str = proxy_path.to_string_lossy().to_string();
             let toolchain2 = state_runner.inner.toolchain.clone();
             let encoders = state_runner.inner.capabilities.hw_encoders.clone();
-            let proxy_handle = tokio::task::spawn_blocking(move || {
-                generate_proxy_with_encoders(&toolchain2, &path, &proxy_path, 720, &encoders)
-                    .is_ok()
-            });
-            let ok = tokio::select! {
-                res = proxy_handle => res.unwrap_or(false),
-                _ = shutdown.cancelled() => return,
+
+            let ok = {
+                let _proxy_permit = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    res = state_runner.inner.proxy_semaphore.clone().acquire_owned() => match res {
+                        Ok(permit) => permit,
+                        Err(_) => return,
+                    },
+                };
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                let proxy_handle = tokio::task::spawn_blocking(move || {
+                    generate_proxy_with_encoders(&toolchain2, &path, &proxy_path, 720, &encoders)
+                        .is_ok()
+                });
+                tokio::select! {
+                    res = proxy_handle => res.unwrap_or(false),
+                    _ = shutdown.cancelled() => return,
+                }
             };
 
             if ok && !shutdown.is_cancelled() {
@@ -1340,5 +1367,651 @@ mod tests {
             .wait_for_background_tasks(Duration::from_secs(2))
             .await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    struct FakeToolchainTracker {
+        toolchain: solaris_media_engine::MediaToolchain,
+        metrics_dir: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeToolchainTracker {
+        fn new(root: &Path, ffprobe_sleep_secs: &str, ffmpeg_sleep_secs: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let bin_dir = root.join("fake_bin");
+            let metrics_dir = root.join("fake_metrics");
+            std::fs::create_dir_all(&bin_dir).expect("create fake_bin");
+            std::fs::create_dir_all(&metrics_dir).expect("create fake_metrics");
+
+            let ffprobe_path = bin_dir.join("fake_ffprobe.sh");
+            let ffmpeg_path = bin_dir.join("fake_ffmpeg.sh");
+
+            let ffprobe_script = format!(
+                r#"#!/bin/sh
+if [ "$1" = "-version" ]; then
+    echo "ffprobe version 7.0-fake"
+    exit 0
+fi
+METRICS="{metrics}"
+LOCK="$METRICS/analysis.lock"
+[ -d "$METRICS" ] || exit 0
+while ! mkdir "$LOCK" 2>/dev/null; do [ -d "$METRICS" ] || exit 0; sleep 0.005; done
+cur=$(cat "$METRICS/analysis.active" 2>/dev/null || echo 0)
+cur=$((cur + 1))
+echo "$cur" > "$METRICS/analysis.active"
+peak=$(cat "$METRICS/analysis.peak" 2>/dev/null || echo 0)
+if [ "$cur" -gt "$peak" ]; then echo "$cur" > "$METRICS/analysis.peak"; fi
+tot=$(cat "$METRICS/analysis.total" 2>/dev/null || echo 0)
+echo "$((tot + 1))" > "$METRICS/analysis.total"
+rmdir "$LOCK" 2>/dev/null || true
+
+sleep {ffprobe_sleep}
+
+while ! mkdir "$LOCK" 2>/dev/null; do [ -d "$METRICS" ] || exit 0; sleep 0.005; done
+cur=$(cat "$METRICS/analysis.active" 2>/dev/null || echo 1)
+cur=$((cur - 1))
+echo "$cur" > "$METRICS/analysis.active"
+rmdir "$LOCK" 2>/dev/null || true
+
+printf '{{"streams":[{{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"r_frame_rate":"30/1","duration":"0.4"}}],"format":{{"duration":"0.4"}}}}\n'
+"#,
+                metrics = metrics_dir.display(),
+                ffprobe_sleep = ffprobe_sleep_secs
+            );
+
+            let ffmpeg_script = format!(
+                r#"#!/bin/sh
+case "$1" in
+    -version|-hide_banner)
+        echo "ffmpeg version 7.0-fake"
+        exit 0
+        ;;
+esac
+METRICS="{metrics}"
+LOCK="$METRICS/proxy.lock"
+[ -d "$METRICS" ] || exit 0
+while ! mkdir "$LOCK" 2>/dev/null; do [ -d "$METRICS" ] || exit 0; sleep 0.005; done
+cur=$(cat "$METRICS/proxy.active" 2>/dev/null || echo 0)
+cur=$((cur + 1))
+echo "$cur" > "$METRICS/proxy.active"
+peak=$(cat "$METRICS/proxy.peak" 2>/dev/null || echo 0)
+if [ "$cur" -gt "$peak" ]; then echo "$cur" > "$METRICS/proxy.peak"; fi
+tot=$(cat "$METRICS/proxy.total" 2>/dev/null || echo 0)
+echo "$((tot + 1))" > "$METRICS/proxy.total"
+rmdir "$LOCK" 2>/dev/null || true
+
+sleep {ffmpeg_sleep}
+for out in "$@"; do :; done
+printf 'fake-proxy-mp4' > "$out" 2>/dev/null || true
+
+[ -d "$METRICS" ] || exit 0
+while ! mkdir "$LOCK" 2>/dev/null; do [ -d "$METRICS" ] || exit 0; sleep 0.005; done
+cur=$(cat "$METRICS/proxy.active" 2>/dev/null || echo 1)
+cur=$((cur - 1))
+echo "$cur" > "$METRICS/proxy.active"
+rmdir "$LOCK" 2>/dev/null || true
+exit 0
+"#,
+                metrics = metrics_dir.display(),
+                ffmpeg_sleep = ffmpeg_sleep_secs
+            );
+
+            std::fs::write(&ffprobe_path, ffprobe_script).expect("write fake_ffprobe");
+            std::fs::write(&ffmpeg_path, ffmpeg_script).expect("write fake_ffmpeg");
+            std::fs::set_permissions(&ffprobe_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake_ffprobe");
+            std::fs::set_permissions(&ffmpeg_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake_ffmpeg");
+
+            Self {
+                toolchain: solaris_media_engine::MediaToolchain::with_paths(
+                    Some(ffmpeg_path),
+                    Some(ffprobe_path),
+                ),
+                metrics_dir,
+            }
+        }
+
+        fn read_metric(&self, name: &str) -> usize {
+            std::fs::read_to_string(self.metrics_dir.join(name))
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        }
+
+        fn analysis_peak(&self) -> usize {
+            self.read_metric("analysis.peak")
+        }
+
+        fn analysis_total(&self) -> usize {
+            self.read_metric("analysis.total")
+        }
+
+        fn proxy_peak(&self) -> usize {
+            self.read_metric("proxy.peak")
+        }
+
+        fn proxy_total(&self) -> usize {
+            self.read_metric("proxy.total")
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bulk_import_bounds_analysis_and_proxy_concurrency_and_drops_permits_before_persist() {
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("solaris_bounded_import_reg_{}", Uuid::new_v4()));
+        let tracker = FakeToolchainTracker::new(&dir, "0.08", "0.10");
+        let state = AppState::initialize_with_test_overrides(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            tracker.toolchain.clone(),
+            2,
+            1,
+        )
+        .expect("init state");
+
+        let project = Project::new_default("Bounded Import", AspectPreset::Landscape16x9);
+        let pid = project.id.clone();
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid.clone(), ProjectEngine::new(project));
+
+        let files_dir = dir.join("uploads").join("batch_videos");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let clip_count = 8usize;
+        let mut items = Vec::with_capacity(clip_count);
+        for i in 0..clip_count {
+            let p = files_dir.join(format!("clip_{i:02}.mp4"));
+            std::fs::write(&p, b"fake-mp4-bytes").unwrap();
+            items.push(serde_json::json!({
+                "path": p.to_string_lossy(),
+                "role_hint": "b_roll"
+            }));
+        }
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let app = crate::routes::build_router(state.clone());
+        let body = serde_json::to_string(&serde_json::json!({ "paths": items })).unwrap();
+        let res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{pid}/media/import"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Wait for all 8 fast analysis + 8 proxy OpCommitted events
+        let mut stage_events: std::collections::HashMap<String, Vec<bool>> =
+            std::collections::HashMap::new();
+        let mut total_intel_ops = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while total_intel_ops < clip_count * 2 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    let decoded = ev.decode_envelope().expect("decode event");
+                    if let EngineEvent::OpCommitted {
+                        command_kind,
+                        delta,
+                        ..
+                    } = decoded.payload
+                        && command_kind == "update_media_intelligence"
+                        && delta.upserted_media.len() == 1
+                    {
+                        let m = &delta.upserted_media[0];
+                        assert!(m.intelligence.analyzed);
+                        stage_events
+                            .entry(m.id.clone())
+                            .or_default()
+                            .push(m.intelligence.proxy_path.is_some());
+                        total_intel_ops += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        state
+            .wait_for_background_tasks(Duration::from_secs(5))
+            .await;
+
+        assert_eq!(total_intel_ops, clip_count * 2);
+        assert_eq!(tracker.analysis_total(), clip_count);
+        assert_eq!(tracker.proxy_total(), clip_count);
+        assert!(
+            tracker.analysis_peak() <= 2,
+            "concurrent analysis peak {} exceeded analysis_semaphore limit 2",
+            tracker.analysis_peak()
+        );
+        assert!(
+            tracker.analysis_peak() >= 2,
+            "expected analysis tasks to use available parallelism (peak={})",
+            tracker.analysis_peak()
+        );
+        assert_eq!(
+            tracker.proxy_peak(),
+            1,
+            "concurrent proxy peak {} must not exceed proxy_semaphore limit 1",
+            tracker.proxy_peak()
+        );
+        for (media_id, stages) in &stage_events {
+            assert_eq!(
+                stages,
+                &vec![false, true],
+                "media {media_id} must emit fast analysis (no proxy) before proxy stage"
+            );
+        }
+        assert_eq!(state.inner.analysis_semaphore.available_permits(), 2);
+        assert_eq!(state.inner.proxy_semaphore.available_permits(), 1);
+
+        // Verify permits are dropped BEFORE persist_project_with_lock:
+        // Hold project_persist_lock while importing 2 audio clips with analysis_limit=1.
+        // Clip 1 finishes ffprobe, drops its analysis permit, blocks on project_persist_lock,
+        // and Clip 2 must still acquire the analysis permit and run ffprobe before the lock is released.
+        let dir2 = std::env::temp_dir().join(format!(
+            "solaris_permit_drop_before_persist_{}",
+            Uuid::new_v4()
+        ));
+        let tracker2 = FakeToolchainTracker::new(&dir2, "0.04", "0.04");
+        let state2 = AppState::initialize_with_test_overrides(
+            &ServerConfig {
+                workspace_dir: dir2.clone(),
+                ..ServerConfig::default()
+            },
+            tracker2.toolchain.clone(),
+            1,
+            1,
+        )
+        .expect("init state2");
+        let mut proj2 =
+            Project::new_default("Persist Lock Non-Blocking", AspectPreset::Landscape16x9);
+        let pid2 = proj2.id.clone();
+        let mut assets2 = Vec::new();
+        for i in 0..2 {
+            let p = dir2.join("uploads").join(format!("audio_{i}.wav"));
+            std::fs::write(&p, b"wav").unwrap();
+            let asset = MediaAsset {
+                id: format!("audio-{i}"),
+                name: format!("audio_{i}.wav"),
+                kind: MediaKind::Audio,
+                role_hint: "voice".to_string(),
+                path: p.to_string_lossy().to_string(),
+                added_at: Utc::now(),
+                intelligence: MediaIntelligenceManifest::default(),
+            };
+            proj2.media_pool.push(asset.clone());
+            assets2.push((asset, p));
+        }
+        state2
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid2.clone(), ProjectEngine::new(proj2));
+
+        let persist_lock = state2.project_persist_lock(&pid2);
+        let held_persist_guard = persist_lock.lock().await;
+        for (asset, p) in assets2 {
+            spawn_media_analysis_task(state2.clone(), pid2.clone(), asset, p);
+        }
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tracker2.analysis_total() < 2 && tokio::time::Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            tracker2.analysis_total(),
+            2,
+            "second analysis task must not block on analysis_semaphore while first task waits on project_persist_lock"
+        );
+        drop(held_persist_guard);
+        state2
+            .wait_for_background_tasks(Duration::from_secs(3))
+            .await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn brand_upload_bounds_analysis_concurrency_and_tracks_background_tasks() {
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("solaris_brand_bounded_analysis_{}", Uuid::new_v4()));
+        let tracker = FakeToolchainTracker::new(&dir, "0.08", "0.08");
+        let state = AppState::initialize_with_test_overrides(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            tracker.toolchain.clone(),
+            2,
+            1,
+        )
+        .expect("init state");
+
+        let app = crate::routes::build_router(state.clone());
+        let boundary = "----SolarisBrandBatchBoundary";
+        let clip_count = 6usize;
+        let mut body = String::new();
+        for i in 0..clip_count {
+            body.push_str(&format!(
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"file\"; filename=\"ref_{i:02}.mp4\"\r\n\
+                 Content-Type: video/mp4\r\n\r\n\
+                 fake-brand-video-{i}\r\n"
+            ));
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
+
+        let res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let tracked_count = state.inner.background_tasks.lock().unwrap().len();
+        assert!(
+            tracked_count > 0,
+            "brand upload analysis tasks must be registered in background_tasks"
+        );
+
+        state
+            .wait_for_background_tasks(Duration::from_secs(10))
+            .await;
+
+        assert_eq!(tracker.analysis_total(), clip_count);
+        assert!(
+            tracker.analysis_peak() <= 2,
+            "brand analysis peak {} exceeded analysis_semaphore limit 2",
+            tracker.analysis_peak()
+        );
+        assert!(
+            tracker.analysis_peak() >= 2,
+            "expected brand analysis to utilize both permits (peak={})",
+            tracker.analysis_peak()
+        );
+        assert_eq!(state.inner.analysis_semaphore.available_permits(), 2);
+
+        let brands = state.inner.brands.read().await;
+        let brand = brands.get("solaris-default").expect("default brand");
+        let analyzed_count = brand
+            .reference_media
+            .iter()
+            .filter(|m| m.intelligence.analyzed)
+            .count();
+        assert_eq!(analyzed_count, clip_count);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_cancels_queued_project_and_brand_analysis_tasks_promptly() {
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_shutdown_cancel_analysis_{}",
+            Uuid::new_v4()
+        ));
+        let tracker = FakeToolchainTracker::new(&dir, "0.18", "0.18");
+        let state = AppState::initialize_with_test_overrides(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            tracker.toolchain.clone(),
+            1,
+            1,
+        )
+        .expect("init state");
+
+        let project = Project::new_default("Shutdown Cancel", AspectPreset::Landscape16x9);
+        let pid = project.id.clone();
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid.clone(), ProjectEngine::new(project));
+
+        let files_dir = dir.join("uploads").join("shutdown_videos");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let mut items = Vec::new();
+        for i in 0..6 {
+            let p = files_dir.join(format!("clip_{i:02}.mp4"));
+            std::fs::write(&p, b"fake-mp4").unwrap();
+            items.push(serde_json::json!({
+                "path": p.to_string_lossy(),
+                "role_hint": "b_roll"
+            }));
+        }
+
+        let app = crate::routes::build_router(state.clone());
+        let import_body = serde_json::to_string(&serde_json::json!({ "paths": items })).unwrap();
+        let import_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{pid}/media/import"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(import_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(import_res.status(), StatusCode::OK);
+
+        let boundary = "----SolarisShutdownBrandBoundary";
+        let mut brand_body = String::new();
+        for i in 0..4 {
+            brand_body.push_str(&format!(
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"file\"; filename=\"brand_{i:02}.mp4\"\r\n\
+                 Content-Type: video/mp4\r\n\r\n\
+                 fake-brand-video-{i}\r\n"
+            ));
+        }
+        brand_body.push_str(&format!("--{boundary}--\r\n"));
+        let brand_res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(brand_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(brand_res.status(), StatusCode::OK);
+
+        // Give the first task time to acquire the single analysis permit while 9 tasks queue
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let cancel_started = std::time::Instant::now();
+        state.cancel_all_active_jobs().await;
+        state
+            .wait_for_background_tasks(Duration::from_secs(2))
+            .await;
+        let cancel_elapsed = cancel_started.elapsed();
+
+        assert!(
+            cancel_elapsed < Duration::from_millis(600),
+            "queued analysis tasks should exit promptly on shutdown; took {cancel_elapsed:?}"
+        );
+        assert!(
+            tracker.analysis_total() < 10,
+            "queued project and brand tasks must not execute ffprobe after shutdown (ran {})",
+            tracker.analysis_total()
+        );
+        assert_eq!(
+            tracker.proxy_total(),
+            0,
+            "proxy stage must not start after shutdown"
+        );
+        assert!(
+            state.inner.background_tasks.lock().unwrap().is_empty(),
+            "all tracked background tasks must drain on shutdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn benchmark_bounded_vs_unbounded_import_concurrency_and_interactive_latency() {
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        async fn run_scenario(
+            label: &str,
+            analysis_limit: usize,
+            proxy_limit: usize,
+            clip_count: usize,
+        ) -> (usize, usize, f64) {
+            let dir =
+                std::env::temp_dir().join(format!("solaris_bench_{label}_{}", Uuid::new_v4()));
+            let tracker = FakeToolchainTracker::new(&dir, "0.08", "0.10");
+            let state = AppState::initialize_with_test_overrides(
+                &ServerConfig {
+                    workspace_dir: dir.clone(),
+                    ..ServerConfig::default()
+                },
+                tracker.toolchain.clone(),
+                analysis_limit,
+                proxy_limit,
+            )
+            .expect("init state");
+
+            let project = Project::new_default(label, AspectPreset::Landscape16x9);
+            let pid = project.id.clone();
+            state
+                .inner
+                .projects
+                .write()
+                .await
+                .insert(pid.clone(), ProjectEngine::new(project));
+
+            let files_dir = dir.join("uploads").join("bench_clips");
+            std::fs::create_dir_all(&files_dir).unwrap();
+            let mut items = Vec::with_capacity(clip_count);
+            for i in 0..clip_count {
+                let p = files_dir.join(format!("clip_{i:02}.mp4"));
+                std::fs::write(&p, b"fake-mp4").unwrap();
+                items.push(serde_json::json!({
+                    "path": p.to_string_lossy(),
+                    "role_hint": "b_roll"
+                }));
+            }
+
+            let app = crate::routes::build_router(state.clone());
+            let body = serde_json::to_string(&serde_json::json!({ "paths": items })).unwrap();
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/projects/{pid}/media/import"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+
+            // Fire interactive GET requests while background import is actively running
+            let mut latencies_ms = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                let r = app
+                    .clone()
+                    .oneshot(
+                        HttpRequest::builder()
+                            .method("GET")
+                            .uri(format!("/api/v1/projects/{pid}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            state
+                .wait_for_background_tasks(Duration::from_secs(15))
+                .await;
+
+            latencies_ms.sort_by(|a, b| a.total_cmp(b));
+            let p95_idx = ((latencies_ms.len() as f64) * 0.95).ceil() as usize;
+            let p95_ms = latencies_ms[p95_idx.saturating_sub(1).min(latencies_ms.len() - 1)];
+
+            let analysis_peak = tracker.analysis_peak();
+            let proxy_peak = tracker.proxy_peak();
+            assert_eq!(tracker.analysis_total(), clip_count);
+            assert_eq!(tracker.proxy_total(), clip_count);
+
+            let _ = std::fs::remove_dir_all(&dir);
+            (analysis_peak, proxy_peak, p95_ms)
+        }
+
+        let (unbounded_analysis_peak, unbounded_proxy_peak, unbounded_p95) =
+            run_scenario("unbounded", 16, 8, 10).await;
+        let (bounded_analysis_peak, bounded_proxy_peak, bounded_p95) =
+            run_scenario("bounded", 2, 1, 10).await;
+
+        println!(
+            "BENCH bulk import (10 clips): unbounded(analysis_peak={unbounded_analysis_peak}, proxy_peak={unbounded_proxy_peak}, interactive_p95={unbounded_p95:.2}ms) vs bounded(analysis_peak={bounded_analysis_peak}, proxy_peak={bounded_proxy_peak}, interactive_p95={bounded_p95:.2}ms)"
+        );
+
+        assert!(bounded_analysis_peak <= 2);
+        assert!(bounded_proxy_peak <= 1);
+        assert!(
+            bounded_analysis_peak < unbounded_analysis_peak,
+            "bounded analysis peak ({bounded_analysis_peak}) should be strictly lower than unbounded ({unbounded_analysis_peak})"
+        );
+        assert!(
+            bounded_proxy_peak < unbounded_proxy_peak,
+            "bounded proxy peak ({bounded_proxy_peak}) should be strictly lower than unbounded ({unbounded_proxy_peak})"
+        );
     }
 }

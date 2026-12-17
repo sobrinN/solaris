@@ -149,7 +149,7 @@ impl SolarisBackend for AppState {
                 self.emit(event);
                 (result, project, persist_lock)
             };
-            self.persist_project_with_lock(persist_lock, Arc::clone(&project))
+            self.enqueue_project_persist(persist_lock, Arc::clone(&project))
                 .await;
             let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok((result, project))
@@ -174,7 +174,7 @@ impl SolarisBackend for AppState {
                 self.emit(event);
                 (project, persist_lock)
             };
-            self.persist_project_with_lock(persist_lock, Arc::clone(&project))
+            self.enqueue_project_persist(persist_lock, Arc::clone(&project))
                 .await;
             let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok(project)
@@ -199,7 +199,7 @@ impl SolarisBackend for AppState {
                 self.emit(event);
                 (project, persist_lock)
             };
-            self.persist_project_with_lock(persist_lock, Arc::clone(&project))
+            self.enqueue_project_persist(persist_lock, Arc::clone(&project))
                 .await;
             let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok(project)
