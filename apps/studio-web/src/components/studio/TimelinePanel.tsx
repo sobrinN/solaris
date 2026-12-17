@@ -136,7 +136,7 @@ function PlayheadTimecode({
     formatTimecode(sec, fps),
   );
   return (
-    <span className="tabular-nums text-[13px] font-semibold tracking-tight text-amarelo-ideias">
+    <span className="tabular-nums text-timecode font-semibold tracking-tight text-amarelo-ideias">
       {formatted}
     </span>
   );
@@ -636,7 +636,7 @@ export function TimelinePanel({
       className="solaris-panel flex min-h-0 flex-col overflow-hidden rounded-xl"
     >
       {/* Transport Bar */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-areia/[0.08] px-3">
+      <div className="solaris-scroll flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-areia/[0.08] px-3">
         <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
@@ -681,7 +681,7 @@ export function TimelinePanel({
 
           <div className="ml-2 flex items-baseline gap-1.5">
             <PlayheadTimecode playheadStore={playheadStore} fps={safeFps} />
-            <span className="tabular-nums text-[11px] text-text-muted">
+            <span className="tabular-nums text-caption text-text-muted">
               / {formatTimecode(timelineSpan, safeFps)}
             </span>
           </div>
@@ -689,7 +689,7 @@ export function TimelinePanel({
           {selectedClipIds.length > 0 && (
             <div className="ml-2.5 flex items-center gap-1 border-l border-areia/12 pl-2.5">
               {selectedClipIds.length > 1 && (
-                <span className="tabular-nums mr-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/15 px-2 py-0.5 text-[10px] font-medium text-amarelo-ideias">
+                <span className="tabular-nums mr-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/15 px-2 py-0.5 text-2xs font-medium text-amarelo-ideias">
                   {selectedClipIds.length} selected
                 </span>
               )}
@@ -697,7 +697,7 @@ export function TimelinePanel({
                 <button
                   type="button"
                   onClick={onSplitSelected}
-                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
+                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-2xs text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
                   title={`Split selected clip(s) at playhead (${singleKeyShortcuts ? "S" : "Shift+S"})`}
                 >
                   <Scissors className="h-3 w-3 text-laranja-criacao" />
@@ -708,7 +708,7 @@ export function TimelinePanel({
                 <button
                   type="button"
                   onClick={onDeleteSelected}
-                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
+                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-2xs text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
                   title="Delete selected clip(s) (Delete)"
                 >
                   <Trash2 className="h-3 w-3 text-vermelho-foco" />
@@ -719,13 +719,13 @@ export function TimelinePanel({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2 text-[11px] text-areia/60">
+        <div className="flex shrink-0 items-center gap-2 text-caption text-areia/60">
           <button
             type="button"
             onClick={() => setSnapEnabled((v) => !v)}
             aria-pressed={snapEnabled}
             title={snapEnabled ? "Snapping enabled (0.1s grid)" : "Snapping disabled"}
-            className={`flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
+            className={`flex h-6 items-center gap-1 rounded-full border px-2 text-2xs font-medium transition-colors motion-reduce:transition-none ${
               snapEnabled
                 ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
                 : "border-border-control bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
@@ -746,7 +746,7 @@ export function TimelinePanel({
             >
               <ZoomOut className="h-3 w-3" />
             </CompactIconButton>
-            <span className="tabular-nums w-8 text-center text-[10px] text-areia/85">
+            <span className="tabular-nums w-8 text-center text-2xs text-areia/85">
               {zoom.toFixed(1)}×
             </span>
             <CompactIconButton
@@ -762,7 +762,7 @@ export function TimelinePanel({
             {zoom > 1 && (
               <CompactTabButton
                 onClick={resetZoomFit}
-                className="ml-0.5 border border-border-control bg-carbono px-2 text-[9px] font-medium text-amarelo-ideias hover:border-amarelo-ideias/50"
+                className="ml-0.5 border border-border-control bg-carbono px-2 text-3xs font-medium text-amarelo-ideias hover:border-amarelo-ideias/50"
                 title="Reset zoom to fit timeline"
               >
                 Fit
@@ -776,7 +776,7 @@ export function TimelinePanel({
               onClick={onCycleHeight}
               aria-label={`Timeline height: ${heightPresetLabel ?? "Standard"}. Click to cycle preset`}
               title="Cycle timeline height (Compact, Standard, Tall)"
-              className="flex h-6 items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-2 text-[10px] font-medium text-areia/75 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              className="flex h-6 items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-2 text-2xs font-medium text-areia/75 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
             >
               <ChevronsUpDown className="h-3 w-3 text-areia/60" />
               <span>{heightPresetLabel ?? "Height"}</span>
@@ -821,7 +821,7 @@ export function TimelinePanel({
                   ? "Single-key shortcuts enabled (S splits). Click to require Shift+S."
                   : "Safe shortcuts enabled (Shift+S splits). Click to allow single-key S."
               }
-              className={`flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
+              className={`flex h-6 items-center gap-1 rounded-full border px-2 text-2xs font-medium transition-colors motion-reduce:transition-none ${
                 singleKeyShortcuts
                   ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
                   : "border-areia/12 bg-void/65 text-areia/70 hover:bg-accent hover:text-areia"
@@ -876,12 +876,12 @@ export function TimelinePanel({
       >
         {/* Timecode Ruler */}
         <div className="sticky top-0 z-20 flex h-6 shrink-0 items-stretch bg-void/95 backdrop-blur-sm">
-          <div className="sticky left-0 z-30 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 px-2.5 text-[10px] font-medium uppercase tracking-[0.12em] text-areia/50 backdrop-blur-sm">
+          <div className="sticky left-0 z-30 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 px-2.5 text-2xs font-medium uppercase tracking-[0.12em] text-areia/50 backdrop-blur-sm">
             <h2>Tracks</h2>
             <button
               type="button"
               onClick={() => setShowAllTracks((v) => !v)}
-              className="tabular-nums rounded-full border border-border-control bg-carbono/80 px-2 py-0.5 text-[9px] font-semibold tracking-normal text-areia/70 transition-colors hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              className="tabular-nums rounded-full border border-border-control bg-carbono/80 px-2 py-0.5 text-3xs font-semibold tracking-normal text-areia/70 transition-colors hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia motion-reduce:transition-none"
               title={
                 showAllTracks
                   ? "Show only active tracks"
@@ -941,7 +941,7 @@ export function TimelinePanel({
                 />
                 {tick.major && tick.pct < 98.5 && (
                   <span
-                    className={`tabular-nums pb-0.5 text-[9px] text-text-muted ${
+                    className={`tabular-nums pb-0.5 text-3xs text-text-muted ${
                       tick.edge === "start"
                         ? "translate-x-1"
                         : tick.edge === "end"
@@ -1000,7 +1000,7 @@ export function TimelinePanel({
                 }
               }
             }}
-            className={`flex h-16 items-center justify-center px-4 text-center text-[11px] transition-colors motion-reduce:transition-none ${
+            className={`flex h-16 items-center justify-center px-4 text-center text-caption transition-colors motion-reduce:transition-none ${
               emptyDropHover
                 ? "bg-laranja-criacao/15 text-areia"
                 : "bg-void/35 text-text-muted"
@@ -1026,7 +1026,7 @@ export function TimelinePanel({
             <div
               key={track.id}
               data-cursor-anchor={`timeline.track.${track.id}`}
-              className="flex h-[26px] shrink-0 items-stretch"
+              className="flex min-h-[1.625rem] shrink-0 items-stretch"
             >
               {/* Track Header */}
               <div className="sticky left-0 z-20 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 pr-1.5 pl-0 backdrop-blur-sm">
@@ -1041,14 +1041,14 @@ export function TimelinePanel({
                   />
                   <div className="flex min-w-0 items-center gap-1">
                     <span
-                      className={`truncate text-[10px] font-semibold tracking-[0.08em] ${
+                      className={`truncate text-2xs font-semibold tracking-[0.08em] ${
                         isPopulated ? "text-areia" : "text-areia/65"
                       }`}
                     >
                       {track.code} {track.name}
                     </span>
                     {track.clips.length > 0 && (
-                      <span className="tabular-nums shrink-0 rounded bg-grafite/90 px-1 text-[9px] font-medium text-areia/60">
+                      <span className="tabular-nums shrink-0 rounded bg-grafite/90 px-1 text-3xs font-medium text-areia/60">
                         {track.clips.length}
                       </span>
                     )}
@@ -1058,7 +1058,7 @@ export function TimelinePanel({
                   <CompactIconButton
                     onClick={() => onToggleTrackFlag(track.id, "solo", !track.solo)}
                     aria-pressed={track.solo}
-                    className={`text-[9px] font-bold ${
+                    className={`text-3xs font-bold ${
                       track.solo
                         ? "bg-amarelo-ideias text-void"
                         : "text-text-muted hover:bg-accent hover:text-areia"
@@ -1275,7 +1275,7 @@ export function TimelinePanel({
                         }
                       }}
                       title={`${clip.label} (${effectiveStart.toFixed(2)}s · ${effectiveDur.toFixed(2)}s)`}
-                      className={`solaris-focus-inset group absolute top-[1px] bottom-[1px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-[10px] text-areia/95 transition-colors motion-reduce:transition-none ${
+                      className={`solaris-focus-inset group absolute top-[1px] bottom-[1px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-2xs text-areia/95 transition-colors motion-reduce:transition-none ${
                         track.locked
                           ? "cursor-not-allowed opacity-75"
                           : "cursor-grab active:cursor-grabbing"
@@ -1339,7 +1339,7 @@ export function TimelinePanel({
                       <span className="relative truncate font-medium leading-none">
                         {clip.label}
                       </span>{" "}
-                      <span className="relative tabular-nums shrink-0 text-[9px] leading-none text-areia/55">
+                      <span className="relative tabular-nums shrink-0 text-3xs leading-none text-areia/55">
                         {formatCompactDuration(effectiveDur)}
                       </span>
                     </div>

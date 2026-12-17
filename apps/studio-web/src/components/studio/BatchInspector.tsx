@@ -98,10 +98,10 @@ export function BatchInspector({
       {/* Header (h-9) */}
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-areia/[0.08] px-2.5">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-amarelo-ideias">
+          <span className="text-2xs font-semibold uppercase tracking-[0.14em] text-amarelo-ideias">
             Batch Edit
           </span>
-          <span className="truncate tabular-nums text-[10px] text-areia/65">
+          <span className="truncate tabular-nums text-2xs text-areia/65">
             {summary.clipCount} clips · {summary.trackCount}{" "}
             {summary.trackCount === 1 ? "track" : "tracks"} · {summary.durationSec.toFixed(1)}s
           </span>
@@ -120,7 +120,7 @@ export function BatchInspector({
       <div className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-2.5">
 
       {lockedCount > 0 && (
-        <div className="flex items-center gap-1.5 rounded-lg border border-amarelo-ideias/30 bg-amarelo-ideias/10 px-2.5 py-1.5 text-[10px] text-areia/85">
+        <div className="flex items-center gap-1.5 rounded-lg border border-amarelo-ideias/30 bg-amarelo-ideias/10 px-2.5 py-1.5 text-2xs text-areia/85">
           <Lock className="h-3 w-3 shrink-0 text-amarelo-ideias" />
           <span>
             {lockedCount} locked {lockedCount === 1 ? "clip" : "clips"} will stay unchanged.
@@ -130,7 +130,7 @@ export function BatchInspector({
 
       {/* Timing */}
       <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
-        <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/60">
+        <div className="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
           Timing
         </div>
         <div className="grid grid-cols-4 gap-1">
@@ -139,7 +139,7 @@ export function BatchInspector({
               key={label}
               type="button"
               onClick={() => dispatchBatch(buildNudgeBatch(selection, delta))}
-              className="tabular-nums rounded-lg border border-areia/14 bg-carbono px-1.5 py-1 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/55 hover:bg-accent motion-reduce:transition-none"
+              className="tabular-nums rounded-lg border border-areia/14 bg-carbono px-1.5 py-1 text-2xs text-areia/85 transition-colors hover:border-laranja-criacao/55 hover:bg-accent motion-reduce:transition-none"
             >
               {label}
             </button>
@@ -149,7 +149,7 @@ export function BatchInspector({
           <button
             type="button"
             onClick={() => dispatchBatch(buildAlignStartsBatch(selection))}
-            className="flex items-center justify-center gap-1 rounded-lg border border-areia/14 bg-carbono px-2 py-1.5 text-[10px] text-areia/85 transition-colors hover:border-amarelo-ideias/55 hover:bg-accent motion-reduce:transition-none"
+            className="flex items-center justify-center gap-1 rounded-lg border border-areia/14 bg-carbono px-2 py-1.5 text-2xs text-areia/85 transition-colors hover:border-amarelo-ideias/55 hover:bg-accent motion-reduce:transition-none"
           >
             <AlignStartVertical className="h-3 w-3 text-amarelo-ideias" />
             <span>Align starts</span>
@@ -157,7 +157,7 @@ export function BatchInspector({
           <button
             type="button"
             onClick={() => dispatchBatch(buildCloseGapsBatch(selection))}
-            className="flex items-center justify-center gap-1 rounded-lg border border-areia/14 bg-carbono px-2 py-1.5 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/55 hover:bg-accent motion-reduce:transition-none"
+            className="flex items-center justify-center gap-1 rounded-lg border border-areia/14 bg-carbono px-2 py-1.5 text-2xs text-areia/85 transition-colors hover:border-laranja-criacao/55 hover:bg-accent motion-reduce:transition-none"
           >
             <Minimize2 className="h-3 w-3 text-laranja-criacao" />
             <span>Close gaps</span>
@@ -167,10 +167,10 @@ export function BatchInspector({
 
       {/* Transform2D */}
       <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
-        <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/60">
+        <div className="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
           Transform2D
         </div>
-        <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+        <div className="grid grid-cols-2 gap-1.5 text-2xs">
           {(
             [
               ["x", "Pos X", -0.5, 0.5, 0.02, 0],
@@ -243,13 +243,13 @@ export function BatchInspector({
       {/* Audio (media clips only) */}
       {audioClips.length > 0 && (
         <div className="space-y-2 rounded-xl border border-track-a1/30 bg-void/70 p-2.5">
-          <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-track-a1">
+          <div className="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-track-a1">
             <span>Audio</span>
             <span className="tabular-nums font-normal normal-case text-areia/55">
               {audioClips.length} {audioClips.length === 1 ? "clip" : "clips"}
             </span>
           </div>
-          <div className="space-y-0 text-[10px]">
+          <div className="space-y-0 text-2xs">
             {(
               [
                 ["gain_db", "Gain dB", -48, 12, 0.5, 0],
@@ -316,10 +316,10 @@ export function BatchInspector({
       {captionClips.length > 0 && (
         <div className="space-y-2 rounded-xl border border-track-t1/35 bg-void/70 p-2.5">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-track-t1">
+            <span className="text-2xs font-semibold uppercase tracking-[0.14em] text-track-t1">
               Captions ({captionClips.length})
             </span>
-            <label className="flex items-center gap-1.5 text-[10px] text-areia/65">
+            <label className="flex items-center gap-1.5 text-2xs text-areia/65">
               {captionColorMixed.mixed && !captionColorDraft && (
                 <span className="text-amarelo-ideias/80">Mixed</span>
               )}
@@ -350,7 +350,7 @@ export function BatchInspector({
                   onClick={() =>
                     dispatchBatch(buildCaptionStyleBatch(selection, { preset: preset.id }))
                   }
-                  className={`rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition-colors motion-reduce:transition-none ${
+                  className={`rounded-xl border px-2.5 py-1.5 text-left text-caption transition-colors motion-reduce:transition-none ${
                     active
                       ? "border-amarelo-ideias/60 bg-accent text-areia"
                       : "border-areia/10 bg-carbono/80 text-areia/75 hover:bg-accent"

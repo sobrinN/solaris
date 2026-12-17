@@ -109,7 +109,7 @@ export function StudioHeader({
           type="button"
           onClick={onBackToChat}
           title="Start a new project with fresh media or prompt"
-          className="hidden h-7 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[11px] text-areia/80 transition-colors hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia md:flex motion-reduce:transition-none"
+          className="hidden h-7 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-caption text-areia/80 transition-colors hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia md:flex motion-reduce:transition-none"
         >
           <Plus className="h-3 w-3 text-laranja-criacao" />
           <span>New</span>
@@ -147,7 +147,7 @@ export function StudioHeader({
               ? "Swarm WebSocket connected · Toggle agent cursors"
               : "Reconnecting to Solaris Engine"
           }
-          className={`flex h-7 items-center gap-2 rounded-full border px-2.5 text-[11px] transition-colors motion-reduce:transition-none ${
+          className={`flex h-7 items-center gap-2 rounded-full border px-2.5 text-caption transition-colors motion-reduce:transition-none ${
             swarmCursorsEnabled
               ? "border-laranja-criacao/55 bg-accent text-areia"
               : "border-border-control bg-void/70 text-areia/75 hover:bg-accent hover:text-areia"
@@ -188,14 +188,14 @@ export function StudioHeader({
           <button
             type="button"
             onClick={onOpenLogsDrawer}
-            className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
+            className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-caption text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
             title="Open Diagnostic Logs (OpenRouter, Swarm, QA & Export)"
             aria-label="Diagnostic Logs"
           >
             <Terminal className="h-3 w-3 text-amarelo-ideias" />
             <span className="hidden xl:inline">Logs</span>
             {errorCount > 0 && (
-              <span className="tabular-nums rounded-full bg-vermelho-foco px-1.5 text-[9px] font-semibold text-areia">
+              <span className="tabular-nums rounded-full bg-vermelho-foco px-1.5 text-3xs font-semibold text-areia">
                 {errorCount}
               </span>
             )}
@@ -207,7 +207,7 @@ export function StudioHeader({
               <button
                 type="button"
                 onClick={onOpenAiSettings}
-                className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
+                className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-caption text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
                 title="OpenRouter API Key, Model Advisor & MCP Mode"
                 aria-label={`${aiStatusLabel} — AI Settings`}
               >
@@ -221,7 +221,7 @@ export function StudioHeader({
             type="button"
             data-cursor-anchor="brand.playbook"
             onClick={onOpenBrandDrawer}
-            className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-[11px] text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
+            className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-caption text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
             title="Open Brand Playbook"
             aria-label="Brand Playbook"
           >
@@ -235,7 +235,7 @@ export function StudioHeader({
         <button
           type="button"
           onClick={onOpenExportModal}
-          className="btn-solar-primary flex h-7 items-center gap-1.5 px-3.5 text-[11px] font-semibold text-primary-ink"
+          className="btn-solar-primary flex h-7 items-center gap-1.5 px-3.5 text-caption font-semibold text-primary-ink"
         >
           <Download className="h-3 w-3 text-primary-ink" />
           <span className="tabular-nums">

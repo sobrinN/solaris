@@ -1032,7 +1032,7 @@ export function App() {
         >
           <div className="mb-4 flex items-center justify-between">
             <SolarisWordmark />
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-laranja-criacao/35 bg-laranja-criacao/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-widest text-amarelo-ideias">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-laranja-criacao/35 bg-laranja-criacao/10 px-2.5 py-0.5 text-2xs font-semibold uppercase tracking-widest text-amarelo-ideias">
               <Lock className="h-3 w-3" />
               Protected Engine
             </span>
@@ -1050,7 +1050,7 @@ export function App() {
           <div className="mt-4">
             <label
               htmlFor="solaris-auth-token-input"
-              className="mb-1.5 block text-[11px] font-medium uppercase tracking-wider text-areia/60"
+              className="mb-1.5 block text-caption font-medium uppercase tracking-wider text-areia/60"
             >
               Engine Access Token
             </label>

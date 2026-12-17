@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   COLOR_WHEEL_MAX,
   COLOR_WHEEL_MIN,
@@ -137,6 +140,78 @@ describe("accessible label formatters", () => {
     assert.equal(
       formatSourceMediaAriaLabel("audio", ""),
       "Source audio preview",
+    );
+  });
+});
+
+function collectSourceFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath));
+    } else if (/\.(tsx?|css)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+describe("rem typography tokens and static resize-text guard (WCAG 1.4.4)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+  it("defines rem typography tokens in globals.css @theme", () => {
+    const globalsCssPath = path.join(srcRoot, "styles", "globals.css");
+    const css = fs.readFileSync(globalsCssPath, "utf8");
+    const themeMatch = css.match(/@theme\s*\{([\s\S]*?)\}/);
+    assert.ok(themeMatch, "Expected @theme block in globals.css");
+    const themeBlock = themeMatch[1];
+
+    const expectedTokens: Record<string, string> = {
+      "--text-4xs": "0.5rem",
+      "--text-3xs": "0.5625rem",
+      "--text-2xs": "0.625rem",
+      "--text-caption": "0.6875rem",
+      "--text-timecode": "0.8125rem",
+    };
+
+    for (const [token, expectedValue] of Object.entries(expectedTokens)) {
+      const pattern = new RegExp(`${token}\\s*:\\s*${expectedValue.replace(".", "\\.")}\\s*;`);
+      assert.match(
+        themeBlock,
+        pattern,
+        `Expected ${token}: ${expectedValue}; inside @theme in globals.css`,
+      );
+    }
+  });
+
+  it("forbids pixel-locked text-[Npx] utilities and pixel font-size declarations in studio-web/src", () => {
+    const pixelTextClassRe = /\btext-\[\d+(?:\.\d+)?px\]/g;
+    const pixelCssFontSizeRe = /\bfont-size\s*:\s*\d+(?:\.\d+)?px\b/gi;
+    const pixelInlineFontSizeRe = /\bfontSize\s*:\s*["'`]\d+(?:\.\d+)?px["'`]/g;
+
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(srcRoot)) {
+      const relPath = path.relative(srcRoot, filePath);
+      const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+      lines.forEach((line, index) => {
+        const lineNo = index + 1;
+        for (const match of line.matchAll(pixelTextClassRe)) {
+          violations.push(`${relPath}:${lineNo}: pixel text utility "${match[0]}"`);
+        }
+        for (const match of line.matchAll(pixelCssFontSizeRe)) {
+          violations.push(`${relPath}:${lineNo}: pixel CSS font-size "${match[0]}"`);
+        }
+        for (const match of line.matchAll(pixelInlineFontSizeRe)) {
+          violations.push(`${relPath}:${lineNo}: pixel inline fontSize "${match[0]}"`);
+        }
+      });
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Found pixel-locked font size declarations that block 200% text scaling:\n${violations.join("\n")}`,
     );
   });
 });

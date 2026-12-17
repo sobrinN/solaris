@@ -461,7 +461,7 @@ export function ExportModal({
         <div className="mt-4 space-y-3.5 text-xs">
           <SolarLiveRegion
             variant="alert"
-            className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia"
+            className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-caption text-areia"
           >
             {submitError}
           </SolarLiveRegion>
@@ -469,7 +469,7 @@ export function ExportModal({
           <div>
             <span
               id={destinationLabelId}
-              className="mb-1.5 block text-[11px] uppercase tracking-[0.14em] text-areia/60"
+              className="mb-1.5 block text-caption uppercase tracking-[0.14em] text-areia/60"
             >
               {isDesktop ? "Output Folder" : "Save Destination"}
             </span>
@@ -497,7 +497,7 @@ export function ExportModal({
                           {selectedTarget.name}
                         </div>
                         <div
-                          className="truncate text-[10px] text-areia/55"
+                          className="truncate text-2xs text-areia/55"
                           title={destinationDisplayPath}
                         >
                           {selectedTarget.kind === "desktop_path"
@@ -510,7 +510,7 @@ export function ExportModal({
                         <div className="truncate text-xs text-areia/80">
                           Choose destination folder
                         </div>
-                        <div className="truncate text-[10px] text-areia/50">
+                        <div className="truncate text-2xs text-areia/50">
                           Video saves automatically when rendering completes
                         </div>
                       </>
@@ -520,7 +520,7 @@ export function ExportModal({
                       <div className="truncate text-xs font-medium text-areia">
                         Choose location on render
                       </div>
-                      <div className="truncate text-[10px] text-areia/55">
+                      <div className="truncate text-2xs text-areia/55">
                         Prompts where to save when you click Render
                       </div>
                     </>
@@ -529,7 +529,7 @@ export function ExportModal({
                       <div className="truncate text-xs font-medium text-areia">
                         Browser Downloads
                       </div>
-                      <div className="truncate text-[10px] text-areia/55">
+                      <div className="truncate text-2xs text-areia/55">
                         Auto-downloads when render finishes
                       </div>
                     </>
@@ -542,7 +542,7 @@ export function ExportModal({
                     type="button"
                     disabled={pickingDestination || isJobActive}
                     onClick={() => void handleChooseDesktopFolder()}
-                    className="rounded-full border border-areia/16 bg-carbono px-3 py-1 text-[11px] font-medium text-areia transition-colors hover:border-amarelo-ideias/45 hover:bg-accent disabled:opacity-50 motion-reduce:transition-none"
+                    className="rounded-full border border-areia/16 bg-carbono px-3 py-1 text-caption font-medium text-areia transition-colors hover:border-amarelo-ideias/45 hover:bg-accent disabled:opacity-50 motion-reduce:transition-none"
                   >
                     {pickingDestination
                       ? "Opening..."
@@ -555,7 +555,7 @@ export function ExportModal({
               {destinationPickerAvailable && !isDesktop && (
                 <SolarToggleGroup
                   label="Web save mode"
-                  className="flex shrink-0 items-center gap-0.5 rounded-full border border-areia/12 bg-carbono p-0.5 text-[10px]"
+                  className="flex shrink-0 items-center gap-0.5 rounded-full border border-areia/12 bg-carbono p-0.5 text-2xs"
                 >
                   <SolarToggleButton
                     active={webSaveMode === "downloads"}
@@ -612,7 +612,7 @@ export function ExportModal({
                   placeholder="solaris-export"
                   className="h-full min-w-0 flex-1 bg-transparent px-3 text-xs text-areia outline-none disabled:opacity-60"
                 />
-                <span className="shrink-0 border-l border-areia/10 bg-carbono/60 px-2.5 py-2 text-[11px] font-medium text-areia/65">
+                <span className="shrink-0 border-l border-areia/10 bg-carbono/60 px-2.5 py-2 text-caption font-medium text-areia/65">
                   .{activeExt}
                 </span>
               </div>
@@ -704,7 +704,7 @@ export function ExportModal({
                     {activeJob.stage_label}
                   </span>
                 </div>
-                <span className="tabular-nums shrink-0 text-[11px] text-amarelo-ideias">
+                <span className="tabular-nums shrink-0 text-caption text-amarelo-ideias">
                   {Math.round(activeJob.progress * 100)}%
                 </span>
               </div>
@@ -720,9 +720,9 @@ export function ExportModal({
                 variant="status"
                 className={
                   currentDelivery?.status === "saved"
-                    ? "flex items-center justify-between gap-2 rounded-lg border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-2.5 py-2 text-[11px] text-areia"
+                    ? "flex items-center justify-between gap-2 rounded-lg border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-2.5 py-2 text-caption text-areia"
                     : currentDelivery?.status === "saving"
-                      ? "flex items-center gap-1.5 pt-0.5 text-[11px] text-areia/80"
+                      ? "flex items-center gap-1.5 pt-0.5 text-caption text-areia/80"
                       : "flex items-center justify-between gap-2 pt-0.5"
                 }
               >
@@ -750,7 +750,7 @@ export function ExportModal({
                       type="button"
                       disabled={manualSaving}
                       onClick={() => void handleManualSave()}
-                      className="shrink-0 rounded-full border border-amarelo-ideias/45 bg-carbono px-2.5 py-0.5 text-[10px] font-medium text-amarelo-ideias hover:bg-accent disabled:opacity-50"
+                      className="shrink-0 rounded-full border border-amarelo-ideias/45 bg-carbono px-2.5 py-0.5 text-2xs font-medium text-amarelo-ideias hover:bg-accent disabled:opacity-50"
                     >
                       {manualSaving ? "Saving..." : "Save Again"}
                     </button>
@@ -759,7 +759,7 @@ export function ExportModal({
                 {activeJob.state === "completed" && !currentDelivery && (
                   <>
                     <span
-                      className="min-w-0 flex-1 truncate text-[10px] text-areia/65"
+                      className="min-w-0 flex-1 truncate text-2xs text-areia/65"
                       title={activeJob.output_path ?? undefined}
                     >
                       Ready to download
@@ -768,7 +768,7 @@ export function ExportModal({
                       type="button"
                       disabled={manualSaving}
                       onClick={() => void handleManualSave()}
-                      className="shrink-0 rounded-full border border-amarelo-ideias/45 bg-carbono px-2.5 py-1 text-[10px] font-medium text-amarelo-ideias hover:bg-accent disabled:opacity-50"
+                      className="shrink-0 rounded-full border border-amarelo-ideias/45 bg-carbono px-2.5 py-1 text-2xs font-medium text-amarelo-ideias hover:bg-accent disabled:opacity-50"
                     >
                       {manualSaving ? "Saving..." : "Save Video"}
                     </button>
@@ -778,7 +778,7 @@ export function ExportModal({
 
               <SolarLiveRegion
                 variant="alert"
-                className="space-y-1.5 rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 p-2 text-[11px] text-areia"
+                className="space-y-1.5 rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 p-2 text-caption text-areia"
               >
                 {currentDelivery?.status === "error" && (
                   <>
@@ -787,7 +787,7 @@ export function ExportModal({
                       type="button"
                       disabled={manualSaving}
                       onClick={() => void handleManualSave()}
-                      className="rounded-full border border-areia/25 bg-carbono px-2.5 py-0.5 text-[10px] font-medium text-areia hover:bg-accent disabled:opacity-50"
+                      className="rounded-full border border-areia/25 bg-carbono px-2.5 py-0.5 text-2xs font-medium text-areia hover:bg-accent disabled:opacity-50"
                     >
                       {manualSaving ? "Retrying..." : "Retry Download"}
                     </button>
@@ -797,7 +797,7 @@ export function ExportModal({
 
               <SolarLiveRegion
                 variant="alert"
-                className="break-words rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 p-2 text-[10px] text-areia"
+                className="break-words rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 p-2 text-2xs text-areia"
               >
                 {activeJob.error}
               </SolarLiveRegion>

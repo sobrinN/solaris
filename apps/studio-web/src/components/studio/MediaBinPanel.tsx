@@ -106,14 +106,14 @@ export function MediaBinPanel({
       />
 
       <div className="flex items-center justify-between gap-2 border-b border-areia/[0.08] px-3 py-2">
-        <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/60">
+        <div className="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
           Project Media ({mediaPool.length})
         </div>
         <button
           type="button"
           disabled={importing}
           onClick={() => fileInputRef.current?.click()}
-          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-laranja-criacao/40 bg-laranja-criacao/15 px-2.5 text-[10px] font-semibold text-areia transition-colors hover:bg-laranja-criacao/25 disabled:opacity-45 motion-reduce:transition-none"
+          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-laranja-criacao/40 bg-laranja-criacao/15 px-2.5 text-2xs font-semibold text-areia transition-colors hover:bg-laranja-criacao/25 disabled:opacity-45 motion-reduce:transition-none"
         >
           {importing ? (
             <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
@@ -137,7 +137,7 @@ export function MediaBinPanel({
           >
             <Upload className="h-5 w-5 text-amarelo-ideias" />
             <p className="text-xs font-medium text-areia">Drop video, audio, or images here</p>
-            <p className="text-[10px] text-areia/50">
+            <p className="text-2xs text-areia/50">
               Drag media onto any timeline track or transcribe with Whisper for synced captions
             </p>
           </button>
@@ -183,10 +183,10 @@ export function MediaBinPanel({
                       <KindIcon kind={media.kind} roleHint={media.role_hint} />
                     </span>
                     <span className="min-w-0">
-                      <span className="block truncate text-[11px] font-semibold text-areia">
+                      <span className="block truncate text-caption font-semibold text-areia">
                         {media.name}
                       </span>
-                      <span className="flex flex-wrap items-center gap-1.5 text-[10px] tabular-nums text-areia/55">
+                      <span className="flex flex-wrap items-center gap-1.5 text-2xs tabular-nums text-areia/55">
                         {dims && <span>{dims}</span>}
                         {fpsLabel && <span>· {fpsLabel}</span>}
                         {durLabel && <span>· {durLabel}</span>}
@@ -194,7 +194,7 @@ export function MediaBinPanel({
                           <span className="text-amarelo-ideias">Analyzing…</span>
                         )}
                         {intel.is_log_footage && (
-                          <span className="rounded bg-amarelo-ideias/15 px-1 text-[9px] font-semibold text-amarelo-ideias">
+                          <span className="rounded bg-amarelo-ideias/15 px-1 text-3xs font-semibold text-amarelo-ideias">
                             LOG
                           </span>
                         )}
@@ -221,7 +221,7 @@ export function MediaBinPanel({
                     value={media.role_hint}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) => void onUpdateRole(media.id, e.target.value)}
-                    className="solaris-focus-ring h-6 rounded-md border border-border-control bg-carbono px-1.5 text-[10px] text-areia/85"
+                    className="solaris-focus-ring h-6 rounded-md border border-border-control bg-carbono px-1.5 text-2xs text-areia/85"
                   >
                     {ROLE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -238,7 +238,7 @@ export function MediaBinPanel({
                         onPreviewInSource(media.id);
                       }}
                       title="Inspect clip & IN/OUT trim"
-                      className="h-6 rounded-md border border-areia/12 bg-void/70 px-2 text-[10px] font-medium text-areia/80 hover:bg-accent hover:text-areia"
+                      className="h-6 rounded-md border border-areia/12 bg-void/70 px-2 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia"
                     >
                       Inspect
                     </button>
@@ -250,7 +250,7 @@ export function MediaBinPanel({
                       e.stopPropagation();
                       void onAddToTimeline(media);
                     }}
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/14 bg-carbono px-2 text-[10px] font-medium text-areia hover:border-laranja-criacao/50 hover:bg-accent"
+                    className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/14 bg-carbono px-2 text-2xs font-medium text-areia hover:border-laranja-criacao/50 hover:bg-accent"
                   >
                     <Plus className="h-3 w-3 text-amarelo-ideias" />
                     <span>Timeline</span>
@@ -266,7 +266,7 @@ export function MediaBinPanel({
                           void onTranscribe(media.id);
                         }}
                         title="Run Whisper / STT transcription"
-                        className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/12 bg-void/70 px-2 text-[10px] font-medium text-areia/80 hover:bg-accent hover:text-areia disabled:opacity-45"
+                        className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/12 bg-void/70 px-2 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia disabled:opacity-45"
                       >
                         {isTranscribing ? (
                           <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
@@ -288,7 +288,7 @@ export function MediaBinPanel({
                           void onAutoCaptions(media);
                         }}
                         title="Transcribe if needed and place word-synced captions on T1"
-                        className="inline-flex h-6 items-center gap-1 rounded-md border border-track-t1/40 bg-track-t1/15 px-2 text-[10px] font-medium text-areia hover:bg-track-t1/25 disabled:opacity-45"
+                        className="inline-flex h-6 items-center gap-1 rounded-md border border-track-t1/40 bg-track-t1/15 px-2 text-2xs font-medium text-areia hover:bg-track-t1/25 disabled:opacity-45"
                       >
                         <Captions className="h-3 w-3 text-amarelo-ideias" />
                         <span>Captions</span>
