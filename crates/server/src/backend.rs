@@ -601,9 +601,8 @@ impl SolarisBackend for AppState {
             }
 
             let project = self.get_project(&pid).await?;
-            let (brand_tokens, brand_default_lut, brand_fonts) = self
-                .load_brand_render_context(&project.brand_playbook_id)
-                .await;
+            let (brand_tokens, brand_default_lut) =
+                self.load_brand_metadata(&project.brand_playbook_id).await;
 
             // Deduplicate requested timestamps by millisecond key matching FFmpeg `{time_sec:.3}` precision.
             let mut key_to_unique: HashMap<u64, usize> = HashMap::new();
@@ -650,12 +649,14 @@ impl SolarisBackend for AppState {
             let mut per_unique_overlay_errors: Vec<Option<String>> = vec![None; unique_count];
 
             if !overlay_request_times.is_empty() {
+                let brand_fonts = self
+                    .load_brand_fonts_cached(&project.brand_playbook_id)
+                    .await;
                 let workspace_assets: Vec<SavedCodeAsset> =
                     self.inner.assets.read().await.values().cloned().collect();
                 let tc = self.inner.toolchain.clone();
                 let proj_clone = project.clone();
                 let tokens_clone = brand_tokens.clone();
-                let fonts_clone = brand_fonts.clone();
                 let ov_dir = overlay_tmp_dir.clone();
                 let req_times = overlay_request_times.clone();
                 match tokio::task::spawn_blocking(move || {
@@ -665,7 +666,7 @@ impl SolarisBackend for AppState {
                         &req_times,
                         &tokens_clone,
                         &workspace_assets,
-                        &fonts_clone,
+                        &brand_fonts,
                         &ov_dir,
                     )
                 })
@@ -1294,10 +1295,7 @@ impl SolarisBackend for AppState {
         brand_id: &str,
     ) -> BoxFuture<'_, Result<Vec<solaris_media_engine::BrandFontData>, AgentError>> {
         let bid = brand_id.to_string();
-        Box::pin(async move {
-            let (_, _, brand_fonts) = self.load_brand_render_context(&bid).await;
-            Ok(brand_fonts)
-        })
+        Box::pin(async move { Ok(self.load_brand_fonts_cached(&bid).await) })
     }
 
     fn resolve_readable_path(&self, raw_path: &str) -> BoxFuture<'_, Result<PathBuf, AgentError>> {
