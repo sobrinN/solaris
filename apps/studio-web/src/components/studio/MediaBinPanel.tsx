@@ -11,13 +11,29 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import type { CaptionPreset, MediaAsset } from "@solaris/engine-client";
+import type { CaptionPreset, MediaAsset, Track } from "@solaris/engine-client";
+import {
+  DEFAULT_TARGET_TRACKS,
+  getMediaTargetGroup,
+  resolveTargetTrackForMedia,
+  type AudioTargetTrack,
+  type TargetMediaGroup,
+  type TargetTrackState,
+  type VideoTargetTrack,
+} from "../../lib/targetTracks";
 import { formatCompactDuration } from "../../lib/timelineFormat";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
+import { TargetTrackSelect } from "./TargetTrackSelect";
 
 export interface MediaBinPanelProps {
   mediaPool: MediaAsset[];
+  tracks?: Track[];
+  targetTracks?: TargetTrackState;
+  onTargetTrackChange?: (
+    group: TargetMediaGroup,
+    value: VideoTargetTrack | AudioTargetTrack,
+  ) => void;
   selectedMediaId: string | null;
   importing: boolean;
   transcribingId: string | null;
@@ -25,7 +41,7 @@ export interface MediaBinPanelProps {
   onImportFiles: (files: File[]) => Promise<void>;
   onSelectMedia: (mediaId: string) => void;
   onPreviewInSource: (mediaId: string) => void;
-  onAddToTimeline: (media: MediaAsset) => Promise<void>;
+  onAddToTimeline: (media: MediaAsset, targetTrackId?: string) => Promise<void>;
   onUpdateRole: (mediaId: string, roleHint: string) => Promise<void>;
   onTranscribe: (mediaId: string) => Promise<void>;
   onAutoCaptions: (media: MediaAsset) => Promise<void>;
@@ -55,6 +71,9 @@ function KindIcon({ kind, roleHint }: { kind: MediaAsset["kind"]; roleHint: stri
 
 export const MediaBinPanel = memo(function MediaBinPanel({
   mediaPool,
+  tracks,
+  targetTracks = DEFAULT_TARGET_TRACKS,
+  onTargetTrackChange,
   selectedMediaId,
   importing,
   transcribingId,
@@ -74,6 +93,10 @@ export const MediaBinPanel = memo(function MediaBinPanel({
   const removeButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const [dragActive, setDragActive] = useState(false);
+
+  const selectedMedia = mediaPool.find((m) => m.id === selectedMediaId) ?? null;
+  const activeMediaGroup: TargetMediaGroup =
+    getMediaTargetGroup(selectedMedia?.kind) ?? "video";
 
   const handleDeleteClick = async (
     mediaId: string,
@@ -149,6 +172,18 @@ export const MediaBinPanel = memo(function MediaBinPanel({
           <span>Import Media</span>
         </button>
       </div>
+
+      {tracks && onTargetTrackChange && (
+        <div className="flex items-center justify-between gap-2 border-b border-areia/[0.08] px-3 py-1.5">
+          <span className="text-2xs font-medium text-areia/65">Route to</span>
+          <TargetTrackSelect
+            tracks={tracks}
+            group={activeMediaGroup}
+            targetTracks={targetTracks}
+            onTargetTrackChange={onTargetTrackChange}
+          />
+        </div>
+      )}
 
       <div
         className={`flex-1 space-y-2 overflow-y-auto p-3 transition-colors motion-reduce:transition-none ${
@@ -264,7 +299,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                     ))}
                   </select>
 
-                  {media.kind === "video" && (
+                  {media.kind !== "document" && (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -282,7 +317,11 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      void onAddToTimeline(media);
+                      const resolvedTrackId = tracks
+                        ? resolveTargetTrackForMedia(media, targetTracks, tracks).trackId ??
+                          undefined
+                        : undefined;
+                      void onAddToTimeline(media, resolvedTrackId);
                     }}
                     className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/14 bg-carbono px-2 text-2xs font-medium text-areia hover:border-laranja-criacao/50 hover:bg-accent"
                   >

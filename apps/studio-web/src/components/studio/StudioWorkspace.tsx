@@ -75,6 +75,18 @@ import {
 } from "../../lib/timelineSelection";
 import { createRafCoalescer, type RafCoalescer } from "../../lib/rafCoalescer";
 import {
+  buildReassignClipTrackBatch,
+  DEFAULT_TARGET_TRACKS,
+  formatTrackLabel,
+  getMediaTargetGroup,
+  getTrackTargetGroup,
+  resolveTargetTrackForMedia,
+  type AudioTargetTrack,
+  type TargetMediaGroup,
+  type TargetTrackState,
+  type VideoTargetTrack,
+} from "../../lib/targetTracks";
+import {
   BroadcastScopes,
   type BroadcastScopesHandle,
   type SampledPixelFrame,
@@ -237,7 +249,45 @@ export function StudioWorkspace({
     setSelectionAnchorId(null);
     setSelectedMediaId(null);
     setViewerMode("program");
+    setTargetTracks(DEFAULT_TARGET_TRACKS);
   }, [project.id, playheadStore]);
+  const [targetTracks, setTargetTracks] = useState<TargetTrackState>(DEFAULT_TARGET_TRACKS);
+  const [timelineAnnouncement, setTimelineAnnouncement] = useState<{
+    id: number;
+    message: string;
+  } | null>(null);
+  const timelineAnnouncementSeqRef = useRef(0);
+  const announceTimeline = useCallback((message: string) => {
+    timelineAnnouncementSeqRef.current += 1;
+    setTimelineAnnouncement({ id: timelineAnnouncementSeqRef.current, message });
+  }, []);
+
+  useEffect(() => {
+    setTargetTracks((prev) => {
+      const videoLocked =
+        prev.video !== "auto" &&
+        project.tracks.some((t) => t.id === prev.video && t.locked);
+      const audioLocked =
+        prev.audio !== "auto" &&
+        project.tracks.some((t) => t.id === prev.audio && t.locked);
+      if (!videoLocked && !audioLocked) return prev;
+      return {
+        video: videoLocked ? "auto" : prev.video,
+        audio: audioLocked ? "auto" : prev.audio,
+      };
+    });
+  }, [project.tracks]);
+
+  const handleTargetTrackChange = useCallback(
+    (group: TargetMediaGroup, value: VideoTargetTrack | AudioTargetTrack) => {
+      setTargetTracks((prev) =>
+        group === "audio"
+          ? { ...prev, audio: value as AudioTargetTrack }
+          : { ...prev, video: value as VideoTargetTrack },
+      );
+    },
+    [],
+  );
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [logsDrawerOpen, setLogsDrawerOpen] = useState(false);
   const [brandLut, setBrandLut] = useState<ParsedCubeLut | null>(null);
@@ -1261,22 +1311,17 @@ export function StudioWorkspace({
       atSec?: number,
       customRange?: { sourceIn: number; duration: number },
     ) => {
-      if (item.kind === "document") {
-        showErrorToast(
-          new Error("Documents are reference briefs for the AI Director and cannot be placed on timeline tracks."),
-          "Cannot place document on timeline",
-        );
+      const resolved = resolveTargetTrackForMedia(
+        item,
+        targetTracks,
+        project.tracks,
+        targetTrackId,
+      );
+      if (!resolved.trackId) {
+        showErrorToast(new Error(resolved.error), "Cannot place media on timeline");
         return;
       }
-      const defaultTrack =
-        item.kind === "audio"
-          ? item.role_hint === "voice" || item.role_hint === "voiceover"
-            ? "a1"
-            : "a2"
-          : item.role_hint === "b_roll"
-            ? "v2"
-            : "v1";
-      const trackId = targetTrackId ?? defaultTrack;
+      const trackId = resolved.trackId;
       const startSec = Number(Math.max(0, atSec ?? playheadStore.getTime()).toFixed(2));
       const sourceIn = customRange ? Math.max(0, customRange.sourceIn) : 0;
       const naturalDur =
@@ -1348,6 +1393,10 @@ export function StudioWorkspace({
         onProjectUpdate(res.project);
         setSelectedClipIds([clipId]);
         setSelectionAnchorId(clipId);
+        const placedTrack = res.project.tracks.find((t) => t.id === trackId);
+        announceTimeline(
+          `Placed ${item.name} on ${placedTrack ? formatTrackLabel(placedTrack) : trackId.toUpperCase()} at ${startSec.toFixed(1)}s`,
+        );
       } catch (err) {
         showErrorToast(err, `Failed to place '${item.name}' on ${trackId.toUpperCase()}`);
       }
@@ -1355,10 +1404,54 @@ export function StudioWorkspace({
     [
       client,
       project.id,
+      project.tracks,
       project.canvas.width,
       project.canvas.height,
+      targetTracks,
       playheadStore,
       onProjectUpdate,
+      announceTimeline,
+      showErrorToast,
+    ],
+  );
+
+  const handleReassignClipTrack = useCallback(
+    async (fromTrackId: string, clipId: string, toTrackId: string) => {
+      const fromTrack = project.tracks.find((t) => t.id === fromTrackId);
+      const clip = fromTrack?.clips.find((c) => c.id === clipId);
+      if (!clip) return;
+
+      const built = buildReassignClipTrackBatch({
+        tracks: project.tracks,
+        fromTrackId,
+        toTrackId,
+        clip,
+      });
+      if (!built.command) {
+        showErrorToast(new Error(built.error), "Cannot move clip to selected track");
+        return;
+      }
+
+      try {
+        const res = await client.applyOp(project.id, built.command, {
+          agent_id: "user",
+          role: "user",
+          reason: built.summary,
+        });
+        onProjectUpdate(res.project);
+        setSelectedClipIds([clipId]);
+        setSelectionAnchorId(clipId);
+        announceTimeline(built.announcement);
+      } catch (err) {
+        showErrorToast(err, "Failed to move clip to selected track");
+      }
+    },
+    [
+      client,
+      project.id,
+      project.tracks,
+      onProjectUpdate,
+      announceTimeline,
       showErrorToast,
     ],
   );
@@ -2044,10 +2137,25 @@ export function StudioWorkspace({
     [project.tracks],
   );
 
+  const activeTargetGroup = useMemo<TargetMediaGroup>(() => {
+    const mediaGroup = getMediaTargetGroup(selectedMedia?.kind);
+    if (mediaGroup) return mediaGroup;
+    if (selectedClip) {
+      const clipTrackGroup = getTrackTargetGroup(selectedClip.trackId);
+      if (clipTrackGroup) return clipTrackGroup;
+    }
+    return "video";
+  }, [selectedMedia, selectedClip]);
+
   const handleInsertSourceRange = useCallback(
-    (media: MediaAsset, sourceIn: number, duration: number) => {
+    (
+      media: MediaAsset,
+      sourceIn: number,
+      duration: number,
+      targetTrackId?: string,
+    ) => {
       setViewerMode("program");
-      void handleAddMediaToTimeline(media, undefined, playheadStore.getTime(), {
+      void handleAddMediaToTimeline(media, targetTrackId, playheadStore.getTime(), {
         sourceIn,
         duration,
       });
@@ -2083,7 +2191,8 @@ export function StudioWorkspace({
   }, []);
 
   const handleAddMediaFromBin = useCallback(
-    (media: MediaAsset) => handleAddMediaToTimeline(media),
+    (media: MediaAsset, targetTrackId?: string) =>
+      handleAddMediaToTimeline(media, targetTrackId),
     [handleAddMediaToTimeline],
   );
 
@@ -2128,6 +2237,9 @@ export function StudioWorkspace({
     () => (
       <MediaBinPanel
         mediaPool={project.media_pool}
+        tracks={project.tracks}
+        targetTracks={targetTracks}
+        onTargetTrackChange={handleTargetTrackChange}
         selectedMediaId={selectedMedia?.id ?? null}
         importing={mediaImporting}
         transcribingId={transcribingMediaId}
@@ -2144,6 +2256,9 @@ export function StudioWorkspace({
     ),
     [
       project.media_pool,
+      project.tracks,
+      targetTracks,
+      handleTargetTrackChange,
       selectedMedia?.id,
       mediaImporting,
       transcribingMediaId,
@@ -2420,6 +2535,9 @@ export function StudioWorkspace({
                 aspectBadge={aspectBadge}
                 canvasAspect={project.canvas.width / Math.max(1, project.canvas.height)}
                 reframeBoxWidthPct={reframeBoxWidthPct}
+                tracks={project.tracks}
+                targetTracks={targetTracks}
+                onTargetTrackChange={handleTargetTrackChange}
                 onInsertRange={handleInsertSourceRange}
               />
             </div>
@@ -2465,6 +2583,8 @@ export function StudioWorkspace({
             onTrimOrMoveClip={handleTrimOrMoveClip}
             selectedClipLocked={selectedClipLocked}
             selectedMediaDurationSec={selectedMediaDurationSec}
+            tracks={project.tracks}
+            onReassignClipTrack={handleReassignClipTrack}
             onUpdateCaptionClip={handleUpdateCaptionClip}
             onUpdateCaptionPreset={handleUpdateCaptionPreset}
             onApplyStyleToAllCaptions={handleApplyStyleToAllCaptions}
@@ -2561,6 +2681,10 @@ export function StudioWorkspace({
           onTrimOrMoveClip={handleTrimOrMoveClip}
           onDropMediaOnTrack={handleDropMediaOnTrack}
           onToggleTrackFlag={handleToggleTrackFlag}
+          targetTracks={targetTracks}
+          activeTargetGroup={activeTargetGroup}
+          onTargetTrackChange={handleTargetTrackChange}
+          externalAnnouncement={timelineAnnouncement}
         />
       </div>
       </main>

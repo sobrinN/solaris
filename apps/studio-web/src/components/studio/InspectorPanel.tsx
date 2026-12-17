@@ -11,6 +11,7 @@ import type {
   SolarisEngineClient,
   SpeedRampPreset,
   TimelineCommand,
+  Track,
   Transform2D,
   TransitionKind,
   TransitionSpec,
@@ -47,8 +48,10 @@ import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 import { SolarField } from "../ui/SolarField";
 import { SolarNumericInput } from "../ui/SolarNumericInput";
+import { SolarSelect } from "../ui/SolarSelect";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
+import { buildReassignTrackOptions } from "../../lib/targetTracks";
 
 interface InspectorPanelProps {
   client: SolarisEngineClient;
@@ -102,6 +105,12 @@ interface InspectorPanelProps {
   ) => void;
   selectedClipLocked?: boolean;
   selectedMediaDurationSec?: number | null;
+  tracks?: Track[];
+  onReassignClipTrack?: (
+    fromTrackId: string,
+    clipId: string,
+    toTrackId: string,
+  ) => void;
   onUpdateCaptionClip?: (
     trackId: string,
     clipId: string,
@@ -419,6 +428,8 @@ export const InspectorPanel = memo(function InspectorPanel({
   onTrimOrMoveClip,
   selectedClipLocked = false,
   selectedMediaDurationSec = null,
+  tracks,
+  onReassignClipTrack,
   onUpdateCaptionClip,
   onUpdateCaptionPreset,
   onApplyStyleToAllCaptions,
@@ -823,6 +834,14 @@ export const InspectorPanel = memo(function InspectorPanel({
   const showTimingControls =
     selectedClip !== null && onTrimOrMoveClip !== undefined;
 
+  const reassignTrackOptions = useMemo(
+    () =>
+      selectedClip && tracks
+        ? buildReassignTrackOptions(tracks, selectedClip.clip, selectedClip.trackId)
+        : [],
+    [selectedClip, tracks],
+  );
+
   const hasClipControls = Boolean(
     selectedClip &&
       (showTimingControls ||
@@ -993,6 +1012,49 @@ export const InspectorPanel = memo(function InspectorPanel({
               <span className="truncate">{selectedClip.clip.label}</span>
             </span>
           </div>
+
+          {reassignTrackOptions.length > 0 && onReassignClipTrack && (
+            <SolarField
+              label="Track"
+              labelClassName="mb-1 text-2xs tracking-[0.12em]"
+              hint={
+                selectedClipLocked
+                  ? "Unlock this track to reassign the clip."
+                  : undefined
+              }
+            >
+              {(controlProps) => (
+                <SolarSelect
+                  {...controlProps}
+                  variant="field"
+                  disabled={selectedClipLocked}
+                  value={selectedClip.trackId}
+                  onChange={(e) => {
+                    const nextTrackId = e.target.value;
+                    if (nextTrackId && nextTrackId !== selectedClip.trackId) {
+                      onReassignClipTrack(
+                        selectedClip.trackId,
+                        selectedClip.clip.id,
+                        nextTrackId,
+                      );
+                    }
+                  }}
+                  wrapperClassName="w-full"
+                  className="!h-7 !rounded-lg !bg-carbono !text-caption"
+                >
+                  {reassignTrackOptions.map((opt) => (
+                    <option
+                      key={opt.value}
+                      value={opt.value}
+                      disabled={opt.disabled && opt.value !== selectedClip.trackId}
+                    >
+                      {opt.label}
+                    </option>
+                  ))}
+                </SolarSelect>
+              )}
+            </SolarField>
+          )}
 
           <div className="grid grid-cols-3 gap-1.5">
             {(
