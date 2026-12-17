@@ -5,26 +5,33 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import {
+  hasFieldContent,
+  mergeDescribedBy,
+  resolveSolarFieldProps,
+  type SolarFieldControlProps,
+} from "../../lib/solarField";
+import { SolarLiveRegion } from "./SolarLiveRegion";
 
-export interface SolarFieldControlProps {
-  id: string;
-  "aria-describedby"?: string;
-}
+export type { SolarFieldControlProps };
 
 export interface SolarFieldProps {
   label: ReactNode;
   id?: string;
   labelVisibility?: "visible" | "sr-only";
   hint?: ReactNode;
+  error?: ReactNode;
   className?: string;
   labelClassName?: string;
   hintClassName?: string;
+  errorClassName?: string;
   children: ReactNode | ((controlProps: SolarFieldControlProps) => ReactNode);
 }
 
 interface FormControlElementProps {
   id?: string;
   "aria-describedby"?: string;
+  "aria-invalid"?: boolean | "true" | "false" | "grammar" | "spelling";
 }
 
 export function SolarField({
@@ -32,17 +39,22 @@ export function SolarField({
   id,
   labelVisibility = "visible",
   hint,
+  error,
   className = "",
   labelClassName,
   hintClassName = "",
+  errorClassName = "",
   children,
 }: SolarFieldProps) {
   const generatedId = useId();
   const controlId = id ?? generatedId;
-  const hintId = hint ? `${controlId}-hint` : undefined;
-  const controlProps: SolarFieldControlProps = hintId
-    ? { id: controlId, "aria-describedby": hintId }
-    : { id: controlId };
+  const hasHint = hasFieldContent(hint);
+  const hasError = hasFieldContent(error);
+  const { hintId, errorId, controlProps } = resolveSolarFieldProps({
+    controlId,
+    hasHint,
+    hasError,
+  });
 
   const resolvedLabelClass =
     labelVisibility === "sr-only"
@@ -56,10 +68,11 @@ export function SolarField({
     renderedControl = children(controlProps);
   } else if (isValidElement<FormControlElementProps>(children)) {
     const existingDescribedBy = children.props["aria-describedby"];
-    const mergedDescribedBy = [existingDescribedBy, hintId].filter(Boolean).join(" ") || undefined;
+    const mergedDescribedBy = mergeDescribedBy(existingDescribedBy, hintId, errorId);
     renderedControl = cloneElement(children as ReactElement<FormControlElementProps>, {
       id: children.props.id ?? controlId,
       ...(mergedDescribedBy ? { "aria-describedby": mergedDescribedBy } : {}),
+      ...(hasError ? { "aria-invalid": true } : {}),
     });
   } else {
     renderedControl = children;
@@ -71,11 +84,18 @@ export function SolarField({
         {label}
       </label>
       {renderedControl}
-      {hint && (
+      {hasHint && (
         <p id={hintId} className={`mt-1 text-2xs text-areia/55 ${hintClassName}`.trim()}>
           {hint}
         </p>
       )}
+      <SolarLiveRegion
+        variant="alert"
+        id={errorId}
+        className={`mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-xs text-areia ${errorClassName}`.trim()}
+      >
+        {hasError ? error : null}
+      </SolarLiveRegion>
     </div>
   );
 }

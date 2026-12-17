@@ -31,7 +31,7 @@ import { inferCanvasFromVideo } from "./lib/canvasMatch";
 import { directorHistoryKey } from "./lib/directorHistory";
 import { PreEditorChat } from "./components/chat/PreEditorChat";
 import { SolarisWordmark } from "./components/SolarisBrand";
-import { SolarLiveRegion } from "./components/ui/SolarLiveRegion";
+import { SolarField } from "./components/ui/SolarField";
 import { createEngineClient } from "./lib/engineBridge";
 import {
   applyProjectDelta,
@@ -351,6 +351,12 @@ export function App() {
     };
   }, [client, activeProject, draftProject?.id]);
 
+  useEffect(() => {
+    if (authRequired) {
+      setAuthError(null);
+    }
+  }, [authRequired]);
+
   const handleEngineSignIn = async (e: FormEvent) => {
     e.preventDefault();
     if (!client || !authTokenInput.trim() || authSubmitting) return;
@@ -513,6 +519,126 @@ export function App() {
     };
   }, [client, activeProject?.id, applyProjectIfNewer, applyExportJobIfNewer, applySwarmRunIfNewer]);
 
+  const handleOpenExistingProject = useCallback(async (projectId: string) => {
+    if (!client) return;
+    const seq = ++projectSwitchSeqRef.current;
+    const proj = await client.getProject(projectId);
+    if (projectSwitchSeqRef.current !== seq) return;
+    setEvents([]);
+    setLogs([]);
+    setExportJob(null);
+    setActiveSwarmRun(null);
+    setSwarmStartError(null);
+    setQaReport(null);
+    setExternalPlayheadSeek(null);
+    setDraftProject(null);
+    draftProjectRef.current = null;
+    draftCreatePromiseRef.current = null;
+    draftFileMediaMapRef.current.clear();
+    if (proj.brand_playbook_id) {
+      setSelectedBrandId(proj.brand_playbook_id);
+    }
+    activeProjectIdRef.current = proj.id;
+    activeProjectRef.current = proj;
+    setActiveProject(proj);
+  }, [client]);
+
+  const handleCreateBlankProject = useCallback(async (name: string, aspect: AspectPreset) => {
+    if (!client) return;
+    const seq = ++projectSwitchSeqRef.current;
+    const created = await client.createProject(name.trim(), aspect, selectedBrandId);
+    if (projectSwitchSeqRef.current !== seq) return;
+    setEvents([]);
+    setLogs([]);
+    setExportJob(null);
+    setActiveSwarmRun(null);
+    setSwarmStartError(null);
+    setQaReport(null);
+    setExternalPlayheadSeek(null);
+    setDraftProject(null);
+    draftProjectRef.current = null;
+    draftCreatePromiseRef.current = null;
+    draftFileMediaMapRef.current.clear();
+    activeProjectIdRef.current = created.id;
+    activeProjectRef.current = created;
+    setActiveProject(created);
+    void client.listProjects().then(setRecentProjects).catch(() => {});
+  }, [client, selectedBrandId]);
+
+  const handleRenameActiveProject = useCallback(async (name: string) => {
+    const current = activeProjectRef.current;
+    if (!client || !current) return;
+    const targetPid = current.id;
+    const updated = await client.updateProjectMetadata(targetPid, {
+      name: name.trim(),
+    });
+    if (activeProjectIdRef.current === targetPid) {
+      applyProjectIfNewer(updated);
+    }
+    void client.listProjects().then(setRecentProjects).catch(() => {});
+  }, [client, applyProjectIfNewer]);
+
+  const handleDeleteProject = useCallback(async (projectId: string) => {
+    if (!client) return;
+    await client.deleteProject(projectId);
+    try {
+      window.sessionStorage.removeItem(directorHistoryKey(projectId));
+    } catch {
+      // Ignore storage access errors
+    }
+    if (draftProjectRef.current?.id === projectId) {
+      setDraftProject(null);
+      draftProjectRef.current = null;
+      draftCreatePromiseRef.current = null;
+      draftFileMediaMapRef.current.clear();
+    }
+    if (activeProjectIdRef.current === projectId) {
+      projectSwitchSeqRef.current += 1;
+      activeProjectIdRef.current = null;
+      activeProjectRef.current = null;
+      setActiveProject(null);
+      setEvents([]);
+      setLogs([]);
+      setExportJob(null);
+      setActiveSwarmRun(null);
+      setSwarmStartError(null);
+      setQaReport(null);
+      setExternalPlayheadSeek(null);
+    }
+    setRecentProjects((prev) => prev.filter((p) => p.id !== projectId));
+    void client.listProjects().then(setRecentProjects).catch(() => {});
+  }, [client]);
+
+  const handleClearLogs = useCallback(async () => {
+    const pid = activeProjectIdRef.current;
+    if (!client || !pid) return;
+    await client.clearLogs(pid);
+    setLogs((prev) => prev.filter((entry) => entry.project_id !== pid));
+  }, [client]);
+
+  const handleClearSwarmError = useCallback(() => {
+    setSwarmStartError(null);
+  }, []);
+
+  const handleBackToChat = useCallback(() => {
+    projectSwitchSeqRef.current += 1;
+    activeProjectIdRef.current = null;
+    activeProjectRef.current = null;
+    setActiveProject(null);
+    setExportJob(null);
+    setActiveSwarmRun(null);
+    setQaReport(null);
+    setSwarmStartError(null);
+  }, []);
+
+  const handleOpenBrandDrawer = useCallback(() => {
+    setBrandDrawerOpen(true);
+  }, []);
+
+  const handleOpenAiSettings = useCallback(() => {
+    setAiSettingsOpen(true);
+  }, []);
+
   if (!client) {
     return (
       <div className="grid h-dvh place-items-center bg-void text-xs text-areia/65">
@@ -542,92 +668,6 @@ export function App() {
 
   const handleBrandRefreshed = (updated: BrandPlaybook) => {
     setBrands((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
-  };
-
-  const handleOpenExistingProject = async (projectId: string) => {
-    const seq = ++projectSwitchSeqRef.current;
-    const proj = await client.getProject(projectId);
-    if (projectSwitchSeqRef.current !== seq) return;
-    setEvents([]);
-    setLogs([]);
-    setExportJob(null);
-    setActiveSwarmRun(null);
-    setSwarmStartError(null);
-    setQaReport(null);
-    setExternalPlayheadSeek(null);
-    setDraftProject(null);
-    draftProjectRef.current = null;
-    draftCreatePromiseRef.current = null;
-    draftFileMediaMapRef.current.clear();
-    if (proj.brand_playbook_id) {
-      setSelectedBrandId(proj.brand_playbook_id);
-    }
-    activeProjectIdRef.current = proj.id;
-    activeProjectRef.current = proj;
-    setActiveProject(proj);
-  };
-
-  const handleCreateBlankProject = async (name: string, aspect: AspectPreset) => {
-    const seq = ++projectSwitchSeqRef.current;
-    const created = await client.createProject(name.trim(), aspect, selectedBrandId);
-    if (projectSwitchSeqRef.current !== seq) return;
-    setEvents([]);
-    setLogs([]);
-    setExportJob(null);
-    setActiveSwarmRun(null);
-    setSwarmStartError(null);
-    setQaReport(null);
-    setExternalPlayheadSeek(null);
-    setDraftProject(null);
-    draftProjectRef.current = null;
-    draftCreatePromiseRef.current = null;
-    draftFileMediaMapRef.current.clear();
-    activeProjectIdRef.current = created.id;
-    activeProjectRef.current = created;
-    setActiveProject(created);
-    void client.listProjects().then(setRecentProjects).catch(() => {});
-  };
-
-  const handleRenameActiveProject = async (name: string) => {
-    if (!activeProject) return;
-    const targetPid = activeProject.id;
-    const updated = await client.updateProjectMetadata(targetPid, {
-      name: name.trim(),
-    });
-    if (activeProjectIdRef.current === targetPid) {
-      applyProjectIfNewer(updated);
-    }
-    void client.listProjects().then(setRecentProjects).catch(() => {});
-  };
-
-  const handleDeleteProject = async (projectId: string) => {
-    await client.deleteProject(projectId);
-    try {
-      window.sessionStorage.removeItem(directorHistoryKey(projectId));
-    } catch {
-      // Ignore storage access errors
-    }
-    if (draftProjectRef.current?.id === projectId) {
-      setDraftProject(null);
-      draftProjectRef.current = null;
-      draftCreatePromiseRef.current = null;
-      draftFileMediaMapRef.current.clear();
-    }
-    if (activeProjectIdRef.current === projectId) {
-      projectSwitchSeqRef.current += 1;
-      activeProjectIdRef.current = null;
-      activeProjectRef.current = null;
-      setActiveProject(null);
-      setEvents([]);
-      setLogs([]);
-      setExportJob(null);
-      setActiveSwarmRun(null);
-      setSwarmStartError(null);
-      setQaReport(null);
-      setExternalPlayheadSeek(null);
-    }
-    setRecentProjects((prev) => prev.filter((p) => p.id !== projectId));
-    void client.listProjects().then(setRecentProjects).catch(() => {});
   };
 
   const handleSelectBrand = async (brandId: string) => {
@@ -924,11 +964,7 @@ export function App() {
             activeBrand={activeBrand}
             events={events}
             logs={logs}
-            onClearLogs={async () => {
-              const pid = activeProject.id;
-              await client.clearLogs(pid);
-              setLogs((prev) => prev.filter((entry) => entry.project_id !== pid));
-            }}
+            onClearLogs={handleClearLogs}
             wsConnected={wsConnected}
             exportJob={exportJob}
             agentStatus={agentStatus}
@@ -940,7 +976,7 @@ export function App() {
             externalPlayheadSeek={externalPlayheadSeek}
             modalsOpen={brandDrawerOpen || aiSettingsOpen || authRequired}
             onSwarmRunChange={applySwarmRunIfNewer}
-            onClearSwarmError={() => setSwarmStartError(null)}
+            onClearSwarmError={handleClearSwarmError}
             onQaReportChange={setQaReport}
             onExportJobChange={applyExportJobIfNewer}
             onProjectUpdate={applyProjectIfNewer}
@@ -948,18 +984,9 @@ export function App() {
             onCreateBlankProject={handleCreateBlankProject}
             onRenameProject={handleRenameActiveProject}
             onDeleteProject={handleDeleteProject}
-            onBackToChat={() => {
-              projectSwitchSeqRef.current += 1;
-              activeProjectIdRef.current = null;
-              activeProjectRef.current = null;
-              setActiveProject(null);
-              setExportJob(null);
-              setActiveSwarmRun(null);
-              setQaReport(null);
-              setSwarmStartError(null);
-            }}
-            onOpenBrandDrawer={() => setBrandDrawerOpen(true)}
-            onOpenAiSettings={() => setAiSettingsOpen(true)}
+            onBackToChat={handleBackToChat}
+            onOpenBrandDrawer={handleOpenBrandDrawer}
+            onOpenAiSettings={handleOpenAiSettings}
           />
         </Suspense>
       ) : (
@@ -1047,34 +1074,35 @@ export function App() {
             This server requires an access token (<span className="text-areia/85">SOLARIS_AUTH_TOKEN</span>).
             Your token is exchanged for an HttpOnly session cookie and is never stored in localStorage.
           </p>
-          <div className="mt-4">
-            <label
-              htmlFor="solaris-auth-token-input"
-              className="mb-1.5 block text-caption font-medium uppercase tracking-wider text-areia/60"
-            >
-              Engine Access Token
-            </label>
-            <div className="relative">
-              <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-icon-muted" />
-              <input
-                ref={authTokenInputRef}
-                id="solaris-auth-token-input"
-                type="password"
-                autoFocus
-                autoComplete="current-password"
-                value={authTokenInput}
-                onChange={(e) => setAuthTokenInput(e.target.value)}
-                placeholder="Enter SOLARIS_AUTH_TOKEN"
-                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-text-muted"
-              />
-            </div>
-          </div>
-          <SolarLiveRegion
-            variant="alert"
-            className="mt-3 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-xs text-areia"
+          <SolarField
+            id="solaris-auth-token-input"
+            label="Engine Access Token"
+            error={authError}
+            className="mt-4"
+            labelClassName="mb-1.5 text-caption tracking-wider"
           >
-            {authError}
-          </SolarLiveRegion>
+            {(field) => (
+              <div className="relative">
+                <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-icon-muted" />
+                <input
+                  {...field}
+                  ref={authTokenInputRef}
+                  type="password"
+                  autoFocus
+                  autoComplete="current-password"
+                  value={authTokenInput}
+                  onChange={(e) => {
+                    setAuthTokenInput(e.target.value);
+                    if (authError) setAuthError(null);
+                  }}
+                  placeholder="Enter SOLARIS_AUTH_TOKEN"
+                  className={`solaris-focus-ring w-full rounded-xl border bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-text-muted ${
+                    authError ? "border-vermelho-foco" : "border-border-control"
+                  }`}
+                />
+              </div>
+            )}
+          </SolarField>
           <div className="mt-5 flex justify-end">
             <button
               type="submit"

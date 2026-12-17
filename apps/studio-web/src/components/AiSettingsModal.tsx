@@ -83,6 +83,7 @@ export function AiSettingsModal({
   const [savingModel, setSavingModel] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [apiKeyError, setApiKeyError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const { announce } = useLiveAnnouncer();
@@ -93,6 +94,7 @@ export function AiSettingsModal({
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
+    setApiKeyError(null);
     setSuccessMsg(null);
   }, [open]);
 
@@ -120,6 +122,7 @@ export function AiSettingsModal({
     if (!trimmed || savingKey) return;
     setSavingKey(true);
     setErrorMsg(null);
+    setApiKeyError(null);
     setSuccessMsg(null);
     try {
       const updated = await client.setAgentCredentials({ api_key: trimmed });
@@ -135,7 +138,7 @@ export function AiSettingsModal({
       );
       void onRefreshModels().catch(() => {});
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to save API key");
+      setApiKeyError(err instanceof Error ? err.message : "Failed to save API key");
     } finally {
       setSavingKey(false);
     }
@@ -145,6 +148,7 @@ export function AiSettingsModal({
     if (savingKey) return;
     setSavingKey(true);
     setErrorMsg(null);
+    setApiKeyError(null);
     setSuccessMsg(null);
     try {
       const updated = await client.clearAgentCredentials();
@@ -318,7 +322,7 @@ export function AiSettingsModal({
             </p>
 
             <form onSubmit={(e) => void handleSaveKey(e)}>
-              <SolarField label="API Key">
+              <SolarField label="API Key" error={apiKeyError}>
                 {(field) => (
                   <div className="flex flex-wrap items-center gap-2">
                     <input
@@ -326,9 +330,14 @@ export function AiSettingsModal({
                       type="password"
                       autoComplete="off"
                       value={apiKeyInput}
-                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      onChange={(e) => {
+                        setApiKeyInput(e.target.value);
+                        if (apiKeyError) setApiKeyError(null);
+                      }}
                       placeholder="sk-or-v1-..."
-                      className="solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border border-border-control bg-carbono px-3 text-xs text-areia placeholder:text-text-muted"
+                      className={`solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border bg-carbono px-3 text-xs text-areia placeholder:text-text-muted ${
+                        apiKeyError ? "border-vermelho-foco" : "border-border-control"
+                      }`}
                     />
                     <button
                       type="submit"
@@ -342,7 +351,7 @@ export function AiSettingsModal({
                         type="button"
                         disabled={savingKey}
                         onClick={() => void handleClearKey()}
-                        className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco/45 px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
+                        className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
                       >
                         <Trash2 className="h-3.5 w-3.5 text-vermelho-foco" />
                         <span>Clear</span>

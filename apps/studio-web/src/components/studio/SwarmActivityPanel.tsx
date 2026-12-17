@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Paperclip,
   Play,
@@ -142,7 +142,7 @@ function QaMeterBar({
   );
 }
 
-export function SwarmActivityPanel({
+export const SwarmActivityPanel = memo(function SwarmActivityPanel({
   projectId,
   hasTimelineClips,
   selectedClips,
@@ -797,4 +797,4 @@ export function SwarmActivityPanel({
     </div>
     </SolarTabs>
   );
-}
+});
