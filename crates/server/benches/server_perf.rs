@@ -5,9 +5,9 @@ use std::time::Instant;
 use chrono::Utc;
 use solaris_agent_runtime::SolarisBackend;
 use solaris_core_ir::{
-    AspectPreset, AudioSettings, Clip, ClipKind, CommandMeta, MediaAsset,
-    MediaIntelligenceManifest, MediaKind, Project, ProjectEngine, TimelineCommand, TranscriptWord,
-    Transform2D,
+    AspectPreset, AudioSettings, BrandPlaybook, BrandReferenceAsset, BrandReferenceKind, Clip,
+    ClipKind, CommandMeta, MediaAsset, MediaIntelligenceManifest, MediaKind, Project,
+    ProjectEngine, TimelineCommand, TranscriptWord, Transform2D,
 };
 use solaris_server::{AppState, ServerConfig};
 
@@ -195,6 +195,91 @@ fn main() {
             elapsed_import.as_secs_f64() * 1000.0,
             allocs_import,
             bytes_import as f64 / (1024.0 * 1024.0)
+        );
+
+        // 3. Repeated load_brand_render_context & load_brand_fonts with multi-megabyte brand fonts
+        let font_dir = dir.join("brands_media").join("bench-brand");
+        std::fs::create_dir_all(&font_dir).expect("create font dir");
+        let font_a = font_dir.join("DisplayHeavy.ttf");
+        let font_b = font_dir.join("BodyRegular.woff2");
+        let payload_a = vec![0x41u8; 4 * 1024 * 1024];
+        let payload_b = vec![0x42u8; 4 * 1024 * 1024];
+        std::fs::write(&font_a, &payload_a).expect("write font_a");
+        std::fs::write(&font_b, &payload_b).expect("write font_b");
+
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.id = "bench-brand".to_string();
+        brand.name = "Bench Brand".to_string();
+        brand.reference_media = vec![
+            BrandReferenceAsset {
+                id: "font-a".to_string(),
+                name: "DisplayHeavy.ttf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: font_a.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: MediaIntelligenceManifest::default(),
+            },
+            BrandReferenceAsset {
+                id: "font-b".to_string(),
+                name: "BodyRegular.woff2".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: font_b.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: MediaIntelligenceManifest::default(),
+            },
+        ];
+        {
+            let mut guard = state.inner.brands.write().await;
+            guard.insert(brand.id.clone(), brand);
+        }
+
+        // Cold call
+        reset_counters();
+        let disk_loads_before_cold = state.brand_font_disk_loads();
+        let cold_start = Instant::now();
+        let (_, _, cold_fonts) = state.load_brand_render_context("bench-brand").await;
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+        let cold_disk_loads = state.brand_font_disk_loads() - disk_loads_before_cold;
+        let (cold_allocs, cold_bytes) = read_counters();
+        assert_eq!(cold_fonts.len(), 2);
+        assert_eq!(cold_disk_loads, 2);
+
+        // 20 repeated warm calls
+        reset_counters();
+        let disk_loads_before_warm = state.brand_font_disk_loads();
+        let mut warm_latencies_ms = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let fonts = state
+                .load_brand_fonts("bench-brand")
+                .await
+                .expect("load_brand_fonts");
+            warm_latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(fonts.len(), 2);
+        }
+        let warm_disk_loads = state.brand_font_disk_loads() - disk_loads_before_warm;
+        let (warm_allocs, warm_bytes) = read_counters();
+        assert_eq!(warm_disk_loads, 0);
+        warm_latencies_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50 = warm_latencies_ms[warm_latencies_ms.len() / 2];
+        let p95 = warm_latencies_ms[(warm_latencies_ms.len() * 95) / 100];
+
+        println!(
+            "[server] brand fonts cold load (2x4 MiB): {:.2} ms | disk_loads={} | allocs={} | bytes={:.2} MiB",
+            cold_ms,
+            cold_disk_loads,
+            cold_allocs,
+            cold_bytes as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "[server] brand fonts 20x warm calls (2x4 MiB): p50={:.2} ms | p95={:.2} ms | disk_loads={} | allocs={} | bytes={:.2} MiB",
+            p50,
+            p95,
+            warm_disk_loads,
+            warm_allocs,
+            warm_bytes as f64 / (1024.0 * 1024.0)
         );
 
         let _ = std::fs::remove_dir_all(&dir);

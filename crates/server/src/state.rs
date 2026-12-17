@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::SystemTime;
 
 use axum::extract::ws::Utf8Bytes;
 use axum::http::StatusCode;
@@ -13,7 +14,7 @@ use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use solaris_agent_runtime::{ModelAdvisor, OpenRouterClient, OpenRouterConfig, lint_gfx_html};
 use solaris_mcp_server::McpSessionStore;
-use tokio::sync::{Mutex, RwLock, Semaphore, broadcast};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -35,10 +36,27 @@ const MAX_LOG_ENTRIES: usize = 500;
 const MAX_LOG_DETAILS_CHARS: usize = 12_000;
 pub const MAX_GFX_SANDBOX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_GFX_SANDBOX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BRAND_FONT_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_BRAND_FONT_CACHE_ENTRIES: usize = 32;
+pub const MAX_BRAND_FONT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 2;
+const DEFAULT_MAX_CONCURRENT_ANALYSIS: usize = 4;
+const DEFAULT_MAX_CONCURRENT_PROXIES: usize = 2;
+const MAX_CONCURRENT_EXPORTS_LIMIT: usize = 16;
+const MAX_CONCURRENT_ANALYSIS_LIMIT: usize = 16;
+const MAX_CONCURRENT_PROXIES_LIMIT: usize = 8;
 const AGENT_CREDENTIALS_FILE: &str = "agent_credentials.json";
 const DISMISSED_STARTERS_FILE: &str = ".dismissed_starters.json";
 const MAX_BATCH_COMMANDS: usize = 256;
+const DEFAULT_PROJECT_PERSIST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+const DEFAULT_PROJECT_PERSIST_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn parse_concurrency_limit(raw: Option<&str>, default: usize, max: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.min(max))
+        .unwrap_or(default)
+}
 
 fn load_dismissed_starters(assets_dir: &Path) -> (HashSet<String>, Option<String>) {
     let path = assets_dir.join(DISMISSED_STARTERS_FILE);
@@ -145,10 +163,50 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Default)]
 pub struct ProjectPersistState {
     pub last_revision: Option<u64>,
     pub deleted: bool,
+    pub pending: Option<Arc<Project>>,
+    pub first_dirty_at: Option<tokio::time::Instant>,
+    pub last_dirty_at: Option<tokio::time::Instant>,
+    pub worker_active: bool,
+    pub flush_requested: bool,
+    pub in_flight_write: bool,
+    pub notify: Arc<Notify>,
+    pub flushed_tx: watch::Sender<u64>,
+    pub io_lock: Arc<Mutex<()>>,
+}
+
+impl Default for ProjectPersistState {
+    fn default() -> Self {
+        let (flushed_tx, _flushed_rx) = watch::channel(0u64);
+        Self {
+            last_revision: None,
+            deleted: false,
+            pending: None,
+            first_dirty_at: None,
+            last_dirty_at: None,
+            worker_active: false,
+            flush_requested: false,
+            in_flight_write: false,
+            notify: Arc::new(Notify::new()),
+            flushed_tx,
+            io_lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProjectPersistState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectPersistState")
+            .field("last_revision", &self.last_revision)
+            .field("deleted", &self.deleted)
+            .field("has_pending", &self.pending.is_some())
+            .field("worker_active", &self.worker_active)
+            .field("flush_requested", &self.flush_requested)
+            .field("in_flight_write", &self.in_flight_write)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -187,8 +245,129 @@ impl BroadcastEvent {
         self.json.as_str()
     }
 
-    pub fn decode_envelope(&self) -> Result<EngineEventEnvelope, serde_json::Error> {
+    #[cfg(test)]
+    pub(crate) fn decode_envelope(&self) -> Result<EngineEventEnvelope, serde_json::Error> {
         serde_json::from_str(self.json.as_str())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedBrandFontFile {
+    pub resolved_path: PathBuf,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    pub data: BrandFontData,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedBrandFonts {
+    pub brand_id: String,
+    pub font_refs: Vec<(String, String)>,
+    pub files: Vec<CachedBrandFontFile>,
+    pub approx_bytes: usize,
+}
+
+#[derive(Debug)]
+pub struct BrandFontCache {
+    entries: VecDeque<Arc<CachedBrandFonts>>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    generation: u64,
+}
+
+impl BrandFontCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes,
+            generation: 0,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn peek(&self, brand_id: &str) -> Option<Arc<CachedBrandFonts>> {
+        self.entries
+            .iter()
+            .find(|e| e.brand_id == brand_id)
+            .cloned()
+    }
+
+    pub fn touch(&mut self, brand_id: &str) {
+        if let Some(pos) = self.entries.iter().position(|e| e.brand_id == brand_id)
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
+        }
+    }
+
+    pub fn invalidate(&mut self, brand_id: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(pos) = self.entries.iter().position(|e| e.brand_id == brand_id)
+            && let Some(removed) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+        }
+    }
+
+    pub fn insert(&mut self, entry: CachedBrandFonts, expected_generation: u64) {
+        if self.generation != expected_generation {
+            return;
+        }
+        if entry.approx_bytes > self.max_bytes {
+            // Do not cache an oversized brand payload that exceeds the global byte budget.
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.brand_id == entry.brand_id)
+            && let Some(existing) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.approx_bytes);
+        }
+        let incoming_bytes = entry.approx_bytes;
+        while self.entries.len() >= self.max_entries
+            || (!self.entries.is_empty()
+                && self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(incoming_bytes);
+        self.entries.push_back(Arc::new(entry));
+    }
+}
+
+fn default_brand_tokens() -> BrandTokens {
+    BrandTokens {
+        bg: "#080404".into(),
+        surface: "#1A0E0E".into(),
+        ink: "#F7F5EF".into(),
+        accent: "#F05A00".into(),
+        accent_secondary: "#F7B733".into(),
+        font_display: "Sora".into(),
+        font_body: "Sora".into(),
     }
 }
 
@@ -196,6 +375,8 @@ pub struct AppStateInner {
     pub workspace_dir: PathBuf,
     pub projects: RwLock<HashMap<String, ProjectEngine>>,
     pub brands: RwLock<HashMap<String, BrandPlaybook>>,
+    pub brand_font_cache: RwLock<BrandFontCache>,
+    pub brand_font_disk_loads: AtomicU64,
     pub assets: RwLock<HashMap<String, SavedCodeAsset>>,
     /// Built-in starter GFX IDs the user deleted; persisted so restarts never resurrect them.
     pub dismissed_starters: RwLock<HashSet<String>>,
@@ -211,10 +392,15 @@ pub struct AppStateInner {
     pub gfx_sandboxes: RwLock<VecDeque<(String, String)>>,
     pub logs: std::sync::RwLock<VecDeque<LogEntry>>,
     pub project_persist_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<ProjectPersistState>>>>,
+    pub persist_debounce: std::time::Duration,
+    pub persist_max_wait: std::time::Duration,
+    pub project_disk_flushes: AtomicU64,
     pub brand_persist_lock: Mutex<()>,
     pub asset_persist_lock: Mutex<()>,
     pub credentials_persist_lock: Mutex<()>,
     pub export_semaphore: Arc<Semaphore>,
+    pub analysis_semaphore: Arc<Semaphore>,
+    pub proxy_semaphore: Arc<Semaphore>,
     pub shutdown: CancellationToken,
     pub storage: Arc<dyn AssetStorage>,
     pub toolchain: MediaToolchain,
@@ -232,6 +418,50 @@ pub struct AppStateInner {
 
 impl AppState {
     pub fn initialize(config: &ServerConfig) -> std::io::Result<Self> {
+        let toolchain = MediaToolchain::from_env();
+        let max_concurrent_analysis = parse_concurrency_limit(
+            std::env::var("SOLARIS_MAX_CONCURRENT_ANALYSIS")
+                .ok()
+                .as_deref(),
+            DEFAULT_MAX_CONCURRENT_ANALYSIS,
+            MAX_CONCURRENT_ANALYSIS_LIMIT,
+        );
+        let max_concurrent_proxies = parse_concurrency_limit(
+            std::env::var("SOLARIS_MAX_CONCURRENT_PROXIES")
+                .ok()
+                .as_deref(),
+            DEFAULT_MAX_CONCURRENT_PROXIES,
+            MAX_CONCURRENT_PROXIES_LIMIT,
+        );
+        Self::initialize_inner(
+            config,
+            toolchain,
+            max_concurrent_analysis,
+            max_concurrent_proxies,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_with_test_overrides(
+        config: &ServerConfig,
+        toolchain: MediaToolchain,
+        max_concurrent_analysis: usize,
+        max_concurrent_proxies: usize,
+    ) -> std::io::Result<Self> {
+        Self::initialize_inner(
+            config,
+            toolchain,
+            max_concurrent_analysis.clamp(1, MAX_CONCURRENT_ANALYSIS_LIMIT),
+            max_concurrent_proxies.clamp(1, MAX_CONCURRENT_PROXIES_LIMIT),
+        )
+    }
+
+    fn initialize_inner(
+        config: &ServerConfig,
+        toolchain: MediaToolchain,
+        max_concurrent_analysis: usize,
+        max_concurrent_proxies: usize,
+    ) -> std::io::Result<Self> {
         fs::create_dir_all(&config.workspace_dir)?;
         let workspace_dir = fs::canonicalize(&config.workspace_dir)
             .unwrap_or_else(|_| config.workspace_dir.clone());
@@ -336,7 +566,6 @@ impl AppState {
             }
         }
 
-        let toolchain = MediaToolchain::from_env();
         let capabilities = toolchain.detect_capabilities();
         let (events_tx, _) = broadcast::channel(2048);
         let storage: Arc<dyn AssetStorage> = match config.s3_config.clone() {
@@ -381,18 +610,24 @@ impl AppState {
         let openrouter = OpenRouterClient::new(openrouter_cfg);
         let model_advisor = Arc::new(ModelAdvisor::new(openrouter.clone()));
 
-        let max_concurrent_exports = std::env::var("SOLARIS_MAX_CONCURRENT_EXPORTS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .map(|n| n.min(16))
-            .unwrap_or(DEFAULT_MAX_CONCURRENT_EXPORTS);
+        let max_concurrent_exports = parse_concurrency_limit(
+            std::env::var("SOLARIS_MAX_CONCURRENT_EXPORTS")
+                .ok()
+                .as_deref(),
+            DEFAULT_MAX_CONCURRENT_EXPORTS,
+            MAX_CONCURRENT_EXPORTS_LIMIT,
+        );
 
         let state = Self {
             inner: Arc::new(AppStateInner {
                 workspace_dir,
                 projects: RwLock::new(projects),
                 brands: RwLock::new(brands),
+                brand_font_cache: RwLock::new(BrandFontCache::new(
+                    MAX_BRAND_FONT_CACHE_ENTRIES,
+                    MAX_BRAND_FONT_CACHE_BYTES,
+                )),
+                brand_font_disk_loads: AtomicU64::new(0),
                 assets: RwLock::new(assets),
                 dismissed_starters: RwLock::new(dismissed_starters),
                 export_jobs: RwLock::new(HashMap::new()),
@@ -407,10 +642,15 @@ impl AppState {
                 gfx_sandboxes: RwLock::new(VecDeque::new()),
                 logs: std::sync::RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
                 project_persist_locks: std::sync::Mutex::new(HashMap::new()),
+                persist_debounce: DEFAULT_PROJECT_PERSIST_DEBOUNCE,
+                persist_max_wait: DEFAULT_PROJECT_PERSIST_MAX_WAIT,
+                project_disk_flushes: AtomicU64::new(0),
                 brand_persist_lock: Mutex::new(()),
                 asset_persist_lock: Mutex::new(()),
                 credentials_persist_lock: Mutex::new(()),
                 export_semaphore: Arc::new(Semaphore::new(max_concurrent_exports)),
+                analysis_semaphore: Arc::new(Semaphore::new(max_concurrent_analysis)),
+                proxy_semaphore: Arc::new(Semaphore::new(max_concurrent_proxies)),
                 shutdown: CancellationToken::new(),
                 storage,
                 toolchain,
@@ -451,6 +691,16 @@ impl AppState {
     ) -> Result<PathBuf, MediaError> {
         let storage = self.inner.storage.clone();
         tokio::task::spawn_blocking(move || storage.resolve_readable_path(&raw_path))
+            .await
+            .map_err(|e| MediaError::StorageError(format!("storage task error: {e}")))?
+    }
+
+    pub async fn resolve_existing_readable_path_async(
+        &self,
+        raw_path: String,
+    ) -> Result<PathBuf, MediaError> {
+        let storage = self.inner.storage.clone();
+        tokio::task::spawn_blocking(move || storage.resolve_existing_readable_path(&raw_path))
             .await
             .map_err(|e| MediaError::StorageError(format!("storage task error: {e}")))?
     }
@@ -542,6 +792,10 @@ impl AppState {
         }
     }
 
+    pub fn project_disk_flushes(&self) -> u64 {
+        self.inner.project_disk_flushes.load(Ordering::Relaxed)
+    }
+
     pub fn project_persist_lock(&self, project_id: &str) -> Arc<Mutex<ProjectPersistState>> {
         let mut locks = self
             .inner
@@ -554,29 +808,330 @@ impl AppState {
             .clone()
     }
 
+    /// Records the latest dirty `Arc<Project>` snapshot for debounced background persistence
+    /// without waiting for disk serialization or `file.sync_all()`.
+    pub async fn enqueue_project_persist(
+        &self,
+        lock: Arc<Mutex<ProjectPersistState>>,
+        project: Arc<Project>,
+    ) {
+        let now = tokio::time::Instant::now();
+        let should_spawn = {
+            let mut state = lock.lock().await;
+            if state.deleted {
+                return;
+            }
+            if state
+                .last_revision
+                .is_some_and(|last_rev| project.revision <= last_rev)
+            {
+                return;
+            }
+            let is_newer_than_pending = state
+                .pending
+                .as_ref()
+                .is_none_or(|existing| project.revision > existing.revision);
+            if is_newer_than_pending {
+                state.pending = Some(project);
+                state.last_dirty_at = Some(now);
+                if state.first_dirty_at.is_none() {
+                    state.first_dirty_at = Some(now);
+                }
+            }
+            state.notify.notify_one();
+            if !state.worker_active {
+                state.worker_active = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_spawn {
+            let state_bg = self.clone();
+            self.spawn_background_task(async move {
+                state_bg.run_project_persist_worker(lock).await;
+            });
+        }
+    }
+
+    async fn run_project_persist_worker(&self, lock: Arc<Mutex<ProjectPersistState>>) {
+        enum WorkerAction {
+            Exit,
+            Sleep {
+                until: tokio::time::Instant,
+                notify: Arc<Notify>,
+            },
+            Write {
+                project: Arc<Project>,
+                io_lock: Arc<Mutex<()>>,
+            },
+        }
+
+        let shutdown = self.inner.shutdown.clone();
+        loop {
+            let action = {
+                let mut state = lock.lock().await;
+                if state.deleted {
+                    state.pending = None;
+                    state.first_dirty_at = None;
+                    state.last_dirty_at = None;
+                    state.flush_requested = false;
+                    state.worker_active = false;
+                    state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                    WorkerAction::Exit
+                } else {
+                    if let Some(ref pending) = state.pending
+                        && state
+                            .last_revision
+                            .is_some_and(|last_rev| pending.revision <= last_rev)
+                    {
+                        state.pending = None;
+                        state.first_dirty_at = None;
+                        state.last_dirty_at = None;
+                    }
+
+                    if state.pending.is_none() {
+                        state.flush_requested = false;
+                        state.worker_active = false;
+                        state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        WorkerAction::Exit
+                    } else {
+                        let now = tokio::time::Instant::now();
+                        let last_dirty = state.last_dirty_at.unwrap_or(now);
+                        let first_dirty = state.first_dirty_at.unwrap_or(now);
+                        let target_deadline = (last_dirty + self.inner.persist_debounce)
+                            .min(first_dirty + self.inner.persist_max_wait);
+
+                        if state.flush_requested
+                            || shutdown.is_cancelled()
+                            || now >= target_deadline
+                        {
+                            let project = state.pending.take().expect("checked pending Some");
+                            state.first_dirty_at = None;
+                            state.last_dirty_at = None;
+                            state.in_flight_write = true;
+                            let io_lock = state.io_lock.clone();
+                            WorkerAction::Write { project, io_lock }
+                        } else {
+                            WorkerAction::Sleep {
+                                until: target_deadline,
+                                notify: state.notify.clone(),
+                            }
+                        }
+                    }
+                }
+            };
+
+            match action {
+                WorkerAction::Exit => return,
+                WorkerAction::Sleep { until, notify } => {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(until) => {}
+                        _ = notify.notified() => {}
+                        _ = shutdown.cancelled() => {}
+                    }
+                }
+                WorkerAction::Write { project, io_lock } => {
+                    // Hold only the per-project I/O lock across spawn_blocking so new mutations
+                    // can update `ProjectPersistState` without blocking on disk fsync.
+                    let _io_guard = io_lock.lock().await;
+                    let should_write = {
+                        let state = lock.lock().await;
+                        !state.deleted
+                            && !state
+                                .last_revision
+                                .is_some_and(|last_rev| project.revision <= last_rev)
+                    };
+
+                    if should_write {
+                        let path = self.project_file_path(&project.id);
+                        let project_id = project.id.clone();
+                        let revision = project.revision;
+                        let res = tokio::task::spawn_blocking(move || {
+                            save_project_atomic(project.as_ref(), &path)
+                        })
+                        .await;
+                        let mut state = lock.lock().await;
+                        state.in_flight_write = false;
+                        match res {
+                            Ok(Ok(())) => {
+                                self.inner
+                                    .project_disk_flushes
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if !state.deleted {
+                                    state.last_revision = Some(
+                                        state
+                                            .last_revision
+                                            .map_or(revision, |prev| prev.max(revision)),
+                                    );
+                                    if state
+                                        .pending
+                                        .as_ref()
+                                        .is_some_and(|p| p.revision <= revision)
+                                    {
+                                        state.pending = None;
+                                        state.first_dirty_at = None;
+                                        state.last_dirty_at = None;
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                tracing::error!(
+                                    project_id = %project_id,
+                                    "failed to persist project in background: {err}"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    project_id = %project_id,
+                                    "background project persist task failed: {err}"
+                                );
+                            }
+                        }
+                        if state.pending.is_none() || state.deleted {
+                            state.flush_requested = false;
+                            state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        }
+                    } else {
+                        let mut state = lock.lock().await;
+                        state.in_flight_write = false;
+                        if state.pending.is_none() || state.deleted {
+                            state.flush_requested = false;
+                            state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn flush_project_with_lock(&self, lock: Arc<Mutex<ProjectPersistState>>) {
+        loop {
+            let (mut rx, should_spawn) = {
+                let mut state = lock.lock().await;
+                if state.deleted || (state.pending.is_none() && !state.in_flight_write) {
+                    return;
+                }
+                state.flush_requested = true;
+                let should_spawn = if !state.worker_active && state.pending.is_some() {
+                    state.worker_active = true;
+                    true
+                } else {
+                    false
+                };
+                state.notify.notify_one();
+                (state.flushed_tx.subscribe(), should_spawn)
+            };
+            if should_spawn {
+                let state_bg = self.clone();
+                let lock_bg = lock.clone();
+                self.spawn_background_task(async move {
+                    state_bg.run_project_persist_worker(lock_bg).await;
+                });
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Flushes any pending or in-flight background persistence for a single project.
+    pub async fn flush_project(&self, project_id: &str) {
+        let lock = {
+            let locks = self
+                .inner
+                .project_persist_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            locks.get(project_id).cloned()
+        };
+        if let Some(lock) = lock {
+            self.flush_project_with_lock(lock).await;
+        }
+    }
+
+    /// Flushes all pending or in-flight background persistence across all projects concurrently.
+    pub async fn flush_all_pending_projects(&self) {
+        let locks: Vec<Arc<Mutex<ProjectPersistState>>> = {
+            let map = self
+                .inner
+                .project_persist_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.values().cloned().collect()
+        };
+        if locks.is_empty() {
+            return;
+        }
+        let mut join_set = tokio::task::JoinSet::new();
+        for lock in locks {
+            let state = self.clone();
+            join_set.spawn(async move {
+                state.flush_project_with_lock(lock).await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+
     pub async fn persist_project_with_lock(
         &self,
         lock: Arc<Mutex<ProjectPersistState>>,
         project: Arc<Project>,
     ) {
-        let mut state = lock.lock().await;
-        if state.deleted {
-            return;
-        }
-        if state
-            .last_revision
-            .is_some_and(|last_rev| project.revision <= last_rev)
+        let io_lock = {
+            let state = lock.lock().await;
+            if state.deleted {
+                return;
+            }
+            if state
+                .last_revision
+                .is_some_and(|last_rev| project.revision <= last_rev)
+            {
+                return;
+            }
+            state.io_lock.clone()
+        };
+        let _io_guard = io_lock.lock().await;
         {
-            return;
+            let state = lock.lock().await;
+            if state.deleted {
+                return;
+            }
+            if state
+                .last_revision
+                .is_some_and(|last_rev| project.revision <= last_rev)
+            {
+                return;
+            }
         }
         let path = self.project_file_path(&project.id);
         let project_id = project.id.clone();
         let revision = project.revision;
         let res =
             tokio::task::spawn_blocking(move || save_project_atomic(project.as_ref(), &path)).await;
+        let mut state = lock.lock().await;
         match res {
             Ok(Ok(())) => {
-                state.last_revision = Some(revision);
+                self.inner
+                    .project_disk_flushes
+                    .fetch_add(1, Ordering::Relaxed);
+                if !state.deleted {
+                    state.last_revision = Some(
+                        state
+                            .last_revision
+                            .map_or(revision, |prev| prev.max(revision)),
+                    );
+                    if state
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.revision <= revision)
+                    {
+                        state.pending = None;
+                        state.first_dirty_at = None;
+                        state.last_dirty_at = None;
+                    }
+                }
             }
             Ok(Err(err)) => {
                 tracing::error!(project_id = %project_id, "failed to persist project: {err}");
@@ -592,43 +1147,9 @@ impl AppState {
         self.persist_project_with_lock(lock, project).await;
     }
 
-    pub async fn force_persist_project_with_lock(
-        &self,
-        lock: Arc<Mutex<ProjectPersistState>>,
-        project: Arc<Project>,
-    ) {
-        let mut state = lock.lock().await;
-        if state.deleted {
-            return;
-        }
-        let path = self.project_file_path(&project.id);
-        let project_id = project.id.clone();
-        let revision = project.revision;
-        let res =
-            tokio::task::spawn_blocking(move || save_project_atomic(project.as_ref(), &path)).await;
-        match res {
-            Ok(Ok(())) => {
-                state.last_revision = Some(revision);
-            }
-            Ok(Err(err)) => {
-                state.last_revision = None;
-                tracing::error!(project_id = %project_id, "failed to force-persist project: {err}");
-            }
-            Err(err) => {
-                state.last_revision = None;
-                tracing::error!(project_id = %project_id, "project force-persist task failed: {err}");
-            }
-        }
-    }
-
-    pub async fn force_persist_project(&self, project: Arc<Project>) {
-        let lock = self.project_persist_lock(&project.id);
-        self.force_persist_project_with_lock(lock, project).await;
-    }
-
-    /// Removes the project's persistence lock entry from the outer map, acquires that
-    /// project's lock to mark it deleted and serialize against any in-flight save, and
-    /// deletes `projects/<project_id>.json` in `spawn_blocking`.
+    /// Removes the project's persistence lock entry from the outer map, marks it deleted
+    /// (canceling any pending debounced save), serializes against any in-flight save via
+    /// `io_lock`, and deletes `projects/<project_id>.json` in `spawn_blocking`.
     pub async fn delete_project_file_locked(&self, project_id: &str) {
         let lock = {
             let mut locks = self
@@ -638,12 +1159,22 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner());
             locks.remove(project_id)
         };
-        let _guard = match lock.as_ref() {
+        let io_lock = match lock.as_ref() {
             Some(lock) => {
                 let mut guard = lock.lock().await;
                 guard.deleted = true;
-                Some(guard)
+                guard.pending = None;
+                guard.first_dirty_at = None;
+                guard.last_dirty_at = None;
+                guard.flush_requested = false;
+                guard.notify.notify_one();
+                guard.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                Some(guard.io_lock.clone())
             }
+            None => None,
+        };
+        let _io_guard = match io_lock.as_ref() {
+            Some(io_lock) => Some(io_lock.lock().await),
             None => None,
         };
         let project_file = self.project_file_path(project_id);
@@ -1020,68 +1551,178 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn load_brand_render_context(
+    pub async fn load_brand_metadata(
         &self,
         brand_playbook_id: &str,
-    ) -> (BrandTokens, Option<String>, Vec<BrandFontData>) {
-        let (brand_tokens, brand_default_lut, brand_font_refs) = {
+    ) -> (BrandTokens, Option<String>) {
+        let guard = self.inner.brands.read().await;
+        if let Some(brand) = guard.get(brand_playbook_id) {
+            (brand.tokens.clone(), brand.default_lut.clone())
+        } else {
+            (default_brand_tokens(), None)
+        }
+    }
+
+    pub async fn invalidate_brand_font_cache(&self, brand_id: &str) {
+        self.inner
+            .brand_font_cache
+            .write()
+            .await
+            .invalidate(brand_id);
+    }
+
+    pub fn brand_font_disk_loads(&self) -> u64 {
+        self.inner.brand_font_disk_loads.load(Ordering::Relaxed)
+    }
+
+    pub async fn load_brand_fonts_cached(&self, brand_playbook_id: &str) -> Vec<BrandFontData> {
+        let brand_font_refs: Vec<(String, String)> = {
             let guard = self.inner.brands.read().await;
-            if let Some(brand) = guard.get(brand_playbook_id) {
-                let fonts: Vec<(String, String)> = brand
+            match guard.get(brand_playbook_id) {
+                Some(brand) => brand
                     .reference_media
                     .iter()
                     .filter(|r| r.kind == BrandReferenceKind::Font)
                     .map(|r| (r.name.clone(), r.path.clone()))
-                    .collect();
-                (brand.tokens.clone(), brand.default_lut.clone(), fonts)
-            } else {
-                (
-                    BrandTokens {
-                        bg: "#080404".into(),
-                        surface: "#1A0E0E".into(),
-                        ink: "#F7F5EF".into(),
-                        accent: "#F05A00".into(),
-                        accent_secondary: "#F7B733".into(),
-                        font_display: "Sora".into(),
-                        font_body: "Sora".into(),
-                    },
-                    None,
-                    Vec::new(),
-                )
+                    .collect(),
+                None => Vec::new(),
             }
         };
 
-        let mut brand_fonts: Vec<BrandFontData> = Vec::new();
-        for (font_name, raw_font_path) in brand_font_refs {
-            if let Ok(resolved_font) = self.resolve_readable_path_async(raw_font_path).await
-                && let Ok(meta) = tokio::fs::metadata(&resolved_font).await
-                && meta.is_file()
-                && meta.len() <= 8 * 1024 * 1024
-                && let Ok(bytes) = tokio::fs::read(&resolved_font).await
-            {
-                let ext = resolved_font
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let mime = match ext.as_str() {
-                    "woff2" => "font/woff2",
-                    "woff" => "font/woff",
-                    "otf" => "font/otf",
-                    _ => "font/ttf",
-                };
-                let stem = Path::new(&font_name)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&font_name)
-                    .to_string();
-                brand_fonts.push(BrandFontData {
-                    family: stem,
-                    mime: mime.to_string(),
-                    data_base64: BASE64_STANDARD.encode(&bytes),
-                });
+        if brand_font_refs.is_empty() {
+            return Vec::new();
+        }
+
+        // Fast path: check cached entry and validate cached file length & mtime without reading bytes.
+        let (cached_entry, captured_generation) = {
+            let guard = self.inner.brand_font_cache.read().await;
+            let entry = guard
+                .peek(brand_playbook_id)
+                .filter(|e| e.font_refs == brand_font_refs);
+            (entry, guard.generation())
+        };
+
+        if let Some(entry) = cached_entry {
+            let is_valid = if entry.files.is_empty() {
+                true
+            } else {
+                let checks: Vec<(PathBuf, u64, Option<SystemTime>)> = entry
+                    .files
+                    .iter()
+                    .map(|f| (f.resolved_path.clone(), f.len, f.modified))
+                    .collect();
+                tokio::task::spawn_blocking(move || {
+                    checks
+                        .into_iter()
+                        .all(|(path, expected_len, expected_mod)| {
+                            fs::metadata(&path).ok().is_some_and(|meta| {
+                                meta.is_file()
+                                    && meta.len() == expected_len
+                                    && meta.modified().ok() == expected_mod
+                            })
+                        })
+                })
+                .await
+                .unwrap_or(false)
+            };
+
+            if is_valid {
+                self.inner
+                    .brand_font_cache
+                    .write()
+                    .await
+                    .touch(brand_playbook_id);
+                return entry.files.iter().map(|f| f.data.clone()).collect();
             }
         }
+
+        // Cache miss: enforce workspace confinement on every path, then read & base64-encode off the async runtime.
+        let mut resolved_refs: Vec<(String, PathBuf)> = Vec::with_capacity(brand_font_refs.len());
+        for (font_name, raw_font_path) in &brand_font_refs {
+            if let Ok(resolved_font) = self
+                .resolve_readable_path_async(raw_font_path.clone())
+                .await
+            {
+                resolved_refs.push((font_name.clone(), resolved_font));
+            }
+        }
+
+        let (loaded_files, disk_reads) = tokio::task::spawn_blocking(move || {
+            let mut files: Vec<CachedBrandFontFile> = Vec::with_capacity(resolved_refs.len());
+            let mut reads: u64 = 0;
+            for (font_name, resolved_font) in resolved_refs {
+                if let Ok(meta) = fs::metadata(&resolved_font)
+                    && meta.is_file()
+                    && meta.len() <= MAX_BRAND_FONT_BYTES
+                    && let Ok(bytes) = fs::read(&resolved_font)
+                    && (bytes.len() as u64) <= MAX_BRAND_FONT_BYTES
+                {
+                    reads += 1;
+                    let ext = resolved_font
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let mime = match ext.as_str() {
+                        "woff2" => "font/woff2",
+                        "woff" => "font/woff",
+                        "otf" => "font/otf",
+                        _ => "font/ttf",
+                    };
+                    let stem = Path::new(&font_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&font_name)
+                        .to_string();
+                    let data = BrandFontData {
+                        family: stem,
+                        mime: mime.to_string(),
+                        data_base64: BASE64_STANDARD.encode(&bytes),
+                    };
+                    files.push(CachedBrandFontFile {
+                        resolved_path: resolved_font,
+                        len: meta.len(),
+                        modified: meta.modified().ok(),
+                        data,
+                    });
+                }
+            }
+            (files, reads)
+        })
+        .await
+        .unwrap_or_default();
+
+        if disk_reads > 0 {
+            self.inner
+                .brand_font_disk_loads
+                .fetch_add(disk_reads, Ordering::Relaxed);
+        }
+
+        let out: Vec<BrandFontData> = loaded_files.iter().map(|f| f.data.clone()).collect();
+        let approx_bytes: usize = loaded_files
+            .iter()
+            .map(|f| f.data.family.len() + f.data.mime.len() + f.data.data_base64.len())
+            .sum();
+
+        self.inner.brand_font_cache.write().await.insert(
+            CachedBrandFonts {
+                brand_id: brand_playbook_id.to_string(),
+                font_refs: brand_font_refs,
+                files: loaded_files,
+                approx_bytes,
+            },
+            captured_generation,
+        );
+
+        out
+    }
+
+    pub async fn load_brand_render_context(
+        &self,
+        brand_playbook_id: &str,
+    ) -> (BrandTokens, Option<String>, Vec<BrandFontData>) {
+        let (brand_tokens, brand_default_lut) = self.load_brand_metadata(brand_playbook_id).await;
+        let brand_fonts = self.load_brand_fonts_cached(brand_playbook_id).await;
         (brand_tokens, brand_default_lut, brand_fonts)
     }
 
@@ -1229,22 +1870,6 @@ impl AppState {
 
     pub async fn verify_session_id(&self, candidate: &str) -> bool {
         verify_bounded_token(&self.inner.sessions, candidate).await
-    }
-
-    /// Persists updates to the local OpenRouter API key and/or default model inside
-    /// `<workspace_dir>/agent_credentials.json` with owner-only (`0o600`) file permissions.
-    /// `None` leaves a field unchanged; `Some(None)` clears it; `Some(Some(val))` updates it.
-    pub async fn persist_agent_credentials(
-        &self,
-        update_api_key: Option<Option<String>>,
-        update_default_model: Option<Option<String>>,
-    ) -> Result<(), (StatusCode, String)> {
-        if update_api_key.is_none() && update_default_model.is_none() {
-            return Ok(());
-        }
-        let _guard = self.inner.credentials_persist_lock.lock().await;
-        self.write_agent_credentials_locked(update_api_key, update_default_model)
-            .await
     }
 
     /// Atomically persists agent credential updates to disk and applies them to the
@@ -1880,12 +2505,22 @@ mod tests {
 
         let state_first = AppState::initialize(&cfg).expect("init first state");
         state_first
-            .persist_agent_credentials(
+            .update_agent_credentials(
                 Some(Some("sk-or-v1-persisted-test-key".to_string())),
                 Some(Some("google/gemini-4-hydrogen".to_string())),
             )
             .await
             .expect("persist key and model");
+        assert!(state_first.inner.openrouter.is_configured());
+        assert_eq!(
+            state_first
+                .inner
+                .openrouter
+                .config()
+                .default_model
+                .as_deref(),
+            Some("google/gemini-4-hydrogen")
+        );
 
         let cred_path = dir.join(AGENT_CREDENTIALS_FILE);
         assert!(cred_path.is_file());
@@ -1920,9 +2555,19 @@ mod tests {
 
         // Clearing API key preserves saved default_model
         state_restarted
-            .persist_agent_credentials(Some(None), None)
+            .update_agent_credentials(Some(None), None)
             .await
             .expect("clear api key only");
+        assert!(!state_restarted.inner.openrouter.is_configured());
+        assert_eq!(
+            state_restarted
+                .inner
+                .openrouter
+                .config()
+                .default_model
+                .as_deref(),
+            Some("google/gemini-4-hydrogen")
+        );
         let after_key_clear = load_persisted_credentials(&dir);
         assert!(after_key_clear.openrouter_api_key.is_none());
         assert_eq!(
@@ -1932,10 +2577,18 @@ mod tests {
 
         // Clearing default_model too removes the credentials file cleanly
         state_restarted
-            .persist_agent_credentials(None, Some(None))
+            .update_agent_credentials(None, Some(None))
             .await
             .expect("clear model too");
         assert!(!cred_path.exists());
+        assert!(
+            state_restarted
+                .inner
+                .openrouter
+                .config()
+                .default_model
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2502,8 +3155,7 @@ mod tests {
         assert!(lock_b.lock().await.deleted);
 
         // Case 2: A task that already obtained the per-project lock Arc before deletion
-        // observes `deleted == true` and skips writing in both persist_project_locked and
-        // force_persist_project.
+        // observes `deleted == true` and skips writing in persist_project_locked.
         {
             state
                 .inner
@@ -2515,17 +3167,10 @@ mod tests {
         let mut project_b_rev3 = project_b.clone();
         project_b_rev3.revision = 3;
         let project_b_rev3 = Arc::new(project_b_rev3);
-        state
-            .persist_project_locked(Arc::clone(&project_b_rev3))
-            .await;
+        state.persist_project_locked(project_b_rev3).await;
         assert!(
             !state.project_file_path(&project_b.id).exists(),
             "persist_project_locked must not recreate a deleted project's JSON file"
-        );
-        state.force_persist_project(project_b_rev3).await;
-        assert!(
-            !state.project_file_path(&project_b.id).exists(),
-            "force_persist_project must not recreate a deleted project's JSON file"
         );
         state
             .inner
@@ -2602,16 +3247,6 @@ mod tests {
         let after_newer = load_project(&path).expect("load after newer");
         assert_eq!(after_newer.revision, 6);
         assert_eq!(after_newer.name, "fresh-rev-6");
-
-        // force_persist_project bypasses the revision check.
-        let mut forced = project.clone();
-        forced.revision = 4;
-        forced.name = "forced-rev-4".to_string();
-        state.force_persist_project(Arc::new(forced)).await;
-
-        let after_forced = load_project(&path).expect("load after forced");
-        assert_eq!(after_forced.revision, 4);
-        assert_eq!(after_forced.name, "forced-rev-4");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2784,18 +3419,11 @@ mod tests {
 
         // Now the in-flight mutator resumes and attempts to persist with its captured lock.
         state
-            .persist_project_with_lock(Arc::clone(&persist_lock), Arc::clone(&mutated_snapshot))
+            .persist_project_with_lock(persist_lock, mutated_snapshot)
             .await;
         assert!(
             !state.project_file_path(&pid).exists(),
             "persist_project_with_lock must not resurrect deleted project JSON"
-        );
-        state
-            .force_persist_project_with_lock(persist_lock, mutated_snapshot)
-            .await;
-        assert!(
-            !state.project_file_path(&pid).exists(),
-            "force_persist_project_with_lock must not resurrect deleted project JSON"
         );
         assert!(
             !state
@@ -2806,6 +3434,223 @@ mod tests {
                 .contains_key(&pid),
             "project_persist_locks must not leak an entry for the deleted project"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn brand_font_cache_reuses_encoded_fonts_and_reloads_on_file_change() {
+        use solaris_agent_runtime::SolarisBackend;
+
+        let dir = std::env::temp_dir().join(format!("solaris_font_cache_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let font_dir = dir.join("brands_media").join("cached-brand");
+        fs::create_dir_all(&font_dir).unwrap();
+        let woff2_path = font_dir.join("DisplayBold.woff2");
+        let otf_path = font_dir.join("BodySerif.otf");
+        let oversized_path = font_dir.join("TooBig.ttf");
+        fs::write(&woff2_path, b"woff2-v1-bytes").unwrap();
+        fs::write(&otf_path, b"otf-v1-bytes").unwrap();
+        fs::write(
+            &oversized_path,
+            vec![0u8; (MAX_BRAND_FONT_BYTES + 1) as usize],
+        )
+        .unwrap();
+
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.id = "cached-brand".to_string();
+        brand.default_lut = Some("brands_media/cached-brand/look.cube".to_string());
+        brand.reference_media = vec![
+            solaris_core_ir::BrandReferenceAsset {
+                id: "f1".to_string(),
+                name: "DisplayBold.woff2".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: woff2_path.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+            solaris_core_ir::BrandReferenceAsset {
+                id: "f2".to_string(),
+                name: "BodySerif.otf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: otf_path.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+            solaris_core_ir::BrandReferenceAsset {
+                id: "f3".to_string(),
+                name: "TooBig.ttf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: oversized_path.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+        ];
+        state
+            .inner
+            .brands
+            .write()
+            .await
+            .insert(brand.id.clone(), brand.clone());
+
+        // Fast metadata lookup must perform zero disk reads.
+        let (meta_tokens, meta_lut) = state.load_brand_metadata("cached-brand").await;
+        assert_eq!(meta_tokens.accent, brand.tokens.accent);
+        assert_eq!(meta_lut, brand.default_lut);
+        assert_eq!(state.brand_font_disk_loads(), 0);
+
+        // Unknown brand falls back to default tokens and zero font reads.
+        let (fallback_tokens, fallback_lut, fallback_fonts) =
+            state.load_brand_render_context("nonexistent-brand").await;
+        assert_eq!(fallback_tokens.font_display, "Sora");
+        assert!(fallback_lut.is_none());
+        assert!(fallback_fonts.is_empty());
+        assert_eq!(state.brand_font_disk_loads(), 0);
+
+        // First load populates the cache (reads the 2 valid fonts, skips >8 MiB font).
+        let (_, _, first_fonts) = state.load_brand_render_context("cached-brand").await;
+        assert_eq!(first_fonts.len(), 2);
+        assert_eq!(first_fonts[0].family, "DisplayBold");
+        assert_eq!(first_fonts[0].mime, "font/woff2");
+        assert_eq!(
+            first_fonts[0].data_base64,
+            BASE64_STANDARD.encode(b"woff2-v1-bytes")
+        );
+        assert_eq!(first_fonts[1].family, "BodySerif");
+        assert_eq!(first_fonts[1].mime, "font/otf");
+        assert_eq!(state.brand_font_disk_loads(), 2);
+
+        // Repeated calls through both load_brand_render_context and SolarisBackend::load_brand_fonts
+        // must hit cache with zero additional disk reads.
+        let (_, _, second_fonts) = state.load_brand_render_context("cached-brand").await;
+        let third_fonts = state.load_brand_fonts("cached-brand").await.unwrap();
+        assert_eq!(second_fonts.len(), first_fonts.len());
+        assert_eq!(third_fonts.len(), first_fonts.len());
+        for i in 0..first_fonts.len() {
+            assert_eq!(second_fonts[i].family, first_fonts[i].family);
+            assert_eq!(second_fonts[i].mime, first_fonts[i].mime);
+            assert_eq!(second_fonts[i].data_base64, first_fonts[i].data_base64);
+            assert_eq!(third_fonts[i].data_base64, first_fonts[i].data_base64);
+        }
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            2,
+            "warm cache hits must perform zero disk reads"
+        );
+
+        // Modifying a cached font file on disk invalidates the entry via length/mtime check.
+        fs::write(&woff2_path, b"woff2-v2-updated-payload").unwrap();
+        let reloaded = state.load_brand_fonts("cached-brand").await.unwrap();
+        assert_eq!(
+            reloaded[0].data_base64,
+            BASE64_STANDARD.encode(b"woff2-v2-updated-payload")
+        );
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            4,
+            "modified font file must trigger a cache reload"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brand_font_cache_enforces_lru_entry_and_byte_caps_and_generation_guard() {
+        let make_entry = |id: &str, bytes: usize| CachedBrandFonts {
+            brand_id: id.to_string(),
+            font_refs: vec![(format!("{id}.ttf"), format!("/tmp/{id}.ttf"))],
+            files: Vec::new(),
+            approx_bytes: bytes,
+        };
+
+        // Entry-cap LRU eviction: max 2 entries, 1000 bytes.
+        let mut cache = BrandFontCache::new(2, 1000);
+        let gen0 = cache.generation();
+        cache.insert(make_entry("a", 100), gen0);
+        cache.insert(make_entry("b", 100), gen0);
+        // Touch "a" so "b" becomes least recently used.
+        cache.touch("a");
+        cache.insert(make_entry("c", 100), gen0);
+        assert_eq!(cache.len(), 2);
+        assert!(
+            cache.peek("a").is_some(),
+            "recently touched 'a' must remain"
+        );
+        assert!(cache.peek("b").is_none(), "LRU 'b' must be evicted");
+        assert!(cache.peek("c").is_some(), "new 'c' must be cached");
+
+        // Byte-cap eviction: inserting 950 bytes must evict both "a" and "c".
+        cache.insert(make_entry("d", 950), gen0);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 950);
+        assert!(cache.peek("d").is_some());
+
+        // Oversized entry (> max_bytes) must not be cached and must not evict existing entries.
+        cache.insert(make_entry("huge", 1001), gen0);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 950);
+        assert!(cache.peek("huge").is_none());
+
+        // Generation guard: invalidation advances generation so stale in-flight insert is ignored.
+        let stale_gen = cache.generation();
+        cache.invalidate("d");
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+        cache.insert(make_entry("d", 100), stale_gen);
+        assert!(
+            cache.peek("d").is_none(),
+            "stale generation insert after invalidation must be dropped"
+        );
+    }
+
+    #[test]
+    fn parse_concurrency_limit_clamps_and_applies_defaults() {
+        assert_eq!(parse_concurrency_limit(None, 4, 16), 4);
+        assert_eq!(parse_concurrency_limit(Some(""), 4, 16), 4);
+        assert_eq!(parse_concurrency_limit(Some("0"), 4, 16), 4);
+        assert_eq!(parse_concurrency_limit(Some("-2"), 4, 16), 4);
+        assert_eq!(parse_concurrency_limit(Some("abc"), 4, 16), 4);
+        assert_eq!(parse_concurrency_limit(Some(" 3 "), 4, 16), 3);
+        assert_eq!(parse_concurrency_limit(Some("99"), 4, 16), 16);
+        assert_eq!(parse_concurrency_limit(Some("99"), 2, 8), 8);
+    }
+
+    #[test]
+    fn app_state_initializes_separate_analysis_and_proxy_semaphores() {
+        let dir = std::env::temp_dir().join(format!("solaris_sem_init_{}", Uuid::new_v4()));
+        let state = AppState::initialize_with_test_overrides(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            MediaToolchain::with_paths(None, None),
+            3,
+            1,
+        )
+        .expect("init state");
+
+        assert_eq!(state.inner.analysis_semaphore.available_permits(), 3);
+        assert_eq!(state.inner.proxy_semaphore.available_permits(), 1);
+        assert!(!Arc::ptr_eq(
+            &state.inner.analysis_semaphore,
+            &state.inner.proxy_semaphore
+        ));
+        assert!(!Arc::ptr_eq(
+            &state.inner.analysis_semaphore,
+            &state.inner.export_semaphore
+        ));
+        assert!(!Arc::ptr_eq(
+            &state.inner.proxy_semaphore,
+            &state.inner.export_semaphore
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

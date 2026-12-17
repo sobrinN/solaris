@@ -201,141 +201,12 @@ pub async fn mcp_delete_handler(sessions: &McpSessionStore, headers: &HeaderMap)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solaris_agent_runtime::{
-        AgentError, BoxFuture, CapturedFrame, KeyframeResult, SolarisBackend,
-    };
-    use solaris_core_ir::{
-        AgentRole, AspectPreset, BrandPlaybook, CommandMeta, ExportJobStatus, ExportRequest,
-        MediaAsset, OpResult, Project, SavedCodeAsset, TimelineCommand, TranscriptWord,
-    };
+    use solaris_agent_runtime::test_support::StubBackend;
     use std::sync::Arc;
-
-    struct DummyBackend;
-
-    impl SolarisBackend for DummyBackend {
-        fn list_projects(&self) -> BoxFuture<'_, Result<Vec<serde_json::Value>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn create_project(
-            &self,
-            _name: String,
-            _aspect: Option<AspectPreset>,
-            _brand: Option<String>,
-            _prompt: Option<String>,
-            _template: Option<String>,
-        ) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn get_project(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn apply_op(
-            &self,
-            _id: &str,
-            _cmd: TimelineCommand,
-            _meta: CommandMeta,
-        ) -> BoxFuture<'_, Result<(OpResult, Project), AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn undo(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn redo(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn acquire_track_lock(
-            &self,
-            _pid: &str,
-            _tid: &str,
-            _aid: &str,
-            _role: AgentRole,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn release_track_lock(
-            &self,
-            _pid: &str,
-            _tid: &str,
-            _aid: &str,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn import_media_paths(
-            &self,
-            _pid: &str,
-            _paths: Vec<(String, Option<String>)>,
-        ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn transcribe_media(
-            &self,
-            _pid: &str,
-            _mid: &str,
-            _lang: Option<String>,
-        ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn extract_keyframes(
-            &self,
-            _pid: &str,
-            _mid: &str,
-            _ts: Vec<f64>,
-        ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn capture_preview_frame(
-            &self,
-            _pid: &str,
-            _ts: f64,
-        ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn get_brand(&self, _bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn save_asset(
-            &self,
-            a: SavedCodeAsset,
-        ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
-            Box::pin(async { Ok(a) })
-        }
-        fn start_export(
-            &self,
-            _pid: &str,
-            _req: ExportRequest,
-        ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn emit_cursor_pulse(
-            &self,
-            _pid: &str,
-            _aid: &str,
-            _role: AgentRole,
-            _anchor: &str,
-            _label: &str,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn emit_playhead_seek(
-            &self,
-            _pid: &str,
-            _ts: f64,
-            _aid: &str,
-            _role: AgentRole,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-    }
 
     #[tokio::test]
     async fn http_sessions_isolate_protocol_versions_and_headerless_calls_stay_stateless() {
-        let server = McpServer::new(Arc::new(DummyBackend));
+        let server = McpServer::new(Arc::new(StubBackend));
         let sessions = McpSessionStore::new();
         let empty_headers = HeaderMap::new();
 
@@ -420,7 +291,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_initialize_does_not_allocate_session() {
-        let server = McpServer::new(Arc::new(DummyBackend));
+        let server = McpServer::new(Arc::new(StubBackend));
         let sessions = McpSessionStore::new();
         let empty_headers = HeaderMap::new();
 
