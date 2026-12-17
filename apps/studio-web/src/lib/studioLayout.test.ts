@@ -1,8 +1,26 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { computeStudioGridLayout } from "./studioLayout.ts";
+import {
+  SCOPES_MIN_VIEWPORT_WIDTH,
+  areScopesVisible,
+  computeStudioGridLayout,
+} from "./studioLayout.ts";
 
 describe("studioLayout", () => {
+  it("areScopesVisible requires scopesOpen and viewportWidth >= 1280", () => {
+    assert.equal(SCOPES_MIN_VIEWPORT_WIDTH, 1280);
+    assert.equal(areScopesVisible(false, 1920), false);
+    assert.equal(areScopesVisible(false, 1280), false);
+    assert.equal(areScopesVisible(true, 0), false);
+    assert.equal(areScopesVisible(true, 1024), false);
+    assert.equal(areScopesVisible(true, 1279), false);
+    assert.equal(areScopesVisible(true, Number.NaN), false);
+    assert.equal(areScopesVisible(true, Number.POSITIVE_INFINITY), false);
+    assert.equal(areScopesVisible(true, 1280), true);
+    assert.equal(areScopesVisible(true, 1440), true);
+    assert.equal(areScopesVisible(true, 1920), true);
+  });
+
   it("returns null below 1024px", () => {
     assert.equal(
       computeStudioGridLayout({

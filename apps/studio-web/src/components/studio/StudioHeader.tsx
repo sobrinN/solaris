@@ -18,6 +18,7 @@ import type {
   Project,
   ProjectSummary,
 } from "@solaris/engine-client";
+import { formatDiagnosticLogsAriaLabel } from "../../lib/studioAccessibility";
 import { SolarisWordmark } from "../SolarisBrand";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { ProjectManagerPopover } from "./ProjectManagerPopover";
@@ -191,14 +192,17 @@ export const StudioHeader = memo(function StudioHeader({
             onClick={onOpenLogsDrawer}
             className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-caption text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
             title="Open Diagnostic Logs (OpenRouter, Swarm, QA & Export)"
-            aria-label="Diagnostic Logs"
+            aria-label={formatDiagnosticLogsAriaLabel(errorCount)}
           >
-            <Terminal className="h-3 w-3 text-amarelo-ideias" />
+            <Terminal className="h-3 w-3 text-amarelo-ideias" aria-hidden="true" />
             <span className="hidden xl:inline">Logs</span>
             {errorCount > 0 && (
-              <span className="tabular-nums rounded-full bg-vermelho-foco px-1.5 text-3xs font-semibold text-areia">
-                {errorCount}
-              </span>
+              <>
+                {" "}
+                <span className="tabular-nums rounded-full bg-vermelho-foco px-1.5 text-3xs font-semibold text-areia">
+                  {errorCount}
+                </span>
+              </>
             )}
           </button>
 

@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from "react";
+import type { ComponentPropsWithRef, HTMLAttributes, ReactNode } from "react";
 
 export interface SolarToggleGroupProps extends HTMLAttributes<HTMLDivElement> {
   label: string;
@@ -26,7 +26,7 @@ export type SolarAriaCurrent = "page" | "step" | "location" | "date" | "time" | 
 
 export interface SolarToggleButtonProps
   extends Omit<
-    ButtonHTMLAttributes<HTMLButtonElement>,
+    ComponentPropsWithRef<"button">,
     "aria-pressed" | "aria-expanded" | "aria-current"
   > {
   /** Which ARIA state attribute to expose (defaults to `"pressed"`). */
@@ -48,6 +48,7 @@ export function SolarToggleButton({
   currentValue = "true",
   type = "button",
   children,
+  ref,
   ...rest
 }: SolarToggleButtonProps) {
   const ariaStateProps =
@@ -58,7 +59,7 @@ export function SolarToggleButton({
         : { "aria-pressed": active ?? false };
 
   return (
-    <button {...rest} {...ariaStateProps} type={type}>
+    <button {...rest} {...ariaStateProps} ref={ref} type={type}>
       {children}
     </button>
   );

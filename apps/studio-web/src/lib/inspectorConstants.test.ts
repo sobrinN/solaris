@@ -3,9 +3,13 @@ import { describe, it } from "node:test";
 import {
   CAPTION_FONTS,
   CAPTION_PRESETS,
+  formatHighpassHz,
   getCaptionFontOptions,
+  normalizeHighpassHz,
+  normalizePresenceDb,
   resolveCaptionFontFamily,
   resolveCaptionFontForPreset,
+  resolveColorEffectValue,
   resolveSelectedCaptionFont,
 } from "./inspectorConstants.ts";
 
@@ -119,5 +123,78 @@ describe("resolveCaptionFontForPreset and legacy select options", () => {
       "Inter",
       "JetBrains Mono",
     ]);
+  });
+});
+
+describe("Audio and Color Grade slider value helpers", () => {
+  it("maps highpass_hz <= 0 to null and formats disabled values as Off", () => {
+    assert.equal(normalizeHighpassHz(0), null);
+    assert.equal(normalizeHighpassHz(-10), null);
+    assert.equal(normalizeHighpassHz(5), 5);
+    assert.equal(normalizeHighpassHz(80), 80);
+
+    assert.equal(formatHighpassHz(null), "Off");
+    assert.equal(formatHighpassHz(undefined), "Off");
+    assert.equal(formatHighpassHz(0), "Off");
+    assert.equal(formatHighpassHz(-5), "Off");
+    assert.equal(formatHighpassHz(80), "80");
+    assert.equal(formatHighpassHz(84.6), "85");
+  });
+
+  it("maps presence_db with |value| < 0.05 to null and preserves values at or beyond threshold", () => {
+    assert.equal(normalizePresenceDb(0), null);
+    assert.equal(normalizePresenceDb(0.049), null);
+    assert.equal(normalizePresenceDb(-0.049), null);
+    assert.equal(normalizePresenceDb(0.05), 0.05);
+    assert.equal(normalizePresenceDb(-0.05), -0.05);
+    assert.equal(normalizePresenceDb(2.5), 2.5);
+    assert.equal(normalizePresenceDb(-3.0), -3.0);
+  });
+
+  it("resolves vignette and grain with effectiveGrade fallback when grade value is <= 0.001", () => {
+    assert.equal(
+      resolveColorEffectValue(
+        { vignette: 0, grain: 0 },
+        { vignette: 0.35, grain: 0.2 },
+        "vignette",
+      ),
+      0.35,
+    );
+    assert.equal(
+      resolveColorEffectValue(
+        { vignette: 0.001, grain: undefined },
+        { vignette: 0.4, grain: 0.15 },
+        "vignette",
+      ),
+      0.4,
+    );
+    assert.equal(
+      resolveColorEffectValue(
+        { vignette: 0.001, grain: undefined },
+        { vignette: 0.4, grain: 0.15 },
+        "grain",
+      ),
+      0.15,
+    );
+    assert.equal(
+      resolveColorEffectValue(
+        { vignette: 0.25, grain: 0.002 },
+        { vignette: 0.4, grain: 0.15 },
+        "vignette",
+      ),
+      0.25,
+    );
+    assert.equal(
+      resolveColorEffectValue(
+        { vignette: 0.25, grain: 0.002 },
+        { vignette: 0.4, grain: 0.15 },
+        "grain",
+      ),
+      0.002,
+    );
+    assert.equal(
+      resolveColorEffectValue({}, {}, "vignette"),
+      0,
+    );
   });
 });

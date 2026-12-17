@@ -1,4 +1,4 @@
-import type { CaptionPreset } from "@solaris/engine-client";
+import type { CaptionPreset, ColorGrade } from "@solaris/engine-client";
 
 export const CAPTION_PRESETS: Array<{ id: CaptionPreset; label: string }> = [
   { id: "neon_glow", label: "Neon Glow" },
@@ -111,3 +111,28 @@ export const SLIDER_COMMIT_KEYS = new Set([
   "PageUp",
   "PageDown",
 ]);
+
+/** Maps non-positive highpass frequencies to `null` (disabled). */
+export function normalizeHighpassHz(value: number): number | null {
+  return value <= 0 ? null : value;
+}
+
+/** Formats highpass frequency for the Audio inspector readout (`"Off"` when disabled). */
+export function formatHighpassHz(value: number | null | undefined): string {
+  return value && value > 0 ? `${Math.round(value)}` : "Off";
+}
+
+/** Maps near-zero presence EQ values (`|dB| < 0.05`) to `null` (neutral/disabled). */
+export function normalizePresenceDb(value: number): number | null {
+  return Math.abs(value) < 0.05 ? null : value;
+}
+
+/** Resolves `vignette` or `grain` with fallback to `effectiveGrade` when `grade[field] <= 0.001`. */
+export function resolveColorEffectValue(
+  grade: Pick<ColorGrade, "vignette" | "grain">,
+  effectiveGrade: Pick<ColorGrade, "vignette" | "grain">,
+  field: "vignette" | "grain",
+): number {
+  const rawVal = grade[field] ?? 0;
+  return rawVal > 0.001 ? rawVal : (effectiveGrade[field] ?? 0);
+}
