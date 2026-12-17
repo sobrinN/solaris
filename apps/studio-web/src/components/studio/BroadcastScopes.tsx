@@ -80,7 +80,7 @@ export const BroadcastScopes = memo(function BroadcastScopes({
       ctx.lineTo(w - padR, y);
       ctx.stroke();
       if (ire === "50") ctx.setLineDash([]);
-      ctx.fillStyle = "rgba(247,245,239,0.38)";
+      ctx.fillStyle = "#968f86";
       ctx.fillText(ire, padL - 5, y);
     }
 
