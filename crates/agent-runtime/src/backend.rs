@@ -212,6 +212,15 @@ pub trait SolarisBackend: Send + Sync {
         })
     }
 
+    /// Resolve an already-materialized local or cached readable path through the
+    /// backend's confined `AssetStorage` boundary without triggering remote downloads.
+    fn resolve_existing_readable_path(
+        &self,
+        raw_path: &str,
+    ) -> BoxFuture<'_, Result<std::path::PathBuf, AgentError>> {
+        self.resolve_readable_path(raw_path)
+    }
+
     /// Fast single-clip Chromium CDP preflight audit used for live inspection while Gfx agents build.
     fn audit_gfx_clip_via_chromium(
         &self,
