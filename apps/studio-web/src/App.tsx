@@ -5,7 +5,7 @@ import {
   useEffect,
   useRef,
   useState,
-  type FormEvent,
+  type SyntheticEvent,
 } from "react";
 import { Lock, KeyRound } from "lucide-react";
 import {
@@ -357,7 +357,7 @@ export function App() {
     }
   }, [authRequired]);
 
-  const handleEngineSignIn = async (e: FormEvent) => {
+  const handleEngineSignIn = async (e: SyntheticEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!client || !authTokenInput.trim() || authSubmitting) return;
     setAuthSubmitting(true);
