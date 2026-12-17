@@ -16,6 +16,23 @@ export interface StudioGridLayout {
   inspectorPx: number;
 }
 
+export const SCOPES_MIN_VIEWPORT_WIDTH = 1280;
+
+/**
+ * Single source of truth for whether the Broadcast Scopes column is visible.
+ * Matches the Tailwind `xl:` breakpoint (>= 1280px) used by `StudioWorkspace`.
+ */
+export function areScopesVisible(
+  scopesOpen: boolean,
+  viewportWidth: number,
+): boolean {
+  return (
+    scopesOpen &&
+    Number.isFinite(viewportWidth) &&
+    viewportWidth >= SCOPES_MIN_VIEWPORT_WIDTH
+  );
+}
+
 /**
  * Computes exact pixel column tracks for the desktop Studio grid across
  * 9:16, 1:1, 16:9, and Source Monitor modes so Program stays horizontally
@@ -37,8 +54,8 @@ export function computeStudioGridLayout(
     return null;
   }
 
-  const isXl = bpWidth >= 1280;
-  const showScopes = isXl && scopesOpen;
+  const isXl = bpWidth >= SCOPES_MIN_VIEWPORT_WIDTH;
+  const showScopes = areScopesVisible(scopesOpen, bpWidth);
   const gapPx = 8;
   const gapsTotal = showScopes ? 24 : 16;
   const scopesPx = showScopes
