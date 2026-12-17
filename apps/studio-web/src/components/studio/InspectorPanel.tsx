@@ -42,6 +42,7 @@ import { CompactTabButton } from "../ui/CompactTabButton";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 import { SolarField } from "../ui/SolarField";
+import { SolarNumericInput } from "../ui/SolarNumericInput";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
@@ -763,45 +764,34 @@ export const InspectorPanel = memo(function InspectorPanel({
                   >
                     {label}
                   </span>
-                  <div className="relative">
-                    <input
-                      type="number"
-                      step="0.1"
-                      min={minVal}
-                      disabled={selectedClipLocked}
-                      aria-label={`${label} seconds`}
-                      value={timingDrafts[field]}
-                      onFocus={() => {
-                        editingTimingFieldRef.current = field;
-                        setActiveTimingField(field);
-                      }}
-                      onChange={(e) =>
-                        setTimingDrafts((prev) => ({ ...prev, [field]: e.target.value }))
-                      }
-                      onBlur={(e) => {
+                  <SolarNumericInput
+                    density="default"
+                    step="0.1"
+                    min={minVal}
+                    disabled={selectedClipLocked}
+                    aria-label={`${label} seconds`}
+                    value={timingDrafts[field]}
+                    active={isActive}
+                    suffix="s"
+                    onFocus={() => {
+                      editingTimingFieldRef.current = field;
+                      setActiveTimingField(field);
+                    }}
+                    onChange={(e) =>
+                      setTimingDrafts((prev) => ({ ...prev, [field]: e.target.value }))
+                    }
+                    onBlur={(e) => {
+                      editingTimingFieldRef.current = null;
+                      commitTimingField(field, e.currentTarget.value);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
                         editingTimingFieldRef.current = null;
                         commitTimingField(field, e.currentTarget.value);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          editingTimingFieldRef.current = null;
-                          commitTimingField(field, e.currentTarget.value);
-                        }
-                      }}
-                      className={`tabular-nums w-full rounded-lg border bg-carbono py-1 pr-4 pl-2 text-caption text-areia outline-none transition-colors disabled:opacity-45 motion-reduce:transition-none ${
-                        isActive
-                          ? "border-laranja-criacao/65 focus:border-laranja-criacao"
-                          : "border-border-control focus:border-laranja-criacao"
-                      }`}
-                    />
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2 text-3xs text-text-muted"
-                    >
-                      s
-                    </span>
-                  </div>
+                      }
+                    }}
+                  />
                 </label>
               );
             })}
