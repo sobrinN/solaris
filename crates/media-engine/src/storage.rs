@@ -12,6 +12,11 @@ pub trait AssetStorage: Send + Sync {
         "local_fs"
     }
     fn resolve_readable_path(&self, raw_path: &str) -> Result<PathBuf, MediaError>;
+    /// Resolves an already-materialized local or cached readable path without
+    /// triggering remote downloads, cache eviction, or cache LRU mtime updates.
+    fn resolve_existing_readable_path(&self, raw_path: &str) -> Result<PathBuf, MediaError> {
+        self.resolve_readable_path(raw_path)
+    }
     fn save_bytes(&self, relative_key: &str, bytes: &[u8]) -> Result<PathBuf, MediaError>;
     fn sync_file(&self, _relative_key: &str, local_path: &Path) -> Result<String, MediaError> {
         Ok(local_path.to_string_lossy().to_string())

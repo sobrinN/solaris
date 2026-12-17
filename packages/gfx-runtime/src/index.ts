@@ -1,3 +1,3 @@
 export * from "./tokens.js";
-export * from "./compile.js";
+export * from "./compileCore.js";
 export * from "./schema.js";

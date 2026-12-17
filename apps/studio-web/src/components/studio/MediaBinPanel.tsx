@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { memo, useRef, useState } from "react";
 import {
   Captions,
   Film,
@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { CaptionPreset, MediaAsset } from "@solaris/engine-client";
 import { formatCompactDuration } from "../../lib/timelineFormat";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
 
 export interface MediaBinPanelProps {
@@ -28,7 +29,7 @@ export interface MediaBinPanelProps {
   onUpdateRole: (mediaId: string, roleHint: string) => Promise<void>;
   onTranscribe: (mediaId: string) => Promise<void>;
   onAutoCaptions: (media: MediaAsset) => Promise<void>;
-  onDeleteMedia: (mediaId: string) => Promise<void>;
+  onDeleteMedia: (mediaId: string) => Promise<boolean | void>;
   captionPreset?: CaptionPreset;
 }
 
@@ -52,7 +53,7 @@ function KindIcon({ kind, roleHint }: { kind: MediaAsset["kind"]; roleHint: stri
   return <Film className="h-3.5 w-3.5 text-track-v1" />;
 }
 
-export function MediaBinPanel({
+export const MediaBinPanel = memo(function MediaBinPanel({
   mediaPool,
   selectedMediaId,
   importing,
@@ -68,7 +69,31 @@ export function MediaBinPanel({
   onDeleteMedia,
 }: MediaBinPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const importButtonRef = useRef<HTMLButtonElement | null>(null);
+  const emptyStateButtonRef = useRef<HTMLButtonElement | null>(null);
+  const removeButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const [dragActive, setDragActive] = useState(false);
+
+  const handleDeleteClick = async (
+    mediaId: string,
+    index: number,
+    triggerEl: HTMLButtonElement,
+  ) => {
+    const nextMediaId = mediaPool[index + 1]?.id ?? null;
+    const prevMediaId = mediaPool[index - 1]?.id ?? null;
+    const deleted = await onDeleteMedia(mediaId);
+    if (deleted === false) return;
+    scheduleFocusHandoff(
+      [
+        nextMediaId ? () => removeButtonRefs.current.get(nextMediaId) : null,
+        prevMediaId ? () => removeButtonRefs.current.get(prevMediaId) : null,
+        () => emptyStateButtonRef.current,
+        () => importButtonRef.current,
+      ],
+      { removedControl: triggerEl },
+    );
+  };
 
   const handleFiles = (list: FileList | null) => {
     if (!list || list.length === 0) return;
@@ -106,14 +131,15 @@ export function MediaBinPanel({
       />
 
       <div className="flex items-center justify-between gap-2 border-b border-areia/[0.08] px-3 py-2">
-        <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/60">
+        <div className="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
           Project Media ({mediaPool.length})
         </div>
         <button
+          ref={importButtonRef}
           type="button"
           disabled={importing}
           onClick={() => fileInputRef.current?.click()}
-          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-laranja-criacao/40 bg-laranja-criacao/15 px-2.5 text-[10px] font-semibold text-areia transition-colors hover:bg-laranja-criacao/25 disabled:opacity-45 motion-reduce:transition-none"
+          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-laranja-criacao/40 bg-laranja-criacao/15 px-2.5 text-2xs font-semibold text-areia transition-colors hover:bg-laranja-criacao/25 disabled:opacity-45 motion-reduce:transition-none"
         >
           {importing ? (
             <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
@@ -131,18 +157,19 @@ export function MediaBinPanel({
       >
         {mediaPool.length === 0 ? (
           <button
+            ref={emptyStateButtonRef}
             type="button"
             onClick={() => fileInputRef.current?.click()}
             className="flex w-full flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-areia/20 bg-void/45 px-4 py-8 text-center transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
           >
             <Upload className="h-5 w-5 text-amarelo-ideias" />
             <p className="text-xs font-medium text-areia">Drop video, audio, or images here</p>
-            <p className="text-[10px] text-areia/50">
+            <p className="text-2xs text-areia/50">
               Drag media onto any timeline track or transcribe with Whisper for synced captions
             </p>
           </button>
         ) : (
-          mediaPool.map((media) => {
+          mediaPool.map((media, mediaIndex) => {
             const isSelected = selectedMediaId === media.id;
             const intel = media.intelligence;
             const hasSpeechCapable =
@@ -183,10 +210,10 @@ export function MediaBinPanel({
                       <KindIcon kind={media.kind} roleHint={media.role_hint} />
                     </span>
                     <span className="min-w-0">
-                      <span className="block truncate text-[11px] font-semibold text-areia">
+                      <span className="block truncate text-caption font-semibold text-areia">
                         {media.name}
                       </span>
-                      <span className="flex flex-wrap items-center gap-1.5 text-[10px] tabular-nums text-areia/55">
+                      <span className="flex flex-wrap items-center gap-1.5 text-2xs tabular-nums text-areia/55">
                         {dims && <span>{dims}</span>}
                         {fpsLabel && <span>· {fpsLabel}</span>}
                         {durLabel && <span>· {durLabel}</span>}
@@ -194,7 +221,7 @@ export function MediaBinPanel({
                           <span className="text-amarelo-ideias">Analyzing…</span>
                         )}
                         {intel.is_log_footage && (
-                          <span className="rounded bg-amarelo-ideias/15 px-1 text-[9px] font-semibold text-amarelo-ideias">
+                          <span className="rounded bg-amarelo-ideias/15 px-1 text-3xs font-semibold text-amarelo-ideias">
                             LOG
                           </span>
                         )}
@@ -203,9 +230,16 @@ export function MediaBinPanel({
                   </button>
 
                   <CompactIconButton
+                    ref={(el) => {
+                      if (el) {
+                        removeButtonRefs.current.set(media.id, el);
+                      } else {
+                        removeButtonRefs.current.delete(media.id);
+                      }
+                    }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void onDeleteMedia(media.id);
+                      void handleDeleteClick(media.id, mediaIndex, e.currentTarget);
                     }}
                     aria-label={`Remove ${media.name} from project`}
                     title="Remove media from project"
@@ -221,7 +255,7 @@ export function MediaBinPanel({
                     value={media.role_hint}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) => void onUpdateRole(media.id, e.target.value)}
-                    className="solaris-focus-ring h-6 rounded-md border border-border-control bg-carbono px-1.5 text-[10px] text-areia/85"
+                    className="solaris-focus-ring h-6 rounded-md border border-border-control bg-carbono px-1.5 text-2xs text-areia/85"
                   >
                     {ROLE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -238,7 +272,7 @@ export function MediaBinPanel({
                         onPreviewInSource(media.id);
                       }}
                       title="Inspect clip & IN/OUT trim"
-                      className="h-6 rounded-md border border-areia/12 bg-void/70 px-2 text-[10px] font-medium text-areia/80 hover:bg-accent hover:text-areia"
+                      className="h-6 rounded-md border border-areia/12 bg-void/70 px-2 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia"
                     >
                       Inspect
                     </button>
@@ -250,7 +284,7 @@ export function MediaBinPanel({
                       e.stopPropagation();
                       void onAddToTimeline(media);
                     }}
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/14 bg-carbono px-2 text-[10px] font-medium text-areia hover:border-laranja-criacao/50 hover:bg-accent"
+                    className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/14 bg-carbono px-2 text-2xs font-medium text-areia hover:border-laranja-criacao/50 hover:bg-accent"
                   >
                     <Plus className="h-3 w-3 text-amarelo-ideias" />
                     <span>Timeline</span>
@@ -266,7 +300,7 @@ export function MediaBinPanel({
                           void onTranscribe(media.id);
                         }}
                         title="Run Whisper / STT transcription"
-                        className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/12 bg-void/70 px-2 text-[10px] font-medium text-areia/80 hover:bg-accent hover:text-areia disabled:opacity-45"
+                        className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/12 bg-void/70 px-2 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia disabled:opacity-45"
                       >
                         {isTranscribing ? (
                           <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
@@ -288,7 +322,7 @@ export function MediaBinPanel({
                           void onAutoCaptions(media);
                         }}
                         title="Transcribe if needed and place word-synced captions on T1"
-                        className="inline-flex h-6 items-center gap-1 rounded-md border border-track-t1/40 bg-track-t1/15 px-2 text-[10px] font-medium text-areia hover:bg-track-t1/25 disabled:opacity-45"
+                        className="inline-flex h-6 items-center gap-1 rounded-md border border-track-t1/40 bg-track-t1/15 px-2 text-2xs font-medium text-areia hover:bg-track-t1/25 disabled:opacity-45"
                       >
                         <Captions className="h-3 w-3 text-amarelo-ideias" />
                         <span>Captions</span>
@@ -303,4 +337,4 @@ export function MediaBinPanel({
       </div>
     </div>
   );
-}
+});

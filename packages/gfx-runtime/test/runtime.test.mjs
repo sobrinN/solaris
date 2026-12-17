@@ -2,9 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   brandTokensToCss,
-  buildSandboxedGfxDoc,
+  buildBundledFontsCss,
+  buildSandboxedGfxDocCore,
   escapeHtml,
   extractPropFields,
+  selectBundledFontIds,
 } from "../dist/index.js";
 
 test("escapes HTML in interpolated props, resolves nested keys, and sanitizes brand CSS tokens", () => {
@@ -25,13 +27,14 @@ test("escapes HTML in interpolated props, resolves nested keys, and sanitizes br
   assert.doesNotMatch(css, /--brand-bg: #080404;/);
   assert.doesNotMatch(css, /\/\*|\*\//);
 
-  const doc = buildSandboxedGfxDoc({
+  const doc = buildSandboxedGfxDocCore({
     htmlSource: "<div>{{headline}} · {{meta.author}}</div>",
     props: { headline: "<b>Bold</b>", meta: { author: "@solaris" } },
     brandTokens: tokens,
     durationSec: 3.0,
     initialTimeSec: 1.2,
     fontCss: "@font-face { font-family: 'Test'; } </sty</stylele><script>alert(1)</script>",
+    gsapSource: "",
   });
   assert.match(doc, /Content-Security-Policy/);
   assert.match(doc, /default-src 'none'/);
@@ -66,7 +69,7 @@ test("extractPropFields maps schema types, defaults, and color fallbacks", () =>
   assert.equal(fields[5].value, '{"rank":1}');
 });
 
-test("buildSandboxedGfxDoc sanitizes NaN timings, re-seeks on DOMContentLoaded/load, and validates ev.source", () => {
+test("buildSandboxedGfxDocCore sanitizes NaN timings, re-seeks on DOMContentLoaded/load, and validates ev.source", () => {
   const tokens = {
     bg: "#080404",
     surface: "#1A0E0E",
@@ -76,12 +79,13 @@ test("buildSandboxedGfxDoc sanitizes NaN timings, re-seeks on DOMContentLoaded/l
     font_display: "Space Grotesk",
     font_body: "Inter",
   };
-  const doc = buildSandboxedGfxDoc({
+  const doc = buildSandboxedGfxDocCore({
     htmlSource: "<div>{{title}}</div>",
     props: { title: "Solaris" },
     brandTokens: tokens,
     durationSec: Number.NaN,
     initialTimeSec: Number.NaN,
+    gsapSource: "",
   });
 
   assert.match(doc, /const DURATION = 3;/);
@@ -140,9 +144,9 @@ test("extractPropFields handles null props, null values falling back to defaults
   assert.equal(parsed.find((f) => f.key === "flagNull")?.value, true);
 });
 
-test("buildSandboxedGfxDoc exposes __solarisDuration and scales seek time proportionally to data-duration", async () => {
+test("buildSandboxedGfxDocCore exposes __solarisDuration and scales seek time proportionally to data-duration", async () => {
   const vm = await import("node:vm");
-  const doc = buildSandboxedGfxDoc({
+  const doc = buildSandboxedGfxDocCore({
     htmlSource: '<div class="clip" data-start="0" data-duration="2.5">Hello</div>',
     props: {},
     brandTokens: {
@@ -156,6 +160,7 @@ test("buildSandboxedGfxDoc exposes __solarisDuration and scales seek time propor
     },
     durationSec: 5.0,
     initialTimeSec: 0,
+    gsapSource: "",
   });
 
   assert.match(doc, /window\.__solarisDuration = DURATION/);
@@ -194,9 +199,9 @@ test("buildSandboxedGfxDoc exposes __solarisDuration and scales seek time propor
   ]);
 });
 
-test("buildSandboxedGfxDoc auto-tracks gsap.timeline in __solarisAutoTimelines and deduplicates seeks", async () => {
+test("buildSandboxedGfxDocCore auto-tracks gsap.timeline in __solarisAutoTimelines and deduplicates seeks", async () => {
   const vm = await import("node:vm");
-  const doc = buildSandboxedGfxDoc({
+  const doc = buildSandboxedGfxDocCore({
     htmlSource:
       '<div class="clip" data-start="0" data-duration="4">' +
       '<script>const tl = gsap.timeline({ paused: true });</script></div>',
@@ -212,6 +217,7 @@ test("buildSandboxedGfxDoc auto-tracks gsap.timeline in __solarisAutoTimelines a
     },
     durationSec: 4.0,
     initialTimeSec: 0,
+    gsapSource: "",
   });
 
   const scripts = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
@@ -273,21 +279,36 @@ test("buildSandboxedGfxDoc auto-tracks gsap.timeline in __solarisAutoTimelines a
   assert.ok(autoOnly);
 });
 
-test("buildSandboxedGfxDoc selectively embeds only referenced offline @font-face declarations", () => {
-  const allReferencedDoc = buildSandboxedGfxDoc({
-    htmlSource:
-      '<div class="clip" data-start="0" data-duration="2" style="font-family:\'JetBrains Mono\',monospace">Fonts</div>',
+test("buildSandboxedGfxDocCore selectively embeds only referenced offline @font-face declarations", () => {
+  const stubFontBase64 = {
+    sora: "U09SQQ==",
+    "instrument-serif-normal": "SU5TVFJV",
+    "instrument-serif-italic": "SU5TVFJJ",
+    inter: "SU5URVI=",
+    "jetbrains-mono": "SkVUU00=",
+  };
+
+  const allReferencedHtml =
+    '<div class="clip" data-start="0" data-duration="2" style="font-family:\'JetBrains Mono\',monospace">Fonts</div>';
+  const allReferencedTokens = {
+    bg: "#080404",
+    surface: "#1A0E0E",
+    ink: "#F7F5EF",
+    accent: "#F05A00",
+    accent_secondary: "#F7B733",
+    font_display: "Instrument Serif",
+    font_body: "Inter",
+  };
+  const allReferencedDoc = buildSandboxedGfxDocCore({
+    htmlSource: allReferencedHtml,
     props: {},
-    brandTokens: {
-      bg: "#080404",
-      surface: "#1A0E0E",
-      ink: "#F7F5EF",
-      accent: "#F05A00",
-      accent_secondary: "#F7B733",
-      font_display: "Instrument Serif",
-      font_body: "Inter",
-    },
+    brandTokens: allReferencedTokens,
     durationSec: 2.0,
+    bundledFontsCss: buildBundledFontsCss(
+      selectBundledFontIds(allReferencedHtml, allReferencedTokens),
+      stubFontBase64,
+    ),
+    gsapSource: "",
   });
 
   const expectedFaces = [
@@ -306,19 +327,26 @@ test("buildSandboxedGfxDoc selectively embeds only referenced offline @font-face
     assert.match(allReferencedDoc, re, `missing @font-face for ${face.family} (${face.style})`);
   }
 
-  const soraOnlyDoc = buildSandboxedGfxDoc({
-    htmlSource: '<div class="clip" data-start="0" data-duration="2">Simple Sora clip</div>',
+  const soraOnlyHtml = '<div class="clip" data-start="0" data-duration="2">Simple Sora clip</div>';
+  const soraOnlyTokens = {
+    bg: "#080404",
+    surface: "#1A0E0E",
+    ink: "#F7F5EF",
+    accent: "#F05A00",
+    accent_secondary: "#F7B733",
+    font_display: "Sora",
+    font_body: "Sora",
+  };
+  const soraOnlyDoc = buildSandboxedGfxDocCore({
+    htmlSource: soraOnlyHtml,
     props: {},
-    brandTokens: {
-      bg: "#080404",
-      surface: "#1A0E0E",
-      ink: "#F7F5EF",
-      accent: "#F05A00",
-      accent_secondary: "#F7B733",
-      font_display: "Sora",
-      font_body: "Sora",
-    },
+    brandTokens: soraOnlyTokens,
     durationSec: 2.0,
+    bundledFontsCss: buildBundledFontsCss(
+      selectBundledFontIds(soraOnlyHtml, soraOnlyTokens),
+      stubFontBase64,
+    ),
+    gsapSource: "",
   });
   assert.match(soraOnlyDoc, /font-family:\s*"Sora"/);
   assert.doesNotMatch(soraOnlyDoc, /font-family:\s*"Instrument Serif"/);
@@ -326,7 +354,7 @@ test("buildSandboxedGfxDoc selectively embeds only referenced offline @font-face
   assert.doesNotMatch(soraOnlyDoc, /font-family:\s*"JetBrains Mono"/);
 });
 
-test("lightweight subpath exports work without vendorAssets and match buildSandboxedGfxDoc", async () => {
+test("lightweight subpath exports work and match root exports", async () => {
   const [compileMod, schemaMod, tokensMod] = await Promise.all([
     import("@solaris/gfx-runtime/compile"),
     import("@solaris/gfx-runtime/schema"),

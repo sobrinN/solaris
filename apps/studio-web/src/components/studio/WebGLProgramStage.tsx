@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Sparkles } from "lucide-react";
 import type {
   BrandTokens,
@@ -10,9 +10,17 @@ import type {
   ParsedCubeLut,
   SolarisEngineClient,
 } from "@solaris/engine-client";
-import { escapeHtml } from "@solaris/gfx-runtime/compile";
 import { computeClipSourceTiming } from "../../lib/clipSpeed";
 import { resolveEffectiveColorGrade } from "../../lib/colorLooks";
+import {
+  buildActiveGfxPlan,
+  compileActiveGfxIncremental,
+  computeBrandFontCssDigest,
+  GfxClipCompileCache,
+  reconcileCompiledGfxMap,
+  resolveCachedGfxMap,
+  type CompiledGfxDoc,
+} from "../../lib/gfxCompileCache";
 import { resolveCaptionFontFamily } from "../../lib/inspectorConstants";
 import type { StageOverlayClip } from "../../lib/overlayLayers";
 import { usePlayheadSelector, type PlayheadStore } from "../../lib/playheadStore";
@@ -20,6 +28,7 @@ import {
   formatGfxOverlayTitle,
   formatProgramStageAriaLabel,
 } from "../../lib/studioAccessibility";
+import { WebGLTexturePool } from "../../lib/webglTexturePool";
 import type { SampledPixelFrame } from "./BroadcastScopes";
 import { SandboxedGfxFrame } from "./SandboxedGfxFrame";
 
@@ -210,10 +219,17 @@ void main() {
   outColor = vec4(col, texel.a * clamp(u_opacity, 0.0, 1.0));
 }`;
 
+type VideoWithFrameCallback = HTMLVideoElement & {
+  requestVideoFrameCallback?: (
+    callback: (now: DOMHighResTimeStamp, metadata: unknown) => void,
+  ) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
 interface CachedGL {
   gl: WebGL2RenderingContext;
   prog: WebGLProgram;
-  tex: WebGLTexture;
+  texturePool: WebGLTexturePool;
   lutTex: WebGLTexture;
   hasLut: boolean;
   lutSize: number;
@@ -222,7 +238,7 @@ interface CachedGL {
   uniforms: Record<string, WebGLUniformLocation | null>;
 }
 
-export function WebGLProgramStage({
+export const WebGLProgramStage = memo(function WebGLProgramStage({
   client,
   width,
   height,
@@ -241,6 +257,8 @@ export function WebGLProgramStage({
 }: WebGLProgramStageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
+  const videoFrameCounterRef = useRef<Record<string, number>>({});
+  const videoFrameCallbackCleanupRef = useRef<Record<string, () => void>>({});
   const pendingVideoSeekRef = useRef<Record<string, number>>({});
   const imgRefs = useRef<Record<string, HTMLImageElement | null>>({});
   const iframeRefs = useRef<Record<string, HTMLIFrameElement | null>>({});
@@ -289,6 +307,7 @@ export function WebGLProgramStage({
     if (!canvas) return;
     const onLost = (e: Event) => {
       e.preventDefault();
+      glStateRef.current?.texturePool.resetOnContextLost();
       glStateRef.current = null;
     };
     const onRestored = () => {
@@ -356,12 +375,7 @@ export function WebGLProgramStage({
     gl.enableVertexAttribArray(loc);
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
-    const tex = gl.createTexture()!;
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const texturePool = new WebGLTexturePool(gl);
 
     const lutTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_3D, lutTex);
@@ -419,7 +433,7 @@ export function WebGLProgramStage({
     glStateRef.current = {
       gl,
       prog,
-      tex,
+      texturePool,
       lutTex,
       hasLut: false,
       lutSize: 1,
@@ -433,7 +447,7 @@ export function WebGLProgramStage({
       gl.deleteProgram(prog);
       gl.deleteShader(vs);
       gl.deleteShader(fs);
-      gl.deleteTexture(tex);
+      texturePool.dispose();
       gl.deleteTexture(lutTex);
       glStateRef.current = null;
     };
@@ -443,8 +457,17 @@ export function WebGLProgramStage({
     const state = glStateRef.current;
     const canvas = canvasRef.current;
     if (!state || !canvas) return;
-    const { gl, prog, tex, lutTex, hasLut, lutSize, domainMin, domainMax, uniforms } =
-      state;
+    const {
+      gl,
+      prog,
+      texturePool,
+      lutTex,
+      hasLut,
+      lutSize,
+      domainMin,
+      domainMax,
+      uniforms,
+    } = state;
 
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.clearColor(0.031, 0.016, 0.016, 1.0);
@@ -490,31 +513,53 @@ export function WebGLProgramStage({
     for (const layer of currentLayers) {
       const key = `${layer.trackId}:${layer.clip.id}`;
       let source: TexImageSource | null = null;
+      let srcWidth = 0;
+      let srcHeight = 0;
       let srcAspect = width / Math.max(1, height);
+      let videoFrameMarker: number | null = null;
+      let videoCurrentTime: number | null = null;
 
       if (layer.media.kind === "video") {
         const vid = videoRefs.current[key];
-        if (vid && vid.readyState >= 2) {
+        if (vid && vid.readyState >= 2 && vid.videoWidth > 0 && vid.videoHeight > 0) {
           source = vid;
-          if (vid.videoWidth > 0 && vid.videoHeight > 0) {
-            srcAspect = vid.videoWidth / vid.videoHeight;
+          srcWidth = vid.videoWidth;
+          srcHeight = vid.videoHeight;
+          srcAspect = srcWidth / srcHeight;
+          const hasFrameCallback =
+            typeof (vid as VideoWithFrameCallback).requestVideoFrameCallback ===
+            "function";
+          if (hasFrameCallback) {
+            videoFrameMarker = videoFrameCounterRef.current[key] ?? 0;
+          } else {
+            videoCurrentTime = vid.currentTime;
           }
         }
       } else if (layer.media.kind === "image") {
         const img = imgRefs.current[key];
-        if (img && img.complete && img.naturalWidth > 0) {
+        if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
           source = img;
-          srcAspect = img.naturalWidth / img.naturalHeight;
+          srcWidth = img.naturalWidth;
+          srcHeight = img.naturalHeight;
+          srcAspect = srcWidth / srcHeight;
         }
       }
 
-      if (!source) continue;
+      if (!source || (layer.media.kind !== "video" && layer.media.kind !== "image")) {
+        continue;
+      }
 
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      try {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-      } catch {
+      const uploadResult = texturePool.bindAndUpload({
+        key,
+        kind: layer.media.kind,
+        source,
+        width: srcWidth,
+        height: srcHeight,
+        url: layer.url,
+        videoFrameMarker,
+        videoCurrentTime,
+      });
+      if (uploadResult.action === "error" || !uploadResult.texture) {
         continue;
       }
 
@@ -568,6 +613,68 @@ export function WebGLProgramStage({
 
   const drawCurrentFrameRef = useRef(drawCurrentFrame);
   drawCurrentFrameRef.current = drawCurrentFrame;
+
+  const markLayerDirty = useCallback((key: string) => {
+    glStateRef.current?.texturePool.markDirty(key);
+  }, []);
+
+  const attachVideoElement = useCallback(
+    (key: string, el: HTMLVideoElement | null) => {
+      const prevEl = videoRefs.current[key] ?? null;
+      if (prevEl === el) return;
+
+      videoFrameCallbackCleanupRef.current[key]?.();
+      delete videoFrameCallbackCleanupRef.current[key];
+
+      videoRefs.current[key] = el;
+      if (!el) {
+        delete pendingVideoSeekRef.current[key];
+        delete videoFrameCounterRef.current[key];
+        return;
+      }
+
+      glStateRef.current?.texturePool.markDirty(key);
+
+      const videoWithCb = el as VideoWithFrameCallback;
+      if (typeof videoWithCb.requestVideoFrameCallback === "function") {
+        let active = true;
+        let handle = 0;
+        const onFrame = () => {
+          if (!active) return;
+          videoFrameCounterRef.current[key] =
+            (videoFrameCounterRef.current[key] ?? 0) + 1;
+          glStateRef.current?.texturePool.markDirty(key);
+          handle = videoWithCb.requestVideoFrameCallback!(onFrame);
+        };
+        handle = videoWithCb.requestVideoFrameCallback(onFrame);
+        videoFrameCallbackCleanupRef.current[key] = () => {
+          active = false;
+          videoWithCb.cancelVideoFrameCallback?.(handle);
+        };
+      }
+    },
+    [],
+  );
+
+  // Cancel any active requestVideoFrameCallback listeners on unmount
+  useEffect(() => {
+    return () => {
+      for (const cancel of Object.values(videoFrameCallbackCleanupRef.current)) {
+        cancel();
+      }
+      videoFrameCallbackCleanupRef.current = {};
+    };
+  }, []);
+
+  // Prune pooled WebGL textures when active visual layers change
+  useEffect(() => {
+    const state = glStateRef.current;
+    if (!state) return;
+    const activeKeys = new Set(
+      playableLayers.map((layer) => `${layer.trackId}:${layer.clip.id}`),
+    );
+    state.texturePool.pruneActiveKeys(activeKeys);
+  }, [playableLayers, glRestoreSeq]);
 
   // Upload 3D LUT into native WebGL2 TEXTURE_3D ONLY when LUT or GL context changes
   useEffect(() => {
@@ -800,49 +907,64 @@ export function WebGLProgramStage({
     syncGfxIframesAt(playheadStore.getTime());
   }, [playheadStore, normalizedGfxClips, syncGfxIframesAt]);
 
-  // Stable GFX srcDoc generation (includes trackId & start_sec so moved clips re-sync cleanly)
-  const gfxKeySignature = normalizedGfxClips
-    .map(({ trackId, clip: c }) => {
-      const gfx = c.payload.kind === "gfx" ? c.payload.gfx : null;
-      return `${trackId}:${c.id}:${c.start_sec}:${c.duration_sec}:${c.label}:${gfx?.inline_html ?? ""}:${JSON.stringify(gfx?.props ?? {})}`;
-    })
-    .join("|");
+  // Per-clip incremental GFX compilation cache (excludes start_sec & trackId; seeks use postMessage)
+  const brandTokensKey = useMemo(() => JSON.stringify(brandTokens), [brandTokens]);
+  const brandFontCssDigest = useMemo(
+    () => computeBrandFontCssDigest(brandFontCss),
+    [brandFontCss],
+  );
+  const activeGfxPlan = useMemo(
+    () => buildActiveGfxPlan(normalizedGfxClips, brandTokensKey, brandFontCssDigest),
+    [normalizedGfxClips, brandTokensKey, brandFontCssDigest],
+  );
+  const activeGfxPlanRef = useRef(activeGfxPlan);
+  activeGfxPlanRef.current = activeGfxPlan;
+  const brandTokensRef = useRef(brandTokens);
+  brandTokensRef.current = brandTokens;
+  const brandFontCssRef = useRef(brandFontCss);
+  brandFontCssRef.current = brandFontCss;
 
-  const [gfxDocByClipId, setGfxDocByClipId] = useState<Map<string, string>>(
+  const gfxCompileCacheRef = useRef<GfxClipCompileCache | null>(null);
+  if (!gfxCompileCacheRef.current) {
+    gfxCompileCacheRef.current = new GfxClipCompileCache();
+  }
+
+  const [gfxDocByClipId, setGfxDocByClipId] = useState<Map<string, CompiledGfxDoc>>(
     () => new Map(),
   );
 
   useEffect(() => {
-    if (normalizedGfxClips.length === 0) {
+    const { descriptors } = activeGfxPlanRef.current;
+    const cache = gfxCompileCacheRef.current!;
+    if (descriptors.length === 0) {
       setGfxDocByClipId((prev) => (prev.size === 0 ? prev : new Map()));
       return;
     }
 
+    const cachedCheck = resolveCachedGfxMap(descriptors, cache, new Map());
+    if (cachedCheck.resolvedMap) {
+      const entries = cachedCheck.entries as Array<readonly [string, CompiledGfxDoc]>;
+      setGfxDocByClipId((prev) => reconcileCompiledGfxMap(prev, entries));
+      return;
+    }
+
     let cancelled = false;
-    const clipsSnapshot = normalizedGfxClips;
+    const tokensSnapshot = brandTokensRef.current;
+    const fontCssSnapshot = brandFontCssRef.current;
 
     void import("../../lib/gfxBrowserCompiler")
       .then(async ({ compileSandboxedGfxDocInBrowser }) => {
-        const entries = await Promise.all(
-          clipsSnapshot.map(async ({ clip }) => {
-            const gfx = clip.payload.kind === "gfx" ? clip.payload.gfx : null;
-            const html =
-              gfx?.inline_html ??
-              `<div style="padding:12px 18px;border-radius:14px;background:rgba(8,4,4,0.85);border:1px solid var(--brand-accent);font-weight:600;">${escapeHtml(clip.label)}</div>`;
-            const props = { ...(gfx?.props ?? {}) };
-            const doc = await compileSandboxedGfxDocInBrowser({
-              htmlSource: html,
-              props,
-              brandTokens,
-              fontCss: brandFontCss,
-              durationSec: clip.duration_sec,
-              initialTimeSec: 0,
-            });
-            return [clip.id, doc] as const;
-          }),
-        );
+        const nextMap = await compileActiveGfxIncremental({
+          descriptors,
+          cache,
+          brandTokens: tokensSnapshot,
+          brandFontCss: fontCssSnapshot,
+          compileDoc: compileSandboxedGfxDocInBrowser,
+          prevMap: new Map(),
+        });
         if (!cancelled) {
-          setGfxDocByClipId(new Map(entries));
+          const entries = Array.from(nextMap.entries());
+          setGfxDocByClipId((prev) => reconcileCompiledGfxMap(prev, entries));
         }
       })
       .catch(() => {
@@ -852,8 +974,7 @@ export function WebGLProgramStage({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gfxKeySignature, brandTokens, brandFontCss]);
+  }, [activeGfxPlan.signature]);
 
   // Canonical virtual design coordinate space matching the canvas aspect ratio so GFX
   // overlays scale identically across narrow 9:16 monitors, widescreen panes, and exports.
@@ -901,10 +1022,7 @@ export function WebGLProgramStage({
           return (
             <video
               key={key}
-              ref={(el) => {
-                videoRefs.current[key] = el;
-                if (!el) delete pendingVideoSeekRef.current[key];
-              }}
+              ref={(el) => attachVideoElement(key, el)}
               src={layer.url}
               crossOrigin="anonymous"
               muted
@@ -928,9 +1046,18 @@ export function WebGLProgramStage({
                 }
                 drawCurrentFrame();
               }}
-              onLoadedData={drawCurrentFrame}
-              onSeeked={drawCurrentFrame}
-              onCanPlay={drawCurrentFrame}
+              onLoadedData={() => {
+                markLayerDirty(key);
+                drawCurrentFrame();
+              }}
+              onSeeked={() => {
+                markLayerDirty(key);
+                drawCurrentFrame();
+              }}
+              onCanPlay={() => {
+                markLayerDirty(key);
+                drawCurrentFrame();
+              }}
               className="hidden"
             />
           );
@@ -945,7 +1072,10 @@ export function WebGLProgramStage({
               src={layer.url}
               crossOrigin="anonymous"
               alt={layer.media.name}
-              onLoad={drawCurrentFrame}
+              onLoad={() => {
+                markLayerDirty(key);
+                drawCurrentFrame();
+              }}
               className="hidden"
             />
           );
@@ -989,7 +1119,7 @@ export function WebGLProgramStage({
           <span className="text-xs font-medium text-areia/80">
             Solaris Program Stage
           </span>
-          <span className="text-[10px] text-text-muted">
+          <span className="text-2xs text-text-muted">
             Import media or direct Swarm to program visuals
           </span>
         </div>
@@ -1004,8 +1134,8 @@ export function WebGLProgramStage({
         const isPortrait = height > width;
 
         const renderGfxFrame = (clip: Clip, zIndex: number) => {
-          const doc = gfxDocByClipId.get(clip.id);
-          if (!doc) return null;
+          const compiled = gfxDocByClipId.get(clip.id);
+          if (!compiled) return null;
           const tr = clip.transform;
           return (
             <div
@@ -1021,7 +1151,8 @@ export function WebGLProgramStage({
             >
               <SandboxedGfxFrame
                 client={client}
-                doc={doc}
+                doc={compiled.doc}
+                cacheKey={compiled.cacheKey}
                 title={formatGfxOverlayTitle(clip.label)}
                 tabIndex={-1}
                 iframeRef={(el) => {
@@ -1095,7 +1226,7 @@ export function WebGLProgramStage({
       </div>
     </div>
   );
-}
+});
 
 export { resolveCaptionFontFamily };
 

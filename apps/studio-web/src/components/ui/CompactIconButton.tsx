@@ -1,8 +1,9 @@
-import type { ButtonHTMLAttributes } from "react";
+import type { ButtonHTMLAttributes, Ref } from "react";
 
 export interface CompactIconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   /** Visual shape of the 24x24 transparent hit box. */
   shape?: "rounded" | "pill";
+  ref?: Ref<HTMLButtonElement>;
 }
 
 /**
@@ -14,11 +15,13 @@ export function CompactIconButton({
   shape = "rounded",
   className = "",
   children,
+  ref,
   ...rest
 }: CompactIconButtonProps) {
   const shapeClass = shape === "pill" ? "rounded-full" : "rounded";
   return (
     <button
+      ref={ref}
       type={type}
       {...rest}
       className={`solaris-target-24 inline-flex h-6 w-6 shrink-0 items-center justify-center transition-colors focus-visible:outline-offset-0 disabled:opacity-40 motion-reduce:transition-none ${shapeClass} ${className}`}

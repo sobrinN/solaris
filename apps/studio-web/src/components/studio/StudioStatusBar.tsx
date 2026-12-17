@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { formatCompactDuration } from "../../lib/timelineFormat";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 
@@ -13,7 +14,7 @@ interface StudioStatusBarProps {
   singleKeyShortcuts?: boolean;
 }
 
-export function StudioStatusBar({
+export const StudioStatusBar = memo(function StudioStatusBar({
   wsConnected,
   revision,
   clipCount,
@@ -25,7 +26,7 @@ export function StudioStatusBar({
   singleKeyShortcuts = false,
 }: StudioStatusBarProps) {
   return (
-    <footer className="flex h-6 shrink-0 items-center justify-between gap-3 border-t border-areia/[0.08] bg-carbono/90 px-3 text-[10px] text-text-muted">
+    <footer className="flex h-6 shrink-0 items-center justify-between gap-3 border-t border-areia/[0.08] bg-carbono/90 px-3 text-2xs text-text-muted">
       <div className="flex min-w-0 items-center gap-2.5">
         <SolarLiveRegion as="span" variant="status" className="flex items-center gap-1.5">
           <span
@@ -50,10 +51,10 @@ export function StudioStatusBar({
         </span>
       </div>
 
-      <div className="hidden items-center gap-3 text-[10px] text-text-muted xl:flex">
+      <div className="hidden items-center gap-3 text-2xs text-text-muted xl:flex">
         <span>Space Play</span>
         <span aria-hidden="true">·</span>
-        <span>{singleKeyShortcuts ? "S Split" : "Shift+S Split"}</span>
+        <span>{singleKeyShortcuts ? "S Split" : "⌘⇧S Split"}</span>
         <span aria-hidden="true">·</span>
         <span>⌘Z Undo</span>
         <span aria-hidden="true">·</span>
@@ -71,4 +72,4 @@ export function StudioStatusBar({
       </div>
     </footer>
   );
-}
+});

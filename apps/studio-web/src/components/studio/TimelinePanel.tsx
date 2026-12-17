@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -40,13 +40,16 @@ import {
 } from "../../lib/timelineKeyboard";
 import {
   clampGroupDelta,
-  marqueeHits,
+  computeNextMarqueeSelection,
   rangeSelection,
+  snapshotMarqueeClipRects,
   toggleSelection,
   type MarqueeRect,
 } from "../../lib/timelineSelection";
+import { buildWaveformPath, sliceWaveformPeaks } from "../../lib/timelineWaveform";
 
 interface TimelinePanelProps {
+  containerRef?: Ref<HTMLElement>;
   tracks: Track[];
   activeTrackIds?: string[];
   mediaPool?: MediaAsset[];
@@ -104,9 +107,24 @@ const TRACK_CLIP_TINTS: Record<TrackKind, string> = {
   music: "bg-track-a2/[0.16] border-track-a2/40 hover:border-track-a2/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
 };
 
+const TRACK_WAVEFORM_COLORS: Record<TrackKind, string> = {
+  text: "text-track-t1",
+  gfx: "text-track-g1",
+  b_roll: "text-track-v2",
+  a_roll: "text-track-v1",
+  grade: "text-track-fx",
+  voice: "text-track-a1",
+  music: "text-track-a2",
+};
+
 function getTrackStripColor(track: Track): string {
   if (track.id === "t2") return "bg-track-t2";
   return TRACK_STRIP_COLORS[track.kind];
+}
+
+function getTrackWaveformColor(track: Track): string {
+  if (track.id === "t2") return "text-track-t2";
+  return TRACK_WAVEFORM_COLORS[track.kind];
 }
 
 function getTrackClipTint(track: Track): string {
@@ -136,7 +154,7 @@ function PlayheadTimecode({
     formatTimecode(sec, fps),
   );
   return (
-    <span className="tabular-nums text-[13px] font-semibold tracking-tight text-amarelo-ideias">
+    <span className="tabular-nums text-timecode font-semibold tracking-tight text-amarelo-ideias">
       {formatted}
     </span>
   );
@@ -168,38 +186,30 @@ interface MarqueeDraft {
   active: boolean;
 }
 
-function sliceWaveformPeaks(
-  peaks: number[],
-  mediaDurationSec: number,
-  sourceInSec: number,
-  clipDurationSec: number,
-): number[] {
-  if (peaks.length === 0) return [];
-  const safeMediaDur =
-    mediaDurationSec > 0.05 ? mediaDurationSec : Math.max(sourceInSec + clipDurationSec, 1);
-  const startFrac = Math.max(0, Math.min(1, sourceInSec / safeMediaDur));
-  const endFrac = Math.max(
-    startFrac,
-    Math.min(1, (sourceInSec + clipDurationSec) / safeMediaDur),
+const ClipWaveformSvg = memo(function ClipWaveformSvg({
+  peaks,
+  colorClass,
+}: {
+  peaks: readonly number[];
+  colorClass: string;
+}) {
+  const path = useMemo(() => buildWaveformPath(peaks), [peaks]);
+  if (!path) return null;
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 100 100"
+      preserveAspectRatio="none"
+      data-waveform-svg="true"
+      className={`pointer-events-none absolute right-1 bottom-0 left-1 h-3 w-[calc(100%-0.5rem)] opacity-35 ${colorClass}`}
+    >
+      <path d={path} fill="currentColor" />
+    </svg>
   );
-  const startIdx = Math.floor(startFrac * peaks.length);
-  const endIdx = Math.max(startIdx + 1, Math.ceil(endFrac * peaks.length));
-  const slice = peaks.slice(startIdx, Math.min(peaks.length, endIdx));
-  if (slice.length <= 48) return slice;
-  const out: number[] = [];
-  for (let i = 0; i < 48; i++) {
-    const lo = Math.floor((i * slice.length) / 48);
-    const hi = Math.max(lo + 1, Math.floor(((i + 1) * slice.length) / 48));
-    let maxVal = 0;
-    for (let j = lo; j < hi; j++) {
-      if (slice[j] > maxVal) maxVal = slice[j];
-    }
-    out.push(maxVal);
-  }
-  return out;
-}
+});
 
-export function TimelinePanel({
+export const TimelinePanel = memo(function TimelinePanel({
+  containerRef,
   tracks,
   activeTrackIds = [],
   mediaPool = [],
@@ -230,6 +240,8 @@ export function TimelinePanel({
   const dragPreviewRef = useRef<ClipDragPreview | null>(null);
   const [marquee, setMarquee] = useState<MarqueeDraft | null>(null);
   const marqueeRef = useRef<MarqueeDraft | null>(null);
+  const marqueeClipRectsRef = useRef<MarqueeRect[]>([]);
+  const lastMarqueeSelectionRef = useRef<string[]>(selectedClipIds);
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
   const [dropHoverTrackId, setDropHoverTrackId] = useState<string | null>(null);
   const [emptyDropHover, setEmptyDropHover] = useState(false);
@@ -534,33 +546,21 @@ export function TimelinePanel({
   };
 
   const computeMarqueeSelection = (draft: MarqueeDraft) => {
-    const container = tracksContainerRef.current;
-    if (!container) return;
-    const containerRect = container.getBoundingClientRect();
-    const clipNodes = container.querySelectorAll<HTMLElement>("[data-timeline-clip-id]");
-    const rects: MarqueeRect[] = [];
-    clipNodes.forEach((node) => {
-      const id = node.dataset.timelineClipId;
-      if (!id) return;
-      const r = node.getBoundingClientRect();
-      rects.push({
-        id,
-        x: r.left - containerRect.left + container.scrollLeft,
-        y: r.top - containerRect.top + container.scrollTop,
-        width: r.width,
-        height: r.height,
-      });
-    });
-    const hits = marqueeHits(rects, {
-      x: draft.originX,
-      y: draft.originY,
-      width: draft.curX - draft.originX,
-      height: draft.curY - draft.originY,
-    });
-    const nextIds = draft.additive
-      ? Array.from(new Set([...draft.baseIds, ...hits]))
-      : hits;
-    onSelectionChange(nextIds, nextIds[0] ?? null);
+    const nextSelection = computeNextMarqueeSelection(
+      marqueeClipRectsRef.current,
+      {
+        x: draft.originX,
+        y: draft.originY,
+        width: draft.curX - draft.originX,
+        height: draft.curY - draft.originY,
+      },
+      draft.additive,
+      draft.baseIds,
+      lastMarqueeSelectionRef.current,
+    );
+    if (!nextSelection) return;
+    lastMarqueeSelectionRef.current = nextSelection.ids;
+    onSelectionChange(nextSelection.ids, nextSelection.anchorId);
   };
 
   const beginLanePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -570,7 +570,9 @@ export function TimelinePanel({
       seekFromPointer(e.currentTarget, e.clientX);
       return;
     }
-    const containerRect = container.getBoundingClientRect();
+    const { containerRect, clipRects } = snapshotMarqueeClipRects(container);
+    marqueeClipRectsRef.current = clipRects;
+    lastMarqueeSelectionRef.current = selectedClipIds;
     const x = e.clientX - containerRect.left + container.scrollLeft;
     const y = e.clientY - containerRect.top + container.scrollTop;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -612,6 +614,7 @@ export function TimelinePanel({
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     marqueeRef.current = null;
+    marqueeClipRectsRef.current = [];
     setMarquee(null);
     if (!draft.active) {
       seekFromPointer(e.currentTarget, e.clientX);
@@ -630,13 +633,15 @@ export function TimelinePanel({
 
   return (
     <section
+      ref={containerRef}
+      tabIndex={-1}
       aria-label="Timeline"
       data-cursor-anchor="timeline"
       style={heightPx ? { height: `${heightPx}px` } : undefined}
-      className="solaris-panel flex min-h-0 flex-col overflow-hidden rounded-xl"
+      className="solaris-panel flex min-h-0 flex-col overflow-hidden rounded-xl focus:outline-none"
     >
       {/* Transport Bar */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-areia/[0.08] px-3">
+      <div className="solaris-scroll flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-areia/[0.08] px-3">
         <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
@@ -681,7 +686,7 @@ export function TimelinePanel({
 
           <div className="ml-2 flex items-baseline gap-1.5">
             <PlayheadTimecode playheadStore={playheadStore} fps={safeFps} />
-            <span className="tabular-nums text-[11px] text-text-muted">
+            <span className="tabular-nums text-caption text-text-muted">
               / {formatTimecode(timelineSpan, safeFps)}
             </span>
           </div>
@@ -689,7 +694,7 @@ export function TimelinePanel({
           {selectedClipIds.length > 0 && (
             <div className="ml-2.5 flex items-center gap-1 border-l border-areia/12 pl-2.5">
               {selectedClipIds.length > 1 && (
-                <span className="tabular-nums mr-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/15 px-2 py-0.5 text-[10px] font-medium text-amarelo-ideias">
+                <span className="tabular-nums mr-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/15 px-2 py-0.5 text-2xs font-medium text-amarelo-ideias">
                   {selectedClipIds.length} selected
                 </span>
               )}
@@ -697,8 +702,8 @@ export function TimelinePanel({
                 <button
                   type="button"
                   onClick={onSplitSelected}
-                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
-                  title={`Split selected clip(s) at playhead (${singleKeyShortcuts ? "S" : "Shift+S"})`}
+                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-2xs text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
+                  title={`Split selected clip(s) at playhead (${singleKeyShortcuts ? "S or Ctrl/Cmd+Shift+S" : "Ctrl/Cmd+Shift+S"})`}
                 >
                   <Scissors className="h-3 w-3 text-laranja-criacao" />
                   <span>Split</span>
@@ -708,7 +713,7 @@ export function TimelinePanel({
                 <button
                   type="button"
                   onClick={onDeleteSelected}
-                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
+                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-2xs text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
                   title="Delete selected clip(s) (Delete)"
                 >
                   <Trash2 className="h-3 w-3 text-vermelho-foco" />
@@ -719,13 +724,13 @@ export function TimelinePanel({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2 text-[11px] text-areia/60">
+        <div className="flex shrink-0 items-center gap-2 text-caption text-areia/60">
           <button
             type="button"
             onClick={() => setSnapEnabled((v) => !v)}
             aria-pressed={snapEnabled}
             title={snapEnabled ? "Snapping enabled (0.1s grid)" : "Snapping disabled"}
-            className={`flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
+            className={`flex h-6 items-center gap-1 rounded-full border px-2 text-2xs font-medium transition-colors motion-reduce:transition-none ${
               snapEnabled
                 ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
                 : "border-border-control bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
@@ -746,7 +751,7 @@ export function TimelinePanel({
             >
               <ZoomOut className="h-3 w-3" />
             </CompactIconButton>
-            <span className="tabular-nums w-8 text-center text-[10px] text-areia/85">
+            <span className="tabular-nums w-8 text-center text-2xs text-areia/85">
               {zoom.toFixed(1)}×
             </span>
             <CompactIconButton
@@ -762,7 +767,7 @@ export function TimelinePanel({
             {zoom > 1 && (
               <CompactTabButton
                 onClick={resetZoomFit}
-                className="ml-0.5 border border-border-control bg-carbono px-2 text-[9px] font-medium text-amarelo-ideias hover:border-amarelo-ideias/50"
+                className="ml-0.5 border border-border-control bg-carbono px-2 text-3xs font-medium text-amarelo-ideias hover:border-amarelo-ideias/50"
                 title="Reset zoom to fit timeline"
               >
                 Fit
@@ -776,7 +781,7 @@ export function TimelinePanel({
               onClick={onCycleHeight}
               aria-label={`Timeline height: ${heightPresetLabel ?? "Standard"}. Click to cycle preset`}
               title="Cycle timeline height (Compact, Standard, Tall)"
-              className="flex h-6 items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-2 text-[10px] font-medium text-areia/75 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              className="flex h-6 items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-2 text-2xs font-medium text-areia/75 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
             >
               <ChevronsUpDown className="h-3 w-3 text-areia/60" />
               <span>{heightPresetLabel ?? "Height"}</span>
@@ -813,22 +818,22 @@ export function TimelinePanel({
               aria-pressed={singleKeyShortcuts}
               aria-label={
                 singleKeyShortcuts
-                  ? "S single-key split shortcut"
-                  : "Shift+S split shortcut"
+                  ? "Single-key S split shortcut enabled (off by default); Ctrl/Cmd+Shift+S also splits"
+                  : "Single-key S split shortcut off (default); use Ctrl/Cmd+Shift+S to split"
               }
               title={
                 singleKeyShortcuts
-                  ? "Single-key shortcuts enabled (S splits). Click to require Shift+S."
-                  : "Safe shortcuts enabled (Shift+S splits). Click to allow single-key S."
+                  ? "Single-key S split enabled (off by default). Ctrl/Cmd+Shift+S also splits. Click to disable single-key S."
+                  : "Single-key S split is off by default (use Ctrl/Cmd+Shift+S to split). Click to enable single-key S."
               }
-              className={`flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
+              className={`flex h-6 items-center gap-1 rounded-full border px-2 text-2xs font-medium transition-colors motion-reduce:transition-none ${
                 singleKeyShortcuts
                   ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
                   : "border-areia/12 bg-void/65 text-areia/70 hover:bg-accent hover:text-areia"
               }`}
             >
               <Keyboard className="h-3 w-3" />
-              <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "Shift+S"}</span>
+              <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "⌘⇧S"}</span>
             </button>
           )}
         </div>
@@ -876,12 +881,12 @@ export function TimelinePanel({
       >
         {/* Timecode Ruler */}
         <div className="sticky top-0 z-20 flex h-6 shrink-0 items-stretch bg-void/95 backdrop-blur-sm">
-          <div className="sticky left-0 z-30 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 px-2.5 text-[10px] font-medium uppercase tracking-[0.12em] text-areia/50 backdrop-blur-sm">
+          <div className="sticky left-0 z-30 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 px-2.5 text-2xs font-medium uppercase tracking-[0.12em] text-areia/50 backdrop-blur-sm">
             <h2>Tracks</h2>
             <button
               type="button"
               onClick={() => setShowAllTracks((v) => !v)}
-              className="tabular-nums rounded-full border border-border-control bg-carbono/80 px-2 py-0.5 text-[9px] font-semibold tracking-normal text-areia/70 transition-colors hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              className="tabular-nums rounded-full border border-border-control bg-carbono/80 px-2 py-0.5 text-3xs font-semibold tracking-normal text-areia/70 transition-colors hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia motion-reduce:transition-none"
               title={
                 showAllTracks
                   ? "Show only active tracks"
@@ -941,7 +946,7 @@ export function TimelinePanel({
                 />
                 {tick.major && tick.pct < 98.5 && (
                   <span
-                    className={`tabular-nums pb-0.5 text-[9px] text-text-muted ${
+                    className={`tabular-nums pb-0.5 text-3xs text-text-muted ${
                       tick.edge === "start"
                         ? "translate-x-1"
                         : tick.edge === "end"
@@ -1000,7 +1005,7 @@ export function TimelinePanel({
                 }
               }
             }}
-            className={`flex h-16 items-center justify-center px-4 text-center text-[11px] transition-colors motion-reduce:transition-none ${
+            className={`flex h-16 items-center justify-center px-4 text-center text-caption transition-colors motion-reduce:transition-none ${
               emptyDropHover
                 ? "bg-laranja-criacao/15 text-areia"
                 : "bg-void/35 text-text-muted"
@@ -1026,7 +1031,7 @@ export function TimelinePanel({
             <div
               key={track.id}
               data-cursor-anchor={`timeline.track.${track.id}`}
-              className="flex h-[26px] shrink-0 items-stretch"
+              className="flex min-h-[1.625rem] shrink-0 items-stretch"
             >
               {/* Track Header */}
               <div className="sticky left-0 z-20 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 pr-1.5 pl-0 backdrop-blur-sm">
@@ -1041,14 +1046,14 @@ export function TimelinePanel({
                   />
                   <div className="flex min-w-0 items-center gap-1">
                     <span
-                      className={`truncate text-[10px] font-semibold tracking-[0.08em] ${
+                      className={`truncate text-2xs font-semibold tracking-[0.08em] ${
                         isPopulated ? "text-areia" : "text-areia/65"
                       }`}
                     >
                       {track.code} {track.name}
                     </span>
                     {track.clips.length > 0 && (
-                      <span className="tabular-nums shrink-0 rounded bg-grafite/90 px-1 text-[9px] font-medium text-areia/60">
+                      <span className="tabular-nums shrink-0 rounded bg-grafite/90 px-1 text-3xs font-medium text-areia/60">
                         {track.clips.length}
                       </span>
                     )}
@@ -1058,7 +1063,7 @@ export function TimelinePanel({
                   <CompactIconButton
                     onClick={() => onToggleTrackFlag(track.id, "solo", !track.solo)}
                     aria-pressed={track.solo}
-                    className={`text-[9px] font-bold ${
+                    className={`text-3xs font-bold ${
                       track.solo
                         ? "bg-amarelo-ideias text-void"
                         : "text-text-muted hover:bg-accent hover:text-areia"
@@ -1275,7 +1280,7 @@ export function TimelinePanel({
                         }
                       }}
                       title={`${clip.label} (${effectiveStart.toFixed(2)}s · ${effectiveDur.toFixed(2)}s)`}
-                      className={`solaris-focus-inset group absolute top-[1px] bottom-[1px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-[10px] text-areia/95 transition-colors motion-reduce:transition-none ${
+                      className={`solaris-focus-inset group absolute top-[1px] bottom-[1px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-2xs text-areia/95 transition-colors motion-reduce:transition-none ${
                         track.locked
                           ? "cursor-not-allowed opacity-75"
                           : "cursor-grab active:cursor-grabbing"
@@ -1321,25 +1326,15 @@ export function TimelinePanel({
                         </div>
                       )}
                       {showWave && (
-                        <div
-                          aria-hidden="true"
-                          className="pointer-events-none absolute inset-x-1 bottom-0 flex h-3 items-end gap-[1px] opacity-35"
-                        >
-                          {slicedPeaks.map((peak, i) => (
-                            <span
-                              key={i}
-                              className={`flex-1 rounded-t-xs ${getTrackStripColor(track)}`}
-                              style={{
-                                height: `${Math.max(15, Math.round(peak * 100))}%`,
-                              }}
-                            />
-                          ))}
-                        </div>
+                        <ClipWaveformSvg
+                          peaks={slicedPeaks}
+                          colorClass={getTrackWaveformColor(track)}
+                        />
                       )}
                       <span className="relative truncate font-medium leading-none">
                         {clip.label}
                       </span>{" "}
-                      <span className="relative tabular-nums shrink-0 text-[9px] leading-none text-areia/55">
+                      <span className="relative tabular-nums shrink-0 text-3xs leading-none text-areia/55">
                         {formatCompactDuration(effectiveDur)}
                       </span>
                     </div>
@@ -1366,4 +1361,4 @@ export function TimelinePanel({
       </div>
     </section>
   );
-}
+});

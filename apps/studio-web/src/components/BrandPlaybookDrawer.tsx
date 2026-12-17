@@ -22,6 +22,7 @@ import { SolarDialog } from "./ui/SolarDialog";
 import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
+import { useRemovalFocusHandoff } from "../lib/useRemovalFocusHandoff";
 
 interface BrandPlaybookDrawerProps {
   open: boolean;
@@ -64,6 +65,9 @@ export function BrandPlaybookDrawer({
   const [uploading, setUploading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const attachButtonRef = useRef<HTMLButtonElement | null>(null);
+  const deleteButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
@@ -148,10 +152,24 @@ export function BrandPlaybookDrawer({
 
   const handleDeleteRef = async (assetId: string) => {
     if (!draft) return;
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const items = draft.reference_media ?? [];
+    const idx = items.findIndex((r) => r.id === assetId);
+    const nextId = idx >= 0 ? (items[idx + 1]?.id ?? null) : null;
+    const prevId = idx > 0 ? (items[idx - 1]?.id ?? null) : null;
     setErrorMsg(null);
     try {
       const updated = await client.deleteBrandMedia(draft.id, assetId);
       mergeServerMediaFields(updated);
+      scheduleFocusHandoff(
+        [
+          nextId ? () => deleteButtonRefs.current.get(nextId) : null,
+          prevId ? () => deleteButtonRefs.current.get(prevId) : null,
+          () => attachButtonRef.current,
+        ],
+        { removedControl },
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to delete reference asset");
     }
@@ -217,7 +235,7 @@ export function BrandPlaybookDrawer({
           <button
             type="button"
             onClick={() => void handleCreateNew()}
-            className="flex h-8 items-center gap-1 rounded-full border border-border-control bg-void/70 px-3 text-[11px] text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
+            className="flex h-8 items-center gap-1 rounded-full border border-border-control bg-void/70 px-3 text-caption text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
           >
             <Plus className="h-3.5 w-3.5 text-amarelo-ideias" />
             <span>New</span>
@@ -227,7 +245,7 @@ export function BrandPlaybookDrawer({
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
           <SolarLiveRegion
             variant="alert"
-            className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-[11px] text-areia"
+            className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-caption text-areia"
           >
             {errorMsg}
           </SolarLiveRegion>
@@ -247,10 +265,10 @@ export function BrandPlaybookDrawer({
           <div className="space-y-2.5 rounded-2xl border border-areia/12 bg-void/50 p-3.5">
             <div className="flex items-center justify-between">
               <div>
-                <span className="block text-[11px] font-medium uppercase tracking-[0.14em] text-amarelo-ideias">
+                <span className="block text-caption font-medium uppercase tracking-[0.14em] text-amarelo-ideias">
                   Reference Media &amp; Brand Kit
                 </span>
-                <span className="text-[10px] text-areia/55">
+                <span className="text-2xs text-areia/55">
                   Attach reference reels, style frames, logos, .cube LUTs, fonts, or audio beds so the LLM learns your exact look &amp; pacing.
                 </span>
               </div>
@@ -269,6 +287,7 @@ export function BrandPlaybookDrawer({
             />
 
             <button
+              ref={attachButtonRef}
               type="button"
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
@@ -276,7 +295,7 @@ export function BrandPlaybookDrawer({
                 void handleUploadFiles(e.dataTransfer.files);
               }}
               onClick={() => fileInputRef.current?.click()}
-              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-border-control bg-carbono/60 px-3 py-3 text-[11px] text-areia/75 transition-colors hover:border-laranja-criacao/60 hover:bg-accent motion-reduce:transition-none"
+              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-border-control bg-carbono/60 px-3 py-3 text-caption text-areia/75 transition-colors hover:border-laranja-criacao/60 hover:bg-accent motion-reduce:transition-none"
             >
               <Upload className="h-3.5 w-3.5 text-laranja-criacao" />
               <span>
@@ -310,16 +329,16 @@ export function BrandPlaybookDrawer({
 
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-[11px] font-medium text-areia">
+                          <span className="truncate text-caption font-medium text-areia">
                             {item.name}
                           </span>
-                          <span className="shrink-0 rounded bg-grafite px-1.5 py-0.5 text-[10px] font-semibold text-amarelo-ideias">
+                          <span className="shrink-0 rounded bg-grafite px-1.5 py-0.5 text-2xs font-semibold text-amarelo-ideias">
                             {KIND_LABELS[item.kind]}
                           </span>
                         </div>
 
                         {item.intelligence?.analyzed && (
-                          <div className="tabular-nums text-[10px] text-areia/50">
+                          <div className="tabular-nums text-2xs text-areia/50">
                             {item.intelligence.duration_sec > 0 &&
                               `${item.intelligence.duration_sec.toFixed(1)}s`}
                             {item.intelligence.width &&
@@ -331,7 +350,7 @@ export function BrandPlaybookDrawer({
 
                         <SolarField
                           label="Asset Notes"
-                          labelClassName="mb-1 text-[10px] tracking-[0.12em]"
+                          labelClassName="mb-1 text-2xs tracking-[0.12em]"
                         >
                           {(field) => (
                             <input
@@ -359,13 +378,20 @@ export function BrandPlaybookDrawer({
                                   void handleNoteBlur(savedItem, e.target.value);
                                 }
                               }}
-                              className="solaris-focus-ring w-full rounded-lg border border-border-control bg-void/70 px-2 py-1 text-[10px] text-areia/85 placeholder:text-text-muted"
+                              className="solaris-focus-ring w-full rounded-lg border border-border-control bg-void/70 px-2 py-1 text-2xs text-areia/85 placeholder:text-text-muted"
                             />
                           )}
                         </SolarField>
                       </div>
 
                       <button
+                        ref={(el) => {
+                          if (el) {
+                            deleteButtonRefs.current.set(item.id, el);
+                          } else {
+                            deleteButtonRefs.current.delete(item.id);
+                          }
+                        }}
                         type="button"
                         onClick={() => void handleDeleteRef(item.id)}
                         className="rounded-lg p-1 text-icon-muted hover:bg-vermelho-foco/20 hover:text-areia"
@@ -404,7 +430,7 @@ export function BrandPlaybookDrawer({
           </SolarField>
 
           <div>
-            <span className="mb-2 block text-[11px] font-medium uppercase tracking-[0.14em] text-areia/60">
+            <span className="mb-2 block text-caption font-medium uppercase tracking-[0.14em] text-areia/60">
               Injected CSS Design Tokens
             </span>
             <div className="grid grid-cols-2 gap-2.5">
@@ -421,9 +447,9 @@ export function BrandPlaybookDrawer({
                   key={key}
                   className="flex items-center justify-between rounded-xl border border-areia/10 bg-void/60 px-3 py-2"
                 >
-                  <span className="text-[11px] text-areia/75">{label}</span>
+                  <span className="text-caption text-areia/75">{label}</span>
                   <div className="flex items-center gap-2">
-                    <span className="tabular-nums text-[10px] text-areia/55">
+                    <span className="tabular-nums text-2xs text-areia/55">
                       {draft.tokens[key]}
                     </span>
                     <input
@@ -444,10 +470,10 @@ export function BrandPlaybookDrawer({
 
             <label className="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-areia/10 bg-void/60 px-3 py-2.5">
               <div className="min-w-0">
-                <span className="block text-[11px] font-medium text-areia">
+                <span className="block text-caption font-medium text-areia">
                   Lock Brand Palette
                 </span>
-                <span className="block text-[10px] text-areia/55">
+                <span className="block text-2xs text-areia/55">
                   Enforce these brand colors even when a prompt requests different hex colors.
                 </span>
               </div>
@@ -464,7 +490,7 @@ export function BrandPlaybookDrawer({
             {/* Brand Typography Tokens (Display & Body) */}
             <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <label className="block space-y-1">
-                <span className="block text-[10px] uppercase tracking-[0.12em] text-areia/60">
+                <span className="block text-2xs uppercase tracking-[0.12em] text-areia/60">
                   Display Font
                 </span>
                 <input
@@ -480,7 +506,7 @@ export function BrandPlaybookDrawer({
                 />
               </label>
               <label className="block space-y-1">
-                <span className="block text-[10px] uppercase tracking-[0.12em] text-areia/60">
+                <span className="block text-2xs uppercase tracking-[0.12em] text-areia/60">
                   Body Font
                 </span>
                 <input
@@ -511,14 +537,14 @@ export function BrandPlaybookDrawer({
               if (uploadedFonts.length === 0) return null;
               return (
                 <div className="mt-2 space-y-1.5">
-                  <span className="block text-[10px] text-areia/50">
+                  <span className="block text-2xs text-areia/50">
                     Uploaded brand fonts (click to apply):
                   </span>
                   <div className="flex flex-wrap gap-1.5">
                     {uploadedFonts.map((f) => (
                       <div
                         key={f.id}
-                        className="inline-flex items-center gap-1 rounded-full border border-areia/14 bg-void/75 px-2 py-0.5 text-[10px] text-areia/85"
+                        className="inline-flex items-center gap-1 rounded-full border border-areia/14 bg-void/75 px-2 py-0.5 text-2xs text-areia/85"
                       >
                         <span className="max-w-[120px] truncate font-medium">{f.family}</span>
                         <button
@@ -533,7 +559,7 @@ export function BrandPlaybookDrawer({
                                 : prev,
                             )
                           }
-                          className="rounded-full bg-grafite px-1.5 py-0.5 text-[10px] text-amarelo-ideias hover:bg-laranja-criacao/30 hover:text-areia"
+                          className="rounded-full bg-grafite px-1.5 py-0.5 text-2xs text-amarelo-ideias hover:bg-laranja-criacao/30 hover:text-areia"
                           title={`Set Display Font to ${f.family}`}
                         >
                           Display
@@ -550,7 +576,7 @@ export function BrandPlaybookDrawer({
                                 : prev,
                             )
                           }
-                          className="rounded-full bg-grafite px-1.5 py-0.5 text-[10px] text-areia/75 hover:bg-laranja-criacao/30 hover:text-areia"
+                          className="rounded-full bg-grafite px-1.5 py-0.5 text-2xs text-areia/75 hover:bg-laranja-criacao/30 hover:text-areia"
                           title={`Set Body Font to ${f.family}`}
                         >
                           Body

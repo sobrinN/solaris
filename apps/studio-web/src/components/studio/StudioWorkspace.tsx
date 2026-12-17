@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from "react";
 import { Activity, X } from "lucide-react";
 import type {
   AgentRole,
@@ -24,8 +24,13 @@ import type {
   Transform2D,
   TransitionSpec,
 } from "@solaris/engine-client";
-import { SolarisAudioEngine } from "../../lib/audioEngine";
+import {
+  compileAudioTrackIndex,
+  SolarisAudioEngine,
+} from "../../lib/audioEngine";
 import { composeEffectiveGrade } from "../../lib/colorLooks";
+import { computePostDeleteClipOrder } from "../../lib/focusManagement";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { resolveCaptionFontForPreset } from "../../lib/inspectorConstants";
 import type { LightweightStudioEvent } from "../../lib/projectDelta";
 import {
@@ -38,7 +43,7 @@ import {
   type StageOverlayClip,
 } from "../../lib/overlayLayers";
 import {
-  computeWorkspaceBoundarySignature,
+  compileWorkspaceBoundaryIndex,
   createPlayheadStore,
 } from "../../lib/playheadStore";
 import { computeStudioGridLayout } from "../../lib/studioLayout";
@@ -61,12 +66,14 @@ import {
   TIMELINE_HEIGHT_MIN,
 } from "../../lib/timelineKeyboard";
 import {
+  areClipIdListsEqual,
   buildBatchDelete,
   buildBatchSplitAtPlayhead,
   buildGroupMoveBatch,
   lockedClipCount,
   resolveSelection,
 } from "../../lib/timelineSelection";
+import { createRafCoalescer, type RafCoalescer } from "../../lib/rafCoalescer";
 import {
   BroadcastScopes,
   type BroadcastScopesHandle,
@@ -194,6 +201,12 @@ export function StudioWorkspace({
   const [scopesOpen, setScopesOpen] = useState(true);
   const [timelineHeight, setTimelineHeight] = useState(248);
   const timelineResizeRef = useRef<{ originY: number; originH: number } | null>(null);
+  const timelineResizeCoalescerRef = useRef<RafCoalescer<number> | null>(null);
+  if (!timelineResizeCoalescerRef.current) {
+    timelineResizeCoalescerRef.current = createRafCoalescer<number>((nextHeight) => {
+      setTimelineHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+    });
+  }
   const [singleKeyShortcuts, setSingleKeyShortcuts] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SINGLE_KEY_SHORTCUTS_STORAGE_KEY) === "true";
@@ -269,6 +282,57 @@ export function StudioWorkspace({
   );
 
   const { announce } = useLiveAnnouncer();
+  const mainContentRef = useRef<HTMLElement | null>(null);
+  const timelineContainerRef = useRef<HTMLElement | null>(null);
+  const statusToastRef = useRef<HTMLDivElement | null>(null);
+  const errorToastRef = useRef<HTMLDivElement | null>(null);
+  const toastReturnFocusRef = useRef<HTMLElement | null>(null);
+  const { scheduleFocusHandoff: scheduleClipDeleteFocus } = useRemovalFocusHandoff();
+  const { scheduleFocusHandoff: scheduleToastDismissFocus } = useRemovalFocusHandoff();
+
+  const handleToastFocusIn = useCallback((e: FocusEvent<HTMLDivElement>) => {
+    const prev = e.relatedTarget;
+    if (
+      prev instanceof HTMLElement &&
+      prev !== document.body &&
+      prev !== document.documentElement &&
+      !e.currentTarget.contains(prev)
+    ) {
+      toastReturnFocusRef.current = prev;
+    }
+  }, []);
+
+  const dismissErrorToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    const removedControl =
+      errorToastRef.current ??
+      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const priorFocus = toastReturnFocusRef.current;
+    toastReturnFocusRef.current = null;
+    scheduleToastDismissFocus([priorFocus, () => mainContentRef.current], {
+      removedControl,
+    });
+    setOpErrorToast(null);
+  }, [scheduleToastDismissFocus]);
+
+  const dismissStatusToast = useCallback(() => {
+    if (statusToastTimerRef.current) {
+      clearTimeout(statusToastTimerRef.current);
+      statusToastTimerRef.current = null;
+    }
+    const removedControl =
+      statusToastRef.current ??
+      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const priorFocus = toastReturnFocusRef.current;
+    toastReturnFocusRef.current = null;
+    scheduleToastDismissFocus([priorFocus, () => mainContentRef.current], {
+      removedControl,
+    });
+    setStatusToast(null);
+  }, [scheduleToastDismissFocus]);
 
   const showErrorToast = useCallback(
     (err: unknown, fallback: string) => {
@@ -276,9 +340,9 @@ export function StudioWorkspace({
       setOpErrorToast(msg);
       announce(msg, "assertive");
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = setTimeout(() => setOpErrorToast(null), 5000);
+      toastTimerRef.current = setTimeout(() => dismissErrorToast(), 5000);
     },
-    [announce],
+    [announce, dismissErrorToast],
   );
 
   const showStatusToast = useCallback(
@@ -286,9 +350,9 @@ export function StudioWorkspace({
       setStatusToast(message);
       announce(message, "polite");
       if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
-      statusToastTimerRef.current = setTimeout(() => setStatusToast(null), 6000);
+      statusToastTimerRef.current = setTimeout(() => dismissStatusToast(), 6000);
     },
-    [announce],
+    [announce, dismissStatusToast],
   );
 
   const handleExportDelivered = useCallback(
@@ -305,6 +369,7 @@ export function StudioWorkspace({
   useEffect(() => {
     return () => {
       if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
+      timelineResizeCoalescerRef.current?.cancel();
     };
   }, []);
 
@@ -443,6 +508,26 @@ export function StudioWorkspace({
     [project.tracks],
   );
 
+  // Precompute audio clip start-time index and sorted boundary intervals when timeline or media changes
+  const playbackIndex = useMemo(
+    () => ({
+      audio: compileAudioTrackIndex(project.tracks),
+      playingBoundaries: compileWorkspaceBoundaryIndex(
+        project.tracks,
+        mediaById,
+        anyVisualSolo,
+        false,
+      ),
+      pausedBoundaries: compileWorkspaceBoundaryIndex(
+        project.tracks,
+        mediaById,
+        anyVisualSolo,
+        true,
+      ),
+    }),
+    [project.tracks, mediaById, anyVisualSolo],
+  );
+
   // Smooth rAF playback loop (writes to external PlayheadStore without root React commits)
   useEffect(() => {
     if (!isPlaying) return;
@@ -462,10 +547,15 @@ export function StudioWorkspace({
   // Subscribe to PlayheadStore: drive Web Audio Engine imperatively and trigger
   // React workspace updates only when active clip or 3-second preload boundaries change.
   useEffect(() => {
+    const boundaryIndex = isPlaying
+      ? playbackIndex.playingBoundaries
+      : playbackIndex.pausedBoundaries;
+
     const syncAudioAt = (sec: number) => {
       audioEngineRef.current?.sync({
         tracks: project.tracks,
-        mediaPool: project.media_pool,
+        mediaById,
+        audioIndex: playbackIndex.audio,
         playheadSec: sec,
         isPlaying,
         getStreamUrl: (mediaId) => {
@@ -479,23 +569,16 @@ export function StudioWorkspace({
 
     const initialSec = playheadStore.getTime();
     syncAudioAt(initialSec);
-    let lastBoundarySig = computeWorkspaceBoundarySignature(
-      project.tracks,
-      mediaById,
-      initialSec,
-      anyVisualSolo,
-      !isPlaying,
-    );
+    let interval = boundaryIndex.findInterval(initialSec);
+    let lastBoundarySig = boundaryIndex.computeSignature(initialSec);
 
     return playheadStore.subscribe((sec) => {
       syncAudioAt(sec);
-      const nextSig = computeWorkspaceBoundarySignature(
-        project.tracks,
-        mediaById,
-        sec,
-        anyVisualSolo,
-        !isPlaying,
-      );
+      if (sec >= interval.start && sec < interval.end) {
+        return;
+      }
+      interval = boundaryIndex.findInterval(sec);
+      const nextSig = boundaryIndex.computeSignature(sec);
       if (nextSig !== lastBoundarySig) {
         lastBoundarySig = nextSig;
         setBoundaryVersion((v) => v + 1);
@@ -507,8 +590,7 @@ export function StudioWorkspace({
     mediaById,
     project.id,
     project.tracks,
-    project.media_pool,
-    anyVisualSolo,
+    playbackIndex,
     isPlaying,
     ticketVersion,
     playheadStore,
@@ -941,429 +1023,499 @@ export function StudioWorkspace({
     }
   }, [client, project.id, onProjectUpdate]);
 
-  const handleCommitGrade = async (grade: ColorGrade) => {
-    setDraftGrade(grade);
-    try {
-      const res = await client.applyOp(
-        project.id,
-        activeFxClip
-          ? {
-              type: "set_color_grade",
-              grade,
-              track_id: "fx",
-              clip_id: activeFxClip.id,
-            }
-          : { type: "set_color_grade", grade },
-        { agent_id: "user", role: "user" },
-      );
-      onProjectUpdate(res.project);
-    } catch (err) {
-      showErrorToast(err, "Failed to update color grade (FX track may be locked)");
-    }
-  };
-
-  const handleToggleTrackFlag = async (
-    trackId: string,
-    field: "muted" | "solo" | "locked",
-    value: boolean,
-  ) => {
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "set_track_flags",
-          track_id: trackId,
-          [field]: value,
-        },
-        { agent_id: "user", role: "user" },
-      );
-      onProjectUpdate(res.project);
-    } catch (err) {
-      showErrorToast(err, "Failed to toggle track flag");
-    }
-  };
-
-  const handleImportMediaFiles = async (files: File[]) => {
-    if (files.length === 0 || mediaImporting) return;
-    setMediaImporting(true);
-    try {
-      const existingIds = new Set(project.media_pool.map((m) => m.id));
-      await client.importMediaFiles(project.id, files);
-      const updated = await client.getProject(project.id);
-      onProjectUpdate(updated);
-      const firstNew = updated.media_pool.find((m) => !existingIds.has(m.id));
-      if (firstNew && !selectedMediaId) {
-        setSelectedMediaId(firstNew.id);
+  const handleCommitGrade = useCallback(
+    async (grade: ColorGrade) => {
+      setDraftGrade(grade);
+      try {
+        const res = await client.applyOp(
+          project.id,
+          activeFxClip
+            ? {
+                type: "set_color_grade",
+                grade,
+                track_id: "fx",
+                clip_id: activeFxClip.id,
+              }
+            : { type: "set_color_grade", grade },
+          { agent_id: "user", role: "user" },
+        );
+        onProjectUpdate(res.project);
+      } catch (err) {
+        showErrorToast(err, "Failed to update color grade (FX track may be locked)");
       }
-      showStatusToast(`Imported ${files.length} media file(s)`);
-    } catch (err) {
-      showErrorToast(err, "Failed to import media");
-    } finally {
-      setMediaImporting(false);
-    }
-  };
+    },
+    [client, project.id, activeFxClip, setDraftGrade, onProjectUpdate, showErrorToast],
+  );
 
-  const handleUpdateMediaRole = async (mediaId: string, roleHint: string) => {
-    try {
-      await client.updateMediaRole(project.id, mediaId, roleHint);
-      const updated = await client.getProject(project.id);
-      onProjectUpdate(updated);
-    } catch (err) {
-      showErrorToast(err, "Failed to update media role");
-    }
-  };
-
-  const handleDeleteMedia = async (mediaId: string) => {
-    try {
-      const updated = await client.deleteMedia(project.id, mediaId);
-      onProjectUpdate(updated);
-      if (selectedMediaId === mediaId) {
-        setSelectedMediaId(null);
-        setViewerMode("program");
+  const handleToggleTrackFlag = useCallback(
+    async (
+      trackId: string,
+      field: "muted" | "solo" | "locked",
+      value: boolean,
+    ) => {
+      try {
+        const res = await client.applyOp(
+          project.id,
+          {
+            type: "set_track_flags",
+            track_id: trackId,
+            [field]: value,
+          },
+          { agent_id: "user", role: "user" },
+        );
+        onProjectUpdate(res.project);
+      } catch (err) {
+        showErrorToast(err, "Failed to toggle track flag");
       }
-    } catch (err) {
-      showErrorToast(err, "Failed to remove media");
-    }
-  };
+    },
+    [client, project.id, onProjectUpdate, showErrorToast],
+  );
 
-  const handleTranscribeMedia = async (mediaId: string) => {
-    setTranscribingMediaId(mediaId);
-    try {
-      const res = await client.transcribeMedia(project.id, mediaId);
-      const updated = await client.getProject(project.id);
-      onProjectUpdate(updated);
-      showStatusToast(`Transcribed ${res.word_count} words`);
-    } catch (err) {
-      showErrorToast(err, "Transcription failed");
-    } finally {
-      setTranscribingMediaId((cur) => (cur === mediaId ? null : cur));
-    }
-  };
+  const handleImportMediaFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0 || mediaImporting) return;
+      setMediaImporting(true);
+      try {
+        const existingIds = new Set(project.media_pool.map((m) => m.id));
+        await client.importMediaFiles(project.id, files);
+        const updated = await client.getProject(project.id);
+        onProjectUpdate(updated);
+        const firstNew = updated.media_pool.find((m) => !existingIds.has(m.id));
+        if (firstNew && !selectedMediaId) {
+          setSelectedMediaId(firstNew.id);
+        }
+        showStatusToast(`Imported ${files.length} media file(s)`);
+      } catch (err) {
+        showErrorToast(err, "Failed to import media");
+      } finally {
+        setMediaImporting(false);
+      }
+    },
+    [
+      mediaImporting,
+      project.media_pool,
+      project.id,
+      client,
+      onProjectUpdate,
+      selectedMediaId,
+      showStatusToast,
+      showErrorToast,
+    ],
+  );
 
-  const handleAutoCaptions = async (media?: MediaAsset, preset?: CaptionPreset) => {
-    if (autoCaptionsBusy) return;
-    setAutoCaptionsBusy(true);
-    try {
-      const isSpeechCapable = (m: MediaAsset) =>
-        m.kind === "audio" || (m.kind === "video" && m.intelligence.has_audio !== false);
+  const handleUpdateMediaRole = useCallback(
+    async (mediaId: string, roleHint: string) => {
+      try {
+        await client.updateMediaRole(project.id, mediaId, roleHint);
+        const updated = await client.getProject(project.id);
+        onProjectUpdate(updated);
+      } catch (err) {
+        showErrorToast(err, "Failed to update media role");
+      }
+    },
+    [client, project.id, onProjectUpdate, showErrorToast],
+  );
 
-      if (media) {
-        if (media.intelligence.transcript.length === 0) {
-          setTranscribingMediaId(media.id);
-          try {
-            const stt = await client.transcribeMedia(project.id, media.id);
-            if (stt.word_count === 0) {
-              showErrorToast(
-                `No spoken words detected in '${media.name}'.`,
-                "Auto Captions",
-              );
-              return;
+  const handleDeleteMedia = useCallback(
+    async (mediaId: string): Promise<boolean> => {
+      try {
+        const updated = await client.deleteMedia(project.id, mediaId);
+        onProjectUpdate(updated);
+        if (selectedMediaId === mediaId) {
+          setSelectedMediaId(null);
+          setViewerMode("program");
+        }
+        return true;
+      } catch (err) {
+        showErrorToast(err, "Failed to remove media");
+        return false;
+      }
+    },
+    [client, project.id, onProjectUpdate, selectedMediaId, showErrorToast],
+  );
+
+  const handleTranscribeMedia = useCallback(
+    async (mediaId: string) => {
+      setTranscribingMediaId(mediaId);
+      try {
+        const res = await client.transcribeMedia(project.id, mediaId);
+        const updated = await client.getProject(project.id);
+        onProjectUpdate(updated);
+        showStatusToast(`Transcribed ${res.word_count} words`);
+      } catch (err) {
+        showErrorToast(err, "Transcription failed");
+      } finally {
+        setTranscribingMediaId((cur) => (cur === mediaId ? null : cur));
+      }
+    },
+    [client, project.id, onProjectUpdate, showStatusToast, showErrorToast],
+  );
+
+  const handleAutoCaptions = useCallback(
+    async (media?: MediaAsset, preset?: CaptionPreset) => {
+      if (autoCaptionsBusy) return;
+      setAutoCaptionsBusy(true);
+      try {
+        const isSpeechCapable = (m: MediaAsset) =>
+          m.kind === "audio" || (m.kind === "video" && m.intelligence.has_audio !== false);
+
+        if (media) {
+          if (media.intelligence.transcript.length === 0) {
+            setTranscribingMediaId(media.id);
+            try {
+              const stt = await client.transcribeMedia(project.id, media.id);
+              if (stt.word_count === 0) {
+                showErrorToast(
+                  `No spoken words detected in '${media.name}'.`,
+                  "Auto Captions",
+                );
+                return;
+              }
+            } finally {
+              setTranscribingMediaId((cur) => (cur === media.id ? null : cur));
             }
-          } finally {
-            setTranscribingMediaId((cur) => (cur === media.id ? null : cur));
+          }
+          const res = await client.generateCaptions(project.id, {
+            media_id: media.id,
+            preset,
+          });
+          const updated = await client.getProject(project.id);
+          onProjectUpdate(updated);
+          showStatusToast(`Placed ${res.placed_count} caption burst(s) on T1`);
+          return;
+        }
+
+        const placedIds = new Set<string>();
+        for (const tid of ["v1", "a1"]) {
+          const tr = project.tracks.find((t) => t.id === tid);
+          for (const clip of tr?.clips ?? []) {
+            if (clip.payload.kind === "media") placedIds.add(clip.payload.media_id);
           }
         }
-        const res = await client.generateCaptions(project.id, {
-          media_id: media.id,
-          preset,
-        });
+        const placedTargets = project.media_pool.filter(
+          (m) => placedIds.has(m.id) && isSpeechCapable(m),
+        );
+        const hasPlacedTargets = placedTargets.length > 0;
+        const targets = hasPlacedTargets
+          ? placedTargets
+          : project.media_pool.filter(isSpeechCapable).slice(0, 1);
+
+        if (targets.length === 0) {
+          showErrorToast("No speech-capable video or audio asset found in project.", "Auto Captions");
+          return;
+        }
+
+        let hasTranscript = false;
+        for (const target of targets) {
+          if (target.intelligence.transcript.length > 0) {
+            hasTranscript = true;
+            continue;
+          }
+          setTranscribingMediaId(target.id);
+          try {
+            const stt = await client.transcribeMedia(project.id, target.id);
+            if (stt.word_count > 0) hasTranscript = true;
+          } finally {
+            setTranscribingMediaId((cur) => (cur === target.id ? null : cur));
+          }
+        }
+        if (!hasTranscript) {
+          showErrorToast("No spoken words detected in speech assets.", "Auto Captions");
+          return;
+        }
+
+        const res = await client.generateCaptions(
+          project.id,
+          hasPlacedTargets ? { preset } : { media_id: targets[0].id, preset },
+        );
         const updated = await client.getProject(project.id);
         onProjectUpdate(updated);
         showStatusToast(`Placed ${res.placed_count} caption burst(s) on T1`);
+      } catch (err) {
+        showErrorToast(err, "Failed to generate captions");
+      } finally {
+        setAutoCaptionsBusy(false);
+      }
+    },
+    [
+      autoCaptionsBusy,
+      client,
+      project.id,
+      project.tracks,
+      project.media_pool,
+      onProjectUpdate,
+      showStatusToast,
+      showErrorToast,
+    ],
+  );
+
+  const handleAddMediaToTimeline = useCallback(
+    async (
+      item: MediaAsset,
+      targetTrackId?: string,
+      atSec?: number,
+      customRange?: { sourceIn: number; duration: number },
+    ) => {
+      if (item.kind === "document") {
+        showErrorToast(
+          new Error("Documents are reference briefs for the AI Director and cannot be placed on timeline tracks."),
+          "Cannot place document on timeline",
+        );
         return;
       }
-
-      const placedIds = new Set<string>();
-      for (const tid of ["v1", "a1"]) {
-        const tr = project.tracks.find((t) => t.id === tid);
-        for (const clip of tr?.clips ?? []) {
-          if (clip.payload.kind === "media") placedIds.add(clip.payload.media_id);
-        }
-      }
-      const placedTargets = project.media_pool.filter(
-        (m) => placedIds.has(m.id) && isSpeechCapable(m),
+      const defaultTrack =
+        item.kind === "audio"
+          ? item.role_hint === "voice" || item.role_hint === "voiceover"
+            ? "a1"
+            : "a2"
+          : item.role_hint === "b_roll"
+            ? "v2"
+            : "v1";
+      const trackId = targetTrackId ?? defaultTrack;
+      const startSec = Number(Math.max(0, atSec ?? playheadStore.getTime()).toFixed(2));
+      const sourceIn = customRange ? Math.max(0, customRange.sourceIn) : 0;
+      const naturalDur =
+        item.intelligence.duration_sec > 0.2
+          ? item.intelligence.duration_sec
+          : item.kind === "image"
+            ? 3.0
+            : 5.0;
+      const durationSec = Number(
+        Math.max(0.25, customRange ? customRange.duration : naturalDur).toFixed(2),
       );
-      const hasPlacedTargets = placedTargets.length > 0;
-      const targets = hasPlacedTargets
-        ? placedTargets
-        : project.media_pool.filter(isSpeechCapable).slice(0, 1);
+      const clipId = `clip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 
-      if (targets.length === 0) {
-        showErrorToast("No speech-capable video or audio asset found in project.", "Auto Captions");
-        return;
-      }
+      const isSfx = item.kind === "audio" && item.role_hint === "sfx";
+      const projAspect = project.canvas.width / Math.max(1, project.canvas.height);
+      const shouldReframe =
+        Boolean(item.intelligence.width && item.intelligence.height) &&
+        Math.abs(
+          (item.intelligence.width ?? 1) /
+            Math.max(1, item.intelligence.height ?? 1) /
+            projAspect -
+            1,
+        ) > 0.2;
 
-      let hasTranscript = false;
-      for (const target of targets) {
-        if (target.intelligence.transcript.length > 0) {
-          hasTranscript = true;
-          continue;
-        }
-        setTranscribingMediaId(target.id);
-        try {
-          const stt = await client.transcribeMedia(project.id, target.id);
-          if (stt.word_count > 0) hasTranscript = true;
-        } finally {
-          setTranscribingMediaId((cur) => (cur === target.id ? null : cur));
-        }
-      }
-      if (!hasTranscript) {
-        showErrorToast("No spoken words detected in speech assets.", "Auto Captions");
-        return;
-      }
-
-      const res = await client.generateCaptions(
-        project.id,
-        hasPlacedTargets ? { preset } : { media_id: targets[0].id, preset },
-      );
-      const updated = await client.getProject(project.id);
-      onProjectUpdate(updated);
-      showStatusToast(`Placed ${res.placed_count} caption burst(s) on T1`);
-    } catch (err) {
-      showErrorToast(err, "Failed to generate captions");
-    } finally {
-      setAutoCaptionsBusy(false);
-    }
-  };
-
-  const handleAddMediaToTimeline = async (
-    item: MediaAsset,
-    targetTrackId?: string,
-    atSec?: number,
-    customRange?: { sourceIn: number; duration: number },
-  ) => {
-    if (item.kind === "document") {
-      showErrorToast(
-        new Error("Documents are reference briefs for the AI Director and cannot be placed on timeline tracks."),
-        "Cannot place document on timeline",
-      );
-      return;
-    }
-    const defaultTrack =
-      item.kind === "audio"
-        ? item.role_hint === "voice" || item.role_hint === "voiceover"
-          ? "a1"
-          : "a2"
-        : item.role_hint === "b_roll"
-          ? "v2"
-          : "v1";
-    const trackId = targetTrackId ?? defaultTrack;
-    const startSec = Number(Math.max(0, atSec ?? playheadStore.getTime()).toFixed(2));
-    const sourceIn = customRange ? Math.max(0, customRange.sourceIn) : 0;
-    const naturalDur =
-      item.intelligence.duration_sec > 0.2
-        ? item.intelligence.duration_sec
-        : item.kind === "image"
-          ? 3.0
-          : 5.0;
-    const durationSec = Number(
-      Math.max(0.25, customRange ? customRange.duration : naturalDur).toFixed(2),
-    );
-    const clipId = `clip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-
-    const isSfx = item.kind === "audio" && item.role_hint === "sfx";
-    const projAspect = project.canvas.width / Math.max(1, project.canvas.height);
-    const shouldReframe =
-      Boolean(item.intelligence.width && item.intelligence.height) &&
-      Math.abs(
-        (item.intelligence.width ?? 1) /
-          Math.max(1, item.intelligence.height ?? 1) /
-          projAspect -
-          1,
-      ) > 0.2;
-
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "place_clip",
-          track_id: trackId,
-          clip: {
-            id: clipId,
-            label: item.name,
-            start_sec: startSec,
-            duration_sec: durationSec,
-            source_in_sec: Number(sourceIn.toFixed(2)),
-            transform: {
-              x: 0,
-              y: 0,
-              scale: 1,
-              rotation_deg: 0,
-              opacity: 1,
-              smart_reframe: shouldReframe
-                ? item.intelligence.default_reframe ?? null
-                : null,
-            },
-            audio: {
-              gain_db: isSfx
-                ? 0
-                : trackId === "a2"
-                  ? -14
-                  : trackId === "v2"
-                    ? -99
-                    : 0,
-              ducking_enabled: trackId === "a2" && !isSfx,
-              duck_target_db: -18,
-              fade_in_sec: trackId === "a2" && !isSfx ? 0.25 : 0,
-              fade_out_sec: trackId === "a2" && !isSfx ? 0.6 : 0,
-            },
-            payload: {
-              kind: "media",
-              media_id: item.id,
-              ken_burns: item.kind === "image",
+      try {
+        const res = await client.applyOp(
+          project.id,
+          {
+            type: "place_clip",
+            track_id: trackId,
+            clip: {
+              id: clipId,
+              label: item.name,
+              start_sec: startSec,
+              duration_sec: durationSec,
+              source_in_sec: Number(sourceIn.toFixed(2)),
+              transform: {
+                x: 0,
+                y: 0,
+                scale: 1,
+                rotation_deg: 0,
+                opacity: 1,
+                smart_reframe: shouldReframe
+                  ? item.intelligence.default_reframe ?? null
+                  : null,
+              },
+              audio: {
+                gain_db: isSfx
+                  ? 0
+                  : trackId === "a2"
+                    ? -14
+                    : trackId === "v2"
+                      ? -99
+                      : 0,
+                ducking_enabled: trackId === "a2" && !isSfx,
+                duck_target_db: -18,
+                fade_in_sec: trackId === "a2" && !isSfx ? 0.25 : 0,
+                fade_out_sec: trackId === "a2" && !isSfx ? 0.6 : 0,
+              },
+              payload: {
+                kind: "media",
+                media_id: item.id,
+                ken_burns: item.kind === "image",
+              },
             },
           },
-        },
-        { agent_id: "user", role: "user", reason: `added ${item.name} to ${trackId}` },
-      );
-      onProjectUpdate(res.project);
-      setSelectedClipIds([clipId]);
-      setSelectionAnchorId(clipId);
-    } catch (err) {
-      showErrorToast(err, `Failed to place '${item.name}' on ${trackId.toUpperCase()}`);
-    }
-  };
-
-  const handleTrimOrMoveClip = async (
-    trackId: string,
-    clipId: string,
-    patch: {
-      new_start_sec?: number;
-      new_duration_sec?: number;
-      new_source_in_sec?: number;
+          { agent_id: "user", role: "user", reason: `added ${item.name} to ${trackId}` },
+        );
+        onProjectUpdate(res.project);
+        setSelectedClipIds([clipId]);
+        setSelectionAnchorId(clipId);
+      } catch (err) {
+        showErrorToast(err, `Failed to place '${item.name}' on ${trackId.toUpperCase()}`);
+      }
     },
-  ) => {
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "trim_clip",
-          track_id: trackId,
-          clip_id: clipId,
-          ...patch,
-        },
-        { agent_id: "user", role: "user" },
-      );
-      onProjectUpdate(res.project);
-    } catch (err) {
-      showErrorToast(err, "Failed to move/trim clip (track may be locked)");
-    }
-  };
+    [
+      client,
+      project.id,
+      project.canvas.width,
+      project.canvas.height,
+      playheadStore,
+      onProjectUpdate,
+      showErrorToast,
+    ],
+  );
 
-  const handleUpdateClipTransform = async (
-    trackId: string,
-    clipId: string,
-    transform: Transform2D,
-  ) => {
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "update_clip_transform",
-          track_id: trackId,
-          clip_id: clipId,
-          transform,
-        },
-        { agent_id: "user", role: "user" },
-      );
-      onProjectUpdate(res.project);
-    } catch (err) {
-      showErrorToast(err, "Failed to update clip transform");
-    }
-  };
+  const handleTrimOrMoveClip = useCallback(
+    async (
+      trackId: string,
+      clipId: string,
+      patch: {
+        new_start_sec?: number;
+        new_duration_sec?: number;
+        new_source_in_sec?: number;
+      },
+    ) => {
+      try {
+        const res = await client.applyOp(
+          project.id,
+          {
+            type: "trim_clip",
+            track_id: trackId,
+            clip_id: clipId,
+            ...patch,
+          },
+          { agent_id: "user", role: "user" },
+        );
+        onProjectUpdate(res.project);
+      } catch (err) {
+        showErrorToast(err, "Failed to move/trim clip (track may be locked)");
+      }
+    },
+    [client, project.id, onProjectUpdate, showErrorToast],
+  );
 
-  const handleUpdateClipAudio = async (
-    trackId: string,
-    clipId: string,
-    audio: AudioSettings,
-  ) => {
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "set_audio_settings",
-          track_id: trackId,
-          clip_id: clipId,
-          audio,
-        },
-        { agent_id: "user", role: "user" },
-      );
-      onProjectUpdate(res.project);
-    } catch (err) {
-      showErrorToast(err, "Failed to update audio settings");
-    }
-  };
+  const handleUpdateClipTransform = useCallback(
+    async (
+      trackId: string,
+      clipId: string,
+      transform: Transform2D,
+    ) => {
+      try {
+        const res = await client.applyOp(
+          project.id,
+          {
+            type: "update_clip_transform",
+            track_id: trackId,
+            clip_id: clipId,
+            transform,
+          },
+          { agent_id: "user", role: "user" },
+        );
+        onProjectUpdate(res.project);
+      } catch (err) {
+        showErrorToast(err, "Failed to update clip transform");
+      }
+    },
+    [client, project.id, onProjectUpdate, showErrorToast],
+  );
 
-  const handleUpdateClipTransition = async (
-    trackId: string,
-    clipId: string,
-    transitionIn: TransitionSpec | null,
-  ) => {
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "set_clip_transition",
-          track_id: trackId,
-          clip_id: clipId,
-          transition_in: transitionIn,
-        },
-        { agent_id: "user", role: "user" },
-      );
-      onProjectUpdate(res.project);
-    } catch (err) {
-      showErrorToast(err, "Failed to update clip transition");
-    }
-  };
+  const handleUpdateClipAudio = useCallback(
+    async (
+      trackId: string,
+      clipId: string,
+      audio: AudioSettings,
+    ) => {
+      try {
+        const res = await client.applyOp(
+          project.id,
+          {
+            type: "set_audio_settings",
+            track_id: trackId,
+            clip_id: clipId,
+            audio,
+          },
+          { agent_id: "user", role: "user" },
+        );
+        onProjectUpdate(res.project);
+      } catch (err) {
+        showErrorToast(err, "Failed to update audio settings");
+      }
+    },
+    [client, project.id, onProjectUpdate, showErrorToast],
+  );
 
-  const handleUpdateClipSpeed = async (
-    trackId: string,
-    clipId: string,
-    playbackRate: number | null,
-    speedRamp: SpeedRampPreset | null,
-  ) => {
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "set_clip_speed",
-          track_id: trackId,
-          clip_id: clipId,
-          playback_rate: playbackRate,
-          speed_ramp: speedRamp,
-        },
-        { agent_id: "user", role: "user" },
-      );
-      onProjectUpdate(res.project);
-    } catch (err) {
-      showErrorToast(err, "Failed to update clip speed");
-    }
-  };
+  const handleUpdateClipTransition = useCallback(
+    async (
+      trackId: string,
+      clipId: string,
+      transitionIn: TransitionSpec | null,
+    ) => {
+      try {
+        const res = await client.applyOp(
+          project.id,
+          {
+            type: "set_clip_transition",
+            track_id: trackId,
+            clip_id: clipId,
+            transition_in: transitionIn,
+          },
+          { agent_id: "user", role: "user" },
+        );
+        onProjectUpdate(res.project);
+      } catch (err) {
+        showErrorToast(err, "Failed to update clip transition");
+      }
+    },
+    [client, project.id, onProjectUpdate, showErrorToast],
+  );
 
-  const handleUpdateCaptionClip = async (
-    trackId: string,
-    clipId: string,
-    caption: CaptionBlock,
-  ) => {
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "update_caption_clip",
-          track_id: trackId,
-          clip_id: clipId,
-          caption,
-        },
-        { agent_id: "user", role: "user" },
-      );
-      onProjectUpdate(res.project);
-    } catch (err) {
-      showErrorToast(err, "Failed to update caption");
-    }
-  };
+  const handleUpdateClipSpeed = useCallback(
+    async (
+      trackId: string,
+      clipId: string,
+      playbackRate: number | null,
+      speedRamp: SpeedRampPreset | null,
+    ) => {
+      try {
+        const res = await client.applyOp(
+          project.id,
+          {
+            type: "set_clip_speed",
+            track_id: trackId,
+            clip_id: clipId,
+            playback_rate: playbackRate,
+            speed_ramp: speedRamp,
+          },
+          { agent_id: "user", role: "user" },
+        );
+        onProjectUpdate(res.project);
+      } catch (err) {
+        showErrorToast(err, "Failed to update clip speed");
+      }
+    },
+    [client, project.id, onProjectUpdate, showErrorToast],
+  );
+
+  const handleUpdateCaptionClip = useCallback(
+    async (
+      trackId: string,
+      clipId: string,
+      caption: CaptionBlock,
+    ) => {
+      try {
+        const res = await client.applyOp(
+          project.id,
+          {
+            type: "update_caption_clip",
+            track_id: trackId,
+            clip_id: clipId,
+            caption,
+          },
+          { agent_id: "user", role: "user" },
+        );
+        onProjectUpdate(res.project);
+      } catch (err) {
+        showErrorToast(err, "Failed to update caption");
+      }
+    },
+    [client, project.id, onProjectUpdate, showErrorToast],
+  );
 
   const handleApplyBatchCommand = useCallback(
-    async (command: TimelineCommand, lockedSkipped = 0) => {
+    async (command: TimelineCommand, lockedSkipped = 0): Promise<boolean> => {
       try {
         const res = await client.applyOp(project.id, command, {
           agent_id: "user",
@@ -1375,8 +1527,10 @@ export function StudioWorkspace({
             `Skipped ${lockedSkipped} locked ${lockedSkipped === 1 ? "clip" : "clips"}.`,
           );
         }
+        return true;
       } catch (err) {
         showErrorToast(err, "Failed to apply batch edit (a track may be locked)");
+        return false;
       }
     },
     [client, onProjectUpdate, project.id, showErrorToast, showStatusToast],
@@ -1426,12 +1580,56 @@ export function StudioWorkspace({
       }
       return;
     }
-    await handleApplyBatchCommand(cmd, skipped);
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const deletedIds = new Set(
+      selectedClips.filter((s) => !s.locked).map((s) => s.clip.id),
+    );
+    const focusedClipId =
+      removedControl?.closest<HTMLElement>("[data-timeline-clip-id]")?.dataset
+        .timelineClipId ?? null;
+    const candidateClipIds = computePostDeleteClipOrder(
+      project.tracks,
+      deletedIds,
+      focusedClipId,
+    );
+
+    const applied = await handleApplyBatchCommand(cmd, skipped);
+    if (!applied) return;
+
+    const escapeAttr = (value: string) =>
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(value)
+        : value.replace(/"/g, '\\"');
+
+    scheduleClipDeleteFocus(
+      [
+        ...candidateClipIds.map(
+          (clipId) => () =>
+            timelineContainerRef.current?.querySelector<HTMLElement>(
+              `[data-timeline-clip-id="${escapeAttr(clipId)}"]`,
+            ) ?? null,
+        ),
+        () =>
+          timelineContainerRef.current?.querySelector<HTMLElement>(
+            'button[aria-label="Play"], button[aria-label="Pause"]',
+          ) ?? null,
+        () => timelineContainerRef.current,
+      ],
+      { removedControl },
+    );
+
     setSelectedClipIds((prev) =>
       prev.filter((id) => selectedClips.some((s) => s.clip.id === id && s.locked)),
     );
     setSelectionAnchorId(null);
-  }, [handleApplyBatchCommand, selectedClips, showStatusToast]);
+  }, [
+    handleApplyBatchCommand,
+    project.tracks,
+    scheduleClipDeleteFocus,
+    selectedClips,
+    showStatusToast,
+  ]);
 
   // Global keyboard shortcuts (disabled when modals/drawers are open or text/media/toggle inputs are focused)
   useEffect(() => {
@@ -1477,7 +1675,16 @@ export function StudioWorkspace({
         matchesSplitShortcut(e, singleKeyShortcuts) &&
         selectedClipIds.length > 0
       ) {
-        if (!e.shiftKey && (target?.tagName === "BUTTON" || target?.tagName === "A")) {
+        const hasNonPrintableModifier = e.metaKey || e.ctrlKey;
+        if (
+          !hasNonPrintableModifier &&
+          (shouldIgnoreSpaceShortcut(target) ||
+            Boolean(
+              target?.closest?.(
+                'button, a, input[type="range"], [role="button"]:not([data-timeline-clip-id]), [role="link"], [role="slider"], [role="tab"], [role="separator"]',
+              ),
+            ))
+        ) {
           return;
         }
         e.preventDefault();
@@ -1501,98 +1708,107 @@ export function StudioWorkspace({
     handleSplitSelectedClip,
   ]);
 
-  const handleUpdateGfxProps = async (
-    trackId: string,
-    clipId: string,
-    props: Record<string, unknown>,
-  ) => {
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "update_gfx_props",
-          track_id: trackId,
-          clip_id: clipId,
-          props,
-        },
-        { agent_id: "user", role: "user" },
-      );
-      onProjectUpdate(res.project);
-    } catch (err) {
-      showErrorToast(err, "Failed to update GFX props");
-    }
-  };
-
-  const handleUpdateCaptionPreset = async (preset: CaptionPreset) => {
-    const target =
-      selectedClip?.clip.payload.kind === "caption"
-        ? selectedClip
-        : activeCaptionEntry;
-    if (!target || target.clip.payload.kind !== "caption") return;
-    const nextFont = resolveCaptionFontForPreset(
-      target.clip.payload.caption.font_family,
-      preset,
-    );
-    try {
-      const res = await client.applyOp(
-        project.id,
-        {
-          type: "update_caption_clip",
-          track_id: target.trackId,
-          clip_id: target.clip.id,
-          caption: {
-            ...target.clip.payload.caption,
-            preset,
-            ...(nextFont !== undefined ? { font_family: nextFont } : {}),
+  const handleUpdateGfxProps = useCallback(
+    async (
+      trackId: string,
+      clipId: string,
+      props: Record<string, unknown>,
+    ) => {
+      try {
+        const res = await client.applyOp(
+          project.id,
+          {
+            type: "update_gfx_props",
+            track_id: trackId,
+            clip_id: clipId,
+            props,
           },
-        },
-        { agent_id: "user", role: "user" },
+          { agent_id: "user", role: "user" },
+        );
+        onProjectUpdate(res.project);
+      } catch (err) {
+        showErrorToast(err, "Failed to update GFX props");
+      }
+    },
+    [client, project.id, onProjectUpdate, showErrorToast],
+  );
+
+  const handleUpdateCaptionPreset = useCallback(
+    async (preset: CaptionPreset) => {
+      const target =
+        selectedClip?.clip.payload.kind === "caption"
+          ? selectedClip
+          : activeCaptionEntry;
+      if (!target || target.clip.payload.kind !== "caption") return;
+      const nextFont = resolveCaptionFontForPreset(
+        target.clip.payload.caption.font_family,
+        preset,
       );
-      onProjectUpdate(res.project);
-    } catch (err) {
-      showErrorToast(err, "Failed to update caption preset");
-    }
-  };
+      try {
+        const res = await client.applyOp(
+          project.id,
+          {
+            type: "update_caption_clip",
+            track_id: target.trackId,
+            clip_id: target.clip.id,
+            caption: {
+              ...target.clip.payload.caption,
+              preset,
+              ...(nextFont !== undefined ? { font_family: nextFont } : {}),
+            },
+          },
+          { agent_id: "user", role: "user" },
+        );
+        onProjectUpdate(res.project);
+      } catch (err) {
+        showErrorToast(err, "Failed to update caption preset");
+      }
+    },
+    [selectedClip, activeCaptionEntry, client, project.id, onProjectUpdate, showErrorToast],
+  );
 
-  const handleApplyStyleToAllCaptions = async (style: {
-    preset?: CaptionPreset;
-    font_family?: string;
-    highlight_color?: string;
-  }) => {
-    const targetTrackId = targetCaptionTrackId;
-    const targetTrack = project.tracks.find((t) => t.id === targetTrackId);
-    if (!targetTrack) return;
-    const commands: TimelineCommand[] = [];
-    for (const clip of targetTrack.clips) {
-      if (clip.payload.kind !== "caption") continue;
-      const presetFont =
-        style.preset !== undefined && style.font_family === undefined
-          ? resolveCaptionFontForPreset(clip.payload.caption.font_family, style.preset)
-          : undefined;
-      const nextFont = style.font_family ?? presetFont;
-      commands.push({
-        type: "update_caption_clip",
-        track_id: targetTrackId,
-        clip_id: clip.id,
-        caption: {
-          ...clip.payload.caption,
-          ...(style.preset !== undefined ? { preset: style.preset } : {}),
-          ...(nextFont !== undefined ? { font_family: nextFont } : {}),
-          ...(style.highlight_color !== undefined
-            ? { highlight_color: style.highlight_color }
-            : {}),
-        },
+  const handleApplyStyleToAllCaptions = useCallback(
+    async (style: {
+      preset?: CaptionPreset;
+      font_family?: string;
+      highlight_color?: string;
+    }) => {
+      const targetTrackId = targetCaptionTrackId;
+      const targetTrack = project.tracks.find((t) => t.id === targetTrackId);
+      if (!targetTrack) return;
+      const commands: TimelineCommand[] = [];
+      for (const clip of targetTrack.clips) {
+        if (clip.payload.kind !== "caption") continue;
+        const presetFont =
+          style.preset !== undefined && style.font_family === undefined
+            ? resolveCaptionFontForPreset(clip.payload.caption.font_family, style.preset)
+            : undefined;
+        const nextFont = style.font_family ?? presetFont;
+        commands.push({
+          type: "update_caption_clip",
+          track_id: targetTrackId,
+          clip_id: clip.id,
+          caption: {
+            ...clip.payload.caption,
+            ...(style.preset !== undefined ? { preset: style.preset } : {}),
+            ...(nextFont !== undefined ? { font_family: nextFont } : {}),
+            ...(style.highlight_color !== undefined
+              ? { highlight_color: style.highlight_color }
+              : {}),
+          },
+        });
+      }
+      if (commands.length === 0) return;
+      await handleApplyBatchCommand({
+        type: "batch",
+        commands,
+        summary: `Updated caption style on ${targetTrackId.toUpperCase()}`,
       });
-    }
-    if (commands.length === 0) return;
-    await handleApplyBatchCommand({
-      type: "batch",
-      commands,
-      summary: `Updated caption style on ${targetTrackId.toUpperCase()}`,
-    });
-  };
+    },
+    [targetCaptionTrackId, project.tracks, handleApplyBatchCommand],
+  );
 
-  const handleAddFxGradeClip = async () => {
+  const handleAddFxGradeClip = useCallback(async () => {
     const clipId = `fx-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const startSec = Number(Math.max(0, playheadStore.getTime()).toFixed(2));
     const durationSec = Number(
@@ -1654,29 +1870,40 @@ export function StudioWorkspace({
     } catch (err) {
       showErrorToast(err, "Failed to add FX grade clip (FX track may be locked)");
     }
-  };
+  }, [client, project.id, playheadStore, totalDurationSec, onProjectUpdate, showErrorToast]);
 
-  const handleStartSwarm = async (options: StartSwarmOptions) => {
-    const pid = project.id;
-    onClearSwarmError?.();
-    onQaReportChange(null);
-    const run = await client.startSwarmRun(pid, {
-      prompt: options.prompt,
-      mode: options.mode,
-      selected_clip_ids: options.selectedClipIds,
-      playhead_sec: options.playheadSec,
-      conversation_history: options.conversationHistory,
-      model_override: selectedModelOverride || undefined,
-      allow_local_fallback: !(agentStatus?.openrouter_configured ?? false),
-    });
-    if (activeProjectIdRef.current !== pid) return;
-    onSwarmRunChange(run);
-  };
+  const handleStartSwarm = useCallback(
+    async (options: StartSwarmOptions) => {
+      const pid = project.id;
+      onClearSwarmError?.();
+      onQaReportChange(null);
+      const run = await client.startSwarmRun(pid, {
+        prompt: options.prompt,
+        mode: options.mode,
+        selected_clip_ids: options.selectedClipIds,
+        playhead_sec: options.playheadSec,
+        conversation_history: options.conversationHistory,
+        model_override: selectedModelOverride || undefined,
+        allow_local_fallback: !(agentStatus?.openrouter_configured ?? false),
+      });
+      if (activeProjectIdRef.current !== pid) return;
+      onSwarmRunChange(run);
+    },
+    [
+      project.id,
+      onClearSwarmError,
+      onQaReportChange,
+      client,
+      selectedModelOverride,
+      agentStatus?.openrouter_configured,
+      onSwarmRunChange,
+    ],
+  );
 
-  const handleCancelSwarm = async () => {
+  const handleCancelSwarm = useCallback(async () => {
     if (!activeSwarmRun) return;
     await client.cancelSwarmRun(project.id, activeSwarmRun.run_id);
-  };
+  }, [activeSwarmRun, client, project.id]);
 
   const fallbackTokens = useMemo(
     () =>
@@ -1786,7 +2013,7 @@ export function StudioWorkspace({
     setSwarmCursorPreference(next.preference);
   }, [swarmCursorsEnabled]);
 
-  const handleRunQa = async () => {
+  const handleRunQa = useCallback(async () => {
     if (qaRunning) return;
     const pid = project.id;
     setQaRunning(true);
@@ -1805,17 +2032,126 @@ export function StudioWorkspace({
     } finally {
       setQaRunning(false);
     }
-  };
+  }, [qaRunning, project.id, client, onQaReportChange, onProjectUpdate]);
 
   const totalClipCount = useMemo(
     () => project.tracks.reduce((acc, t) => acc + t.clips.length, 0),
     [project.tracks],
   );
 
-  const handleInsertSourceRange = (media: MediaAsset, sourceIn: number, duration: number) => {
-    setViewerMode("program");
-    void handleAddMediaToTimeline(media, undefined, playheadStore.getTime(), { sourceIn, duration });
-  };
+  const handleInsertSourceRange = useCallback(
+    (media: MediaAsset, sourceIn: number, duration: number) => {
+      setViewerMode("program");
+      void handleAddMediaToTimeline(media, undefined, playheadStore.getTime(), {
+        sourceIn,
+        duration,
+      });
+    },
+    [handleAddMediaToTimeline, playheadStore],
+  );
+
+  const handleOpenLogsDrawer = useCallback(() => {
+    setLogsDrawerOpen(true);
+  }, []);
+
+  const handleOpenExportModal = useCallback(() => {
+    setExportModalOpen(true);
+  }, []);
+
+  const handleRemoveSelectedClip = useCallback((clipId: string) => {
+    setSelectedClipIds((prev) => {
+      const next = prev.filter((id) => id !== clipId);
+      return next.length === prev.length ? prev : next;
+    });
+  }, []);
+
+  const handleAttachFiles = useCallback(
+    (files: File[]) => {
+      void handleImportMediaFiles(files);
+    },
+    [handleImportMediaFiles],
+  );
+
+  const handlePreviewInSource = useCallback((id: string) => {
+    setSelectedMediaId(id);
+    setViewerMode("source");
+  }, []);
+
+  const handleAddMediaFromBin = useCallback(
+    (media: MediaAsset) => handleAddMediaToTimeline(media),
+    [handleAddMediaToTimeline],
+  );
+
+  const handleAutoCaptionsForMedia = useCallback(
+    (media: MediaAsset) => handleAutoCaptions(media),
+    [handleAutoCaptions],
+  );
+
+  const handleAutoCaptionsForPreset = useCallback(
+    (preset?: CaptionPreset) => handleAutoCaptions(undefined, preset),
+    [handleAutoCaptions],
+  );
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedClipIds((prev) => (prev.length === 0 ? prev : []));
+    setSelectionAnchorId(null);
+  }, []);
+
+  const handleSelectionChange = useCallback(
+    (ids: string[], anchorId: string | null) => {
+      setSelectedClipIds((prev) => (areClipIdListsEqual(prev, ids) ? prev : ids));
+      setSelectionAnchorId((prev) => (prev === anchorId ? prev : anchorId));
+    },
+    [],
+  );
+
+  const handleCycleTimelineHeight = useCallback(() => {
+    setTimelineHeight((prev) => nextTimelineHeightPreset(prev).heightPx);
+  }, []);
+
+  const handleDropMediaOnTrack = useCallback(
+    (trackId: string, mediaId: string, startSec: number) => {
+      const found = mediaById.get(mediaId);
+      if (found) {
+        void handleAddMediaToTimeline(found, trackId, startSec);
+      }
+    },
+    [mediaById, handleAddMediaToTimeline],
+  );
+
+  const mediaTabContent = useMemo(
+    () => (
+      <MediaBinPanel
+        mediaPool={project.media_pool}
+        selectedMediaId={selectedMedia?.id ?? null}
+        importing={mediaImporting}
+        transcribingId={transcribingMediaId}
+        generatingCaptions={autoCaptionsBusy}
+        onImportFiles={handleImportMediaFiles}
+        onSelectMedia={setSelectedMediaId}
+        onPreviewInSource={handlePreviewInSource}
+        onAddToTimeline={handleAddMediaFromBin}
+        onUpdateRole={handleUpdateMediaRole}
+        onTranscribe={handleTranscribeMedia}
+        onAutoCaptions={handleAutoCaptionsForMedia}
+        onDeleteMedia={handleDeleteMedia}
+      />
+    ),
+    [
+      project.media_pool,
+      selectedMedia?.id,
+      mediaImporting,
+      transcribingMediaId,
+      autoCaptionsBusy,
+      handleImportMediaFiles,
+      handlePreviewInSource,
+      handleAddMediaFromBin,
+      handleUpdateMediaRole,
+      handleTranscribeMedia,
+      handleAutoCaptionsForMedia,
+      handleDeleteMedia,
+    ],
+  );
 
   return (
     <div className="relative flex min-h-dvh flex-col overflow-y-auto bg-void text-areia lg:h-dvh lg:overflow-hidden">
@@ -1858,6 +2194,8 @@ export function StudioWorkspace({
 
       {statusToast && !opErrorToast && (
         <div
+          ref={statusToastRef}
+          onFocus={handleToastFocusIn}
           className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-amarelo-ideias/45 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
         >
           <span className="flex-1 truncate" title={statusToast}>
@@ -1865,7 +2203,7 @@ export function StudioWorkspace({
           </span>
           <button
             type="button"
-            onClick={() => setStatusToast(null)}
+            onClick={dismissStatusToast}
             className="rounded-full p-0.5 text-areia/65 hover:text-areia"
             aria-label="Dismiss notification"
           >
@@ -1876,12 +2214,14 @@ export function StudioWorkspace({
 
       {opErrorToast && (
         <div
+          ref={errorToastRef}
+          onFocus={handleToastFocusIn}
           className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-vermelho-foco/55 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
         >
           <span className="flex-1">{opErrorToast}</span>
           <button
             type="button"
-            onClick={() => setOpErrorToast(null)}
+            onClick={dismissErrorToast}
             className="rounded-full p-0.5 text-areia/65 hover:text-areia"
             aria-label="Dismiss error"
           >
@@ -1908,15 +2248,16 @@ export function StudioWorkspace({
         isSwarmActive={isSwarmActive}
         activeRoles={activeSwarmRun?.active_roles ?? EMPTY_ROLES}
         logs={logs}
-        onOpenLogsDrawer={() => setLogsDrawerOpen(true)}
+        onOpenLogsDrawer={handleOpenLogsDrawer}
         agentStatus={agentStatus}
         onOpenAiSettings={onOpenAiSettings}
         onOpenBrandDrawer={onOpenBrandDrawer}
         exportJob={exportJob}
-        onOpenExportModal={() => setExportModalOpen(true)}
+        onOpenExportModal={handleOpenExportModal}
       />
 
       <main
+        ref={mainContentRef}
         id="studio-main-content"
         tabIndex={-1}
         className="flex min-h-0 flex-1 flex-col focus:outline-none"
@@ -1944,9 +2285,7 @@ export function StudioWorkspace({
             hasTimelineClips={hasTimelineClips}
             selectedClips={selectedClips}
             playheadStore={playheadStore}
-            onRemoveSelectedClip={(clipId) =>
-              setSelectedClipIds((prev) => prev.filter((id) => id !== clipId))
-            }
+            onRemoveSelectedClip={handleRemoveSelectedClip}
             agentStatus={agentStatus}
             activeModelLabel={activeModelLabel}
             activeSwarmRun={activeSwarmRun}
@@ -1956,28 +2295,9 @@ export function StudioWorkspace({
             swarmError={swarmError}
             activityLog={activityLog}
             mediaCount={project.media_pool.length}
-            mediaTabContent={
-              <MediaBinPanel
-                mediaPool={project.media_pool}
-                selectedMediaId={selectedMedia?.id ?? null}
-                importing={mediaImporting}
-                transcribingId={transcribingMediaId}
-                generatingCaptions={autoCaptionsBusy}
-                onImportFiles={handleImportMediaFiles}
-                onSelectMedia={setSelectedMediaId}
-                onPreviewInSource={(id) => {
-                  setSelectedMediaId(id);
-                  setViewerMode("source");
-                }}
-                onAddToTimeline={(m) => handleAddMediaToTimeline(m)}
-                onUpdateRole={handleUpdateMediaRole}
-                onTranscribe={handleTranscribeMedia}
-                onAutoCaptions={(m) => handleAutoCaptions(m)}
-                onDeleteMedia={handleDeleteMedia}
-              />
-            }
-            onAttachFiles={(files) => void handleImportMediaFiles(files)}
-            onOpenLogsDrawer={() => setLogsDrawerOpen(true)}
+            mediaTabContent={mediaTabContent}
+            onAttachFiles={handleAttachFiles}
+            onOpenLogsDrawer={handleOpenLogsDrawer}
             onStartSwarm={handleStartSwarm}
             onCancelSwarm={handleCancelSwarm}
             onRunQa={handleRunQa}
@@ -1989,7 +2309,7 @@ export function StudioWorkspace({
           data-cursor-anchor="program.stage"
           className="solaris-panel flex min-h-[320px] flex-col overflow-hidden rounded-xl lg:min-h-0"
         >
-          <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5 text-[10px] font-semibold uppercase tracking-[0.14em]">
+          <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5 text-2xs font-semibold uppercase tracking-[0.14em]">
             {viewerMode === "source" ? (
               <div className="flex min-w-0 items-center">
                 <h2 className="sr-only">
@@ -2042,7 +2362,7 @@ export function StudioWorkspace({
                 onClick={() => setScopesOpen((v) => !v)}
                 title={scopesOpen ? "Hide Broadcast Scopes" : "Show Broadcast Scopes"}
                 aria-pressed={scopesOpen}
-                className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
+                className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
                   scopesOpen
                     ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
                     : "border-areia/12 bg-void/65 text-areia/65 hover:bg-accent hover:text-areia"
@@ -2119,48 +2439,29 @@ export function StudioWorkspace({
             gradeTargetLabel={activeFxClip ? "FX Clip" : "Master Grade"}
             hasBrandLut={Boolean(brandLut)}
             onPreviewGrade={setDraftGrade}
-            onCommitGrade={(next) => void handleCommitGrade(next)}
+            onCommitGrade={handleCommitGrade}
             selectedClip={selectedClip}
             selectedClips={selectedClips}
-            onApplyBatchCommand={(cmd, lockedSkipped) =>
-              void handleApplyBatchCommand(cmd, lockedSkipped)
-            }
-            onClearSelection={() => {
-              setSelectedClipIds([]);
-              setSelectionAnchorId(null);
-            }}
+            onApplyBatchCommand={handleApplyBatchCommand}
+            onClearSelection={handleClearSelection}
             activeCaptionPreset={activeCaptionStyleSource?.preset ?? null}
             activeCaptionFont={activeCaptionStyleSource?.font_family ?? null}
             activeCaptionHighlightColor={activeCaptionStyleSource?.highlight_color ?? null}
             activeCaptionTrackId={targetCaptionTrackId}
-            onUpdateGfxProps={(trackId, clipId, props) =>
-              void handleUpdateGfxProps(trackId, clipId, props)
-            }
-            onUpdateClipTransform={(trackId, clipId, tr) =>
-              void handleUpdateClipTransform(trackId, clipId, tr)
-            }
-            onUpdateClipAudio={(trackId, clipId, audio) =>
-              void handleUpdateClipAudio(trackId, clipId, audio)
-            }
-            onUpdateClipTransition={(trackId, clipId, transitionIn) =>
-              void handleUpdateClipTransition(trackId, clipId, transitionIn)
-            }
-            onUpdateClipSpeed={(trackId, clipId, rate, ramp) =>
-              void handleUpdateClipSpeed(trackId, clipId, rate, ramp)
-            }
-            onTrimOrMoveClip={(trackId, clipId, patch) =>
-              void handleTrimOrMoveClip(trackId, clipId, patch)
-            }
+            onUpdateGfxProps={handleUpdateGfxProps}
+            onUpdateClipTransform={handleUpdateClipTransform}
+            onUpdateClipAudio={handleUpdateClipAudio}
+            onUpdateClipTransition={handleUpdateClipTransition}
+            onUpdateClipSpeed={handleUpdateClipSpeed}
+            onTrimOrMoveClip={handleTrimOrMoveClip}
             selectedClipLocked={selectedClipLocked}
             selectedMediaDurationSec={selectedMediaDurationSec}
-            onUpdateCaptionClip={(trackId, clipId, caption) =>
-              void handleUpdateCaptionClip(trackId, clipId, caption)
-            }
-            onUpdateCaptionPreset={(preset) => void handleUpdateCaptionPreset(preset)}
-            onApplyStyleToAllCaptions={(style) => void handleApplyStyleToAllCaptions(style)}
-            onAutoCaptions={(preset) => handleAutoCaptions(undefined, preset)}
+            onUpdateCaptionClip={handleUpdateCaptionClip}
+            onUpdateCaptionPreset={handleUpdateCaptionPreset}
+            onApplyStyleToAllCaptions={handleApplyStyleToAllCaptions}
+            onAutoCaptions={handleAutoCaptionsForPreset}
             autoCaptionsBusy={autoCaptionsBusy}
-            onAddFxGradeClip={() => void handleAddFxGradeClip()}
+            onAddFxGradeClip={handleAddFxGradeClip}
             selectedMediaKind={selectedMediaKind}
             swarmRoleCounts={swarmRoleCounts}
           />
@@ -2186,18 +2487,29 @@ export function StudioWorkspace({
           const st = timelineResizeRef.current;
           if (!st) return;
           const dy = st.originY - e.clientY;
-          setTimelineHeight(
-            Math.max(TIMELINE_HEIGHT_MIN, Math.min(TIMELINE_HEIGHT_MAX, st.originH + dy)),
+          const nextHeight = Math.max(
+            TIMELINE_HEIGHT_MIN,
+            Math.min(TIMELINE_HEIGHT_MAX, st.originH + dy),
           );
+          timelineResizeCoalescerRef.current?.schedule(nextHeight);
         }}
         onPointerUp={(e) => {
-          if (!timelineResizeRef.current) return;
+          const st = timelineResizeRef.current;
+          if (!st) return;
           timelineResizeRef.current = null;
+          const dy = st.originY - e.clientY;
+          const releaseHeight = Math.max(
+            TIMELINE_HEIGHT_MIN,
+            Math.min(TIMELINE_HEIGHT_MAX, st.originH + dy),
+          );
+          timelineResizeCoalescerRef.current?.cancel();
+          setTimelineHeight((prev) => (prev === releaseHeight ? prev : releaseHeight));
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
         }}
         onPointerCancel={() => {
+          timelineResizeCoalescerRef.current?.cancel();
           timelineResizeRef.current = null;
         }}
         onKeyDown={(e) => {
@@ -2216,6 +2528,7 @@ export function StudioWorkspace({
       {/* Bottom: Dynamic Timeline */}
       <div className="shrink-0 px-2 pb-2">
         <TimelinePanel
+          containerRef={timelineContainerRef}
           tracks={project.tracks}
           activeTrackIds={activeSwarmTrackIds}
           mediaPool={project.media_pool}
@@ -2224,35 +2537,21 @@ export function StudioWorkspace({
           fps={projectFps}
           heightPx={timelineHeight}
           heightPresetLabel={getTimelineHeightPreset(timelineHeight).label}
-          onCycleHeight={() =>
-            setTimelineHeight(nextTimelineHeightPreset(timelineHeight).heightPx)
-          }
+          onCycleHeight={handleCycleTimelineHeight}
           singleKeyShortcuts={singleKeyShortcuts}
           onToggleSingleKeyShortcuts={handleToggleSingleKeyShortcuts}
           isPlaying={isPlaying}
           selectedClipIds={selectedClipIds}
           selectionAnchorId={selectionAnchorId}
-          onSelectionChange={(ids, anchorId) => {
-            setSelectedClipIds(ids);
-            setSelectionAnchorId(anchorId);
-          }}
+          onSelectionChange={handleSelectionChange}
           onTogglePlay={handleTogglePlay}
           onSeek={handleSeekPlayhead}
-          onSplitSelected={() => void handleSplitSelectedClip()}
-          onDeleteSelected={() => void handleDeleteSelectedClip()}
-          onGroupMove={(deltaSec) => void handleGroupMove(deltaSec)}
-          onTrimOrMoveClip={(trackId, clipId, patch) =>
-            void handleTrimOrMoveClip(trackId, clipId, patch)
-          }
-          onDropMediaOnTrack={(trackId, mediaId, startSec) => {
-            const found = project.media_pool.find((m) => m.id === mediaId);
-            if (found) {
-              void handleAddMediaToTimeline(found, trackId, startSec);
-            }
-          }}
-          onToggleTrackFlag={(trackId, field, value) =>
-            void handleToggleTrackFlag(trackId, field, value)
-          }
+          onSplitSelected={handleSplitSelectedClip}
+          onDeleteSelected={handleDeleteSelectedClip}
+          onGroupMove={handleGroupMove}
+          onTrimOrMoveClip={handleTrimOrMoveClip}
+          onDropMediaOnTrack={handleDropMediaOnTrack}
+          onToggleTrackFlag={handleToggleTrackFlag}
         />
       </div>
       </main>

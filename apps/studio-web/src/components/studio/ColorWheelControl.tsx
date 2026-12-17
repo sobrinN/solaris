@@ -1,13 +1,18 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { RgbTriplet } from "@solaris/engine-client";
+import { createRafCoalescer, type RafCoalescer } from "../../lib/rafCoalescer";
 import {
   COLOR_WHEEL_MAX,
   COLOR_WHEEL_MIN,
+  formatColorWheelAnnouncement,
+  formatColorWheelValueText,
+  getColorWheelAriaValueNow,
   isRgbOffset,
   parseRgbChannelInput,
   stepColorWheelByKey,
 } from "../../lib/studioAccessibility";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 
 interface ColorWheelControlProps {
   label: string;
@@ -29,17 +34,30 @@ export function ColorWheelControl({
   onCommit,
 }: ColorWheelControlProps) {
   const idPrefix = useId();
+  const hintId = `${idPrefix}-hint`;
+  const { announce } = useLiveAnnouncer();
   const wheelRef = useRef<HTMLDivElement | null>(null);
   const latestRef = useRef<RgbTriplet>(value);
+  const onChangeRef = useRef(onChange);
   const draggingRef = useRef(false);
   const draggedRef = useRef(false);
   const keyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewCoalescerRef = useRef<RafCoalescer<RgbTriplet> | null>(null);
   const [drafts, setDrafts] = useState<Partial<Record<"r" | "g" | "b", string>>>({});
   latestRef.current = value;
+  onChangeRef.current = onChange;
+
+  if (!previewCoalescerRef.current) {
+    previewCoalescerRef.current = createRafCoalescer<RgbTriplet>((next) => {
+      setDrafts((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      onChangeRef.current(next);
+    });
+  }
 
   useEffect(() => {
     return () => {
       if (keyCommitTimerRef.current) clearTimeout(keyCommitTimerRef.current);
+      previewCoalescerRef.current?.cancel();
     };
   }, []);
 
@@ -60,18 +78,20 @@ export function ColorWheelControl({
 
   const resetWheel = () => {
     clearPendingCommit();
+    previewCoalescerRef.current?.cancel();
     draggingRef.current = false;
     draggedRef.current = false;
-    setDrafts({});
+    setDrafts((prev) => (Object.keys(prev).length === 0 ? prev : {}));
     const reset = { r: 0, g: 0, b: 0 };
     latestRef.current = reset;
     onChange(reset);
     onCommit?.(reset);
+    announce(formatColorWheelAnnouncement(label, reset, { reset: true }), "polite");
   };
 
-  const updateFromPointer = (clientX: number, clientY: number) => {
+  const computeFromPointer = (clientX: number, clientY: number): RgbTriplet | null => {
     const el = wheelRef.current;
-    if (!el) return;
+    if (!el) return null;
     const rect = el.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
@@ -90,13 +110,23 @@ export function ColorWheelControl({
     const r = Math.cos(angle) * strength;
     const g = Math.cos(angle - (2 * Math.PI) / 3) * strength;
     const b = Math.cos(angle + (2 * Math.PI) / 3) * strength;
-    const next = {
+    return {
       r: Number(r.toFixed(3)),
       g: Number(g.toFixed(3)),
       b: Number(b.toFixed(3)),
     };
-    setDrafts({});
+  };
+
+  const updateFromPointer = (clientX: number, clientY: number, coalesce = false) => {
+    const next = computeFromPointer(clientX, clientY);
+    if (!next) return;
     latestRef.current = next;
+    if (coalesce) {
+      previewCoalescerRef.current?.schedule(next);
+      return;
+    }
+    previewCoalescerRef.current?.cancel();
+    setDrafts((prev) => (Object.keys(prev).length === 0 ? prev : {}));
     onChange(next);
   };
 
@@ -109,6 +139,8 @@ export function ColorWheelControl({
   const dotY = py * norm * 24;
   const offsetMag = Math.min(1, mag) * 0.35;
   const isOffset = isRgbOffset(value);
+  const ariaValueNow = getColorWheelAriaValueNow(value);
+  const ariaValueText = formatColorWheelValueText(value);
 
   return (
     <div
@@ -117,7 +149,7 @@ export function ColorWheelControl({
       className="flex min-w-0 flex-col items-center gap-1.5"
     >
       <div className="flex w-full items-center justify-between gap-1 px-0.5">
-        <span className="text-[9px] font-semibold tracking-[0.14em] text-areia/70">
+        <span className="text-3xs font-semibold tracking-[0.14em] text-areia/70">
           {label}
         </span>
         <CompactTabButton
@@ -125,17 +157,27 @@ export function ColorWheelControl({
           disabled={!isOffset}
           onClick={resetWheel}
           aria-label={`Reset ${label} color wheel`}
-          className="px-1 text-[8px] font-medium text-areia/65 hover:bg-areia/10 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
+          className="px-1 text-4xs font-medium text-areia/65 hover:bg-areia/10 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
         >
           Reset
         </CompactTabButton>
       </div>
 
+      <span id={hintId} className="sr-only">
+        Drag to grade. Use Arrow keys to nudge hue, Page Up or Page Down to adjust luminance, and Home, 0, Backspace, or double-click to reset.
+      </span>
+
       <div
         ref={wheelRef}
-        role="application"
+        role="slider"
+        aria-roledescription="2D color wheel"
         tabIndex={0}
         aria-label={`${label} color wheel pad`}
+        aria-valuemin={0}
+        aria-valuemax={COLOR_WHEEL_MAX}
+        aria-valuenow={ariaValueNow}
+        aria-valuetext={ariaValueText}
+        aria-describedby={hintId}
         onDoubleClick={(e) => {
           e.stopPropagation();
           resetWheel();
@@ -154,6 +196,12 @@ export function ColorWheelControl({
           } else {
             scheduleCommit(result.next);
           }
+          announce(
+            formatColorWheelAnnouncement(label, result.next, {
+              reset: result.immediateCommit,
+            }),
+            "polite",
+          );
         }}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
@@ -167,7 +215,7 @@ export function ColorWheelControl({
         onPointerMove={(e) => {
           if (draggingRef.current && e.buttons === 1) {
             draggedRef.current = true;
-            updateFromPointer(e.clientX, e.clientY);
+            updateFromPointer(e.clientX, e.clientY, true);
           }
         }}
         onPointerUp={(e) => {
@@ -176,12 +224,18 @@ export function ColorWheelControl({
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
+          const flushed = previewCoalescerRef.current?.flush();
+          if (flushed) {
+            latestRef.current = flushed;
+          }
           if (draggedRef.current) {
             draggedRef.current = false;
             onCommit?.(latestRef.current);
+            announce(formatColorWheelAnnouncement(label, latestRef.current), "polite");
           }
         }}
         onPointerCancel={() => {
+          previewCoalescerRef.current?.cancel();
           draggingRef.current = false;
           draggedRef.current = false;
         }}
@@ -206,7 +260,7 @@ export function ColorWheelControl({
         />
       </div>
       <span
-        className={`tabular-nums text-[9px] leading-none ${
+        className={`tabular-nums text-3xs leading-none ${
           isOffset ? "font-medium text-amarelo-ideias" : "text-text-muted"
         }`}
       >
@@ -221,7 +275,7 @@ export function ColorWheelControl({
             <div key={key} className="flex items-center gap-1">
               <label
                 htmlFor={inputId}
-                className={`w-3 shrink-0 text-left text-[9px] font-semibold ${tint}`}
+                className={`w-3 shrink-0 text-left text-3xs font-semibold ${tint}`}
               >
                 {short}
               </label>
@@ -270,7 +324,7 @@ export function ColorWheelControl({
                     onCommit?.(latestRef.current);
                   }
                 }}
-                className="solaris-target-24 h-6 w-full min-w-0 rounded border border-border-control bg-carbono/90 px-1 text-right text-[9px] tabular-nums text-areia focus:border-laranja-criacao focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                className="solaris-target-24 h-6 w-full min-w-0 rounded border border-border-control bg-carbono/90 px-1 text-right text-3xs tabular-nums text-areia focus:border-laranja-criacao focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
               />
             </div>
           );

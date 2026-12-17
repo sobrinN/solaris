@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  computePostDeleteClipOrder,
   focusFirstInContainer,
   getFocusableElements,
   isElementFocusable,
   restoreFocus,
+  restoreFocusAfterRemoval,
+  shouldTransferFocusAfterRemoval,
+  type RemovalFocusDocument,
 } from "./focusManagement.ts";
 
 interface MockElementOptions {
@@ -155,5 +159,139 @@ describe("focusManagement", () => {
     assert.equal(restoreFocus(unmountedTrigger as unknown as HTMLElement), false);
     assert.equal(restoreFocus(adjacentHeaderBtn as unknown as HTMLElement), true);
     assert.equal(adjacentHeaderBtn.focused, true);
+  });
+
+  it("restoreFocusAfterRemoval follows candidate order, skips disconnected/disabled/inert nodes, and supports tabindex=-1 fallbacks", () => {
+    const disconnected = new MockElement({ connected: false });
+    const disabled = new MockElement({ attrs: { disabled: "" } });
+    const inert = new MockElement({ inertAncestor: true });
+    const containerFallback = new MockElement({
+      attrs: { tabindex: "-1" },
+      tabIndex: -1,
+    });
+    const nextSibling = new MockElement();
+
+    const chosenSibling = restoreFocusAfterRemoval([
+      null,
+      undefined,
+      disconnected as unknown as HTMLElement,
+      () => disabled as unknown as HTMLElement,
+      () => inert as unknown as HTMLElement,
+      () => nextSibling as unknown as HTMLElement,
+      () => containerFallback as unknown as HTMLElement,
+    ]);
+    assert.equal(chosenSibling, nextSibling as unknown as HTMLElement);
+    assert.equal(nextSibling.focused, true);
+    assert.equal(containerFallback.focused, false);
+
+    const hiddenFallback = new MockElement({
+      attrs: { tabindex: "-1", hidden: "" },
+      tabIndex: -1,
+    });
+    const chosenFallback = restoreFocusAfterRemoval([
+      () => disconnected as unknown as HTMLElement,
+      () => hiddenFallback as unknown as HTMLElement,
+      () => containerFallback as unknown as HTMLElement,
+    ]);
+    assert.equal(chosenFallback, containerFallback as unknown as HTMLElement);
+    assert.equal(containerFallback.focused, true);
+    assert.equal(hiddenFallback.focused, false);
+
+    const body = new MockElement({ attrs: { tabindex: "-1" }, tabIndex: -1 });
+    (body as unknown as { ownerDocument: { body: unknown; documentElement: unknown } }).ownerDocument = {
+      body,
+      documentElement: new MockElement(),
+    };
+    const rejectedBody = restoreFocusAfterRemoval([body as unknown as HTMLElement]);
+    assert.equal(rejectedBody, null);
+    assert.equal(body.focused, false);
+  });
+
+  it("shouldTransferFocusAfterRemoval guards async deletions against stealing focus", () => {
+    const body = new MockElement();
+    const docEl = new MockElement();
+    const removedBtn = new MockElement({ connected: false });
+    const removedContainer = new MockElement({ children: [removedBtn] });
+    const otherInput = new MockElement();
+
+    const makeDoc = (activeElement: MockElement | null): RemovalFocusDocument => ({
+      activeElement: activeElement as unknown as Element | null,
+      body: body as unknown as Element,
+      documentElement: docEl as unknown as Element,
+    });
+
+    assert.equal(shouldTransferFocusAfterRemoval(null, makeDoc(null)), true);
+    assert.equal(shouldTransferFocusAfterRemoval(null, makeDoc(body)), true);
+    assert.equal(shouldTransferFocusAfterRemoval(null, makeDoc(docEl)), true);
+    assert.equal(shouldTransferFocusAfterRemoval(null, makeDoc(removedBtn)), true);
+    assert.equal(
+      shouldTransferFocusAfterRemoval(
+        removedContainer as unknown as HTMLElement,
+        makeDoc(new MockElement({ connected: true })),
+      ),
+      false,
+    );
+
+    const childInsideRemoved = new MockElement({ connected: true });
+    const containerWithChild = new MockElement({ children: [childInsideRemoved] });
+    assert.equal(
+      shouldTransferFocusAfterRemoval(
+        containerWithChild as unknown as HTMLElement,
+        makeDoc(childInsideRemoved),
+      ),
+      true,
+    );
+
+    assert.equal(
+      shouldTransferFocusAfterRemoval(
+        removedContainer as unknown as HTMLElement,
+        makeDoc(otherInput),
+      ),
+      false,
+    );
+  });
+
+  it("computePostDeleteClipOrder prefers next same-track clip, then previous, then other tracks", () => {
+    const tracks = [
+      {
+        id: "v1",
+        clips: [
+          { id: "c3", start_sec: 10 },
+          { id: "c1", start_sec: 0 },
+          { id: "c2", start_sec: 5 },
+        ],
+      },
+      {
+        id: "a1",
+        clips: [
+          { id: "a2", start_sec: 6 },
+          { id: "a1", start_sec: 1 },
+        ],
+      },
+    ];
+
+    assert.deepEqual(computePostDeleteClipOrder(tracks, new Set(["c2"]), "c2"), [
+      "c3",
+      "c1",
+      "a1",
+      "a2",
+    ]);
+
+    assert.deepEqual(computePostDeleteClipOrder(tracks, new Set(["c3"]), "c3"), [
+      "c2",
+      "c1",
+      "a1",
+      "a2",
+    ]);
+
+    assert.deepEqual(
+      computePostDeleteClipOrder(tracks, new Set(["c1", "c2", "c3"]), "c2"),
+      ["a1", "a2"],
+    );
+
+    assert.deepEqual(
+      computePostDeleteClipOrder(tracks, new Set(["c1", "c2", "c3", "a1", "a2"]), "c1"),
+      [],
+    );
   });
 });
