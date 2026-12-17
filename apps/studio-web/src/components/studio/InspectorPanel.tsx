@@ -32,6 +32,11 @@ import {
 } from "../../lib/inspectorConstants";
 import type { SelectedClip } from "../../lib/timelineSelection";
 import { clampClipTimingEdit } from "../../lib/timelineKeyboard";
+import {
+  restoreFocusAfterRemoval,
+  shouldTransferFocusAfterRemoval,
+} from "../../lib/focusManagement";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { BatchInspector } from "./BatchInspector";
@@ -595,13 +600,57 @@ export const InspectorPanel = memo(function InspectorPanel({
 
   const effectiveGrade = useMemo(() => resolveEffectiveColorGrade(grade), [grade]);
   const activeLookId = useMemo(() => matchingColorLookId(grade), [grade]);
+  const inspectorAsideRef = useRef<HTMLElement | null>(null);
+  const { scheduleFocusHandoff, hasPendingHandoff } = useRemovalFocusHandoff();
+  const isBatchMode = Boolean(
+    selectedClips && selectedClips.length > 1 && onApplyBatchCommand,
+  );
+  const wasBatchModeRef = useRef(isBatchMode);
 
-  if (selectedClips && selectedClips.length > 1 && onApplyBatchCommand) {
+  useEffect(() => {
+    const exitedBatchMode = wasBatchModeRef.current && !isBatchMode;
+    wasBatchModeRef.current = isBatchMode;
+    if (!exitedBatchMode || hasPendingHandoff()) return;
+    if (!shouldTransferFocusAfterRemoval()) return;
+    restoreFocusAfterRemoval([
+      () =>
+        inspectorAsideRef.current?.querySelector<HTMLElement>(
+          '[role="tablist"] [role="tab"][aria-selected="true"]',
+        ),
+      () =>
+        inspectorAsideRef.current?.querySelector<HTMLElement>(
+          '[role="tablist"] [role="tab"]',
+        ),
+      () => inspectorAsideRef.current,
+    ]);
+  }, [isBatchMode, hasPendingHandoff]);
+
+  const handleClearBatchSelection = () => {
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    scheduleFocusHandoff(
+      [
+        () =>
+          inspectorAsideRef.current?.querySelector<HTMLElement>(
+            '[role="tablist"] [role="tab"][aria-selected="true"]',
+          ),
+        () =>
+          inspectorAsideRef.current?.querySelector<HTMLElement>(
+            '[role="tablist"] [role="tab"]',
+          ),
+        () => inspectorAsideRef.current,
+      ],
+      { removedControl },
+    );
+    onClearSelection?.();
+  };
+
+  if (isBatchMode && selectedClips && onApplyBatchCommand) {
     return (
       <BatchInspector
         selection={selectedClips}
         onApplyBatch={onApplyBatchCommand}
-        onClearSelection={onClearSelection ?? (() => {})}
+        onClearSelection={handleClearBatchSelection}
       />
     );
   }
@@ -629,7 +678,11 @@ export const InspectorPanel = memo(function InspectorPanel({
 
   return (
     <SolarTabs value={activeTab} onValueChange={setInspectorTab}>
-    <aside className="solaris-panel flex h-full flex-col overflow-hidden rounded-xl text-xs">
+    <aside
+      ref={inspectorAsideRef}
+      tabIndex={-1}
+      className="solaris-panel flex h-full flex-col overflow-hidden rounded-xl text-xs focus:outline-none"
+    >
       {/* Pro Segmented Inspector Tabs (h-9) */}
       <div className="solaris-scroll flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-areia/[0.08] px-2.5">
         <SolarTabList

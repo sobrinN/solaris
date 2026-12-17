@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -49,6 +49,7 @@ import {
 import { buildWaveformPath, sliceWaveformPeaks } from "../../lib/timelineWaveform";
 
 interface TimelinePanelProps {
+  containerRef?: Ref<HTMLElement>;
   tracks: Track[];
   activeTrackIds?: string[];
   mediaPool?: MediaAsset[];
@@ -208,6 +209,7 @@ const ClipWaveformSvg = memo(function ClipWaveformSvg({
 });
 
 export const TimelinePanel = memo(function TimelinePanel({
+  containerRef,
   tracks,
   activeTrackIds = [],
   mediaPool = [],
@@ -631,10 +633,12 @@ export const TimelinePanel = memo(function TimelinePanel({
 
   return (
     <section
+      ref={containerRef}
+      tabIndex={-1}
       aria-label="Timeline"
       data-cursor-anchor="timeline"
       style={heightPx ? { height: `${heightPx}px` } : undefined}
-      className="solaris-panel flex min-h-0 flex-col overflow-hidden rounded-xl"
+      className="solaris-panel flex min-h-0 flex-col overflow-hidden rounded-xl focus:outline-none"
     >
       {/* Transport Bar */}
       <div className="solaris-scroll flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-areia/[0.08] px-3">

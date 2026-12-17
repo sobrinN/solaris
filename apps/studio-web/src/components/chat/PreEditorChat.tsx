@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { inferCanvasFromVideo } from "../../lib/canvasMatch";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import {
   ArrowUp,
   Clock,
@@ -102,6 +103,9 @@ export function PreEditorChat({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const attachmentRailRef = useRef<HTMLDivElement | null>(null);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const recentMenuRef = useRef<HTMLDivElement | null>(null);
   const userLockedAspectRef = useRef(false);
   const autoMatchedDraftVideoIdRef = useRef<string | null>(null);
@@ -192,6 +196,24 @@ export function PreEditorChat({
 
   const handleRemoveFile = (index: number) => {
     const removed = files[index];
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    scheduleFocusHandoff(
+      [
+        () =>
+          attachmentRailRef.current?.querySelectorAll<HTMLButtonElement>(
+            "[data-attachment-remove]",
+          )[index] ?? null,
+        () =>
+          index > 0
+            ? (attachmentRailRef.current?.querySelectorAll<HTMLButtonElement>(
+                "[data-attachment-remove]",
+              )[index - 1] ?? null)
+            : null,
+        () => promptTextareaRef.current,
+      ],
+      { removedControl },
+    );
     setFiles((prev) => prev.filter((_, idx) => idx !== index));
     if (removed && onRemoveFile) {
       void onRemoveFile(removed).catch((err) => {
@@ -562,7 +584,7 @@ export function PreEditorChat({
             <div className="p-3.5">
               {/* Attachment Rail */}
               {files.length > 0 && (
-                <div className="mb-3 flex gap-2 overflow-x-auto pb-1">
+                <div ref={attachmentRailRef} className="mb-3 flex gap-2 overflow-x-auto pb-1">
                   {files.map((file, idx) => (
                     <div
                       key={`${file.name}-${idx}`}
@@ -577,6 +599,7 @@ export function PreEditorChat({
                       </span>
                       <CompactIconButton
                         shape="pill"
+                        data-attachment-remove=""
                         onClick={() => handleRemoveFile(idx)}
                         className="text-areia/50 hover:bg-grafite hover:text-areia"
                         aria-label={`Remove ${file.name}`}
@@ -592,6 +615,7 @@ export function PreEditorChat({
                 {(field) => (
                   <textarea
                     {...field}
+                    ref={promptTextareaRef}
                     rows={3}
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
