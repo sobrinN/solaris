@@ -21,7 +21,7 @@ use solaris_media_engine::{generate_proxy_with_encoders, probe_and_analyze_fast}
 
 use crate::state::{AppState, map_core_error, map_storage_error, validate_safe_id};
 
-const MAX_JSON_IMPORT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap for non-multipart JSON body
+pub(crate) const MAX_JSON_IMPORT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap for non-multipart JSON body
 
 /// Unlinks partially written upload files on drop if the request errors or is aborted
 /// before state is committed.
@@ -128,19 +128,38 @@ pub async fn stream_multipart_field_to_workspace(
     Ok(dest)
 }
 
-pub async fn import_media(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    req: Request,
-) -> Result<Json<Vec<MediaAsset>>, (StatusCode, String)> {
-    validate_safe_id(&id)?;
-    {
-        let guard = state.inner.projects.read().await;
-        if !guard.contains_key(&id) {
-            return Err((StatusCode::NOT_FOUND, format!("project '{id}' not found")));
-        }
-    }
+pub(crate) struct MediaIngestionConfig<'a> {
+    pub storage_key_prefix: String,
+    pub metadata_field: &'a str,
+    pub default_json_filename: &'a str,
+}
 
+pub(crate) struct IngestedMediaItem {
+    pub id: String,
+    pub name: String,
+    pub stored_path: String,
+    pub local_path: PathBuf,
+    pub role_hint: Option<String>,
+}
+
+pub(crate) struct IngestedMediaBatch {
+    pub items: Vec<IngestedMediaItem>,
+    pub metadata: Option<String>,
+    pub upload_guard: UploadedFilesGuard,
+}
+
+#[derive(Deserialize)]
+struct LocalPathImportPayload {
+    paths: Vec<LocalPathItem>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+pub(crate) async fn ingest_media_request(
+    state: &AppState,
+    req: Request,
+    config: MediaIngestionConfig<'_>,
+) -> Result<IngestedMediaBatch, (StatusCode, String)> {
     let content_type = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -148,16 +167,16 @@ pub async fn import_media(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let mut pending_assets: Vec<(MediaAsset, PathBuf)> = Vec::new();
+    let mut items = Vec::new();
+    let mut metadata: Option<String> = None;
     let mut upload_guard = UploadedFilesGuard::new();
 
     if content_type.starts_with("multipart/form-data") {
         let mut multipart =
-            <Multipart as axum::extract::FromRequest<AppState>>::from_request(req, &state)
+            <Multipart as axum::extract::FromRequest<AppState>>::from_request(req, state)
                 .await
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
-        let mut requested_role_hint: Option<String> = None;
         while let Some(field) = multipart
             .next_field()
             .await
@@ -165,23 +184,25 @@ pub async fn import_media(
         {
             let field_name = field.name().unwrap_or("").to_string();
             let Some(raw_file_name) = field.file_name().map(|s| s.to_string()) else {
-                if field_name == "role_hint"
+                if field_name == config.metadata_field
                     && let Ok(text) = field.text().await
                 {
                     let trimmed = text.trim().to_string();
                     if !trimmed.is_empty() {
-                        requested_role_hint = Some(trimmed);
+                        metadata = Some(trimmed);
                     }
                 }
                 continue;
             };
-            let media_id = Uuid::new_v4().to_string();
+
+            let item_id = Uuid::new_v4().to_string();
             let safe_name = sanitize_file_name(&raw_file_name);
-            let rel_key = format!("uploads/{id}/{media_id}_{safe_name}");
+            let rel_key = format!("{}/{item_id}_{safe_name}", config.storage_key_prefix);
             let saved_path =
                 stream_multipart_field_to_workspace(&state.inner.workspace_dir, &rel_key, field)
                     .await?;
             upload_guard.push(saved_path.clone());
+
             let storage = state.inner.storage.clone();
             let rel_clone = rel_key.clone();
             let local_clone = saved_path.clone();
@@ -191,25 +212,13 @@ pub async fn import_media(
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-            let kind = infer_media_kind(&safe_name);
-            let role_hint = requested_role_hint
-                .clone()
-                .unwrap_or_else(|| infer_default_role_hint(kind, &safe_name).to_string());
-            let asset = MediaAsset {
-                id: media_id,
+            items.push(IngestedMediaItem {
+                id: item_id,
                 name: safe_name,
-                kind,
-                role_hint,
-                path: synced_path,
-                added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest::default(),
-            };
-            pending_assets.push((asset, saved_path));
-        }
-        if let Some(hint) = requested_role_hint {
-            for (asset, _) in &mut pending_assets {
-                asset.role_hint = hint.clone();
-            }
+                stored_path: synced_path,
+                local_path: saved_path,
+                role_hint: None,
+            });
         }
     } else {
         let is_json = content_type
@@ -225,8 +234,11 @@ pub async fn import_media(
         let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_IMPORT_BYTES)
             .await
             .map_err(|e| (StatusCode::PAYLOAD_TOO_LARGE, e.to_string()))?;
-        let body: LocalMediaPathImport =
+        let body: LocalPathImportPayload =
             serde_json::from_slice(&bytes).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        if config.metadata_field == "notes" {
+            metadata = body.notes;
+        }
 
         for item in body.paths {
             let resolved = state
@@ -236,23 +248,73 @@ pub async fn import_media(
             let name = resolved
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("media")
+                .unwrap_or(config.default_json_filename)
                 .to_string();
-            let kind = infer_media_kind(&name);
-            let asset = MediaAsset {
+            items.push(IngestedMediaItem {
                 id: Uuid::new_v4().to_string(),
-                name: name.clone(),
+                name,
+                stored_path: resolved.to_string_lossy().to_string(),
+                local_path: resolved,
+                role_hint: item.role_hint,
+            });
+        }
+    }
+
+    Ok(IngestedMediaBatch {
+        items,
+        metadata,
+        upload_guard,
+    })
+}
+
+pub async fn import_media(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Result<Json<Vec<MediaAsset>>, (StatusCode, String)> {
+    validate_safe_id(&id)?;
+    {
+        let guard = state.inner.projects.read().await;
+        if !guard.contains_key(&id) {
+            return Err((StatusCode::NOT_FOUND, format!("project '{id}' not found")));
+        }
+    }
+
+    let IngestedMediaBatch {
+        items,
+        metadata: requested_role_hint,
+        mut upload_guard,
+    } = ingest_media_request(
+        &state,
+        req,
+        MediaIngestionConfig {
+            storage_key_prefix: format!("uploads/{id}"),
+            metadata_field: "role_hint",
+            default_json_filename: "media",
+        },
+    )
+    .await?;
+
+    let pending_assets: Vec<(MediaAsset, PathBuf)> = items
+        .into_iter()
+        .map(|item| {
+            let kind = infer_media_kind(&item.name);
+            let role_hint = item
+                .role_hint
+                .or_else(|| requested_role_hint.clone())
+                .unwrap_or_else(|| infer_default_role_hint(kind, &item.name).to_string());
+            let asset = MediaAsset {
+                id: item.id,
+                name: item.name,
                 kind,
-                role_hint: item
-                    .role_hint
-                    .unwrap_or_else(|| infer_default_role_hint(kind, &name).to_string()),
-                path: resolved.to_string_lossy().to_string(),
+                role_hint,
+                path: item.stored_path,
                 added_at: Utc::now(),
                 intelligence: MediaIntelligenceManifest::default(),
             };
-            pending_assets.push((asset, resolved));
-        }
-    }
+            (asset, item.local_path)
+        })
+        .collect();
 
     let added: Vec<MediaAsset> = pending_assets
         .iter()
