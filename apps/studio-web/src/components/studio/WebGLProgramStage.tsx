@@ -307,7 +307,7 @@ export function WebGLProgramStage({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const gl = canvas.getContext("webgl2", {
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
       alpha: true,
     });
     if (!gl) return;
@@ -758,6 +758,20 @@ export function WebGLProgramStage({
       drawCurrentFrame();
     }
   }, [hasVisualMedia, isPlaying, drawCurrentFrame, grade, playableLayers, targetW, targetH]);
+
+  // Trigger an immediate frame sample when scopes become active (onPixelFrame transitions undefined -> callback)
+  const hasPixelFrame = Boolean(onPixelFrame);
+  const prevHadPixelFrameRef = useRef<boolean>(hasPixelFrame);
+  useEffect(() => {
+    const hadPixelFrame = prevHadPixelFrameRef.current;
+    prevHadPixelFrameRef.current = hasPixelFrame;
+    if (!hadPixelFrame && hasPixelFrame) {
+      lastSampleTimeRef.current = 0;
+      if (hasVisualMedia && !isPlaying) {
+        drawCurrentFrame();
+      }
+    }
+  }, [hasPixelFrame, hasVisualMedia, isPlaying, drawCurrentFrame]);
 
   // Stable rAF redraw loop ONLY during active playback
   useEffect(() => {
