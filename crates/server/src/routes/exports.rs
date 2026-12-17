@@ -66,6 +66,7 @@ pub async fn enqueue_export_job(
             .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
         engine.project().clone()
     };
+    state.flush_project(&id).await;
 
     let (brand_tokens, brand_default_lut, brand_fonts) = state
         .load_brand_render_context(&project.brand_playbook_id)
