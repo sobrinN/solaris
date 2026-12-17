@@ -113,9 +113,9 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
       aria-labelledby="solaris-logs-drawer-title"
       className="bg-void/80 p-4 backdrop-blur-md"
     >
-      <div className="flex h-[82dvh] w-full max-w-4xl flex-col rounded-2xl border border-areia/15 bg-carbono/95 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-areia/10 px-4 py-3">
-          <div className="flex items-center gap-2.5">
+      <div className="flex h-[82dvh] w-full min-w-0 max-w-4xl flex-col overflow-hidden rounded-2xl border border-areia/15 bg-carbono/95 shadow-2xl">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-areia/10 px-4 py-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Terminal className="h-4 w-4 text-amarelo-ideias" />
             <h2
               id="solaris-logs-drawer-title"
@@ -137,7 +137,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={filtered.length === 0}
@@ -178,7 +178,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-areia/10 bg-void/45 px-4 py-2">
-          <SolarToggleGroup label="Log severity filter" className="flex items-center gap-1">
+          <SolarToggleGroup label="Log severity filter" className="flex flex-wrap items-center gap-1">
             {(
               [
                 ["all", "All"],
@@ -204,7 +204,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
           <SolarField
             label="Filter diagnostic logs"
             labelVisibility="sr-only"
-            className="relative min-w-[200px] flex-1 max-w-xs"
+            className="relative w-full min-w-0 flex-1 sm:min-w-[200px] sm:max-w-xs"
           >
             {(field) => (
               <>

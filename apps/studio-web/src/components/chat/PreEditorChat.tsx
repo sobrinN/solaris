@@ -244,10 +244,10 @@ export function PreEditorChat({
       />
 
       {/* Compact 64px translucent header */}
-      <header className="sticky top-0 z-20 flex h-16 shrink-0 items-center justify-between gap-3 border-b border-areia/[0.07] bg-void/70 px-5 backdrop-blur-md sm:px-6">
+      <header className="relative z-20 flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-areia/[0.07] bg-void/70 px-3 py-2 backdrop-blur-md sm:sticky sm:top-0 sm:gap-3 sm:px-6">
         <SolarisWordmark />
 
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <div
             title={
               health?.toolchain.ffmpeg_available
@@ -301,7 +301,7 @@ export function PreEditorChat({
                 <span>Recent ({recentProjects.length})</span>
               </SolarToggleButton>
               {recentOpen && (
-                <div className="absolute right-0 mt-2 w-72 rounded-2xl border border-areia/14 bg-carbono/95 p-2 shadow-2xl backdrop-blur-xl">
+                <div className="fixed inset-x-3 mt-2 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-areia/14 bg-carbono/95 p-2 shadow-2xl backdrop-blur-xl sm:absolute sm:inset-x-auto sm:right-0 sm:w-72">
                   <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/55">
                     Saved Projects
                   </div>
@@ -465,7 +465,7 @@ export function PreEditorChat({
           >
             {/* Integrated Top Mode & Model Context Strip */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-areia/[0.08] px-4 py-2">
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
                 {agentMode === "openrouter" ? (
                   <>
                     <span
@@ -493,7 +493,8 @@ export function PreEditorChat({
                         aria-label="OpenRouter Swarm Model"
                         value={selectedModelOverride}
                         onChange={(e) => onSelectModelOverride(e.target.value)}
-                        className="max-w-[235px] sm:max-w-[270px]"
+                        wrapperClassName="min-w-0 max-w-full flex-1"
+                        className="w-full max-w-full sm:max-w-[270px]"
                       >
                         <option value="" className="bg-carbono">
                           Auto · {modelAdvisor.director.primary}

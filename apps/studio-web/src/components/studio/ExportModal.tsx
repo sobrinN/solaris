@@ -440,7 +440,7 @@ export function ExportModal({
       aria-labelledby="export-modal-title"
       className="bg-void/75 p-4 backdrop-blur-sm"
     >
-      <div className="w-full max-w-md rounded-2xl border border-areia/14 bg-carbono p-5 shadow-2xl">
+      <div className="w-full min-w-0 max-w-[min(28rem,calc(100vw-1rem))] overflow-hidden rounded-2xl border border-areia/14 bg-carbono p-4 shadow-2xl sm:p-5">
         <div className="flex items-center justify-between border-b border-areia/10 pb-3">
           <div className="flex items-center gap-2">
             <Film className="h-4 w-4 text-laranja-criacao" />
@@ -476,9 +476,9 @@ export function ExportModal({
             <div
               role="group"
               aria-labelledby={destinationLabelId}
-              className="flex items-center justify-between gap-2.5 rounded-xl border border-areia/14 bg-void/75 px-3 py-2"
+              className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-areia/14 bg-void/75 px-3 py-2"
             >
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+              <div className="flex min-w-[160px] flex-1 items-center gap-2">
                 <FolderOpen
                   className={`h-4 w-4 shrink-0 ${
                     selectedTarget || !isDesktop
@@ -647,7 +647,7 @@ export function ExportModal({
             )}
           </SolarField>
 
-          <div className="grid grid-cols-2 items-end gap-3">
+          <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
             <SolarField label="Quality">
               {(field) => (
                 <SolarSelect
@@ -805,7 +805,7 @@ export function ExportModal({
           )}
         </div>
 
-        <div className="mt-5 flex justify-end gap-2">
+        <div className="mt-5 flex flex-wrap justify-end gap-2">
           <button
             type="button"
             onClick={onClose}
