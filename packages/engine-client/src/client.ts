@@ -54,9 +54,9 @@ export class EngineApiError extends Error {
   }
 }
 
-const MAX_GFX_SANDBOX_CACHE_ENTRIES = 128;
+export const MAX_GFX_SANDBOX_CACHE_ENTRIES = 128;
 
-function hashGfxHtml(html: string): string {
+export function hashGfxHtml(html: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
   for (let i = 0; i < html.length; i += 1) {
@@ -386,8 +386,8 @@ export class SolarisEngineClient {
     return token ? `${base}?token=${encodeURIComponent(token)}` : base;
   }
 
-  async registerGfxSandbox(html: string): Promise<string> {
-    const key = hashGfxHtml(html);
+  async registerGfxSandbox(html: string, cacheKey?: string): Promise<string> {
+    const key = cacheKey ? `k:${cacheKey}` : hashGfxHtml(html);
     const cached = this.gfxSandboxCache.get(key);
     if (cached && cached.html === html && Date.now() < cached.expiresAt) {
       this.gfxSandboxCache.delete(key);
