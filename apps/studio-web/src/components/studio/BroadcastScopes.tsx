@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
+import { memo, useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { Activity } from "lucide-react";
 import type { ColorGrade } from "@solaris/engine-client";
 import type { LiveAudioLevels } from "../../lib/audioEngine";
@@ -29,7 +29,7 @@ interface BroadcastScopesProps {
   musicLevelPct?: number;
 }
 
-export function BroadcastScopes({
+export const BroadcastScopes = memo(function BroadcastScopes({
   scopesRef,
   grade,
   playheadStore,
@@ -420,4 +420,4 @@ export function BroadcastScopes({
       </div>
     </div>
   );
-}
+});

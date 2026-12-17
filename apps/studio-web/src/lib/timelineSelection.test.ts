@@ -2,6 +2,7 @@ import { test } from "node:test";
 import { deepStrictEqual, strictEqual, throws } from "node:assert/strict";
 import type { Clip, TimelineCommand, Track } from "@solaris/engine-client";
 import {
+  areClipIdListsEqual,
   buildAlignStartsBatch,
   buildBatchDelete,
   buildBatchSplitAtPlayhead,
@@ -9,10 +10,12 @@ import {
   buildGroupMoveBatch,
   buildNudgeBatch,
   clampGroupDelta,
+  computeNextMarqueeSelection,
   lockedClipCount,
   marqueeHits,
   rangeSelection,
   resolveSelection,
+  snapshotMarqueeClipRects,
   toggleSelection,
   type SelectedClip,
 } from "./timelineSelection.ts";
@@ -369,6 +372,109 @@ test("buildCloseGapsBatch returns null for locked tracks and already packed sele
   );
   strictEqual(
     buildCloseGapsBatch([selected("v1", clipAt("a", 0, 2)), selected("v1", clipAt("b", 2, 1))]),
+    null,
+  );
+});
+
+test("areClipIdListsEqual compares arrays by value and length", () => {
+  const shared = ["a", "b"];
+  strictEqual(areClipIdListsEqual(shared, shared), true);
+  strictEqual(areClipIdListsEqual(["a", "b"], ["a", "b"]), true);
+  strictEqual(areClipIdListsEqual([], []), true);
+  strictEqual(areClipIdListsEqual(["a"], ["a", "b"]), false);
+  strictEqual(areClipIdListsEqual(["a", "b"], ["b", "a"]), false);
+});
+
+test("snapshotMarqueeClipRects snapshots clip bounds once in container scroll coordinates", () => {
+  let clipReadCounts = 0;
+  const nodes = [
+    {
+      dataset: { timelineClipId: "c1" },
+      getBoundingClientRect: () => {
+        clipReadCounts += 1;
+        return { left: 120, top: 60, width: 80, height: 24 };
+      },
+    },
+    {
+      dataset: { timelineClipId: "c2" },
+      getBoundingClientRect: () => {
+        clipReadCounts += 1;
+        return { left: 260, top: 60, width: 100, height: 24 };
+      },
+    },
+    {
+      dataset: {},
+      getBoundingClientRect: () => {
+        clipReadCounts += 1;
+        return { left: 0, top: 0, width: 10, height: 10 };
+      },
+    },
+  ];
+  const container = {
+    scrollLeft: 50,
+    scrollTop: 15,
+    getBoundingClientRect: () => ({ left: 100, top: 40, width: 800, height: 200 }),
+    querySelectorAll: () => nodes,
+  };
+
+  const { clipRects } = snapshotMarqueeClipRects(container);
+  strictEqual(clipReadCounts, 2);
+  deepStrictEqual(clipRects, [
+    { id: "c1", x: 70, y: 35, width: 80, height: 24 },
+    { id: "c2", x: 210, y: 35, width: 100, height: 24 },
+  ]);
+
+  // Repeated hit tests using cached clipRects perform zero additional DOM reads
+  const firstHit = computeNextMarqueeSelection(
+    clipRects,
+    { x: 60, y: 30, width: 30, height: 20 },
+    false,
+    [],
+    [],
+  );
+  deepStrictEqual(firstHit, { ids: ["c1"], anchorId: "c1" });
+  strictEqual(clipReadCounts, 2);
+});
+
+test("computeNextMarqueeSelection guards duplicate selections and supports additive mode", () => {
+  const cached = [
+    { id: "c1", x: 0, y: 0, width: 50, height: 20 },
+    { id: "c2", x: 60, y: 0, width: 50, height: 20 },
+  ];
+
+  // Identical selection returns null (no duplicate update)
+  strictEqual(
+    computeNextMarqueeSelection(cached, { x: 10, y: 5, width: 20, height: 10 }, false, [], ["c1"]),
+    null,
+  );
+
+  // Expanding box into c2 returns updated list
+  deepStrictEqual(
+    computeNextMarqueeSelection(cached, { x: 10, y: 5, width: 70, height: 10 }, false, [], ["c1"]),
+    { ids: ["c1", "c2"], anchorId: "c1" },
+  );
+
+  // Additive mode preserves baseIds and deduplicates
+  deepStrictEqual(
+    computeNextMarqueeSelection(
+      cached,
+      { x: 65, y: 5, width: 10, height: 10 },
+      true,
+      ["c0"],
+      ["c0"],
+    ),
+    { ids: ["c0", "c2"], anchorId: "c0" },
+  );
+
+  // Additive mode returns null if combined list matches currentIds
+  strictEqual(
+    computeNextMarqueeSelection(
+      cached,
+      { x: 65, y: 5, width: 10, height: 10 },
+      true,
+      ["c0"],
+      ["c0", "c2"],
+    ),
     null,
   );
 });
