@@ -3,8 +3,8 @@ import {
   useMemo,
   useRef,
   useState,
-  type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type SyntheticEvent,
 } from "react";
 import {
   Check,
@@ -158,7 +158,7 @@ export function ProjectManagerPopover({
     );
   }, [projects, search]);
 
-  const handleRenameSubmit = async (e: FormEvent) => {
+  const handleRenameSubmit = async (e: SyntheticEvent<HTMLFormElement>) => {
     e.preventDefault();
     const trimmed = renameDraft.trim();
     if (!trimmed || trimmed === currentProject.name) {
@@ -177,7 +177,7 @@ export function ProjectManagerPopover({
     }
   };
 
-  const handleCreateBlankSubmit = async (e: FormEvent) => {
+  const handleCreateBlankSubmit = async (e: SyntheticEvent<HTMLFormElement>) => {
     e.preventDefault();
     const trimmed = newName.trim() || `project_${projects.length + 1}`;
     setBusyId("create");

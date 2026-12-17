@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type SyntheticEvent } from "react";
 import {
   Check,
   Copy,
@@ -114,7 +114,7 @@ export function AiSettingsModal({
       });
   };
 
-  const handleSaveKey = async (e: FormEvent) => {
+  const handleSaveKey = async (e: SyntheticEvent<HTMLFormElement>) => {
     e.preventDefault();
     const trimmed = apiKeyInput.trim();
     if (!trimmed || savingKey) return;
