@@ -239,7 +239,7 @@ export function ProjectManagerPopover({
         aria-haspopup="dialog"
         aria-controls={PROJECT_MANAGER_PANEL_ID}
         title={`Switch or manage projects (${currentProject.name})`}
-        className={`flex h-7 max-w-[280px] items-center gap-1.5 rounded-full border px-2.5 text-[11px] transition-colors motion-reduce:transition-none ${
+        className={`flex h-7 max-w-[280px] items-center gap-1.5 rounded-full border px-2.5 text-caption transition-colors motion-reduce:transition-none ${
           open
             ? "border-laranja-criacao/65 bg-accent text-areia"
             : "border-border-control bg-void/70 text-areia/90 hover:border-areia/50 hover:bg-accent"
@@ -247,10 +247,10 @@ export function ProjectManagerPopover({
       >
         <FolderKanban className="h-3 w-3 shrink-0 text-laranja-criacao" />
         <span className="truncate font-medium">{currentProject.name}</span>
-        <span className="hidden shrink-0 rounded bg-grafite/90 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-amarelo-ideias sm:inline">
+        <span className="hidden shrink-0 rounded bg-grafite/90 px-1.5 py-0.5 text-2xs font-medium tabular-nums text-amarelo-ideias sm:inline">
           {currentAspectLabel}
         </span>
-        <span className="hidden shrink-0 tabular-nums text-[10px] text-areia/50 md:inline">
+        <span className="hidden shrink-0 tabular-nums text-2xs text-areia/50 md:inline">
           r{currentProject.revision}
         </span>
         <ChevronDown
@@ -271,7 +271,7 @@ export function ProjectManagerPopover({
         >
           {/* Active Project Header & Inline Rename */}
           <div className="rounded-xl border border-areia/10 bg-void/75 p-2.5">
-            <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/50">
+            <div className="mb-1.5 flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/50">
               <span>Current Project</span>
               <span className="tabular-nums text-amarelo-ideias">
                 {currentAspectLabel} · rev {currentProject.revision}
@@ -330,7 +330,7 @@ export function ProjectManagerPopover({
                       setRenameDraft(currentProject.name);
                       setRenaming(true);
                     }}
-                    className="gap-1 border border-border-control px-2 text-[10px] text-areia/75 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia"
+                    className="gap-1 border border-border-control px-2 text-2xs text-areia/75 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia"
                   >
                     <Pencil className="h-2.5 w-2.5 text-amarelo-ideias" />
                     <span>Rename</span>
@@ -340,7 +340,7 @@ export function ProjectManagerPopover({
                       <CompactTabButton
                         disabled={busyId !== null}
                         onClick={() => void handleDeleteProject(currentProject.id)}
-                        className="bg-vermelho-foco px-2 text-[10px] font-semibold text-areia hover:brightness-110"
+                        className="bg-vermelho-foco px-2 text-2xs font-semibold text-areia hover:brightness-110"
                       >
                         {busyId === `delete:${currentProject.id}` ? "..." : "Delete"}
                       </CompactTabButton>
@@ -407,7 +407,7 @@ export function ProjectManagerPopover({
             >
               <SolarField
                 label="Project Name"
-                labelClassName="mb-1 text-[10px] tracking-[0.14em]"
+                labelClassName="mb-1 text-2xs tracking-[0.14em]"
               >
                 {(field) => (
                   <input
@@ -428,7 +428,7 @@ export function ProjectManagerPopover({
                       key={opt.value}
                       active={newAspect === opt.value}
                       onClick={() => setNewAspect(opt.value)}
-                      className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2 text-[10px] font-medium tabular-nums transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
+                      className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2 text-2xs font-medium tabular-nums transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
                         newAspect === opt.value
                           ? "bg-laranja-criacao/25 text-areia ring-1 ring-laranja-criacao/50"
                           : "bg-carbono text-areia/60 hover:text-areia"
@@ -441,7 +441,7 @@ export function ProjectManagerPopover({
                 <button
                   type="submit"
                   disabled={busyId === "create"}
-                  className="rounded-full bg-primary px-3 py-1 text-[11px] font-semibold text-primary-ink hover:brightness-110 disabled:opacity-45"
+                  className="rounded-full bg-primary px-3 py-1 text-caption font-semibold text-primary-ink hover:brightness-110 disabled:opacity-45"
                 >
                   {busyId === "create" ? "Creating..." : "Create"}
                 </button>
@@ -451,14 +451,14 @@ export function ProjectManagerPopover({
 
           <SolarLiveRegion
             variant="alert"
-            className="mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-2.5 py-1.5 text-[11px] text-areia"
+            className="mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-2.5 py-1.5 text-caption text-areia"
           >
             {errorMsg}
           </SolarLiveRegion>
 
           {/* Project List Header & Search */}
           <div className="mt-3 border-t border-areia/10 pt-2.5">
-            <div className="mb-2 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/50">
+            <div className="mb-2 flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/50">
               <span>All Projects</span>
               <span className="tabular-nums text-text-muted">{projects.length}</span>
             </div>
@@ -490,7 +490,7 @@ export function ProjectManagerPopover({
 
             <div className="max-h-64 space-y-1 overflow-y-auto pr-0.5">
               {sortedProjects.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-areia/10 py-5 text-center text-[11px] text-text-muted">
+                <div className="rounded-xl border border-dashed border-areia/10 py-5 text-center text-caption text-text-muted">
                   No matching projects.
                 </div>
               ) : (
@@ -522,7 +522,7 @@ export function ProjectManagerPopover({
                         />
                         <div className="min-w-0">
                           <div className="truncate text-xs font-medium">{proj.name}</div>
-                          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] tabular-nums text-areia/50">
+                          <div className="mt-0.5 flex items-center gap-1.5 text-2xs tabular-nums text-areia/50">
                             <span className="text-amarelo-ideias/80">
                               {ASPECT_LABELS[proj.aspect_preset]}
                             </span>
@@ -546,7 +546,7 @@ export function ProjectManagerPopover({
                             <CompactTabButton
                               disabled={busyId !== null}
                               onClick={() => void handleDeleteProject(proj.id)}
-                              className="bg-vermelho-foco px-2 text-[10px] font-semibold text-areia hover:brightness-110"
+                              className="bg-vermelho-foco px-2 text-2xs font-semibold text-areia hover:brightness-110"
                             >
                               {busyId === `delete:${proj.id}` ? "..." : "Delete"}
                             </CompactTabButton>
@@ -563,7 +563,7 @@ export function ProjectManagerPopover({
                         ) : (
                           <>
                             {isBusy ? (
-                              <span className="text-[10px] text-amarelo-ideias">...</span>
+                              <span className="text-2xs text-amarelo-ideias">...</span>
                             ) : isCurrent ? (
                               <Check className="h-3.5 w-3.5 text-amarelo-ideias" />
                             ) : null}

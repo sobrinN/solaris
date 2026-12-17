@@ -211,19 +211,19 @@ export function AiSettingsModal({
           <div className="flex items-center gap-1.5">
             <span className="truncate font-medium text-areia">{cand.id}</span>
             {isAutoPrimary && (
-              <span className="shrink-0 rounded-full border border-amarelo-ideias/40 bg-amarelo-ideias/10 px-1.5 py-0.5 text-[10px] font-medium text-amarelo-ideias">
+              <span className="shrink-0 rounded-full border border-amarelo-ideias/40 bg-amarelo-ideias/10 px-1.5 py-0.5 text-2xs font-medium text-amarelo-ideias">
                 Auto
               </span>
             )}
           </div>
-          <div className="mt-0.5 truncate text-[10px] text-areia/55">
+          <div className="mt-0.5 truncate text-2xs text-areia/55">
             {cand.input_modalities.join(", ") || "text"} ·{" "}
             <span className="tabular-nums">
               {cand.context_length > 0 ? `${Math.round(cand.context_length / 1000)}k` : "n/a"}
             </span>
           </div>
         </div>
-        <span className="tabular-nums shrink-0 text-[10px] text-amarelo-ideias">
+        <span className="tabular-nums shrink-0 text-2xs text-amarelo-ideias">
           {typeof cand.prompt_usd_per_m === "number"
             ? `$${cand.prompt_usd_per_m.toFixed(2)}/M`
             : "n/a"}
@@ -284,7 +284,7 @@ export function AiSettingsModal({
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <span
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs font-medium ${
                     agentStatus?.openrouter_configured
                       ? "border-amarelo-ideias/45 bg-amarelo-ideias/15 text-amarelo-ideias"
                       : "border-areia/15 bg-grafite/70 text-areia/65"
@@ -298,7 +298,7 @@ export function AiSettingsModal({
                     : "Not Configured (Local Fallback)"}
                 </span>
                 <span
-                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-medium ${
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-2xs font-medium ${
                     agentStatus?.stt_ready
                       ? "border-amarelo-ideias/35 bg-carbono text-amarelo-ideias"
                       : "border-areia/15 bg-carbono text-areia/65"
@@ -315,7 +315,7 @@ export function AiSettingsModal({
               </div>
             </div>
 
-            <p className="text-[11px] leading-relaxed text-areia/65">
+            <p className="text-caption leading-relaxed text-areia/65">
               Bring your own OpenRouter key so Solaris can route multimodal video/audio Director
               planning, parallel specialist tool calls, and Stage-3 Vision QA. Keys are never
               stored in <code className="font-sans tabular-nums text-areia/85">localStorage</code> or echoed back to the browser.
@@ -371,7 +371,7 @@ export function AiSettingsModal({
                   <Sparkles className="h-3.5 w-3.5 text-amarelo-ideias" />
                   <span>OpenRouter Model Advisor</span>
                 </div>
-                <p className="mt-0.5 text-[10px] text-areia/55">
+                <p className="mt-0.5 text-2xs text-areia/55">
                   Curated top models: native Omni-Modal (video + audio + tools) and fast, low-cost Programmatic editors.
                 </p>
               </div>
@@ -386,7 +386,7 @@ export function AiSettingsModal({
                     setRefreshingModels(false);
                   }
                 }}
-                className="flex items-center gap-1 rounded-full border border-border-control bg-carbono px-2.5 py-1 text-[10px] text-areia/80 hover:border-amarelo-ideias/50 disabled:opacity-45"
+                className="flex items-center gap-1 rounded-full border border-border-control bg-carbono px-2.5 py-1 text-2xs text-areia/80 hover:border-amarelo-ideias/50 disabled:opacity-45"
               >
                 <RefreshCw
                   className={`h-3 w-3 text-amarelo-ideias ${
@@ -398,7 +398,7 @@ export function AiSettingsModal({
             </div>
 
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-areia/55">
+              <span className="text-2xs font-medium uppercase tracking-[0.14em] text-areia/55">
                 Active Swarm Model
               </span>
               {selectedModelOverride && (
@@ -406,7 +406,7 @@ export function AiSettingsModal({
                   type="button"
                   disabled={savingModel}
                   onClick={() => void handlePickModel("")}
-                  className="rounded-full border border-border-control bg-carbono px-2.5 py-0.5 text-[10px] text-amarelo-ideias hover:border-amarelo-ideias/45 disabled:opacity-45"
+                  className="rounded-full border border-border-control bg-carbono px-2.5 py-0.5 text-2xs text-amarelo-ideias hover:border-amarelo-ideias/45 disabled:opacity-45"
                 >
                   Reset to Auto
                 </button>
@@ -416,10 +416,10 @@ export function AiSettingsModal({
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-2">
                 <div className="rounded-xl border border-amarelo-ideias/30 bg-amarelo-ideias/10 p-2.5">
-                  <span className="inline-block rounded-full bg-amarelo-ideias px-2 py-0.5 text-[10px] font-semibold text-void">
+                  <span className="inline-block rounded-full bg-amarelo-ideias px-2 py-0.5 text-2xs font-semibold text-void">
                     BEST MATCH · OMNI-MODAL
                   </span>
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-areia/85">
+                  <p className="mt-1.5 text-caption leading-relaxed text-areia/85">
                     Video + Audio + Image + Text + Tools. Sees raw footage, hears pacing,
                     and inspects QA frames natively.
                   </p>
@@ -433,10 +433,10 @@ export function AiSettingsModal({
 
               <div className="space-y-2">
                 <div className="rounded-xl border border-areia/12 bg-carbono/80 p-2.5">
-                  <span className="inline-block rounded-full border border-laranja-criacao/45 bg-laranja-criacao/15 px-2 py-0.5 text-[10px] font-semibold text-areia">
+                  <span className="inline-block rounded-full border border-laranja-criacao/45 bg-laranja-criacao/15 px-2 py-0.5 text-2xs font-semibold text-areia">
                     PROGRAMMATIC · FAST &amp; CHEAP
                   </span>
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-areia/75">
+                  <p className="mt-1.5 text-caption leading-relaxed text-areia/75">
                     Vision + Text + Tools. Edits timelines &amp; GFX programmatically using
                     keyframes, transcripts, and beat JSON at low cost.
                   </p>
@@ -489,7 +489,7 @@ export function AiSettingsModal({
               <Terminal className="h-4 w-4 text-laranja-criacao" />
               <span>External MCP Agent Mode (Codex · Antigravity · Claude Code)</span>
             </div>
-            <p className="text-[11px] text-areia/65">
+            <p className="text-caption text-areia/65">
               Connect any external MCP client directly to Solaris&apos;s Streamable HTTP endpoint or
               install all 6 bundled directing skills locally:
             </p>
@@ -512,17 +512,17 @@ export function AiSettingsModal({
                   className="flex items-center justify-between gap-2 rounded-xl border border-areia/10 bg-carbono px-3 py-2"
                 >
                   <div className="min-w-0">
-                    <div className="text-[10px] uppercase tracking-[0.12em] text-areia/50">
+                    <div className="text-2xs uppercase tracking-[0.12em] text-areia/50">
                       {row.label}
                     </div>
-                    <code className="block truncate font-sans tabular-nums text-[11px] text-areia/90">
+                    <code className="block truncate font-sans tabular-nums text-caption text-areia/90">
                       {row.value}
                     </code>
                   </div>
                   <button
                     type="button"
                     onClick={() => copyText(row.id, row.value, row.label)}
-                    className="flex shrink-0 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-[10px] text-areia/80 hover:border-amarelo-ideias/50"
+                    className="flex shrink-0 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-2xs text-areia/80 hover:border-amarelo-ideias/50"
                   >
                     {copiedId === row.id ? (
                       <Check className="h-3 w-3 text-amarelo-ideias" />
