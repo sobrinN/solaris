@@ -17,7 +17,7 @@ import {
   FileText,
   Image as ImageIcon,
   KeyRound,
-  Loader2,
+  LoaderCircle,
   Music,
   Palette,
   Paperclip,
@@ -539,7 +539,7 @@ export function PreEditorChat({
             {(draftUploading || (files.length > 0 && indexingStats.total > 0)) && (
               <>
                 {draftUploading || indexingStats.analyzed < indexingStats.total ? (
-                  <Loader2
+                  <LoaderCircle
                     aria-hidden="true"
                     className="h-3.5 w-3.5 animate-spin text-amarelo-ideias motion-reduce:animate-none"
                   />
@@ -774,7 +774,7 @@ export function PreEditorChat({
                     aria-label="Launch Studio"
                   >
                     {submitting ? (
-                      <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
+                      <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" />
                     ) : (
                       <ArrowUp className="h-4 w-4" />
                     )}
