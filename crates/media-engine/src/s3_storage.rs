@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use ring::{digest, hmac};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -16,6 +18,10 @@ use crate::storage::{AssetStorage, LocalFsStorage};
 const DEFAULT_S3_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 const MULTIPART_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 const MULTIPART_PART_SIZE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const DEFAULT_MULTIPART_CONCURRENCY: usize = 4;
+const MIN_MULTIPART_CONCURRENCY: usize = 1;
+const MAX_MULTIPART_CONCURRENCY: usize = 16;
+const MAX_MULTIPART_PARTS: u64 = 10_000;
 
 fn shared_s3_runtime() -> Result<&'static tokio::runtime::Runtime, MediaError> {
     static RT: LazyLock<Result<tokio::runtime::Runtime, String>> = LazyLock::new(|| {
@@ -45,6 +51,7 @@ pub struct S3StorageConfig {
     pub key_prefix: String,
     pub force_path_style: bool,
     pub timeout_secs: u64,
+    pub multipart_concurrency: usize,
 }
 
 impl fmt::Debug for S3StorageConfig {
@@ -62,6 +69,7 @@ impl fmt::Debug for S3StorageConfig {
             .field("key_prefix", &self.key_prefix)
             .field("force_path_style", &self.force_path_style)
             .field("timeout_secs", &self.timeout_secs)
+            .field("multipart_concurrency", &self.multipart_concurrency)
             .finish()
     }
 }
@@ -138,6 +146,11 @@ impl S3StorageConfig {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(300);
+        let multipart_concurrency = parse_multipart_concurrency(
+            std::env::var("SOLARIS_S3_MULTIPART_CONCURRENCY")
+                .ok()
+                .as_deref(),
+        );
 
         Ok(Some(Self {
             bucket,
@@ -149,8 +162,15 @@ impl S3StorageConfig {
             key_prefix,
             force_path_style,
             timeout_secs,
+            multipart_concurrency,
         }))
     }
+}
+
+fn parse_multipart_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(MIN_MULTIPART_CONCURRENCY, MAX_MULTIPART_CONCURRENCY))
+        .unwrap_or(DEFAULT_MULTIPART_CONCURRENCY)
 }
 
 fn parse_force_path_style(raw: Option<&str>, has_endpoint: bool) -> bool {
@@ -535,6 +555,17 @@ async fn put_file_multipart_async(
     part_size: usize,
 ) -> Result<(), MediaError> {
     let effective_part_size = part_size.max(1024);
+    let file_len = tokio::fs::metadata(local_path).await?.len();
+    let expected_parts = if file_len == 0 {
+        1
+    } else {
+        file_len.div_ceil(effective_part_size as u64)
+    };
+    if expected_parts > MAX_MULTIPART_PARTS {
+        return Err(MediaError::StorageError(
+            "S3 multipart upload exceeded 10,000 part limit".to_string(),
+        ));
+    }
 
     // 1. CreateMultipartUpload: POST {url}?uploads
     let init_url = format!("{base_url}?uploads");
@@ -564,39 +595,117 @@ async fn put_file_multipart_async(
     })?;
     let encoded_upload_id = encode_uri_component(&upload_id);
 
-    // 2. Upload parts sequentially in fixed-size chunks
+    // 2. Upload parts concurrently with bounded concurrency and sequential disk reads
+    let concurrency = config
+        .multipart_concurrency
+        .clamp(MIN_MULTIPART_CONCURRENCY, MAX_MULTIPART_CONCURRENCY);
+    let config_arc = Arc::new(config.clone());
+    let base_url_arc: Arc<str> = Arc::from(base_url);
+    let host_arc: Arc<str> = Arc::from(host);
+    let canonical_uri_arc: Arc<str> = Arc::from(canonical_uri);
+    let encoded_upload_id_arc: Arc<str> = Arc::from(encoded_upload_id.as_str());
+
     let upload_res: Result<Vec<(u32, String)>, MediaError> = async {
         let mut file = tokio::fs::File::open(local_path).await?;
-        let mut completed_parts: Vec<(u32, String)> = Vec::new();
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut join_set: JoinSet<Result<(u32, String), MediaError>> = JoinSet::new();
+        let mut completed_parts: Vec<(u32, String)> = Vec::with_capacity(expected_parts as usize);
+        let mut read_buf = vec![0u8; effective_part_size.min(256 * 1024)];
         let mut part_number: u32 = 0;
 
         loop {
+            let permit = loop {
+                if join_set.is_empty() {
+                    break semaphore.clone().acquire_owned().await.map_err(|_| {
+                        MediaError::StorageError("S3 multipart upload semaphore closed".to_string())
+                    })?;
+                }
+                tokio::select! {
+                    biased;
+                    Some(res) = join_set.join_next() => {
+                        match res {
+                            Ok(Ok(part)) => completed_parts.push(part),
+                            Ok(Err(err)) => {
+                                join_set.abort_all();
+                                while join_set.join_next().await.is_some() {}
+                                return Err(err);
+                            }
+                            Err(join_err) => {
+                                join_set.abort_all();
+                                while join_set.join_next().await.is_some() {}
+                                return Err(MediaError::StorageError(format!(
+                                    "S3 multipart upload task failed: {join_err}"
+                                )));
+                            }
+                        }
+                    }
+                    permit_res = semaphore.clone().acquire_owned() => {
+                        break permit_res.map_err(|_| {
+                            MediaError::StorageError(
+                                "S3 multipart upload semaphore closed".to_string(),
+                            )
+                        })?;
+                    }
+                }
+            };
+
             let mut chunk = Vec::with_capacity(effective_part_size);
             while chunk.len() < effective_part_size {
-                let mut buf = vec![0u8; (effective_part_size - chunk.len()).min(256 * 1024)];
-                let n = file.read(&mut buf).await?;
+                let to_read = (effective_part_size - chunk.len()).min(read_buf.len());
+                let n = match file.read(&mut read_buf[..to_read]).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(MediaError::Io(e));
+                    }
+                };
                 if n == 0 {
                     break;
                 }
-                chunk.extend_from_slice(&buf[..n]);
+                chunk.extend_from_slice(&read_buf[..n]);
             }
-            if chunk.is_empty() && !completed_parts.is_empty() {
+            if chunk.is_empty() && part_number > 0 {
+                drop(permit);
                 break;
             }
+            if u64::from(part_number) >= MAX_MULTIPART_PARTS {
+                drop(permit);
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(MediaError::StorageError(
+                    "S3 multipart upload exceeded 10,000 part limit".to_string(),
+                ));
+            }
             part_number += 1;
-            let query = format!("partNumber={part_number}&uploadId={encoded_upload_id}");
-            let part_url = format!("{base_url}?{query}");
-            let payload_hash = sha256_hex(&chunk);
-            let signed = sign_s3_request_with_query(
-                config,
-                "PUT",
-                host,
-                canonical_uri,
-                &query,
-                &payload_hash,
-                Utc::now(),
-            );
-            let resp = attach_signed_headers(client.put(&part_url), config, host, &signed)
+
+            let task_client = client.clone();
+            let task_config = Arc::clone(&config_arc);
+            let task_base_url = Arc::clone(&base_url_arc);
+            let task_host = Arc::clone(&host_arc);
+            let task_canonical_uri = Arc::clone(&canonical_uri_arc);
+            let task_upload_id = Arc::clone(&encoded_upload_id_arc);
+
+            join_set.spawn(async move {
+                let _permit = permit;
+                let query = format!("partNumber={part_number}&uploadId={task_upload_id}");
+                let part_url = format!("{task_base_url}?{query}");
+                let payload_hash = sha256_hex(&chunk);
+                let signed = sign_s3_request_with_query(
+                    &task_config,
+                    "PUT",
+                    &task_host,
+                    &task_canonical_uri,
+                    &query,
+                    &payload_hash,
+                    Utc::now(),
+                );
+                let resp = attach_signed_headers(
+                    task_client.put(&part_url),
+                    &task_config,
+                    &task_host,
+                    &signed,
+                )
                 .header("Content-Length", chunk.len().to_string())
                 .body(chunk)
                 .send()
@@ -604,36 +713,51 @@ async fn put_file_multipart_async(
                 .map_err(|e| {
                     MediaError::StorageError(format!("S3 UploadPart {part_number} failed: {e}"))
                 })?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(MediaError::StorageError(format!(
-                    "S3 UploadPart {part_number} returned HTTP {status}: {body}"
-                )));
-            }
-            let etag = resp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    MediaError::StorageError(format!(
-                        "S3 UploadPart {part_number} response missing ETag header"
-                    ))
-                })?;
-            completed_parts.push((part_number, etag));
-            if part_number >= 10_000 {
-                return Err(MediaError::StorageError(
-                    "S3 multipart upload exceeded 10,000 part limit".to_string(),
-                ));
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(MediaError::StorageError(format!(
+                        "S3 UploadPart {part_number} returned HTTP {status}: {body}"
+                    )));
+                }
+                let etag = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MediaError::StorageError(format!(
+                            "S3 UploadPart {part_number} response missing ETag header"
+                        ))
+                    })?;
+                Ok((part_number, etag))
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(part)) => completed_parts.push(part),
+                Ok(Err(err)) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Err(MediaError::StorageError(format!(
+                        "S3 multipart upload task failed: {join_err}"
+                    )));
+                }
             }
         }
+
         Ok(completed_parts)
     }
     .await;
 
-    let parts = match upload_res {
+    let mut parts = match upload_res {
         Ok(p) => p,
         Err(err) => {
             abort_multipart_upload(
@@ -649,7 +773,8 @@ async fn put_file_multipart_async(
         }
     };
 
-    // 3. CompleteMultipartUpload: POST {url}?uploadId={id}
+    // 3. CompleteMultipartUpload: POST {url}?uploadId={id} (S3 requires ascending PartNumber order)
+    parts.sort_by_key(|(num, _)| *num);
     let mut xml = String::from("<CompleteMultipartUpload>");
     for (num, etag) in &parts {
         xml.push_str(&format!(
@@ -1099,6 +1224,7 @@ mod tests {
             key_prefix: "studio".to_string(),
             force_path_style: true,
             timeout_secs: 60,
+            multipart_concurrency: DEFAULT_MULTIPART_CONCURRENCY,
         }
     }
 
@@ -1422,6 +1548,483 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mp_parts.lock().unwrap().len(), 3);
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    async fn read_mock_http_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = head.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let content_len: usize = lines
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf[header_end..(header_end + content_len).min(buf.len())].to_vec();
+        Some((method, path, body))
+    }
+
+    fn extract_query_param(path: &str, key: &str) -> Option<String> {
+        let (_, query) = path.split_once('?')?;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == key
+            {
+                return Some(v.to_string());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn parses_and_clamps_multipart_concurrency() {
+        assert_eq!(parse_multipart_concurrency(None), 4);
+        assert_eq!(parse_multipart_concurrency(Some("")), 4);
+        assert_eq!(parse_multipart_concurrency(Some("not-a-number")), 4);
+        assert_eq!(parse_multipart_concurrency(Some("-2")), 4);
+        assert_eq!(parse_multipart_concurrency(Some("0")), 1);
+        assert_eq!(parse_multipart_concurrency(Some("1")), 1);
+        assert_eq!(parse_multipart_concurrency(Some(" 8 ")), 8);
+        assert_eq!(parse_multipart_concurrency(Some("16")), 16);
+        assert_eq!(parse_multipart_concurrency(Some("64")), 16);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_over_10000_parts_before_create_multipart_and_supports_zero_byte_file() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let total_requests = Arc::new(AtomicUsize::new(0));
+        let uploaded_parts: Arc<Mutex<HashMap<u32, Vec<u8>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let req_bg = total_requests.clone();
+        let parts_bg = uploaded_parts.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let req_conn = req_bg.clone();
+                let parts_conn = parts_bg.clone();
+                tokio::spawn(async move {
+                    let Some((method, path, body)) = read_mock_http_request(&mut sock).await else {
+                        return;
+                    };
+                    req_conn.fetch_add(1, Ordering::SeqCst);
+                    if method == "POST" && path.contains("?uploads") {
+                        let xml = "<InitiateMultipartUploadResult><UploadId>up-zero</UploadId></InitiateMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    } else if method == "PUT" && path.contains("uploadId=up-zero") {
+                        let part_num: u32 = extract_query_param(&path, "partNumber")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        parts_conn.lock().unwrap().insert(part_num, body);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"etag-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if method == "POST" && path.contains("uploadId=up-zero") {
+                        let xml = "<CompleteMultipartUploadResult><ETag>\"done\"</ETag></CompleteMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let temp = std::env::temp_dir().join(format!("solaris_s3_limits_{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp).unwrap();
+        let cfg = sample_config(Some(format!("http://{addr}")));
+        let s3 = S3Storage::new(cfg.clone(), &temp, false);
+        let (url, host, uri) = s3.build_object_url("studio/uploads/limits.bin").unwrap();
+
+        // 10,001 parts must be rejected before CreateMultipartUpload is ever called
+        let oversized = temp.join("oversized.bin");
+        let f = fs::File::create(&oversized).unwrap();
+        f.set_len(10_001 * 1024).unwrap();
+        let err =
+            put_file_multipart_async(&s3.http_client, &cfg, &url, &host, &uri, &oversized, 1024)
+                .await
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("10,000"),
+            "expected 10,000 part limit error, got: {err}"
+        );
+        assert_eq!(
+            total_requests.load(Ordering::SeqCst),
+            0,
+            "CreateMultipartUpload must not be called when part count exceeds 10,000"
+        );
+
+        // 0-byte file preserves single empty part upload behavior
+        let empty_file = temp.join("empty.bin");
+        fs::write(&empty_file, b"").unwrap();
+        put_file_multipart_async(&s3.http_client, &cfg, &url, &host, &uri, &empty_file, 1024)
+            .await
+            .unwrap();
+        let recorded = uploaded_parts.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded.get(&1).map(Vec::as_slice), Some(b"".as_slice()));
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uploads_multipart_parts_concurrently_and_sorts_complete_xml_ascending() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let uploaded_parts: Arc<Mutex<HashMap<u32, Vec<u8>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let complete_xml: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let in_flight_bg = in_flight.clone();
+        let peak_bg = peak_in_flight.clone();
+        let parts_bg = uploaded_parts.clone();
+        let complete_bg = complete_xml.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let in_flight_c = in_flight_bg.clone();
+                let peak_c = peak_bg.clone();
+                let parts_c = parts_bg.clone();
+                let complete_c = complete_bg.clone();
+                tokio::spawn(async move {
+                    let Some((method, path, body)) = read_mock_http_request(&mut sock).await else {
+                        return;
+                    };
+                    if method == "POST" && path.contains("?uploads") {
+                        let xml = "<InitiateMultipartUploadResult><UploadId>up-conc</UploadId></InitiateMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    } else if method == "PUT" && path.contains("uploadId=up-conc") {
+                        let current = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_c.fetch_max(current, Ordering::SeqCst);
+
+                        let part_num: u32 = extract_query_param(&path, "partNumber")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        // Inverted latency so later parts finish before earlier parts
+                        let delay_ms = match part_num % 4 {
+                            1 => 90,
+                            2 => 65,
+                            3 => 40,
+                            _ => 15,
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        parts_c.lock().unwrap().insert(part_num, body);
+                        in_flight_c.fetch_sub(1, Ordering::SeqCst);
+
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"etag-part-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if method == "POST" && path.contains("uploadId=up-conc") {
+                        *complete_c.lock().unwrap() =
+                            Some(String::from_utf8_lossy(&body).to_string());
+                        let xml = "<CompleteMultipartUploadResult><ETag>\"done\"</ETag></CompleteMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let temp = std::env::temp_dir().join(format!("solaris_s3_conc_{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp).unwrap();
+        let cfg = sample_config(Some(format!("http://{addr}")));
+        let s3 = S3Storage::new(cfg.clone(), &temp, false);
+        let (url, host, uri) = s3
+            .build_object_url("studio/uploads/concurrent.bin")
+            .unwrap();
+
+        let mut payload = Vec::with_capacity(8 * 1024);
+        for part_idx in 1u8..=8 {
+            payload.extend(std::iter::repeat_n(part_idx, 1024));
+        }
+        let src = temp.join("concurrent.bin");
+        fs::write(&src, &payload).unwrap();
+
+        put_file_multipart_async(&s3.http_client, &cfg, &url, &host, &uri, &src, 1024)
+            .await
+            .unwrap();
+
+        let observed_peak = peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            observed_peak >= 2,
+            "expected at least 2 concurrent UploadPart requests in flight, observed {observed_peak}"
+        );
+        assert!(
+            observed_peak <= cfg.multipart_concurrency,
+            "peak in-flight parts ({observed_peak}) exceeded configured concurrency ({})",
+            cfg.multipart_concurrency
+        );
+
+        let mut expected_xml = String::from("<CompleteMultipartUpload>");
+        for part_num in 1..=8 {
+            expected_xml.push_str(&format!(
+                "<Part><PartNumber>{part_num}</PartNumber><ETag>\"etag-part-{part_num}\"</ETag></Part>"
+            ));
+        }
+        expected_xml.push_str("</CompleteMultipartUpload>");
+        assert_eq!(
+            complete_xml.lock().unwrap().as_deref(),
+            Some(expected_xml.as_str()),
+            "CompleteMultipartUpload XML must list parts in strictly ascending PartNumber order"
+        );
+
+        let parts_map = uploaded_parts.lock().unwrap();
+        assert_eq!(parts_map.len(), 8);
+        let mut reassembled = Vec::with_capacity(payload.len());
+        for part_num in 1u32..=8 {
+            reassembled.extend_from_slice(parts_map.get(&part_num).unwrap());
+        }
+        assert_eq!(reassembled, payload);
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn benchmark_concurrent_multipart_upload_speedup_over_sequential() {
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Some((method, path, _body)) = read_mock_http_request(&mut sock).await
+                    else {
+                        return;
+                    };
+                    if method == "POST" && path.contains("?uploads") {
+                        let xml = "<InitiateMultipartUploadResult><UploadId>up-bench</UploadId></InitiateMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    } else if method == "PUT" && path.contains("uploadId=up-bench") {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let part_num = extract_query_param(&path, "partNumber")
+                            .unwrap_or_else(|| "0".to_string());
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"etag-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if method == "POST" && path.contains("uploadId=up-bench") {
+                        let xml = "<CompleteMultipartUploadResult><ETag>\"done\"</ETag></CompleteMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let temp = std::env::temp_dir().join(format!("solaris_s3_bench_{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp).unwrap();
+        let src = temp.join("bench.bin");
+        fs::write(&src, vec![7u8; 8 * 1024]).unwrap();
+
+        let mut seq_cfg = sample_config(Some(format!("http://{addr}")));
+        seq_cfg.multipart_concurrency = 1;
+        let s3_seq = S3Storage::new(seq_cfg.clone(), &temp, false);
+        let (url, host, uri) = s3_seq.build_object_url("studio/uploads/bench.bin").unwrap();
+
+        let t0 = Instant::now();
+        put_file_multipart_async(&s3_seq.http_client, &seq_cfg, &url, &host, &uri, &src, 1024)
+            .await
+            .unwrap();
+        let sequential_duration = t0.elapsed();
+
+        let mut conc_cfg = seq_cfg.clone();
+        conc_cfg.multipart_concurrency = DEFAULT_MULTIPART_CONCURRENCY;
+        let s3_conc = S3Storage::new(conc_cfg.clone(), &temp, false);
+
+        let t1 = Instant::now();
+        put_file_multipart_async(
+            &s3_conc.http_client,
+            &conc_cfg,
+            &url,
+            &host,
+            &uri,
+            &src,
+            1024,
+        )
+        .await
+        .unwrap();
+        let concurrent_duration = t1.elapsed();
+
+        let speedup =
+            sequential_duration.as_secs_f64() / concurrent_duration.as_secs_f64().max(1e-6);
+        eprintln!(
+            "S3 multipart 8-part benchmark (50ms/part): sequential={:?} (concurrency=1), concurrent={:?} (concurrency={}), speedup={speedup:.2}x",
+            sequential_duration, concurrent_duration, conc_cfg.multipart_concurrency
+        );
+        assert!(
+            speedup >= 2.0,
+            "expected at least 2.0x speedup over sequential upload, got {speedup:.2}x (seq={sequential_duration:?}, conc={concurrent_duration:?})"
+        );
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aborts_multipart_upload_and_cancels_remaining_tasks_on_part_failure() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let started_parts = Arc::new(AtomicUsize::new(0));
+        let aborted_bg = aborted.clone();
+        let started_bg = started_parts.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let aborted_c = aborted_bg.clone();
+                let started_c = started_bg.clone();
+                tokio::spawn(async move {
+                    let Some((method, path, _body)) = read_mock_http_request(&mut sock).await
+                    else {
+                        return;
+                    };
+                    if method == "POST" && path.contains("?uploads") {
+                        let xml = "<InitiateMultipartUploadResult><UploadId>up-fail</UploadId></InitiateMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    } else if method == "PUT" && path.contains("uploadId=up-fail") {
+                        started_c.fetch_add(1, Ordering::SeqCst);
+                        let part_num: u32 = extract_query_param(&path, "partNumber")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        if part_num == 2 {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10\r\nConnection: close\r\n\r\npart error",
+                                )
+                                .await;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"etag-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    } else if method == "DELETE" && path.contains("uploadId=up-fail") {
+                        aborted_c.store(true, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let temp = std::env::temp_dir().join(format!("solaris_s3_abort_{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp).unwrap();
+        let cfg = sample_config(Some(format!("http://{addr}")));
+        let s3 = S3Storage::new(cfg.clone(), &temp, false);
+        let (url, host, uri) = s3.build_object_url("studio/uploads/fail.bin").unwrap();
+
+        let src = temp.join("fail.bin");
+        fs::write(&src, vec![9u8; 8 * 1024]).unwrap();
+
+        let err = put_file_multipart_async(&s3.http_client, &cfg, &url, &host, &uri, &src, 1024)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("500"),
+            "expected HTTP 500 error from failed part, got: {err}"
+        );
+        assert!(
+            aborted.load(Ordering::SeqCst),
+            "expected AbortMultipartUpload (DELETE ?uploadId=up-fail) to be sent on part failure"
+        );
+        let parts_started = started_parts.load(Ordering::SeqCst);
+        assert!(
+            parts_started < 8,
+            "expected remaining parts to be cancelled after failure, but {parts_started}/8 parts started"
+        );
 
         let _ = fs::remove_dir_all(&temp);
     }

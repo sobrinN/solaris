@@ -4283,6 +4283,7 @@ mod tests {
             key_prefix: "studio".to_string(),
             force_path_style: true,
             timeout_secs: 30,
+            multipart_concurrency: 4,
         };
         let state = AppState::initialize(&ServerConfig {
             workspace_dir: dir.clone(),

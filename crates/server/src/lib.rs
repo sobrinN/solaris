@@ -41,6 +41,16 @@ impl EmbeddedServerHandle {
             self.handle.abort();
         }
 
+        let flush_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if tokio::time::timeout(flush_remaining, self.state.flush_all_pending_projects())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "embedded solaris-server timed out flushing pending projects within {timeout:?}"
+            );
+        }
+
         let bg_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         self.state.wait_for_background_tasks(bg_remaining).await;
     }
