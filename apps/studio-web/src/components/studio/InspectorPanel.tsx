@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Captions, Loader2, Lock, Plus, RotateCcw, Volume2, VolumeX } from "lucide-react";
+import { Captions, LoaderCircle, Lock, Plus, RotateCcw, TriangleAlert, Volume2, VolumeX } from "lucide-react";
 import type {
   AudioSettings,
   CaptionBlock,
@@ -790,7 +790,7 @@ export function InspectorPanel({
 
           {gfxLintIssues.length > 0 && (
             <div className="flex items-start gap-1.5 rounded-lg border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-2 py-1.5 text-[10px] text-areia/85">
-              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amarelo-ideias" />
+              <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0 text-amarelo-ideias" />
               <span>{gfxLintIssues[0].message}</span>
             </div>
           )}
@@ -1846,7 +1846,7 @@ export function InspectorPanel({
             className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-track-t1/45 bg-track-t1/15 px-3 text-[11px] font-semibold text-areia transition-colors hover:bg-track-t1/25 disabled:opacity-45 motion-reduce:transition-none"
           >
             {autoCaptionsBusy ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+              <LoaderCircle className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
             ) : (
               <Captions className="h-3.5 w-3.5 text-amarelo-ideias" />
             )}

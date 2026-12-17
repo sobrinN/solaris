@@ -3,7 +3,7 @@ import {
   Captions,
   Film,
   Image as ImageIcon,
-  Loader2,
+  LoaderCircle,
   Mic,
   Music,
   Plus,
@@ -116,7 +116,7 @@ export function MediaBinPanel({
           className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-laranja-criacao/40 bg-laranja-criacao/15 px-2.5 text-[10px] font-semibold text-areia transition-colors hover:bg-laranja-criacao/25 disabled:opacity-45 motion-reduce:transition-none"
         >
           {importing ? (
-            <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
+            <LoaderCircle className="h-3 w-3 animate-spin motion-reduce:animate-none" />
           ) : (
             <Upload className="h-3 w-3 text-amarelo-ideias" />
           )}
@@ -269,7 +269,7 @@ export function MediaBinPanel({
                         className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/12 bg-void/70 px-2 text-[10px] font-medium text-areia/80 hover:bg-accent hover:text-areia disabled:opacity-45"
                       >
                         {isTranscribing ? (
-                          <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
+                          <LoaderCircle className="h-3 w-3 animate-spin motion-reduce:animate-none" />
                         ) : (
                           <Sparkles className="h-3 w-3 text-amarelo-ideias" />
                         )}

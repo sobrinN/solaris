@@ -1,12 +1,12 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
-  CheckCircle2,
+  CircleCheck,
+  CircleX,
   Download,
   Film,
   FolderOpen,
-  Loader2,
+  LoaderCircle,
   X,
-  XCircle,
 } from "lucide-react";
 import type {
   ExportFormat,
@@ -694,11 +694,11 @@ export function ExportModal({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-1 items-center gap-1.5 font-medium text-areia">
                   {activeJob.state === "completed" ? (
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-amarelo-ideias" />
+                    <CircleCheck className="h-4 w-4 shrink-0 text-amarelo-ideias" />
                   ) : activeJob.state === "failed" ? (
-                    <XCircle className="h-4 w-4 shrink-0 text-vermelho-foco" />
+                    <CircleX className="h-4 w-4 shrink-0 text-vermelho-foco" />
                   ) : (
-                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-laranja-criacao motion-reduce:animate-none" />
+                    <LoaderCircle className="h-4 w-4 shrink-0 animate-spin text-laranja-criacao motion-reduce:animate-none" />
                   )}
                   <span className="truncate" title={activeJob.stage_label}>
                     {activeJob.stage_label}
@@ -728,7 +728,7 @@ export function ExportModal({
               >
                 {currentDelivery?.status === "saving" && (
                   <>
-                    <Loader2
+                    <LoaderCircle
                       aria-hidden="true"
                       className="h-3.5 w-3.5 shrink-0 animate-spin text-amarelo-ideias motion-reduce:animate-none"
                     />
