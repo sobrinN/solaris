@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from "react";
 import { Activity, X } from "lucide-react";
 import type {
   AgentRole,
@@ -29,6 +29,8 @@ import {
   SolarisAudioEngine,
 } from "../../lib/audioEngine";
 import { composeEffectiveGrade } from "../../lib/colorLooks";
+import { computePostDeleteClipOrder } from "../../lib/focusManagement";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { resolveCaptionFontForPreset } from "../../lib/inspectorConstants";
 import type { LightweightStudioEvent } from "../../lib/projectDelta";
 import {
@@ -280,6 +282,57 @@ export function StudioWorkspace({
   );
 
   const { announce } = useLiveAnnouncer();
+  const mainContentRef = useRef<HTMLElement | null>(null);
+  const timelineContainerRef = useRef<HTMLElement | null>(null);
+  const statusToastRef = useRef<HTMLDivElement | null>(null);
+  const errorToastRef = useRef<HTMLDivElement | null>(null);
+  const toastReturnFocusRef = useRef<HTMLElement | null>(null);
+  const { scheduleFocusHandoff: scheduleClipDeleteFocus } = useRemovalFocusHandoff();
+  const { scheduleFocusHandoff: scheduleToastDismissFocus } = useRemovalFocusHandoff();
+
+  const handleToastFocusIn = useCallback((e: FocusEvent<HTMLDivElement>) => {
+    const prev = e.relatedTarget;
+    if (
+      prev instanceof HTMLElement &&
+      prev !== document.body &&
+      prev !== document.documentElement &&
+      !e.currentTarget.contains(prev)
+    ) {
+      toastReturnFocusRef.current = prev;
+    }
+  }, []);
+
+  const dismissErrorToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    const removedControl =
+      errorToastRef.current ??
+      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const priorFocus = toastReturnFocusRef.current;
+    toastReturnFocusRef.current = null;
+    scheduleToastDismissFocus([priorFocus, () => mainContentRef.current], {
+      removedControl,
+    });
+    setOpErrorToast(null);
+  }, [scheduleToastDismissFocus]);
+
+  const dismissStatusToast = useCallback(() => {
+    if (statusToastTimerRef.current) {
+      clearTimeout(statusToastTimerRef.current);
+      statusToastTimerRef.current = null;
+    }
+    const removedControl =
+      statusToastRef.current ??
+      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const priorFocus = toastReturnFocusRef.current;
+    toastReturnFocusRef.current = null;
+    scheduleToastDismissFocus([priorFocus, () => mainContentRef.current], {
+      removedControl,
+    });
+    setStatusToast(null);
+  }, [scheduleToastDismissFocus]);
 
   const showErrorToast = useCallback(
     (err: unknown, fallback: string) => {
@@ -287,9 +340,9 @@ export function StudioWorkspace({
       setOpErrorToast(msg);
       announce(msg, "assertive");
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = setTimeout(() => setOpErrorToast(null), 5000);
+      toastTimerRef.current = setTimeout(() => dismissErrorToast(), 5000);
     },
-    [announce],
+    [announce, dismissErrorToast],
   );
 
   const showStatusToast = useCallback(
@@ -297,9 +350,9 @@ export function StudioWorkspace({
       setStatusToast(message);
       announce(message, "polite");
       if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
-      statusToastTimerRef.current = setTimeout(() => setStatusToast(null), 6000);
+      statusToastTimerRef.current = setTimeout(() => dismissStatusToast(), 6000);
     },
-    [announce],
+    [announce, dismissStatusToast],
   );
 
   const handleExportDelivered = useCallback(
@@ -1064,7 +1117,7 @@ export function StudioWorkspace({
   );
 
   const handleDeleteMedia = useCallback(
-    async (mediaId: string) => {
+    async (mediaId: string): Promise<boolean> => {
       try {
         const updated = await client.deleteMedia(project.id, mediaId);
         onProjectUpdate(updated);
@@ -1072,8 +1125,10 @@ export function StudioWorkspace({
           setSelectedMediaId(null);
           setViewerMode("program");
         }
+        return true;
       } catch (err) {
         showErrorToast(err, "Failed to remove media");
+        return false;
       }
     },
     [client, project.id, onProjectUpdate, selectedMediaId, showErrorToast],
@@ -1460,7 +1515,7 @@ export function StudioWorkspace({
   );
 
   const handleApplyBatchCommand = useCallback(
-    async (command: TimelineCommand, lockedSkipped = 0) => {
+    async (command: TimelineCommand, lockedSkipped = 0): Promise<boolean> => {
       try {
         const res = await client.applyOp(project.id, command, {
           agent_id: "user",
@@ -1472,8 +1527,10 @@ export function StudioWorkspace({
             `Skipped ${lockedSkipped} locked ${lockedSkipped === 1 ? "clip" : "clips"}.`,
           );
         }
+        return true;
       } catch (err) {
         showErrorToast(err, "Failed to apply batch edit (a track may be locked)");
+        return false;
       }
     },
     [client, onProjectUpdate, project.id, showErrorToast, showStatusToast],
@@ -1523,12 +1580,56 @@ export function StudioWorkspace({
       }
       return;
     }
-    await handleApplyBatchCommand(cmd, skipped);
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const deletedIds = new Set(
+      selectedClips.filter((s) => !s.locked).map((s) => s.clip.id),
+    );
+    const focusedClipId =
+      removedControl?.closest<HTMLElement>("[data-timeline-clip-id]")?.dataset
+        .timelineClipId ?? null;
+    const candidateClipIds = computePostDeleteClipOrder(
+      project.tracks,
+      deletedIds,
+      focusedClipId,
+    );
+
+    const applied = await handleApplyBatchCommand(cmd, skipped);
+    if (!applied) return;
+
+    const escapeAttr = (value: string) =>
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(value)
+        : value.replace(/"/g, '\\"');
+
+    scheduleClipDeleteFocus(
+      [
+        ...candidateClipIds.map(
+          (clipId) => () =>
+            timelineContainerRef.current?.querySelector<HTMLElement>(
+              `[data-timeline-clip-id="${escapeAttr(clipId)}"]`,
+            ) ?? null,
+        ),
+        () =>
+          timelineContainerRef.current?.querySelector<HTMLElement>(
+            'button[aria-label="Play"], button[aria-label="Pause"]',
+          ) ?? null,
+        () => timelineContainerRef.current,
+      ],
+      { removedControl },
+    );
+
     setSelectedClipIds((prev) =>
       prev.filter((id) => selectedClips.some((s) => s.clip.id === id && s.locked)),
     );
     setSelectionAnchorId(null);
-  }, [handleApplyBatchCommand, selectedClips, showStatusToast]);
+  }, [
+    handleApplyBatchCommand,
+    project.tracks,
+    scheduleClipDeleteFocus,
+    selectedClips,
+    showStatusToast,
+  ]);
 
   // Global keyboard shortcuts (disabled when modals/drawers are open or text/media/toggle inputs are focused)
   useEffect(() => {
@@ -1574,7 +1675,16 @@ export function StudioWorkspace({
         matchesSplitShortcut(e, singleKeyShortcuts) &&
         selectedClipIds.length > 0
       ) {
-        if (!e.shiftKey && (target?.tagName === "BUTTON" || target?.tagName === "A")) {
+        const hasNonPrintableModifier = e.metaKey || e.ctrlKey;
+        if (
+          !hasNonPrintableModifier &&
+          (shouldIgnoreSpaceShortcut(target) ||
+            Boolean(
+              target?.closest?.(
+                'button, a, input[type="range"], [role="button"]:not([data-timeline-clip-id]), [role="link"], [role="slider"], [role="tab"], [role="separator"]',
+              ),
+            ))
+        ) {
           return;
         }
         e.preventDefault();
@@ -2084,6 +2194,8 @@ export function StudioWorkspace({
 
       {statusToast && !opErrorToast && (
         <div
+          ref={statusToastRef}
+          onFocus={handleToastFocusIn}
           className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-amarelo-ideias/45 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
         >
           <span className="flex-1 truncate" title={statusToast}>
@@ -2091,7 +2203,7 @@ export function StudioWorkspace({
           </span>
           <button
             type="button"
-            onClick={() => setStatusToast(null)}
+            onClick={dismissStatusToast}
             className="rounded-full p-0.5 text-areia/65 hover:text-areia"
             aria-label="Dismiss notification"
           >
@@ -2102,12 +2214,14 @@ export function StudioWorkspace({
 
       {opErrorToast && (
         <div
+          ref={errorToastRef}
+          onFocus={handleToastFocusIn}
           className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-vermelho-foco/55 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
         >
           <span className="flex-1">{opErrorToast}</span>
           <button
             type="button"
-            onClick={() => setOpErrorToast(null)}
+            onClick={dismissErrorToast}
             className="rounded-full p-0.5 text-areia/65 hover:text-areia"
             aria-label="Dismiss error"
           >
@@ -2143,6 +2257,7 @@ export function StudioWorkspace({
       />
 
       <main
+        ref={mainContentRef}
         id="studio-main-content"
         tabIndex={-1}
         className="flex min-h-0 flex-1 flex-col focus:outline-none"
@@ -2194,7 +2309,7 @@ export function StudioWorkspace({
           data-cursor-anchor="program.stage"
           className="solaris-panel flex min-h-[320px] flex-col overflow-hidden rounded-xl lg:min-h-0"
         >
-          <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5 text-[10px] font-semibold uppercase tracking-[0.14em]">
+          <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5 text-2xs font-semibold uppercase tracking-[0.14em]">
             {viewerMode === "source" ? (
               <div className="flex min-w-0 items-center">
                 <h2 className="sr-only">
@@ -2247,7 +2362,7 @@ export function StudioWorkspace({
                 onClick={() => setScopesOpen((v) => !v)}
                 title={scopesOpen ? "Hide Broadcast Scopes" : "Show Broadcast Scopes"}
                 aria-pressed={scopesOpen}
-                className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
+                className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
                   scopesOpen
                     ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
                     : "border-areia/12 bg-void/65 text-areia/65 hover:bg-accent hover:text-areia"
@@ -2413,6 +2528,7 @@ export function StudioWorkspace({
       {/* Bottom: Dynamic Timeline */}
       <div className="shrink-0 px-2 pb-2">
         <TimelinePanel
+          containerRef={timelineContainerRef}
           tracks={project.tracks}
           activeTrackIds={activeSwarmTrackIds}
           mediaPool={project.media_pool}

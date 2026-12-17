@@ -123,16 +123,16 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
             >
               Diagnostic Logs
             </h2>
-            <span className="tabular-nums rounded-full border border-areia/12 bg-void/70 px-2 py-0.5 text-[10px] text-areia/70">
+            <span className="tabular-nums rounded-full border border-areia/12 bg-void/70 px-2 py-0.5 text-2xs text-areia/70">
               {logs.length} total
             </span>
             {errorCount > 0 && (
-              <span className="tabular-nums rounded-full bg-vermelho-foco px-2 py-0.5 text-[10px] font-semibold text-areia">
+              <span className="tabular-nums rounded-full bg-vermelho-foco px-2 py-0.5 text-2xs font-semibold text-areia">
                 {errorCount} error{errorCount === 1 ? "" : "s"}
               </span>
             )}
             {warnCount > 0 && (
-              <span className="tabular-nums rounded-full border border-laranja-criacao/40 bg-laranja-criacao/25 px-2 py-0.5 text-[10px] font-medium text-areia">
+              <span className="tabular-nums rounded-full border border-laranja-criacao/40 bg-laranja-criacao/25 px-2 py-0.5 text-2xs font-medium text-areia">
                 {warnCount} warn
               </span>
             )}
@@ -142,7 +142,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
               type="button"
               disabled={filtered.length === 0}
               onClick={handleCopyAll}
-              className="flex items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-[10px] font-medium text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent disabled:opacity-40"
+              className="flex items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-2xs font-medium text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent disabled:opacity-40"
             >
               {copyStatus === "copied" ? (
                 <Check className="h-3 w-3 text-amarelo-ideias" />
@@ -161,7 +161,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
               type="button"
               disabled={logs.length === 0 || clearing}
               onClick={() => void handleClear()}
-              className="flex items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-[10px] font-medium text-areia/80 hover:border-vermelho-foco/55 hover:bg-accent disabled:opacity-40"
+              className="flex items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-2xs font-medium text-areia/80 hover:border-vermelho-foco/55 hover:bg-accent disabled:opacity-40"
             >
               <Trash2 className="h-3 w-3 text-laranja-criacao" />
               <span>Clear</span>
@@ -191,7 +191,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
                 key={key}
                 active={filter === key}
                 onClick={() => setFilter(key)}
-                className={`rounded-full px-2.5 py-1 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
+                className={`rounded-full px-2.5 py-1 text-2xs font-medium transition-colors motion-reduce:transition-none ${
                   filter === key
                     ? "bg-laranja-criacao/25 text-areia border border-laranja-criacao/50"
                     : "border border-transparent text-areia/65 hover:text-areia"
@@ -218,7 +218,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="Filter model, tool, error, finish_reason..."
-                  className="solaris-focus-ring h-7 w-full rounded-lg border border-border-control bg-void/80 pr-2.5 pl-7 text-[11px] text-areia placeholder:text-text-muted"
+                  className="solaris-focus-ring h-7 w-full rounded-lg border border-border-control bg-void/80 pr-2.5 pl-7 text-caption text-areia placeholder:text-text-muted"
                 />
               </>
             )}
@@ -227,7 +227,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
 
         <SolarLiveRegion
           variant="alert"
-          className="mx-4 mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-1.5 text-[11px] text-areia"
+          className="mx-4 mt-2 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-1.5 text-caption text-areia"
         >
           {clearError}
         </SolarLiveRegion>
