@@ -19,6 +19,7 @@ use crate::registry::MAX_GFX_HTML_BYTES;
 
 const TRACK_LOCK_TTL_SECS: i64 = 300;
 const MAX_UNDO_ENTRIES: usize = 100;
+const MAX_ACTIVITY_LOG_ENTRIES: usize = 200;
 pub const MAX_BATCH_COMMANDS: usize = 256;
 
 fn ensure_finite(val: f64, label: &str) -> Result<(), CoreError> {
@@ -577,6 +578,78 @@ impl ProjectEngine {
         });
     }
 
+    fn push_activity_entry(&mut self, entry: OpLogEntry) {
+        self.project.activity_log.push(entry);
+        if self.project.activity_log.len() > MAX_ACTIVITY_LOG_ENTRIES {
+            let overflow = self.project.activity_log.len() - MAX_ACTIVITY_LOG_ENTRIES;
+            self.project.activity_log.drain(0..overflow);
+        }
+    }
+
+    fn restore_snapshot(
+        &mut self,
+        snapshot: HistorySnapshot,
+        displaced_intel: HashMap<String, MediaIntelligenceManifest>,
+        retain_unused_intel: bool,
+    ) {
+        let name = std::mem::take(&mut self.project.name);
+        let prompt = std::mem::take(&mut self.project.prompt);
+        let log = std::mem::take(&mut self.project.activity_log);
+        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
+            .project
+            .media_pool
+            .drain(..)
+            .map(|m| (m.id, m.intelligence))
+            .collect();
+        for (id, intel) in displaced_intel {
+            live_intel.insert(id, intel);
+        }
+        self.project = snapshot.into_project(
+            name,
+            prompt,
+            log,
+            &mut live_intel,
+            &mut self.removed_media_intel,
+        );
+        if retain_unused_intel {
+            for (id, intel) in live_intel {
+                self.removed_media_intel.insert(id, intel);
+            }
+        }
+    }
+
+    fn apply_history_transition(
+        &mut self,
+        entry: HistoryEntry,
+        direction: &str,
+        prune_removed_intel: bool,
+    ) -> EngineEvent {
+        let next_rev = self.project.revision + 1;
+        self.restore_snapshot(entry.snapshot, HashMap::new(), true);
+        if prune_removed_intel {
+            self.prune_removed_media_intel();
+        }
+        self.project.revision = next_rev;
+        self.project.updated_at = Utc::now();
+        let reason = format!("{direction}: {}", entry.summary);
+        self.push_activity_entry(OpLogEntry {
+            revision: self.project.revision,
+            timestamp: self.project.updated_at,
+            agent_id: "user".to_string(),
+            role: AgentRole::User,
+            command_kind: direction.to_string(),
+            summary: reason.clone(),
+            ui_anchor: "timeline".to_string(),
+        });
+
+        EngineEvent::ProjectReset {
+            project_id: self.project.id.clone(),
+            revision: self.project.revision,
+            reason,
+            project: Arc::new(self.project.clone()),
+        }
+    }
+
     pub fn project(&self) -> &Project {
         &self.project
     }
@@ -809,25 +882,7 @@ impl ProjectEngine {
                 Ok(res) => res,
                 Err(err) => {
                     if let Some(snapshot) = before {
-                        let name = std::mem::take(&mut self.project.name);
-                        let prompt = std::mem::take(&mut self.project.prompt);
-                        let log = std::mem::take(&mut self.project.activity_log);
-                        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
-                            .project
-                            .media_pool
-                            .drain(..)
-                            .map(|m| (m.id, m.intelligence))
-                            .collect();
-                        for (id, intel) in displaced_intel {
-                            live_intel.insert(id, intel);
-                        }
-                        self.project = snapshot.into_project(
-                            name,
-                            prompt,
-                            log,
-                            &mut live_intel,
-                            &mut self.removed_media_intel,
-                        );
+                        self.restore_snapshot(snapshot, displaced_intel, false);
                     }
                     return Err(err);
                 }
@@ -858,11 +913,7 @@ impl ProjectEngine {
             summary: summary.clone(),
             ui_anchor: ui_anchor.clone(),
         };
-        self.project.activity_log.push(activity_entry.clone());
-        if self.project.activity_log.len() > 200 {
-            let overflow = self.project.activity_log.len() - 200;
-            self.project.activity_log.drain(0..overflow);
-        }
+        self.push_activity_entry(activity_entry.clone());
 
         if let Some(snapshot) = before {
             self.undo_stack.push_back(HistoryEntry {
@@ -910,48 +961,7 @@ impl ProjectEngine {
             snapshot: current,
             summary: entry.summary.clone(),
         });
-        let next_rev = self.project.revision + 1;
-        let name = std::mem::take(&mut self.project.name);
-        let prompt = std::mem::take(&mut self.project.prompt);
-        let log = std::mem::take(&mut self.project.activity_log);
-        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
-            .project
-            .media_pool
-            .drain(..)
-            .map(|m| (m.id, m.intelligence))
-            .collect();
-        self.project = entry.snapshot.into_project(
-            name,
-            prompt,
-            log,
-            &mut live_intel,
-            &mut self.removed_media_intel,
-        );
-        for (id, intel) in live_intel {
-            self.removed_media_intel.insert(id, intel);
-        }
-        self.project.revision = next_rev;
-        self.project.updated_at = Utc::now();
-        self.project.activity_log.push(OpLogEntry {
-            revision: self.project.revision,
-            timestamp: self.project.updated_at,
-            agent_id: "user".to_string(),
-            role: AgentRole::User,
-            command_kind: "undo".to_string(),
-            summary: format!("undo: {}", entry.summary),
-            ui_anchor: "timeline".to_string(),
-        });
-        if self.project.activity_log.len() > 200 {
-            let overflow = self.project.activity_log.len() - 200;
-            self.project.activity_log.drain(0..overflow);
-        }
-
-        Ok(EngineEvent::ProjectReset {
-            project_id: self.project.id.clone(),
-            revision: self.project.revision,
-            reason: format!("undo: {}", entry.summary),
-            project: Arc::new(self.project.clone()),
-        })
+        Ok(self.apply_history_transition(entry, "undo", false))
     }
 
     pub fn redo(&mut self) -> Result<EngineEvent, CoreError> {
@@ -967,51 +977,7 @@ impl ProjectEngine {
         } else {
             false
         };
-        let next_rev = self.project.revision + 1;
-        let name = std::mem::take(&mut self.project.name);
-        let prompt = std::mem::take(&mut self.project.prompt);
-        let log = std::mem::take(&mut self.project.activity_log);
-        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
-            .project
-            .media_pool
-            .drain(..)
-            .map(|m| (m.id, m.intelligence))
-            .collect();
-        self.project = entry.snapshot.into_project(
-            name,
-            prompt,
-            log,
-            &mut live_intel,
-            &mut self.removed_media_intel,
-        );
-        for (id, intel) in live_intel {
-            self.removed_media_intel.insert(id, intel);
-        }
-        if evicted {
-            self.prune_removed_media_intel();
-        }
-        self.project.revision = next_rev;
-        self.project.updated_at = Utc::now();
-        self.project.activity_log.push(OpLogEntry {
-            revision: self.project.revision,
-            timestamp: self.project.updated_at,
-            agent_id: "user".to_string(),
-            role: AgentRole::User,
-            command_kind: "redo".to_string(),
-            summary: format!("redo: {}", entry.summary),
-            ui_anchor: "timeline".to_string(),
-        });
-        if self.project.activity_log.len() > 200 {
-            let overflow = self.project.activity_log.len() - 200;
-            self.project.activity_log.drain(0..overflow);
-        }
-
-        Ok(EngineEvent::ProjectReset {
-            project_id: self.project.id.clone(),
-            revision: self.project.revision,
-            reason: format!("redo: {}", entry.summary),
-            project: Arc::new(self.project.clone()),
-        })
+        Ok(self.apply_history_transition(entry, "redo", evicted))
     }
 
     fn apply_inner(
