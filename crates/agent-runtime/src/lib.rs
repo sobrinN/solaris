@@ -8,6 +8,8 @@ pub mod planner;
 pub mod skills;
 pub mod stt;
 pub mod swarm;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod tools;
 
 pub use advisor::{ModelAdvisor, ModelCandidate, ModelRecommendation, ModelRoleKind};
