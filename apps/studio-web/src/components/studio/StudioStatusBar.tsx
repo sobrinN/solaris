@@ -53,7 +53,7 @@ export function StudioStatusBar({
       <div className="hidden items-center gap-3 text-[10px] text-text-muted xl:flex">
         <span>Space Play</span>
         <span aria-hidden="true">·</span>
-        <span>{singleKeyShortcuts ? "S Split" : "Shift+S Split"}</span>
+        <span>{singleKeyShortcuts ? "S Split" : "⌘⇧S Split"}</span>
         <span aria-hidden="true">·</span>
         <span>⌘Z Undo</span>
         <span aria-hidden="true">·</span>
