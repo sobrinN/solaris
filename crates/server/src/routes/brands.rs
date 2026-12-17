@@ -304,14 +304,39 @@ pub async fn upload_brand_media(
             let state_bg = state.clone();
             let b_id = brand_id.clone();
             let a_id = asset.id.clone();
-            tokio::spawn(async move {
-                let toolchain = state_bg.inner.toolchain.clone();
-                let intel = tokio::task::spawn_blocking(move || {
-                    probe_and_analyze_fast(&toolchain, &path, mk)
-                })
-                .await
-                .unwrap_or_default();
+            state.spawn_background_task(async move {
+                let shutdown = state_bg.inner.shutdown.clone();
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                let intel = {
+                    let _analysis_permit = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return,
+                        res = state_bg.inner.analysis_semaphore.clone().acquire_owned() => match res {
+                            Ok(permit) => permit,
+                            Err(_) => return,
+                        },
+                    };
+                    if shutdown.is_cancelled() {
+                        return;
+                    }
+                    let toolchain = state_bg.inner.toolchain.clone();
+                    let fast_handle = tokio::task::spawn_blocking(move || {
+                        probe_and_analyze_fast(&toolchain, &path, mk)
+                    });
+                    tokio::select! {
+                        res = fast_handle => res.unwrap_or_default(),
+                        _ = shutdown.cancelled() => return,
+                    }
+                };
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 let _persist = state_bg.inner.brand_persist_lock.lock().await;
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 let next_snapshot = {
                     let guard = state_bg.inner.brands.read().await;
                     guard.get(&b_id).cloned().and_then(|mut brand| {
