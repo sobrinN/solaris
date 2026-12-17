@@ -24,7 +24,10 @@ import type {
   Transform2D,
   TransitionSpec,
 } from "@solaris/engine-client";
-import { SolarisAudioEngine } from "../../lib/audioEngine";
+import {
+  compileAudioTrackIndex,
+  SolarisAudioEngine,
+} from "../../lib/audioEngine";
 import { composeEffectiveGrade } from "../../lib/colorLooks";
 import { resolveCaptionFontForPreset } from "../../lib/inspectorConstants";
 import type { LightweightStudioEvent } from "../../lib/projectDelta";
@@ -38,7 +41,7 @@ import {
   type StageOverlayClip,
 } from "../../lib/overlayLayers";
 import {
-  computeWorkspaceBoundarySignature,
+  compileWorkspaceBoundaryIndex,
   createPlayheadStore,
 } from "../../lib/playheadStore";
 import { computeStudioGridLayout } from "../../lib/studioLayout";
@@ -452,6 +455,26 @@ export function StudioWorkspace({
     [project.tracks],
   );
 
+  // Precompute audio clip start-time index and sorted boundary intervals when timeline or media changes
+  const playbackIndex = useMemo(
+    () => ({
+      audio: compileAudioTrackIndex(project.tracks),
+      playingBoundaries: compileWorkspaceBoundaryIndex(
+        project.tracks,
+        mediaById,
+        anyVisualSolo,
+        false,
+      ),
+      pausedBoundaries: compileWorkspaceBoundaryIndex(
+        project.tracks,
+        mediaById,
+        anyVisualSolo,
+        true,
+      ),
+    }),
+    [project.tracks, mediaById, anyVisualSolo],
+  );
+
   // Smooth rAF playback loop (writes to external PlayheadStore without root React commits)
   useEffect(() => {
     if (!isPlaying) return;
@@ -471,10 +494,15 @@ export function StudioWorkspace({
   // Subscribe to PlayheadStore: drive Web Audio Engine imperatively and trigger
   // React workspace updates only when active clip or 3-second preload boundaries change.
   useEffect(() => {
+    const boundaryIndex = isPlaying
+      ? playbackIndex.playingBoundaries
+      : playbackIndex.pausedBoundaries;
+
     const syncAudioAt = (sec: number) => {
       audioEngineRef.current?.sync({
         tracks: project.tracks,
-        mediaPool: project.media_pool,
+        mediaById,
+        audioIndex: playbackIndex.audio,
         playheadSec: sec,
         isPlaying,
         getStreamUrl: (mediaId) => {
@@ -488,23 +516,16 @@ export function StudioWorkspace({
 
     const initialSec = playheadStore.getTime();
     syncAudioAt(initialSec);
-    let lastBoundarySig = computeWorkspaceBoundarySignature(
-      project.tracks,
-      mediaById,
-      initialSec,
-      anyVisualSolo,
-      !isPlaying,
-    );
+    let interval = boundaryIndex.findInterval(initialSec);
+    let lastBoundarySig = boundaryIndex.computeSignature(initialSec);
 
     return playheadStore.subscribe((sec) => {
       syncAudioAt(sec);
-      const nextSig = computeWorkspaceBoundarySignature(
-        project.tracks,
-        mediaById,
-        sec,
-        anyVisualSolo,
-        !isPlaying,
-      );
+      if (sec >= interval.start && sec < interval.end) {
+        return;
+      }
+      interval = boundaryIndex.findInterval(sec);
+      const nextSig = boundaryIndex.computeSignature(sec);
       if (nextSig !== lastBoundarySig) {
         lastBoundarySig = nextSig;
         setBoundaryVersion((v) => v + 1);
@@ -516,8 +537,7 @@ export function StudioWorkspace({
     mediaById,
     project.id,
     project.tracks,
-    project.media_pool,
-    anyVisualSolo,
+    playbackIndex,
     isPlaying,
     ticketVersion,
     playheadStore,
