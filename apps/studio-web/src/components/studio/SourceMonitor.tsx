@@ -1,7 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { Music, Plus } from "lucide-react";
-import type { MediaAsset } from "@solaris/engine-client";
+import type { MediaAsset, Track } from "@solaris/engine-client";
 import { formatSourceMediaAriaLabel } from "../../lib/studioAccessibility";
+import {
+  DEFAULT_TARGET_TRACKS,
+  getMediaTargetGroup,
+  resolveTargetTrackForMedia,
+  type AudioTargetTrack,
+  type TargetMediaGroup,
+  type TargetTrackState,
+  type VideoTargetTrack,
+} from "../../lib/targetTracks";
+import { TargetTrackSelect } from "./TargetTrackSelect";
 
 interface SourceMonitorProps {
   media: MediaAsset | null;
@@ -9,8 +19,19 @@ interface SourceMonitorProps {
   aspectBadge: string;
   canvasAspect?: number;
   reframeBoxWidthPct: number;
+  tracks?: Track[];
+  targetTracks?: TargetTrackState;
+  onTargetTrackChange?: (
+    group: TargetMediaGroup,
+    value: VideoTargetTrack | AudioTargetTrack,
+  ) => void;
   /** Inserts the marked [IN, OUT] range of `media` at the timeline playhead. */
-  onInsertRange: (media: MediaAsset, sourceIn: number, duration: number) => void;
+  onInsertRange: (
+    media: MediaAsset,
+    sourceIn: number,
+    duration: number,
+    targetTrackId?: string,
+  ) => void;
 }
 
 /**
@@ -23,6 +44,9 @@ export function SourceMonitor({
   aspectBadge,
   canvasAspect,
   reframeBoxWidthPct,
+  tracks,
+  targetTracks = DEFAULT_TARGET_TRACKS,
+  onTargetTrackChange,
   onInsertRange,
 }: SourceMonitorProps) {
   const [inSec, setInSec] = useState(0);
@@ -99,6 +123,8 @@ export function SourceMonitor({
     setOutSec(clamped);
   };
 
+  const mediaGroup = getMediaTargetGroup(media?.kind);
+
   const handleInsert = () => {
     if (!media) return;
     const inPt = Math.max(0, Math.min(safeInSec, Math.max(0, totalSec - 0.25)));
@@ -106,7 +132,13 @@ export function SourceMonitor({
       safeOutSec !== null && safeOutSec > inPt + 0.15
         ? Math.min(safeOutSec, totalSec)
         : totalSec;
-    onInsertRange(media, inPt, Math.max(0.25, outPt - inPt));
+    const resolvedTrackId =
+      tracks && mediaGroup
+        ? resolveTargetTrackForMedia(media, targetTracks, tracks).trackId ?? undefined
+        : mediaGroup && targetTracks[mediaGroup] !== "auto"
+          ? targetTracks[mediaGroup]
+          : undefined;
+    onInsertRange(media, inPt, Math.max(0.25, outPt - inPt), resolvedTrackId);
   };
 
   return (
@@ -209,15 +241,25 @@ export function SourceMonitor({
               </button>
             </div>
           )}
-          <button
-            type="button"
-            onClick={handleInsert}
-            title="Insert the IN/OUT range at the timeline playhead"
-            className="ml-auto flex items-center gap-1 rounded-full border border-laranja-criacao/50 bg-laranja-criacao/15 px-2.5 py-0.5 font-medium text-areia hover:bg-laranja-criacao/25"
-          >
-            <Plus className="h-2.5 w-2.5 text-amarelo-ideias" />
-            <span>Insert Range</span>
-          </button>
+          <div className="ml-auto flex items-center gap-1.5">
+            {tracks && onTargetTrackChange && mediaGroup && (
+              <TargetTrackSelect
+                tracks={tracks}
+                group={mediaGroup}
+                targetTracks={targetTracks}
+                onTargetTrackChange={onTargetTrackChange}
+              />
+            )}
+            <button
+              type="button"
+              onClick={handleInsert}
+              title="Insert the IN/OUT range at the timeline playhead"
+              className="flex h-6 items-center gap-1 rounded-full border border-laranja-criacao/50 bg-laranja-criacao/15 px-2.5 font-medium text-areia hover:bg-laranja-criacao/25"
+            >
+              <Plus className="h-2.5 w-2.5 text-amarelo-ideias" />
+              <span>Insert Range</span>
+            </button>
+          </div>
         </div>
       )}
     </div>

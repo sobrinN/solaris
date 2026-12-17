@@ -33,6 +33,14 @@ import {
 } from "../../lib/timelineFormat";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { TargetTrackSelect } from "./TargetTrackSelect";
+import {
+  DEFAULT_TARGET_TRACKS,
+  type AudioTargetTrack,
+  type TargetMediaGroup,
+  type TargetTrackState,
+  type VideoTargetTrack,
+} from "../../lib/targetTracks";
 import {
   computeKeyboardClipEdit,
   computePlayheadKeySeek,
@@ -82,6 +90,13 @@ interface TimelinePanelProps {
     field: "muted" | "solo" | "locked",
     value: boolean,
   ) => void;
+  targetTracks?: TargetTrackState;
+  activeTargetGroup?: TargetMediaGroup;
+  onTargetTrackChange?: (
+    group: TargetMediaGroup,
+    value: VideoTargetTrack | AudioTargetTrack,
+  ) => void;
+  externalAnnouncement?: { id: number; message: string } | null;
 }
 
 const TRACK_STRIP_COLORS: Record<TrackKind, string> = {
@@ -223,6 +238,10 @@ export function TimelinePanel({
   onTrimOrMoveClip,
   onDropMediaOnTrack,
   onToggleTrackFlag,
+  targetTracks = DEFAULT_TARGET_TRACKS,
+  activeTargetGroup = "video",
+  onTargetTrackChange,
+  externalAnnouncement,
 }: TimelinePanelProps) {
   const [zoom, setZoom] = useState(1);
   const [snapEnabled, setSnapEnabled] = useState(true);
@@ -250,6 +269,11 @@ export function TimelinePanel({
       setLiveAnnouncement(message);
     }, 150);
   };
+
+  useEffect(() => {
+    if (!externalAnnouncement?.message) return;
+    announcePolite(externalAnnouncement.message);
+  }, [externalAnnouncement]);
 
   const panTimeline = (direction: -1 | 1) => {
     const el = tracksContainerRef.current;
@@ -686,6 +710,17 @@ export function TimelinePanel({
             </span>
           </div>
 
+          {onTargetTrackChange && (
+            <div className="ml-2 flex items-center border-l border-areia/12 pl-2">
+              <TargetTrackSelect
+                tracks={tracks}
+                group={activeTargetGroup}
+                targetTracks={targetTracks}
+                onTargetTrackChange={onTargetTrackChange}
+              />
+            </div>
+          )}
+
           {selectedClipIds.length > 0 && (
             <div className="ml-2.5 flex items-center gap-1 border-l border-areia/12 pl-2.5">
               {selectedClipIds.length > 1 && (
@@ -1021,6 +1056,9 @@ export function TimelinePanel({
             track.clips.length > 0 ||
             activeTrackSet.has(track.id) ||
             dropHoverTrackId === track.id;
+          const isActiveTargetTrack =
+            !track.locked &&
+            (targetTracks.video === track.id || targetTracks.audio === track.id);
 
           return (
             <div
@@ -1029,20 +1067,30 @@ export function TimelinePanel({
               className="flex h-[26px] shrink-0 items-stretch"
             >
               {/* Track Header */}
-              <div className="sticky left-0 z-20 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 pr-1.5 pl-0 backdrop-blur-sm">
+              <div
+                className={`sticky left-0 z-20 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 pr-1.5 pl-0 backdrop-blur-sm ${
+                  isActiveTargetTrack ? "bg-carbono/95" : "bg-void/95"
+                }`}
+              >
                 <div
                   className="flex min-w-0 items-center gap-1.5"
                   title={`${track.code} ${track.name} · ${track.subtitle}`}
                 >
                   <span
                     className={`w-[3px] self-stretch ${
-                      isPopulated ? "opacity-100" : "opacity-45"
-                    } ${getTrackStripColor(track)}`}
+                      isActiveTargetTrack
+                        ? "bg-amarelo-ideias opacity-100"
+                        : `${isPopulated ? "opacity-100" : "opacity-45"} ${getTrackStripColor(track)}`
+                    }`}
                   />
                   <div className="flex min-w-0 items-center gap-1">
                     <span
                       className={`truncate text-[10px] font-semibold tracking-[0.08em] ${
-                        isPopulated ? "text-areia" : "text-areia/65"
+                        isActiveTargetTrack
+                          ? "text-amarelo-ideias"
+                          : isPopulated
+                            ? "text-areia"
+                            : "text-areia/65"
                       }`}
                     >
                       {track.code} {track.name}
@@ -1136,9 +1184,11 @@ export function TimelinePanel({
                 className={`relative min-w-0 flex-1 cursor-pointer select-none transition-colors motion-reduce:transition-none ${
                   dropHoverTrackId === track.id
                     ? "bg-laranja-criacao/15"
-                    : trackIdx % 2 === 0
-                      ? "bg-void/55"
-                      : "bg-void/38"
+                    : isActiveTargetTrack
+                      ? "bg-amarelo-ideias/[0.06]"
+                      : trackIdx % 2 === 0
+                        ? "bg-void/55"
+                        : "bg-void/38"
                 }`}
               >
                 {/* Vertical timecode gridlines */}
