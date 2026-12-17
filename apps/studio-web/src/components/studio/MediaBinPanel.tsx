@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { memo, useRef, useState } from "react";
 import {
   Captions,
   Film,
@@ -68,7 +68,7 @@ function KindIcon({ kind, roleHint }: { kind: MediaAsset["kind"]; roleHint: stri
   return <Film className="h-3.5 w-3.5 text-track-v1" />;
 }
 
-export function MediaBinPanel({
+export const MediaBinPanel = memo(function MediaBinPanel({
   mediaPool,
   tracks,
   targetTracks = DEFAULT_TARGET_TRACKS,
@@ -342,4 +342,4 @@ export function MediaBinPanel({
       </div>
     </div>
   );
-}
+});

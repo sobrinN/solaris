@@ -4508,11 +4508,10 @@ fn audit_clip_with_session(
 }
 
 struct PreparedCdpAuditEnv<'a> {
-    profile_root: PathBuf,
-    // Declare `session` before `_profile_guard` so Rust drops Chromium first and
-    // terminates/reaps the process before deleting `profile_root`.
-    session: ChromiumCdpSession,
-    _profile_guard: TempDirGuard,
+    chrome: &'a Path,
+    gfx_w: u32,
+    gfx_h: u32,
+    gfx_dpr: f64,
     aspect_str: String,
     is_portrait: bool,
     brand_bg_rgb: [u8; 3],
@@ -4520,12 +4519,39 @@ struct PreparedCdpAuditEnv<'a> {
     caption_clips: Vec<&'a Clip>,
 }
 
+struct CdpAuditSession {
+    profile_root: PathBuf,
+    // Declare `session` before `_profile_guard` so Rust drops Chromium first and
+    // terminates/reaps the process before deleting `profile_root`.
+    session: ChromiumCdpSession,
+    _profile_guard: TempDirGuard,
+}
+
+impl PreparedCdpAuditEnv<'_> {
+    fn launch_session(&self) -> Result<CdpAuditSession, MediaError> {
+        let profile_root =
+            std::env::temp_dir().join(format!("solaris-cdp-audit-{}", Uuid::new_v4()));
+        fs::create_dir_all(&profile_root)?;
+        let profile_guard = TempDirGuard(profile_root.clone());
+
+        let mut session =
+            ChromiumCdpSession::launch(self.chrome, self.gfx_w, self.gfx_h, &profile_root)?;
+        session.set_viewport(self.gfx_w, self.gfx_h, self.gfx_dpr)?;
+
+        Ok(CdpAuditSession {
+            profile_root,
+            session,
+            _profile_guard: profile_guard,
+        })
+    }
+}
+
 fn prepare_cdp_audit_env<'a>(
-    toolchain: &MediaToolchain,
+    toolchain: &'a MediaToolchain,
     project: &'a Project,
     brand_tokens: &BrandTokens,
 ) -> Result<PreparedCdpAuditEnv<'a>, MediaError> {
-    let chrome = toolchain.chromium_path.as_ref().ok_or_else(|| {
+    let chrome = toolchain.chromium_path.as_deref().ok_or_else(|| {
         MediaError::ToolchainUnavailable(
             "headless Chromium not found; skipping deterministic DOM/contrast audit".to_string(),
         )
@@ -4544,13 +4570,6 @@ fn prepare_cdp_audit_env<'a>(
     .to_string();
     let is_portrait = h > w;
 
-    let profile_root = std::env::temp_dir().join(format!("solaris-cdp-audit-{}", Uuid::new_v4()));
-    fs::create_dir_all(&profile_root)?;
-    let profile_guard = TempDirGuard(profile_root.clone());
-
-    let mut session = ChromiumCdpSession::launch(chrome, gfx_w, gfx_h, &profile_root)?;
-    session.set_viewport(gfx_w, gfx_h, gfx_dpr)?;
-
     let brand_bg_rgb = parse_hex_rgb_or_default(&brand_tokens.bg, [8, 4, 4]);
     let v_clips: Vec<&Clip> = project
         .tracks
@@ -4562,15 +4581,128 @@ fn prepare_cdp_audit_env<'a>(
     let caption_clips = collect_audit_caption_clips(project);
 
     Ok(PreparedCdpAuditEnv {
-        profile_root,
-        _profile_guard: profile_guard,
-        session,
+        chrome,
+        gfx_w,
+        gfx_h,
+        gfx_dpr,
         aspect_str,
         is_portrait,
         brand_bg_rgb,
         v_clips,
         caption_clips,
     })
+}
+
+fn resolve_gfx_audit_worker_count_with_cores(
+    clip_count: usize,
+    available_cores: usize,
+    env_override: Option<usize>,
+) -> usize {
+    if clip_count <= 1 {
+        return 1;
+    }
+    let desired = env_override
+        .filter(|&n| n > 0)
+        .map(|n| n.clamp(1, MAX_CONFIGURED_OVERLAY_WORKERS))
+        .unwrap_or_else(|| available_cores.clamp(1, DEFAULT_MAX_OVERLAY_WORKERS));
+    desired.min(clip_count).max(1)
+}
+
+fn resolve_gfx_audit_worker_count(clip_count: usize, env_override: Option<usize>) -> usize {
+    let available_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    resolve_gfx_audit_worker_count_with_cores(clip_count, available_cores, env_override)
+}
+
+fn run_parallel_audit_pool<T, R, S, FInit, FWork>(
+    items: Vec<T>,
+    worker_count: usize,
+    init_worker: FInit,
+    work_item: FWork,
+) -> Result<Vec<R>, MediaError>
+where
+    T: Send,
+    R: Send,
+    FInit: Fn() -> Result<S, MediaError> + Sync,
+    FWork: Fn(&mut S, usize, T) -> Result<Option<R>, MediaError> + Sync,
+{
+    if worker_count <= 1 {
+        let mut session = init_worker()?;
+        let mut audits = Vec::with_capacity(items.len());
+        for (clip_idx, item) in items.into_iter().enumerate() {
+            if let Some(audit) = work_item(&mut session, clip_idx, item)? {
+                audits.push(audit);
+            }
+        }
+        return Ok(audits);
+    }
+
+    let queue: Mutex<VecDeque<(usize, T)>> = Mutex::new(items.into_iter().enumerate().collect());
+    let results: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::new());
+    let first_error: Mutex<Option<MediaError>> = Mutex::new(None);
+    let abort_flag = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let queue_ref = &queue;
+            let results_ref = &results;
+            let err_ref = &first_error;
+            let abort_ref = &abort_flag;
+            let init_ref = &init_worker;
+            let work_ref = &work_item;
+            scope.spawn(move || {
+                if abort_ref.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut session = match init_ref() {
+                    Ok(session) => session,
+                    Err(err) => {
+                        abort_ref.store(true, Ordering::Release);
+                        if let Ok(mut guard) = err_ref.lock()
+                            && guard.is_none()
+                        {
+                            *guard = Some(err);
+                        }
+                        return;
+                    }
+                };
+                loop {
+                    if abort_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let next_item = queue_ref.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some((clip_idx, item)) = next_item else {
+                        break;
+                    };
+                    match work_ref(&mut session, clip_idx, item) {
+                        Ok(Some(audit)) => {
+                            if let Ok(mut guard) = results_ref.lock() {
+                                guard.push((clip_idx, audit));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            abort_ref.store(true, Ordering::Release);
+                            if let Ok(mut guard) = err_ref.lock()
+                                && guard.is_none()
+                            {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_error.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    let mut ordered = results.into_inner().unwrap_or_default();
+    ordered.sort_by_key(|(clip_idx, _)| *clip_idx);
+    Ok(ordered.into_iter().map(|(_, audit)| audit).collect())
 }
 
 /// Runs a fast single-clip Chromium CDP preflight audit on an unsaved or newly placed GFX clip.
@@ -4589,7 +4721,8 @@ pub fn audit_single_gfx_clip_via_chromium(
     {
         return Ok(None);
     }
-    let mut env = prepare_cdp_audit_env(toolchain, project, brand_tokens)?;
+    let env = prepare_cdp_audit_env(toolchain, project, brand_tokens)?;
+    let mut worker = env.launch_session()?;
 
     let ctx = ClipAuditContext {
         brand_tokens,
@@ -4602,26 +4735,26 @@ pub fn audit_single_gfx_clip_via_chromium(
         is_portrait: env.is_portrait,
         fast_preflight,
     };
-    audit_clip_with_session(&mut env.session, &env.profile_root, 0, clip, &ctx)
+    audit_clip_with_session(&mut worker.session, &worker.profile_root, 0, clip, &ctx)
 }
 
-/// Runs the deterministic Chromium CDP DOM, Safe-Zone, Craft, Motion & Pixel-Sampled WCAG AA
-/// Contrast Audit (F3 + F4) across active `Gfx` clips on `G1` and `Text` tracks (e.g. `T2`)
-/// without writing HTML/PNG audit artifacts to disk.
-pub fn audit_project_gfx_via_chromium(
+#[allow(clippy::too_many_arguments)]
+fn audit_project_gfx_via_chromium_with_workers(
     toolchain: &MediaToolchain,
     project: &Project,
     brand_tokens: &BrandTokens,
     saved_assets: &[SavedCodeAsset],
     brand_fonts: &[BrandFontData],
     only_clip_ids: Option<&HashSet<String>>,
+    env_workers: Option<usize>,
 ) -> Result<Vec<ClipGfxDomAudit>, MediaError> {
     let target_clips = collect_audit_target_gfx_clips(project, only_clip_ids);
     if target_clips.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut env = prepare_cdp_audit_env(toolchain, project, brand_tokens)?;
+    let env = prepare_cdp_audit_env(toolchain, project, brand_tokens)?;
+    let worker_count = resolve_gfx_audit_worker_count(target_clips.len(), env_workers);
 
     let ctx = ClipAuditContext {
         brand_tokens,
@@ -4635,16 +4768,45 @@ pub fn audit_project_gfx_via_chromium(
         fast_preflight: false,
     };
 
-    let mut audits = Vec::with_capacity(target_clips.len());
-    for (clip_idx, clip) in target_clips.into_iter().enumerate() {
-        if let Some(audit) =
-            audit_clip_with_session(&mut env.session, &env.profile_root, clip_idx, clip, &ctx)?
-        {
-            audits.push(audit);
-        }
-    }
+    run_parallel_audit_pool(
+        target_clips,
+        worker_count,
+        || env.launch_session(),
+        |worker, clip_idx, clip| {
+            audit_clip_with_session(
+                &mut worker.session,
+                &worker.profile_root,
+                clip_idx,
+                clip,
+                &ctx,
+            )
+        },
+    )
+}
 
-    Ok(audits)
+/// Runs the deterministic Chromium CDP DOM, Safe-Zone, Craft, Motion & Pixel-Sampled WCAG AA
+/// Contrast Audit (F3 + F4) across active `Gfx` clips on `G1` and `Text` tracks (e.g. `T2`)
+/// without writing HTML/PNG audit artifacts to disk.
+pub fn audit_project_gfx_via_chromium(
+    toolchain: &MediaToolchain,
+    project: &Project,
+    brand_tokens: &BrandTokens,
+    saved_assets: &[SavedCodeAsset],
+    brand_fonts: &[BrandFontData],
+    only_clip_ids: Option<&HashSet<String>>,
+) -> Result<Vec<ClipGfxDomAudit>, MediaError> {
+    let env_workers = std::env::var("SOLARIS_GFX_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    audit_project_gfx_via_chromium_with_workers(
+        toolchain,
+        project,
+        brand_tokens,
+        saved_assets,
+        brand_fonts,
+        only_clip_ids,
+        env_workers,
+    )
 }
 
 fn evaluate_motion_assertions(
@@ -7451,5 +7613,264 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             tiny_html.contains("const DURATION = 0.100;"),
             "expected tiny positive duration to clamp to >= 0.1s"
         );
+    }
+
+    #[test]
+    fn resolve_gfx_audit_worker_count_bounds_parallelism_cleanly() {
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(0, 8, None), 1);
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(1, 8, None), 1);
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(1, 8, Some(4)), 1);
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(2, 8, None), 2);
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(6, 2, None), 2);
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(6, 16, None), 4);
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(6, 0, None), 1);
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(6, 16, Some(0)), 4);
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(6, 2, Some(3)), 3);
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(3, 16, Some(6)), 3);
+        assert_eq!(
+            resolve_gfx_audit_worker_count_with_cores(12, 16, Some(99)),
+            8
+        );
+        assert_eq!(resolve_gfx_audit_worker_count_with_cores(6, 16, Some(1)), 1);
+    }
+
+    #[test]
+    fn parallel_audit_pool_preserves_order_dispatches_concurrently_and_fails_fast() {
+        use std::sync::Barrier;
+
+        // 1. Concurrent dispatch + deterministic ordering (earlier clips finish slower + skipped item)
+        let worker_sessions = AtomicUsize::new(0);
+        let active_workers = AtomicUsize::new(0);
+        let max_concurrent = AtomicUsize::new(0);
+        let barrier = Barrier::new(3);
+
+        let items = vec!["clip-0", "clip-1", "clip-2", "clip-3", "clip-4", "clip-5"];
+        let results = run_parallel_audit_pool(
+            items,
+            3,
+            || {
+                let id = worker_sessions.fetch_add(1, Ordering::SeqCst);
+                barrier.wait();
+                Ok(id)
+            },
+            |_worker_id, clip_idx, label| {
+                let current = active_workers.fetch_add(1, Ordering::SeqCst) + 1;
+                max_concurrent.fetch_max(current, Ordering::SeqCst);
+                // Invert latency so higher indices finish sooner than lower indices.
+                let delay_ms = ((6 - clip_idx) as u64) * 8;
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                active_workers.fetch_sub(1, Ordering::SeqCst);
+                if clip_idx == 2 {
+                    return Ok(None);
+                }
+                Ok(Some((clip_idx, label.to_string())))
+            },
+        )
+        .expect("parallel audit pool must succeed");
+
+        assert_eq!(worker_sessions.load(Ordering::SeqCst), 3);
+        assert!(
+            max_concurrent.load(Ordering::SeqCst) >= 2,
+            "expected concurrent worker execution, got max_concurrent={}",
+            max_concurrent.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            results,
+            vec![
+                (0, "clip-0".to_string()),
+                (1, "clip-1".to_string()),
+                (3, "clip-3".to_string()),
+                (4, "clip-4".to_string()),
+                (5, "clip-5".to_string()),
+            ]
+        );
+
+        // 2. Fail-fast on worker error: stops pulling remaining queue items and returns first error.
+        let processed = AtomicUsize::new(0);
+        let err = run_parallel_audit_pool(
+            (0..20usize).collect(),
+            4,
+            || Ok(()),
+            |_, clip_idx, _| {
+                processed.fetch_add(1, Ordering::SeqCst);
+                if clip_idx == 1 {
+                    return Err(MediaError::ProcessFailed("boom-at-clip-1".to_string()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(Some(clip_idx))
+            },
+        )
+        .expect_err("parallel audit pool must return worker error");
+        assert!(
+            matches!(err, MediaError::ProcessFailed(ref msg) if msg == "boom-at-clip-1"),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            processed.load(Ordering::SeqCst) < 12,
+            "expected fail-fast abort before draining all 20 items, processed={}",
+            processed.load(Ordering::SeqCst)
+        );
+
+        // 3. Fail-fast on worker init error.
+        let init_err = run_parallel_audit_pool(
+            vec![0usize, 1, 2, 3],
+            2,
+            || Err::<(), MediaError>(MediaError::ProcessFailed("init-failed".to_string())),
+            |_, idx, _| Ok(Some(idx)),
+        )
+        .expect_err("worker init failure must propagate");
+        assert!(
+            matches!(init_err, MediaError::ProcessFailed(ref msg) if msg == "init-failed"),
+            "unexpected init error: {init_err:?}"
+        );
+    }
+
+    #[test]
+    fn cdp_parallel_audit_matches_sequential_output_when_chrome_available() {
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let mut proj = Project::new_default("cdp_parallel_equiv", AspectPreset::Vertical9x16);
+
+        let make_clip = |id: &str, start: f64, dur: f64, html: &str| Clip {
+            id: id.into(),
+            label: id.into(),
+            start_sec: start,
+            duration_sec: dur,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Gfx {
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: serde_json::json!({}),
+                    inline_html: Some(html.into()),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        };
+
+        let clips = [
+            (
+                "g-clip-1",
+                0.0,
+                4.0,
+                r#"
+                <div class="clip" data-start="0" data-duration="4" style="position:fixed;inset:0;width:100vw;height:100vh;padding:8vh 7vw;background:#080404;">
+                  <h1 id="h1" style="font-size:32px;color:#F7F5EF;">SCENE ONE TITLE</h1>
+                </div>
+                <script>
+                  window.__timelines = {};
+                  const tl = gsap.timeline({paused: true});
+                  tl.fromTo('#h1', { y: 12 }, { y: -6, duration: 3.8, ease: 'none' }, 0);
+                  window.__timelines.main = tl;
+                </script>"#,
+            ),
+            (
+                "g-clip-2",
+                4.0,
+                4.5,
+                r#"
+                <div class="clip" data-start="0" data-duration="4.5" style="position:fixed;inset:0;width:100vw;height:100vh;">
+                  <div id="tiny2" style="position:absolute;top:12vh;left:8vw;font-size:9px;color:#F7F5EF;">Tiny text</div>
+                  <div id="card2" style="position:absolute;top:36vh;left:8vw;padding:16px;background:linear-gradient(135deg,#1A0E0E,#241414);">
+                    <p id="bad2" style="font-size:18px;color:#2E1C1C;">Low contrast text</p>
+                  </div>
+                </div>
+                <script>
+                  window.__timelines = {};
+                  const tl = gsap.timeline({paused: true});
+                  tl.fromTo('#card2', { y: 10 }, { y: -10, duration: 4.2, ease: 'none' }, 0);
+                  window.__timelines.main = tl;
+                </script>"#,
+            ),
+            (
+                "g-clip-3",
+                8.5,
+                4.0,
+                r#"
+                <div class="clip" data-start="0" data-duration="4" style="position:fixed;inset:0;width:100vw;height:100vh;">
+                  <h1 id="frozen3" style="position:absolute;top:14vh;left:8vw;font-size:24px;color:#F7F5EF;">Frozen Scene</h1>
+                </div>
+                <script>
+                  const unused = gsap.timeline({paused: false});
+                </script>"#,
+            ),
+            (
+                "g-clip-4",
+                12.5,
+                4.0,
+                r#"
+                <div class="clip" data-start="0" data-duration="4" style="position:fixed;inset:0;width:100vw;height:100vh;padding:8vh 7vw;background:#080404;">
+                  <div id="clip4" style="position:absolute;top:20vh;left:8vw;width:72px;height:22px;overflow:hidden;white-space:nowrap;font-size:20px;color:#F7F5EF;">Overflowing Clip Four Headline</div>
+                </div>
+                <script>
+                  window.__timelines = {};
+                  const tl = gsap.timeline({paused: true});
+                  tl.fromTo('#clip4', { x: 0 }, { x: 18, duration: 3.6, ease: 'none' }, 0);
+                  window.__timelines.main = tl;
+                </script>"#,
+            ),
+        ];
+
+        for (id, start, dur, html) in clips {
+            track_mut(&mut proj, "g1")
+                .clips
+                .push(make_clip(id, start, dur, html));
+        }
+
+        let seq_start = Instant::now();
+        let seq = audit_project_gfx_via_chromium_with_workers(
+            &toolchain,
+            &proj,
+            &tokens,
+            &[],
+            &[],
+            None,
+            Some(1),
+        )
+        .expect("sequential CDP audit must succeed");
+        let seq_elapsed = seq_start.elapsed();
+
+        let par_start = Instant::now();
+        let par = audit_project_gfx_via_chromium_with_workers(
+            &toolchain,
+            &proj,
+            &tokens,
+            &[],
+            &[],
+            None,
+            Some(4),
+        )
+        .expect("parallel CDP audit must succeed");
+        let par_elapsed = par_start.elapsed();
+
+        eprintln!(
+            "CDP 4-clip audit benchmark: sequential={:.1}ms parallel(4w)={:.1}ms",
+            seq_elapsed.as_secs_f64() * 1000.0,
+            par_elapsed.as_secs_f64() * 1000.0
+        );
+
+        assert_eq!(seq.len(), 4);
+        assert_eq!(par.len(), seq.len());
+        for (s, p) in seq.iter().zip(par.iter()) {
+            assert_eq!(p.clip_id, s.clip_id);
+            assert_eq!(p.clip_label, s.clip_label);
+            assert_eq!(p.clip_start_sec, s.clip_start_sec);
+            assert_eq!(p.report.findings.len(), s.report.findings.len());
+            for (sf, pf) in s.report.findings.iter().zip(p.report.findings.iter()) {
+                assert_eq!(pf.code, sf.code);
+                assert_eq!(pf.severity, sf.severity);
+                assert_eq!(pf.selector, sf.selector);
+                assert_eq!(pf.measured_ratio, sf.measured_ratio);
+                assert_eq!(pf.suggested_color, sf.suggested_color);
+                assert_eq!(pf.timestamp_sec, sf.timestamp_sec);
+            }
+        }
     }
 }

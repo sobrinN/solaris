@@ -573,10 +573,10 @@ fn anchor_for_tool(tool_name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solaris_agent_runtime::{BoxFuture, CapturedFrame, KeyframeResult};
+    use solaris_agent_runtime::test_support::{TestBackendAdapter, TestBackendDelegate};
+    use solaris_agent_runtime::{BoxFuture, KeyframeResult};
     use solaris_core_ir::{
-        AspectPreset, BrandPlaybook, ExportJobStatus, ExportRequest, MediaAsset, OpResult, Project,
-        ProjectEngine, SavedCodeAsset, TimelineCommand, TranscriptWord,
+        AspectPreset, BrandPlaybook, MediaAsset, OpResult, Project, ProjectEngine, TimelineCommand,
     };
     use tokio::sync::RwLock;
 
@@ -584,12 +584,7 @@ mod tests {
         projects: RwLock<Vec<ProjectEngine>>,
     }
 
-    impl SolarisBackend for TestBackend {
-        fn list_projects(
-            &self,
-        ) -> BoxFuture<'_, Result<Vec<Value>, solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
+    impl TestBackendDelegate for TestBackend {
         fn create_project(
             &self,
             name: String,
@@ -617,6 +612,7 @@ mod tests {
                 Ok(p)
             })
         }
+
         fn get_project(
             &self,
             id: &str,
@@ -630,6 +626,7 @@ mod tests {
                     .ok_or_else(|| solaris_agent_runtime::AgentError::ToolError("not found".into()))
             })
         }
+
         fn apply_op(
             &self,
             id: &str,
@@ -648,50 +645,7 @@ mod tests {
                 Ok((res, eng.project().clone()))
             })
         }
-        fn undo(
-            &self,
-            _id: &str,
-        ) -> BoxFuture<'_, Result<Project, solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Err(solaris_agent_runtime::AgentError::Backend("unused".into())) })
-        }
-        fn redo(
-            &self,
-            _id: &str,
-        ) -> BoxFuture<'_, Result<Project, solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Err(solaris_agent_runtime::AgentError::Backend("unused".into())) })
-        }
-        fn acquire_track_lock(
-            &self,
-            _pid: &str,
-            _tid: &str,
-            _aid: &str,
-            _role: AgentRole,
-        ) -> BoxFuture<'_, Result<(), solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn release_track_lock(
-            &self,
-            _pid: &str,
-            _tid: &str,
-            _aid: &str,
-        ) -> BoxFuture<'_, Result<(), solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn import_media_paths(
-            &self,
-            _pid: &str,
-            _paths: Vec<(String, Option<String>)>,
-        ) -> BoxFuture<'_, Result<Vec<MediaAsset>, solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn transcribe_media(
-            &self,
-            _pid: &str,
-            _mid: &str,
-            _lang: Option<String>,
-        ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
+
         fn extract_keyframes(
             &self,
             _pid: &str,
@@ -709,68 +663,26 @@ mod tests {
                     .collect())
             })
         }
-        fn capture_preview_frame(
-            &self,
-            _pid: &str,
-            _ts: f64,
-        ) -> BoxFuture<'_, Result<CapturedFrame, solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Err(solaris_agent_runtime::AgentError::Backend("unused".into())) })
-        }
+
         fn list_brands(
             &self,
         ) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, solaris_agent_runtime::AgentError>> {
             Box::pin(async { Ok(vec![BrandPlaybook::solaris_default()]) })
         }
+
         fn get_brand(
             &self,
             _bid: &str,
         ) -> BoxFuture<'_, Result<BrandPlaybook, solaris_agent_runtime::AgentError>> {
             Box::pin(async { Ok(BrandPlaybook::solaris_default()) })
         }
-        fn list_assets(
-            &self,
-        ) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn save_asset(
-            &self,
-            a: SavedCodeAsset,
-        ) -> BoxFuture<'_, Result<SavedCodeAsset, solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Ok(a) })
-        }
-        fn start_export(
-            &self,
-            _pid: &str,
-            _req: ExportRequest,
-        ) -> BoxFuture<'_, Result<ExportJobStatus, solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Err(solaris_agent_runtime::AgentError::Backend("unused".into())) })
-        }
-        fn emit_cursor_pulse(
-            &self,
-            _pid: &str,
-            _aid: &str,
-            _role: AgentRole,
-            _anchor: &str,
-            _label: &str,
-        ) -> BoxFuture<'_, Result<(), solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn emit_playhead_seek(
-            &self,
-            _pid: &str,
-            _ts: f64,
-            _aid: &str,
-            _role: AgentRole,
-        ) -> BoxFuture<'_, Result<(), solaris_agent_runtime::AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
     }
 
     #[tokio::test]
     async fn mcp_initialize_tools_skills_and_project_mutation_work_end_to_end() {
-        let server = McpServer::new(Arc::new(TestBackend {
+        let server = McpServer::new(Arc::new(TestBackendAdapter(TestBackend {
             projects: RwLock::new(Vec::new()),
-        }));
+        })));
 
         let init = server
             .handle_json_str_with_version(

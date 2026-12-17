@@ -38,30 +38,45 @@ pub fn probe_and_analyze_fast(
     manifest.has_audio = probe.has_audio;
     manifest.default_reframe = estimate_default_reframe(probe.width, probe.height);
 
-    if probe.has_audio || kind == MediaKind::Audio {
-        if let Ok(audio_intel) = extract_audio_intelligence(toolchain, path, 96) {
-            manifest.waveform_peaks = audio_intel.waveform_peaks;
-            manifest.beats = audio_intel.beats;
-            manifest.bpm = audio_intel.bpm;
-            manifest.bpm_confidence = audio_intel.bpm_confidence;
-            manifest.downbeats_sec = audio_intel.downbeats_sec;
-            manifest.energy_sections = audio_intel.energy_sections;
-            manifest.sfx_peak_onset_sec = audio_intel.sfx_peak_onset_sec;
-            manifest.sfx_tail_decay_sec = audio_intel.sfx_tail_decay_sec;
-        }
-        let dur_opt = (probe.duration_sec > 0.0).then_some(probe.duration_sec);
-        if let Ok((silences, lufs)) =
-            analyze_silences_and_loudness(toolchain, path, -35.0, 0.25, dur_opt)
-        {
-            manifest.silences = silences;
-            manifest.integrated_lufs = lufs;
-        }
+    let run_audio = probe.has_audio || kind == MediaKind::Audio;
+    let run_scene = kind == MediaKind::Video && probe.duration_sec > 0.5;
+    let dur_opt = (probe.duration_sec > 0.0).then_some(probe.duration_sec);
+
+    let (audio_res, scene_res) = match (run_audio, run_scene) {
+        (true, true) => std::thread::scope(|s| {
+            let scene_handle = s.spawn(|| detect_scene_cuts(toolchain, path, 12.0));
+            let audio = analyze_audio_combined(toolchain, path, 96, -35.0, 0.25, dur_opt);
+            let scene = scene_handle.join().unwrap_or_else(|_| {
+                Err(MediaError::ProcessFailed(
+                    "scene detection thread panicked".to_string(),
+                ))
+            });
+            (Some(audio), Some(scene))
+        }),
+        (true, false) => (
+            Some(analyze_audio_combined(
+                toolchain, path, 96, -35.0, 0.25, dur_opt,
+            )),
+            None,
+        ),
+        (false, true) => (None, Some(detect_scene_cuts(toolchain, path, 12.0))),
+        (false, false) => (None, None),
+    };
+
+    if let Some(Ok(combined)) = audio_res {
+        manifest.waveform_peaks = combined.intelligence.waveform_peaks;
+        manifest.beats = combined.intelligence.beats;
+        manifest.bpm = combined.intelligence.bpm;
+        manifest.bpm_confidence = combined.intelligence.bpm_confidence;
+        manifest.downbeats_sec = combined.intelligence.downbeats_sec;
+        manifest.energy_sections = combined.intelligence.energy_sections;
+        manifest.sfx_peak_onset_sec = combined.intelligence.sfx_peak_onset_sec;
+        manifest.sfx_tail_decay_sec = combined.intelligence.sfx_tail_decay_sec;
+        manifest.silences = combined.silences;
+        manifest.integrated_lufs = combined.integrated_lufs;
     }
 
-    if kind == MediaKind::Video
-        && probe.duration_sec > 0.5
-        && let Ok(cuts) = detect_scene_cuts(toolchain, path, 12.0)
-    {
+    if let Some(Ok(cuts)) = scene_res {
         manifest.scene_cuts = cuts;
     }
 
@@ -244,6 +259,140 @@ pub struct AudioAnalysisResult {
     pub sfx_tail_decay_sec: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CombinedAudioAnalysis {
+    pub intelligence: AudioAnalysisResult,
+    pub silences: Vec<TimeSpan>,
+    pub integrated_lufs: Option<f64>,
+}
+
+/// Reads little-endian `f32` PCM samples from `reader`, capping stored samples at
+/// `MAX_WAVEFORM_SAMPLES` while draining the stream to EOF so FFmpeg never blocks on stdout.
+fn read_f32le_pcm_samples(reader: &mut impl Read) -> Result<Vec<f32>, std::io::Error> {
+    let mut samples: Vec<f32> = Vec::new();
+    let mut buf = [0u8; 65_536];
+    let mut carry = [0u8; 4];
+    let mut carry_len = 0usize;
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if samples.len() >= MAX_WAVEFORM_SAMPLES {
+            continue;
+        }
+        let mut slice = &buf[..n];
+        if carry_len > 0 {
+            let need = 4 - carry_len;
+            if slice.len() >= need {
+                carry[carry_len..4].copy_from_slice(&slice[..need]);
+                if samples.len() < MAX_WAVEFORM_SAMPLES {
+                    samples.push(f32::from_le_bytes(carry));
+                }
+                slice = &slice[need..];
+                carry_len = 0;
+            } else {
+                carry[carry_len..carry_len + slice.len()].copy_from_slice(slice);
+                carry_len += slice.len();
+                continue;
+            }
+        }
+        let (chunks, rem) = slice.as_chunks::<4>();
+        for b in chunks {
+            if samples.len() >= MAX_WAVEFORM_SAMPLES {
+                break;
+            }
+            samples.push(f32::from_le_bytes(*b));
+        }
+        if !rem.is_empty() {
+            carry[..rem.len()].copy_from_slice(rem);
+            carry_len = rem.len();
+        }
+    }
+
+    Ok(samples)
+}
+
+/// Decodes audio once via a dual-output FFmpeg `-filter_complex` graph (`asplit=2`),
+/// emitting capped 4 kHz mono `f32le` PCM on stdout while measuring full-duration
+/// `silencedetect` and `ebur128` loudness on stderr.
+pub fn analyze_audio_combined(
+    toolchain: &MediaToolchain,
+    path: &Path,
+    bucket_count: usize,
+    noise_db: f64,
+    min_duration_sec: f64,
+    total_duration_sec: Option<f64>,
+) -> Result<CombinedAudioAnalysis, MediaError> {
+    let ffmpeg = toolchain
+        .ffmpeg_path
+        .as_ref()
+        .ok_or_else(|| MediaError::ToolchainUnavailable("ffmpeg not found".to_string()))?;
+
+    let filter_complex = format!(
+        "[0:a]asplit=2[a_pcm][a_an];\
+         [a_pcm]aresample=4000,aformat=sample_fmts=flt:channel_layouts=mono[pcm];\
+         [a_an]silencedetect=n={noise_db}dB:d={min_duration_sec},ebur128=framelog=verbose[an]"
+    );
+
+    let mut child = Command::new(ffmpeg)
+        .args(["-hide_banner", "-vn", "-i"])
+        .arg(path)
+        .args([
+            "-filter_complex",
+            &filter_complex,
+            "-map",
+            "[pcm]",
+            "-t",
+            "1800",
+            "-f",
+            "f32le",
+            "pipe:1",
+            "-map",
+            "[an]",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    // Drain stderr concurrently on a background thread so FFmpeg can never deadlock on a full pipe.
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err_pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let samples = if let Some(mut stdout) = child.stdout.take() {
+        read_f32le_pcm_samples(&mut stdout)?
+    } else {
+        Vec::new()
+    };
+
+    let status = child.wait()?;
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        return Err(MediaError::ProcessFailed(stderr_text));
+    }
+
+    let intelligence = analyze_audio_samples(&samples, WAVEFORM_SAMPLE_RATE, bucket_count);
+    let silences = parse_silencedetect_stderr_with_duration(&stderr_text, total_duration_sec);
+    let integrated_lufs = parse_ebur128_integrated_lufs(&stderr_text);
+
+    Ok(CombinedAudioAnalysis {
+        intelligence,
+        silences,
+        integrated_lufs,
+    })
+}
+
 pub fn extract_audio_intelligence(
     toolchain: &MediaToolchain,
     path: &Path,
@@ -273,46 +422,11 @@ pub fn extract_audio_intelligence(
         })
     });
 
-    let mut samples: Vec<f32> = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let mut buf = [0u8; 65_536];
-        let mut carry = [0u8; 4];
-        let mut carry_len = 0usize;
-
-        loop {
-            let n = stdout.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let mut slice = &buf[..n];
-            if carry_len > 0 {
-                let need = 4 - carry_len;
-                if slice.len() >= need {
-                    carry[carry_len..4].copy_from_slice(&slice[..need]);
-                    if samples.len() < MAX_WAVEFORM_SAMPLES {
-                        samples.push(f32::from_le_bytes(carry));
-                    }
-                    slice = &slice[need..];
-                    carry_len = 0;
-                } else {
-                    carry[carry_len..carry_len + slice.len()].copy_from_slice(slice);
-                    carry_len += slice.len();
-                    continue;
-                }
-            }
-            let (chunks, rem) = slice.as_chunks::<4>();
-            for b in chunks {
-                if samples.len() >= MAX_WAVEFORM_SAMPLES {
-                    break;
-                }
-                samples.push(f32::from_le_bytes(*b));
-            }
-            if !rem.is_empty() {
-                carry[..rem.len()].copy_from_slice(rem);
-                carry_len = rem.len();
-            }
-        }
-    }
+    let samples = if let Some(mut stdout) = child.stdout.take() {
+        read_f32le_pcm_samples(&mut stdout)?
+    } else {
+        Vec::new()
+    };
 
     let status = child.wait()?;
     let stderr_text = stderr_handle
@@ -1216,5 +1330,409 @@ mod tests {
             tail > 0.10 && tail < 0.60,
             "expected tail decay in (0.10, 0.60)s, got {tail}"
         );
+    }
+
+    #[test]
+    fn read_f32le_pcm_samples_caps_at_max_and_drains_reader() {
+        struct CountingReader {
+            remaining: usize,
+            total_read: usize,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.remaining);
+                // Fill with valid little-endian f32 0.25_f32 bytes
+                let pat = 0.25_f32.to_le_bytes();
+                for (i, byte) in buf[..n].iter_mut().enumerate() {
+                    *byte = pat[(self.total_read + i) % 4];
+                }
+                self.remaining -= n;
+                self.total_read += n;
+                Ok(n)
+            }
+        }
+
+        let extra_samples = 1_024;
+        let total_bytes = (MAX_WAVEFORM_SAMPLES + extra_samples) * 4;
+        let mut reader = CountingReader {
+            remaining: total_bytes,
+            total_read: 0,
+        };
+        let samples = read_f32le_pcm_samples(&mut reader).expect("read should succeed");
+        assert_eq!(samples.len(), MAX_WAVEFORM_SAMPLES);
+        assert_eq!(
+            reader.remaining, 0,
+            "reader must be drained to EOF even after hitting MAX_WAVEFORM_SAMPLES"
+        );
+        assert_eq!(reader.total_read, total_bytes);
+    }
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_analyze_{tag}_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    fn generate_test_av_fixture(ffmpeg: &Path, out_path: &Path) {
+        // 6-second video with 2 sharp scene cuts (2s red -> 2s blue -> 2s green)
+        // and stereo audio with tone, a 1.0s silence gap at 2.5s..3.5s, and tone.
+        let filter = concat!(
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v];",
+            "[3:a][4:a][5:a]concat=n=3:v=0:a=1[a]"
+        );
+        let out = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=320x180:r=24:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:r=24:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=320x180:r=24:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=mono:d=1.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000:duration=2.5",
+                "-filter_complex",
+                filter,
+                "-map",
+                "[v]",
+                "-map",
+                "[a]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ac",
+                "2",
+                "-b:a",
+                "128k",
+            ])
+            .arg(out_path)
+            .output()
+            .expect("spawn ffmpeg to generate fixture");
+        assert!(
+            out.status.success(),
+            "failed generating test fixture: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn probe_and_analyze_fast_matches_separate_analysis_passes() {
+        let toolchain = MediaToolchain::from_env();
+        let (Some(ffmpeg), Some(_ffprobe)) = (&toolchain.ffmpeg_path, &toolchain.ffprobe_path)
+        else {
+            return;
+        };
+
+        let dir = make_temp_test_dir("equivalence");
+        let clip = dir.join("fixture.mp4");
+        generate_test_av_fixture(ffmpeg, &clip);
+
+        let manifest = probe_and_analyze_fast(&toolchain, &clip, MediaKind::Video);
+        assert!(
+            manifest.analyzed,
+            "probe_and_analyze_fast failed: {:?}",
+            manifest.analysis_error
+        );
+        assert!(manifest.has_audio);
+
+        let dur_opt = (manifest.duration_sec > 0.0).then_some(manifest.duration_sec);
+        let expected_audio =
+            extract_audio_intelligence(&toolchain, &clip, 96).expect("extract_audio_intelligence");
+        let (expected_silences, expected_lufs) =
+            analyze_silences_and_loudness(&toolchain, &clip, -35.0, 0.25, dur_opt)
+                .expect("analyze_silences_and_loudness");
+        let expected_cuts = detect_scene_cuts(&toolchain, &clip, 12.0).expect("detect_scene_cuts");
+
+        assert_eq!(
+            manifest.waveform_peaks.len(),
+            expected_audio.waveform_peaks.len()
+        );
+        for (idx, (&actual, &expected)) in manifest
+            .waveform_peaks
+            .iter()
+            .zip(expected_audio.waveform_peaks.iter())
+            .enumerate()
+        {
+            assert!(
+                (actual - expected).abs() < 1e-3,
+                "waveform_peaks[{idx}] mismatch: actual={actual}, expected={expected}"
+            );
+        }
+        assert_eq!(manifest.beats, expected_audio.beats);
+        assert_eq!(manifest.bpm, expected_audio.bpm);
+        assert_eq!(manifest.bpm_confidence, expected_audio.bpm_confidence);
+        assert_eq!(manifest.downbeats_sec, expected_audio.downbeats_sec);
+        assert_eq!(manifest.energy_sections, expected_audio.energy_sections);
+        assert_eq!(
+            manifest.sfx_peak_onset_sec,
+            expected_audio.sfx_peak_onset_sec
+        );
+        assert_eq!(
+            manifest.sfx_tail_decay_sec,
+            expected_audio.sfx_tail_decay_sec
+        );
+
+        assert_eq!(manifest.silences.len(), expected_silences.len());
+        assert!(
+            !manifest.silences.is_empty(),
+            "expected silence gap around 2.5s..3.5s"
+        );
+        for (actual, expected) in manifest.silences.iter().zip(expected_silences.iter()) {
+            assert!((actual.start_sec - expected.start_sec).abs() < 1e-3);
+            assert!((actual.end_sec - expected.end_sec).abs() < 1e-3);
+        }
+
+        let actual_lufs = manifest.integrated_lufs.expect("expected integrated LUFS");
+        let expected_lufs = expected_lufs.expect("expected reference integrated LUFS");
+        assert!(
+            (actual_lufs - expected_lufs).abs() < 1e-3,
+            "integrated_lufs mismatch: actual={actual_lufs}, expected={expected_lufs}"
+        );
+
+        assert_eq!(manifest.scene_cuts, expected_cuts);
+        assert!(
+            manifest.scene_cuts.len() >= 2,
+            "expected at least 2 scene cuts, got {:?}",
+            manifest.scene_cuts
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_and_analyze_fast_limits_ffmpeg_process_count() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let toolchain = MediaToolchain::from_env();
+        let (Some(real_ffmpeg), Some(ffprobe)) = (&toolchain.ffmpeg_path, &toolchain.ffprobe_path)
+        else {
+            return;
+        };
+
+        let dir = make_temp_test_dir("proc_count");
+        let av_clip = dir.join("av.mp4");
+        let audio_clip = dir.join("audio.m4a");
+        let mute_clip = dir.join("mute.mp4");
+
+        generate_test_av_fixture(real_ffmpeg, &av_clip);
+
+        // Generate audio-only fixture
+        let a_out = Command::new(real_ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=3",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+            ])
+            .arg(&audio_clip)
+            .output()
+            .expect("spawn ffmpeg for audio fixture");
+        assert!(a_out.status.success());
+
+        // Generate mute video fixture
+        let m_out = Command::new(real_ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=320x180:r=24:d=2",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&mute_clip)
+            .output()
+            .expect("spawn ffmpeg for mute fixture");
+        assert!(m_out.status.success());
+
+        let make_wrapped_toolchain = |log_path: &Path| -> MediaToolchain {
+            let wrapper = log_path.with_extension("sh");
+            let script = format!(
+                "#!/bin/sh\necho \"$*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+                log_path.display(),
+                real_ffmpeg.display()
+            );
+            std::fs::write(&wrapper, script).expect("write wrapper");
+            let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&wrapper, perms).expect("chmod wrapper");
+            MediaToolchain::with_paths(Some(wrapper), Some(ffprobe.clone()))
+        };
+
+        // 1. Video with audio: at most 2 FFmpeg processes (1 combined audio + 1 scene detect)
+        let av_log = dir.join("av.log");
+        let av_tc = make_wrapped_toolchain(&av_log);
+        let av_manifest = probe_and_analyze_fast(&av_tc, &av_clip, MediaKind::Video);
+        assert!(av_manifest.analyzed);
+        let av_calls: Vec<String> = std::fs::read_to_string(&av_log)
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            av_calls.len(),
+            2,
+            "expected exactly 2 ffmpeg calls for video+audio, got {}: {av_calls:?}",
+            av_calls.len()
+        );
+        assert!(
+            av_calls.iter().any(|c| c.contains("asplit=2")),
+            "expected one combined asplit=2 audio call: {av_calls:?}"
+        );
+        assert!(
+            av_calls.iter().any(|c| c.contains("scdet=")),
+            "expected one video scene-detect call: {av_calls:?}"
+        );
+
+        // 2. Audio-only: exactly 1 FFmpeg process
+        let audio_log = dir.join("audio.log");
+        let audio_tc = make_wrapped_toolchain(&audio_log);
+        let audio_manifest = probe_and_analyze_fast(&audio_tc, &audio_clip, MediaKind::Audio);
+        assert!(audio_manifest.analyzed);
+        let audio_calls: Vec<String> = std::fs::read_to_string(&audio_log)
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            audio_calls.len(),
+            1,
+            "expected exactly 1 ffmpeg call for audio-only, got {}: {audio_calls:?}",
+            audio_calls.len()
+        );
+
+        // 3. Mute video: exactly 1 FFmpeg process (scene detection only, no audio pass)
+        let mute_log = dir.join("mute.log");
+        let mute_tc = make_wrapped_toolchain(&mute_log);
+        let mute_manifest = probe_and_analyze_fast(&mute_tc, &mute_clip, MediaKind::Video);
+        assert!(mute_manifest.analyzed);
+        assert!(!mute_manifest.has_audio);
+        let mute_calls: Vec<String> = std::fs::read_to_string(&mute_log)
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            mute_calls.len(),
+            1,
+            "expected exactly 1 ffmpeg call for mute video, got {}: {mute_calls:?}",
+            mute_calls.len()
+        );
+        assert!(mute_calls[0].contains("scdet="));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_audio_combined_caps_pcm_and_measures_full_duration_past_30_min() {
+        let toolchain = MediaToolchain::from_env();
+        let Some(ffmpeg) = &toolchain.ffmpeg_path else {
+            return;
+        };
+
+        let dir = make_temp_test_dir("long_30min");
+        let long_wav = dir.join("long_1810s.wav");
+
+        // 1810s (> 30 min): 1802s tone + 5s silence (past the 1800s PCM cap) + 3s tone
+        let out = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=8000:duration=1802",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=8000:cl=mono:d=5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=8000:duration=3",
+                "-filter_complex",
+                "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
+                "-map",
+                "[out]",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&long_wav)
+            .output()
+            .expect("spawn ffmpeg for 1810s wav");
+        assert!(
+            out.status.success(),
+            "failed generating 1810s wav: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let res = analyze_audio_combined(&toolchain, &long_wav, 96, -35.0, 0.25, Some(1810.0))
+            .expect("analyze_audio_combined should succeed without stalling on >30m file");
+
+        assert_eq!(res.intelligence.waveform_peaks.len(), 96);
+        assert!(
+            res.integrated_lufs.is_some_and(f64::is_finite),
+            "expected finite integrated LUFS, got {:?}",
+            res.integrated_lufs
+        );
+        assert!(
+            res.silences
+                .iter()
+                .any(|s| s.start_sec >= 1801.0 && s.end_sec >= 1806.0),
+            "expected silence after 1800s to be detected by null branch, got {:?}",
+            res.silences
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

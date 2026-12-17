@@ -13,14 +13,19 @@ export function hasVisualTrackSolo(tracks: readonly Track[]): boolean {
   );
 }
 
+function isTrackVisuallyActive(track: Track, anyVisualSolo: boolean): boolean {
+  if (track.muted) return false;
+  return !anyVisualSolo || track.solo;
+}
+
 export function isVisualTrackActive(
   tracks: readonly Track[],
   trackId: string,
   anyVisualSolo = hasVisualTrackSolo(tracks),
 ): boolean {
   const track = tracks.find((t) => t.id === trackId);
-  if (!track || track.muted) return false;
-  return !anyVisualSolo || track.solo;
+  if (!track) return false;
+  return isTrackVisuallyActive(track, anyVisualSolo);
 }
 
 function isClipActiveAt(clip: Clip, playheadSec: number): boolean {
@@ -39,10 +44,12 @@ export function collectActiveGfxOverlays(
   anyVisualSolo = hasVisualTrackSolo(tracks),
 ): StageOverlayClip[] {
   const out: StageOverlayClip[] = [];
-  for (const track of [...tracks].reverse()) {
+  for (let i = tracks.length - 1; i >= 0; i -= 1) {
+    const track = tracks[i];
     if (track.kind !== "gfx" && track.kind !== "text") continue;
-    if (!isVisualTrackActive(tracks, track.id, anyVisualSolo)) continue;
-    for (const clip of track.clips) {
+    if (!isTrackVisuallyActive(track, anyVisualSolo)) continue;
+    for (let j = 0; j < track.clips.length; j += 1) {
+      const clip = track.clips[j];
       if (clip.payload.kind === "gfx" && isClipActiveAt(clip, playheadSec)) {
         out.push({ trackId: track.id, clip });
       }
@@ -60,10 +67,12 @@ export function collectActiveCaptionOverlays(
   anyVisualSolo = hasVisualTrackSolo(tracks),
 ): StageOverlayClip[] {
   const out: StageOverlayClip[] = [];
-  for (const track of [...tracks].reverse()) {
+  for (let i = tracks.length - 1; i >= 0; i -= 1) {
+    const track = tracks[i];
     if (track.kind !== "text") continue;
-    if (!isVisualTrackActive(tracks, track.id, anyVisualSolo)) continue;
-    for (const clip of track.clips) {
+    if (!isTrackVisuallyActive(track, anyVisualSolo)) continue;
+    for (let j = 0; j < track.clips.length; j += 1) {
+      const clip = track.clips[j];
       if (clip.payload.kind === "caption" && isClipActiveAt(clip, playheadSec)) {
         out.push({ trackId: track.id, clip });
       }
