@@ -60,7 +60,7 @@ export function SolarField({
     labelVisibility === "sr-only"
       ? `sr-only ${labelClassName ?? ""}`.trim()
       : `block font-medium uppercase text-areia/60 ${
-          labelClassName ?? "mb-1.5 text-[11px] tracking-[0.14em]"
+          labelClassName ?? "mb-1.5 text-caption tracking-[0.14em]"
         }`.trim();
 
   let renderedControl: ReactNode;
@@ -85,7 +85,7 @@ export function SolarField({
       </label>
       {renderedControl}
       {hasHint && (
-        <p id={hintId} className={`mt-1 text-[10px] text-areia/55 ${hintClassName}`.trim()}>
+        <p id={hintId} className={`mt-1 text-2xs text-areia/55 ${hintClassName}`.trim()}>
           {hint}
         </p>
       )}

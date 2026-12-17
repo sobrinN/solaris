@@ -98,7 +98,7 @@ function QaScoreBadge({ passed, score }: { passed: boolean; score: number }) {
   const meetsContract = passed && score >= 80;
   return (
     <span
-      className={`shrink-0 whitespace-nowrap tabular-nums rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
+      className={`shrink-0 whitespace-nowrap tabular-nums rounded px-1.5 py-0.5 text-3xs font-semibold uppercase ${
         meetsContract
           ? "bg-amarelo-ideias/20 text-amarelo-ideias"
           : "bg-laranja-criacao/25 text-areia"
@@ -317,8 +317,8 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
     <SolarTabs value={activeTab} onValueChange={setActiveTab}>
     <div className="@container solaris-panel flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl">
       {/* Unified Single-Row NLE Panel Header (h-9) */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5">
-        <div className="flex min-w-0 items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/75">
+      <div className="solaris-scroll flex h-9 shrink-0 items-center justify-between gap-1.5 overflow-x-auto border-b border-areia/[0.08] px-2.5">
+        <div className="flex min-w-0 items-center gap-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/75">
           <Sparkles className="h-3 w-3 shrink-0 text-amarelo-ideias" aria-hidden="true" />
           <span className="hidden truncate @[345px]:inline">Director</span>
         </div>
@@ -326,7 +326,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
         <div className="flex shrink-0 items-center gap-1.5">
           <SolarTabList
             label="Director panel tabs"
-            className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/75 p-0.5 text-[10px]"
+            className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/75 p-0.5 text-2xs"
           >
             {tabs.map((tab) => (
               <SolarTab
@@ -350,7 +350,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
             disabled={qaRunning}
             onClick={() => void onRunQa()}
             title="Run quality control and repair issues (frames, -14 LUFS & safe zones)"
-            className="gap-1 border border-border-control bg-void/75 px-2 text-[10px] font-medium text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
+            className="gap-1 border border-border-control bg-void/75 px-2 text-2xs font-medium text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
           >
             <ShieldCheck className="h-2.5 w-2.5 text-amarelo-ideias" />
             <span>{qaRunning ? "Repairing..." : "Repair"}</span>
@@ -361,7 +361,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
       <div className="flex min-h-0 flex-1 flex-col p-2.5">
       {/* Live Swarm Status Banner */}
       {activeSwarmRun && (
-        <div className="mb-2 shrink-0 overflow-hidden rounded-lg border border-laranja-criacao/30 bg-void/80 px-2.5 py-1.5 text-[10px]">
+        <div className="mb-2 shrink-0 overflow-hidden rounded-lg border border-laranja-criacao/30 bg-void/80 px-2.5 py-1.5 text-2xs">
           <SolarLiveRegion variant="status" className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-1.5">
               {isRunning && (
@@ -397,7 +397,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
               {activeSwarmRun.active_roles.slice(0, 6).map((role) => (
                 <span
                   key={role}
-                  className="inline-flex items-center gap-1 rounded bg-grafite px-1.5 py-0.5 text-[8px] font-semibold uppercase tracking-wider text-areia/80"
+                  className="inline-flex items-center gap-1 rounded bg-grafite px-1.5 py-0.5 text-4xs font-semibold uppercase tracking-wider text-areia/80"
                 >
                   <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${ROLE_DOT_COLORS[role]}`} />
                   {role}
@@ -415,7 +415,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                 <button
                   type="button"
                   onClick={onOpenLogsDrawer}
-                  className="mt-1 inline-flex items-center gap-1 rounded bg-vermelho-foco/35 px-1.5 py-0.5 text-[10px] font-medium text-areia hover:bg-vermelho-foco/55"
+                  className="mt-1 inline-flex items-center gap-1 rounded bg-vermelho-foco/35 px-1.5 py-0.5 text-2xs font-medium text-areia hover:bg-vermelho-foco/55"
                 >
                   <Terminal className="h-2.5 w-2.5" aria-hidden="true" />
                   <span>Inspect in Logs</span>
@@ -428,13 +428,13 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
 
       <SolarLiveRegion
         variant="alert"
-        className="mb-1.5 shrink-0 rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 px-2 py-1 text-[10px] text-areia"
+        className="mb-1.5 shrink-0 rounded-lg border border-vermelho-foco/40 bg-vermelho-foco/15 px-2 py-1 text-2xs text-areia"
       >
         {errorMsg ?? swarmError}
       </SolarLiveRegion>
       <SolarLiveRegion
         variant="alert"
-        className="mb-1.5 shrink-0 rounded-lg border border-laranja-criacao/40 bg-laranja-criacao/15 px-2 py-1 text-[10px] text-areia"
+        className="mb-1.5 shrink-0 rounded-lg border border-laranja-criacao/40 bg-laranja-criacao/15 px-2 py-1 text-2xs text-areia"
       >
         {qaError ? `QA: ${qaError}` : null}
       </SolarLiveRegion>
@@ -446,7 +446,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
             <button
               type="button"
               onClick={() => setActiveTab("activity")}
-              className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-border-control bg-void/65 px-2.5 py-1.5 text-left text-[10px] transition-colors hover:border-amarelo-ideias/40 hover:bg-accent motion-reduce:transition-none"
+              className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-border-control bg-void/65 px-2.5 py-1.5 text-left text-2xs transition-colors hover:border-amarelo-ideias/40 hover:bg-accent motion-reduce:transition-none"
             >
               <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                 <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -462,12 +462,12 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                   </span>
                   <QaScoreBadge passed={latestQaReport.passed} score={latestQaReport.score} />
                   {qaCounts.issues > 0 && (
-                    <span className="shrink-0 whitespace-nowrap tabular-nums rounded bg-vermelho-foco px-1.5 py-0.5 text-[9px] font-semibold uppercase text-areia">
+                    <span className="shrink-0 whitespace-nowrap tabular-nums rounded bg-vermelho-foco px-1.5 py-0.5 text-3xs font-semibold uppercase text-areia">
                       {qaCounts.issues} {qaCounts.issues === 1 ? "issue" : "issues"}
                     </span>
                   )}
                   {qaCounts.warnings > 0 && (
-                    <span className="shrink-0 whitespace-nowrap tabular-nums rounded bg-laranja-criacao/25 px-1.5 py-0.5 text-[9px] font-medium text-areia/90">
+                    <span className="shrink-0 whitespace-nowrap tabular-nums rounded bg-laranja-criacao/25 px-1.5 py-0.5 text-3xs font-medium text-areia/90">
                       {qaCounts.warnings} warn
                     </span>
                   )}
@@ -495,13 +495,13 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                 {history.map((turn, idx) => (
                   <div
                     key={`${turn.role}-${idx}`}
-                    className={`rounded-lg border px-2.5 py-1.5 text-[11px] leading-snug ${
+                    className={`rounded-lg border px-2.5 py-1.5 text-caption leading-snug ${
                       turn.role === "user"
                         ? "border-areia/10 border-l-2 border-l-laranja-criacao bg-void/65 text-areia/95"
                         : "border-areia/[0.07] border-l-2 border-l-amarelo-ideias/70 bg-void/40 text-areia/75"
                     }`}
                   >
-                    <div className="mb-0.5 text-[9px] font-semibold uppercase tracking-[0.12em] text-text-muted">
+                    <div className="mb-0.5 text-3xs font-semibold uppercase tracking-[0.12em] text-text-muted">
                       {turn.role === "user" ? "You" : "Director"}
                     </div>
                     <p className="break-words">{turn.text}</p>
@@ -511,24 +511,24 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
               </>
             ) : activityLog.length > 0 ? (
               <div className="space-y-1">
-                <div className="px-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-text-muted">
+                <div className="px-0.5 text-3xs font-semibold uppercase tracking-[0.14em] text-text-muted">
                   Recent Swarm Ops
                 </div>
                 {activityLog.slice(0, 6).map((entry) => (
                   <div
                     key={entry.id}
-                    className="flex items-center gap-1.5 rounded-md border border-areia/[0.06] bg-void/45 px-2 py-1 text-[10px]"
+                    className="flex items-center gap-1.5 rounded-md border border-areia/[0.06] bg-void/45 px-2 py-1 text-2xs"
                   >
                     <span
                       className={`h-1.5 w-1.5 shrink-0 rounded-full ${ROLE_DOT_COLORS[entry.role] ?? "bg-areia/40"}`}
                     />
-                    <span className="shrink-0 rounded bg-grafite px-1.5 py-0.5 text-[9px] font-semibold text-amarelo-ideias">
+                    <span className="shrink-0 rounded bg-grafite px-1.5 py-0.5 text-3xs font-semibold text-amarelo-ideias">
                       {entry.agentId}
                     </span>
                     <span className="min-w-0 flex-1 truncate text-areia/80">
                       {entry.summary}
                     </span>
-                    <span className="tabular-nums shrink-0 text-[9px] text-text-muted">
+                    <span className="tabular-nums shrink-0 text-3xs text-text-muted">
                       {entry.timecode}
                     </span>
                   </div>
@@ -537,12 +537,12 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
             ) : (
               <div className="flex h-full min-h-[72px] flex-col items-center justify-center rounded-lg border border-dashed border-areia/[0.08] bg-void/30 px-4 text-center">
                 <Sparkles className="mb-1.5 h-4 w-4 text-laranja-criacao/80" />
-                <p className="text-[11px] font-medium text-areia/75">
+                <p className="text-caption font-medium text-areia/75">
                   {effectiveMode === "refine"
                     ? "Select clips or type a direction to refine this cut"
                     : "Describe the video to direct the Solaris swarm"}
                 </p>
-                <p className="mt-0.5 text-[10px] text-text-muted">
+                <p className="mt-0.5 text-2xs text-text-muted">
                   {agentStatus?.openrouter_configured
                     ? `Model: ${activeModelLabel ?? "OpenRouter"}`
                     : "Local fallback mode"}
@@ -559,7 +559,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                 {activeContextClips.map(({ clip }) => (
                   <span
                     key={clip.id}
-                    className="inline-flex max-w-[164px] items-center gap-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/10 py-0 pr-0.5 pl-2 text-[10px] text-areia"
+                    className="inline-flex max-w-[164px] items-center gap-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/10 py-0 pr-0.5 pl-2 text-2xs text-areia"
                   >
                     <span className="truncate" title={clip.label}>
                       {clip.label}
@@ -604,7 +604,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                           ? `Direct swarm (${activeModelLabel ?? "OpenRouter"})...`
                           : "Direct swarm (Local mode)..."
                     }
-                    className="w-full resize-none bg-transparent text-[11px] leading-snug text-areia placeholder:text-text-muted outline-none disabled:opacity-50"
+                    className="w-full resize-none bg-transparent text-caption leading-snug text-areia placeholder:text-text-muted outline-none disabled:opacity-50"
                   />
                 )}
               </SolarField>
@@ -628,20 +628,20 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
-                        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border-control bg-carbono/80 px-2 text-[10px] text-areia/80 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao motion-reduce:transition-none"
+                        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border-control bg-carbono/80 px-2 text-2xs text-areia/80 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao motion-reduce:transition-none"
                       >
                         <Paperclip className="h-3 w-3 text-laranja-criacao" aria-hidden="true" />
                         <span>Attach</span>
                       </button>
                     </>
                   )}
-                  <span className="text-[10px] text-text-muted">⌘/Ctrl+Enter</span>
+                  <span className="text-2xs text-text-muted">⌘/Ctrl+Enter</span>
                 </div>
                 {isRunning ? (
                   <button
                     type="button"
                     onClick={() => void onCancelSwarm()}
-                    className="flex h-6 items-center gap-1 rounded-md border border-vermelho-foco/60 bg-vermelho-foco/25 px-2.5 text-[10px] font-semibold text-areia hover:bg-vermelho-foco/40"
+                    className="flex h-6 items-center gap-1 rounded-md border border-vermelho-foco/60 bg-vermelho-foco/25 px-2.5 text-2xs font-semibold text-areia hover:bg-vermelho-foco/40"
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
                     <span>Cancel</span>
@@ -651,7 +651,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                     type="button"
                     disabled={busy || !prompt.trim()}
                     onClick={() => void handleRun()}
-                    className="flex h-6 items-center gap-1 rounded-md bg-primary px-2.5 text-[10px] font-semibold text-primary-ink transition-opacity disabled:opacity-40 motion-reduce:transition-none"
+                    className="flex h-6 items-center gap-1 rounded-md bg-primary px-2.5 text-2xs font-semibold text-primary-ink transition-opacity disabled:opacity-40 motion-reduce:transition-none"
                   >
                     <Play className="h-2.5 w-2.5 fill-current" />
                     <span>{effectiveMode === "refine" ? "Refine" : "Direct"}</span>
@@ -672,7 +672,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                       setPrompt(chip.prompt);
                       composerRef.current?.focus();
                     }}
-                    className="border border-border-control bg-void/65 px-2 text-[10px] text-areia/70 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia disabled:opacity-40"
+                    className="border border-border-control bg-void/65 px-2 text-2xs text-areia/70 hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia disabled:opacity-40"
                   >
                     {chip.label}
                   </CompactTabButton>
@@ -688,7 +688,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
         className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-0.5"
       >
           {latestQaReport && (
-            <div className="rounded-lg border border-areia/12 bg-void/75 px-2.5 py-2 text-[10px]">
+            <div className="rounded-lg border border-areia/12 bg-void/75 px-2.5 py-2 text-2xs">
               <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                 <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <span className="shrink-0 font-semibold text-areia">
@@ -716,7 +716,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                 hasIssues={(qaCounts?.issues ?? 0) > 0}
               />
               {latestQaReport.multimodal_summary && (
-                <p className="mt-1 break-words leading-snug text-[10px] text-areia/75">
+                <p className="mt-1 break-words leading-snug text-2xs text-areia/75">
                   {latestQaReport.multimodal_summary}
                 </p>
               )}
@@ -730,10 +730,10 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                     .map((chk) => (
                       <div
                         key={chk.id}
-                        className="flex items-start gap-1.5 text-[10px] text-areia/85"
+                        className="flex items-start gap-1.5 text-2xs text-areia/85"
                       >
                         <span
-                          className={`mt-0.5 shrink-0 rounded px-1 py-0.5 text-[9px] font-semibold uppercase leading-none ${
+                          className={`mt-0.5 shrink-0 rounded px-1 py-0.5 text-3xs font-semibold uppercase leading-none ${
                             chk.severity === "issue"
                               ? "bg-vermelho-foco text-areia"
                               : chk.severity === "warning"
@@ -758,10 +758,10 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
           <SolarLiveRegion
             variant="log"
             aria-label="Swarm activity log"
-            className="space-y-1 text-[11px]"
+            className="space-y-1 text-caption"
           >
             {activityLog.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-areia/[0.08] bg-void/30 px-3 py-4 text-center text-[10px] text-text-muted">
+              <div className="rounded-lg border border-dashed border-areia/[0.08] bg-void/30 px-3 py-4 text-center text-2xs text-text-muted">
                 Waiting for agent or user edits...
               </div>
             ) : (
@@ -774,10 +774,10 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                     aria-hidden="true"
                     className={`h-1.5 w-1.5 shrink-0 rounded-full ${ROLE_DOT_COLORS[entry.role] ?? "bg-areia/40"}`}
                   />
-                  <span className="tabular-nums shrink-0 text-[10px] text-text-muted">
+                  <span className="tabular-nums shrink-0 text-2xs text-text-muted">
                     {entry.timecode}
                   </span>
-                  <span className="shrink-0 rounded bg-grafite px-1.5 py-0.5 text-[10px] font-semibold text-amarelo-ideias">
+                  <span className="shrink-0 rounded bg-grafite px-1.5 py-0.5 text-2xs font-semibold text-amarelo-ideias">
                     {entry.agentId}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-areia/85">{entry.summary}</span>
