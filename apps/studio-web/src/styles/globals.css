@@ -281,7 +281,7 @@ dialog.solar-dialog::backdrop {
   width: 13px;
   height: 13px;
   border-radius: 3px;
-  border: 1.5px solid rgba(247, 245, 239, 0.35);
+  border: 1.5px solid var(--color-border-control);
   background: rgba(26, 14, 14, 0.85);
   transition: background-color 120ms ease, border-color 120ms ease;
 }

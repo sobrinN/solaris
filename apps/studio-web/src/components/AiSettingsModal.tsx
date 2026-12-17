@@ -342,7 +342,7 @@ export function AiSettingsModal({
                         type="button"
                         disabled={savingKey}
                         onClick={() => void handleClearKey()}
-                        className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco/45 px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
+                        className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
                       >
                         <Trash2 className="h-3.5 w-3.5 text-vermelho-foco" />
                         <span>Clear</span>

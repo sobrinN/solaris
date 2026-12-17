@@ -451,7 +451,7 @@ export function ExportModal({
           <button
             type="button"
             onClick={onClose}
-            className="grid h-8 w-8 place-items-center rounded-full border border-areia/12 text-areia/75 hover:text-areia"
+            className="grid h-8 w-8 place-items-center rounded-full border border-border-control text-areia/75 hover:text-areia"
             aria-label="Close export modal"
           >
             <X className="h-4 w-4" />
@@ -476,7 +476,7 @@ export function ExportModal({
             <div
               role="group"
               aria-labelledby={destinationLabelId}
-              className="flex items-center justify-between gap-2.5 rounded-xl border border-areia/14 bg-void/75 px-3 py-2"
+              className="flex items-center justify-between gap-2.5 rounded-xl border border-border-control bg-void/75 px-3 py-2"
             >
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <FolderOpen
@@ -542,7 +542,7 @@ export function ExportModal({
                     type="button"
                     disabled={pickingDestination || isJobActive}
                     onClick={() => void handleChooseDesktopFolder()}
-                    className="rounded-full border border-areia/16 bg-carbono px-3 py-1 text-[11px] font-medium text-areia transition-colors hover:border-amarelo-ideias/45 hover:bg-accent disabled:opacity-50 motion-reduce:transition-none"
+                    className="rounded-full border border-border-control bg-carbono px-3 py-1 text-[11px] font-medium text-areia transition-colors hover:border-amarelo-ideias/45 hover:bg-accent disabled:opacity-50 motion-reduce:transition-none"
                   >
                     {pickingDestination
                       ? "Opening..."
@@ -555,7 +555,7 @@ export function ExportModal({
               {destinationPickerAvailable && !isDesktop && (
                 <SolarToggleGroup
                   label="Web save mode"
-                  className="flex shrink-0 items-center gap-0.5 rounded-full border border-areia/12 bg-carbono p-0.5 text-[10px]"
+                  className="flex shrink-0 items-center gap-0.5 rounded-full border border-border-control bg-carbono p-0.5 text-[10px]"
                 >
                   <SolarToggleButton
                     active={webSaveMode === "downloads"}
@@ -594,7 +594,7 @@ export function ExportModal({
 
           <SolarField label="File Name">
             {(field) => (
-              <div className="solaris-focus-within flex h-9 items-center overflow-hidden rounded-xl border border-areia/14 bg-void/75">
+              <div className="solaris-focus-within flex h-9 items-center overflow-hidden rounded-xl border border-border-control bg-void/75">
                 <input
                   {...field}
                   type="text"
@@ -683,7 +683,7 @@ export function ExportModal({
                   value={targetLufsInput}
                   onChange={(e) => setTargetLufsInput(e.target.value)}
                   onBlur={() => setTargetLufsInput(String(parseClampedLufs()))}
-                  className="solaris-focus-ring tabular-nums h-9 w-full rounded-xl border border-areia/14 bg-void/75 px-3 text-xs text-areia disabled:opacity-60"
+                  className="solaris-focus-ring tabular-nums h-9 w-full rounded-xl border border-border-control bg-void/75 px-3 text-xs text-areia disabled:opacity-60"
                 />
               )}
             </SolarField>
@@ -809,7 +809,7 @@ export function ExportModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full border border-areia/14 px-4 py-2 text-xs text-areia/80 hover:bg-accent"
+            className="rounded-full border border-border-control px-4 py-2 text-xs text-areia/80 hover:bg-accent"
           >
             Close
           </button>
