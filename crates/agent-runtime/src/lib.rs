@@ -2,6 +2,7 @@ pub mod advisor;
 pub mod backend;
 pub mod error;
 pub mod lint;
+mod media_summary;
 pub mod openrouter;
 pub mod planner;
 pub mod skills;
