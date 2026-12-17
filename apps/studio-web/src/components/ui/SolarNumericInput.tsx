@@ -17,9 +17,9 @@ export interface SolarNumericInputProps
 }
 
 const DENSITY_CLASSES: Record<SolarNumericInputDensity, string> = {
-  default: "rounded-lg bg-carbono py-1 text-[11px]",
+  default: "rounded-lg bg-carbono py-1 text-caption",
   compact:
-    "solaris-target-24 h-6 rounded bg-carbono/90 text-right text-[9px] [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none",
+    "solaris-target-24 h-6 rounded bg-carbono/90 text-right text-3xs [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none",
 };
 
 /**
@@ -67,7 +67,7 @@ export function SolarNumericInput({
         {inputEl}
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2 text-[9px] text-text-muted"
+          className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2 text-3xs text-text-muted"
         >
           {suffix}
         </span>

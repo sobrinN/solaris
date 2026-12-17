@@ -54,7 +54,7 @@ export function DiagnosticLogList({
         return (
           <div
             key={entry.id}
-            className={`rounded-xl border px-3 py-2 text-[11px] ${
+            className={`rounded-xl border px-3 py-2 text-caption ${
               entry.level === "error"
                 ? "border-vermelho-foco/45 bg-vermelho-foco/12"
                 : entry.level === "warn"
@@ -83,15 +83,15 @@ export function DiagnosticLogList({
               ) : (
                 <span className="inline-block h-3 w-3 shrink-0" aria-hidden="true" />
               )}
-              <span className="tabular-nums shrink-0 text-[10px] text-areia/50">
+              <span className="tabular-nums shrink-0 text-2xs text-areia/50">
                 {entry.timestamp.slice(11, 19)}
               </span>
               <span
-                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${levelBadgeClass(entry.level)}`}
+                className={`shrink-0 rounded px-1.5 py-0.5 text-2xs font-semibold uppercase ${levelBadgeClass(entry.level)}`}
               >
                 {entry.level}
               </span>
-              <span className="shrink-0 rounded bg-grafite px-1.5 py-0.5 text-[10px] font-medium text-amarelo-ideias">
+              <span className="shrink-0 rounded bg-grafite px-1.5 py-0.5 text-2xs font-medium text-amarelo-ideias">
                 {entry.agent_id ? `${entry.source}/${entry.agent_id}` : entry.source}
               </span>
               <span className="min-w-0 flex-1 break-words text-areia/90">
@@ -99,7 +99,7 @@ export function DiagnosticLogList({
               </span>
             </SolarToggleButton>
             {hasDetails && isExpanded && (
-              <pre className="mt-1.5 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-areia/10 bg-void/90 p-2.5 text-[10px] leading-relaxed text-areia/80">
+              <pre className="mt-1.5 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-areia/10 bg-void/90 p-2.5 text-2xs leading-relaxed text-areia/80">
                 {entry.details}
               </pre>
             )}

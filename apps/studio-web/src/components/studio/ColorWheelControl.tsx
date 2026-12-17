@@ -150,7 +150,7 @@ export function ColorWheelControl({
       className="flex min-w-0 flex-col items-center gap-1.5"
     >
       <div className="flex w-full items-center justify-between gap-1 px-0.5">
-        <span className="text-[9px] font-semibold tracking-[0.14em] text-areia/70">
+        <span className="text-3xs font-semibold tracking-[0.14em] text-areia/70">
           {label}
         </span>
         <CompactTabButton
@@ -158,7 +158,7 @@ export function ColorWheelControl({
           disabled={!isOffset}
           onClick={resetWheel}
           aria-label={`Reset ${label} color wheel`}
-          className="px-1 text-[8px] font-medium text-areia/65 hover:bg-areia/10 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
+          className="px-1 text-4xs font-medium text-areia/65 hover:bg-areia/10 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
         >
           Reset
         </CompactTabButton>
@@ -261,7 +261,7 @@ export function ColorWheelControl({
         />
       </div>
       <span
-        className={`tabular-nums text-[9px] leading-none ${
+        className={`tabular-nums text-3xs leading-none ${
           isOffset ? "font-medium text-amarelo-ideias" : "text-text-muted"
         }`}
       >
@@ -276,7 +276,7 @@ export function ColorWheelControl({
             <div key={key} className="flex items-center gap-1">
               <label
                 htmlFor={inputId}
-                className={`w-3 shrink-0 text-left text-[9px] font-semibold ${tint}`}
+                className={`w-3 shrink-0 text-left text-3xs font-semibold ${tint}`}
               >
                 {short}
               </label>
