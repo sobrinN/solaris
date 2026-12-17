@@ -36,9 +36,21 @@ const MAX_LOG_DETAILS_CHARS: usize = 12_000;
 pub const MAX_GFX_SANDBOX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_GFX_SANDBOX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 2;
+const DEFAULT_MAX_CONCURRENT_ANALYSIS: usize = 4;
+const DEFAULT_MAX_CONCURRENT_PROXIES: usize = 2;
+const MAX_CONCURRENT_EXPORTS_LIMIT: usize = 16;
+const MAX_CONCURRENT_ANALYSIS_LIMIT: usize = 16;
+const MAX_CONCURRENT_PROXIES_LIMIT: usize = 8;
 const AGENT_CREDENTIALS_FILE: &str = "agent_credentials.json";
 const DISMISSED_STARTERS_FILE: &str = ".dismissed_starters.json";
 const MAX_BATCH_COMMANDS: usize = 256;
+
+fn parse_concurrency_limit(raw: Option<&str>, default: usize, max: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.min(max))
+        .unwrap_or(default)
+}
 
 fn load_dismissed_starters(assets_dir: &Path) -> (HashSet<String>, Option<String>) {
     let path = assets_dir.join(DISMISSED_STARTERS_FILE);
@@ -216,6 +228,8 @@ pub struct AppStateInner {
     pub asset_persist_lock: Mutex<()>,
     pub credentials_persist_lock: Mutex<()>,
     pub export_semaphore: Arc<Semaphore>,
+    pub analysis_semaphore: Arc<Semaphore>,
+    pub proxy_semaphore: Arc<Semaphore>,
     pub shutdown: CancellationToken,
     pub storage: Arc<dyn AssetStorage>,
     pub toolchain: MediaToolchain,
@@ -233,6 +247,50 @@ pub struct AppStateInner {
 
 impl AppState {
     pub fn initialize(config: &ServerConfig) -> std::io::Result<Self> {
+        let toolchain = MediaToolchain::from_env();
+        let max_concurrent_analysis = parse_concurrency_limit(
+            std::env::var("SOLARIS_MAX_CONCURRENT_ANALYSIS")
+                .ok()
+                .as_deref(),
+            DEFAULT_MAX_CONCURRENT_ANALYSIS,
+            MAX_CONCURRENT_ANALYSIS_LIMIT,
+        );
+        let max_concurrent_proxies = parse_concurrency_limit(
+            std::env::var("SOLARIS_MAX_CONCURRENT_PROXIES")
+                .ok()
+                .as_deref(),
+            DEFAULT_MAX_CONCURRENT_PROXIES,
+            MAX_CONCURRENT_PROXIES_LIMIT,
+        );
+        Self::initialize_inner(
+            config,
+            toolchain,
+            max_concurrent_analysis,
+            max_concurrent_proxies,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_with_test_overrides(
+        config: &ServerConfig,
+        toolchain: MediaToolchain,
+        max_concurrent_analysis: usize,
+        max_concurrent_proxies: usize,
+    ) -> std::io::Result<Self> {
+        Self::initialize_inner(
+            config,
+            toolchain,
+            max_concurrent_analysis.clamp(1, MAX_CONCURRENT_ANALYSIS_LIMIT),
+            max_concurrent_proxies.clamp(1, MAX_CONCURRENT_PROXIES_LIMIT),
+        )
+    }
+
+    fn initialize_inner(
+        config: &ServerConfig,
+        toolchain: MediaToolchain,
+        max_concurrent_analysis: usize,
+        max_concurrent_proxies: usize,
+    ) -> std::io::Result<Self> {
         fs::create_dir_all(&config.workspace_dir)?;
         let workspace_dir = fs::canonicalize(&config.workspace_dir)
             .unwrap_or_else(|_| config.workspace_dir.clone());
@@ -337,7 +395,6 @@ impl AppState {
             }
         }
 
-        let toolchain = MediaToolchain::from_env();
         let capabilities = toolchain.detect_capabilities();
         let (events_tx, _) = broadcast::channel(2048);
         let storage: Arc<dyn AssetStorage> = match config.s3_config.clone() {
@@ -382,12 +439,13 @@ impl AppState {
         let openrouter = OpenRouterClient::new(openrouter_cfg);
         let model_advisor = Arc::new(ModelAdvisor::new(openrouter.clone()));
 
-        let max_concurrent_exports = std::env::var("SOLARIS_MAX_CONCURRENT_EXPORTS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .map(|n| n.min(16))
-            .unwrap_or(DEFAULT_MAX_CONCURRENT_EXPORTS);
+        let max_concurrent_exports = parse_concurrency_limit(
+            std::env::var("SOLARIS_MAX_CONCURRENT_EXPORTS")
+                .ok()
+                .as_deref(),
+            DEFAULT_MAX_CONCURRENT_EXPORTS,
+            MAX_CONCURRENT_EXPORTS_LIMIT,
+        );
 
         let state = Self {
             inner: Arc::new(AppStateInner {
@@ -412,6 +470,8 @@ impl AppState {
                 asset_persist_lock: Mutex::new(()),
                 credentials_persist_lock: Mutex::new(()),
                 export_semaphore: Arc::new(Semaphore::new(max_concurrent_exports)),
+                analysis_semaphore: Arc::new(Semaphore::new(max_concurrent_analysis)),
+                proxy_semaphore: Arc::new(Semaphore::new(max_concurrent_proxies)),
                 shutdown: CancellationToken::new(),
                 storage,
                 toolchain,
@@ -2760,6 +2820,50 @@ mod tests {
                 .contains_key(&pid),
             "project_persist_locks must not leak an entry for the deleted project"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_concurrency_limit_clamps_and_applies_defaults() {
+        assert_eq!(parse_concurrency_limit(None, 4, 16), 4);
+        assert_eq!(parse_concurrency_limit(Some(""), 4, 16), 4);
+        assert_eq!(parse_concurrency_limit(Some("0"), 4, 16), 4);
+        assert_eq!(parse_concurrency_limit(Some("-2"), 4, 16), 4);
+        assert_eq!(parse_concurrency_limit(Some("abc"), 4, 16), 4);
+        assert_eq!(parse_concurrency_limit(Some(" 3 "), 4, 16), 3);
+        assert_eq!(parse_concurrency_limit(Some("99"), 4, 16), 16);
+        assert_eq!(parse_concurrency_limit(Some("99"), 2, 8), 8);
+    }
+
+    #[test]
+    fn app_state_initializes_separate_analysis_and_proxy_semaphores() {
+        let dir = std::env::temp_dir().join(format!("solaris_sem_init_{}", Uuid::new_v4()));
+        let state = AppState::initialize_with_test_overrides(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            MediaToolchain::with_paths(None, None),
+            3,
+            1,
+        )
+        .expect("init state");
+
+        assert_eq!(state.inner.analysis_semaphore.available_permits(), 3);
+        assert_eq!(state.inner.proxy_semaphore.available_permits(), 1);
+        assert!(!Arc::ptr_eq(
+            &state.inner.analysis_semaphore,
+            &state.inner.proxy_semaphore
+        ));
+        assert!(!Arc::ptr_eq(
+            &state.inner.analysis_semaphore,
+            &state.inner.export_semaphore
+        ));
+        assert!(!Arc::ptr_eq(
+            &state.inner.proxy_semaphore,
+            &state.inner.export_semaphore
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
