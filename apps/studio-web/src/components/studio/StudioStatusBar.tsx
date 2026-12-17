@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { formatCompactDuration } from "../../lib/timelineFormat";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 
@@ -13,7 +14,7 @@ interface StudioStatusBarProps {
   singleKeyShortcuts?: boolean;
 }
 
-export function StudioStatusBar({
+export const StudioStatusBar = memo(function StudioStatusBar({
   wsConnected,
   revision,
   clipCount,
@@ -71,4 +72,4 @@ export function StudioStatusBar({
       </div>
     </footer>
   );
-}
+});
