@@ -853,6 +853,28 @@ impl AssetStorage for S3Storage {
         }
     }
 
+    fn resolve_existing_readable_path(&self, raw_path: &str) -> Result<PathBuf, MediaError> {
+        if raw_path.starts_with("s3://") {
+            let (_bucket, clean_key) = self.parse_s3_uri(raw_path)?;
+            let cache_rel = self.cache_relative_key(&clean_key);
+            return self.local_cache.resolve_readable_path(&cache_rel);
+        }
+
+        match self.local_cache.resolve_readable_path(raw_path) {
+            Ok(path) => Ok(path),
+            Err(local_err) => {
+                if Path::new(raw_path).is_relative() {
+                    let full_key = self.object_key(raw_path)?;
+                    let cache_rel = self.cache_relative_key(&full_key);
+                    if let Ok(cached) = self.local_cache.resolve_readable_path(&cache_rel) {
+                        return Ok(cached);
+                    }
+                }
+                Err(local_err)
+            }
+        }
+    }
+
     fn save_bytes(&self, relative_key: &str, bytes: &[u8]) -> Result<PathBuf, MediaError> {
         let (root, dest) = self
             .local_cache
@@ -1401,6 +1423,95 @@ mod tests {
             .unwrap();
         assert_eq!(mp_parts.lock().unwrap().len(), 3);
 
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_existing_readable_path_checks_local_and_cache_without_fetching_or_touching() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let get_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+        let get_bg = get_count.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let get_conn = get_bg.clone();
+                tokio::spawn(async move {
+                    let mut tmp = [0u8; 1024];
+                    let _ = sock.read(&mut tmp).await;
+                    *get_conn.lock().unwrap() += 1;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata",
+                        )
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let temp = std::env::temp_dir().join(format!(
+            "solaris_s3_existing_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        let cfg = sample_config(Some(format!("http://{addr}")));
+        let s3 = S3Storage::new(cfg, &temp, false);
+
+        // 1) Uncached s3:// URI and uncached relative key must return Err with 0 GETs
+        assert!(
+            s3.resolve_existing_readable_path("s3://solaris-media/studio/uploads/missing.png")
+                .is_err()
+        );
+        assert!(
+            s3.resolve_existing_readable_path("uploads/missing.png")
+                .is_err()
+        );
+        assert_eq!(*get_count.lock().unwrap(), 0);
+
+        // 2) Pre-populated .s3-cache entry resolves for both s3:// URI and relative key without bumping mtime
+        let cached_file = temp.join(".s3-cache/studio/uploads/cached.png");
+        fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+        fs::write(&cached_file, b"cached-png").unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(300);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&cached_file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let recorded_mtime = fs::metadata(&cached_file).unwrap().modified().unwrap();
+
+        let by_uri = s3
+            .resolve_existing_readable_path("s3://solaris-media/studio/uploads/cached.png")
+            .expect("cached s3:// URI should resolve");
+        let by_rel = s3
+            .resolve_existing_readable_path("uploads/cached.png")
+            .expect("cached relative key should resolve");
+        assert_eq!(by_uri, fs::canonicalize(&cached_file).unwrap());
+        assert_eq!(by_rel, by_uri);
+        assert_eq!(
+            fs::metadata(&cached_file).unwrap().modified().unwrap(),
+            recorded_mtime,
+            "resolve_existing_readable_path must not bump cache file mtime"
+        );
+        assert_eq!(*get_count.lock().unwrap(), 0);
+
+        // 3) Existing local file resolves directly with 0 GETs
+        let local_file = temp.join("uploads/local.png");
+        fs::create_dir_all(local_file.parent().unwrap()).unwrap();
+        fs::write(&local_file, b"local-png").unwrap();
+        let local_resolved = s3
+            .resolve_existing_readable_path("uploads/local.png")
+            .expect("local file should resolve");
+        assert_eq!(local_resolved, fs::canonicalize(&local_file).unwrap());
+        assert_eq!(*get_count.lock().unwrap(), 0);
+
+        server_task.abort();
         let _ = fs::remove_dir_all(&temp);
     }
 }
