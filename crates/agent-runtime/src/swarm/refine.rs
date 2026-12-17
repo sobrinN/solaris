@@ -68,35 +68,10 @@ pub(crate) fn build_refine_snapshot(project: &Project, focus: &RefineFocus<'_>) 
         .map(|turn| json!({ "role": turn.role, "text": turn.text }))
         .collect();
 
-    let media_pool: Vec<Value> = project
-        .media_pool
-        .iter()
-        .take(16)
-        .map(|m| {
-            let transcript_preview: Vec<Value> = m
-                .intelligence
-                .transcript
-                .iter()
-                .take(250)
-                .map(|w| json!({ "w": w.word, "s": w.start_sec, "e": w.end_sec }))
-                .collect();
-            json!({
-                "id": m.id,
-                "name": m.name,
-                "kind": m.kind,
-                "role_hint": m.role_hint,
-                "width": m.intelligence.width,
-                "height": m.intelligence.height,
-                "fps": m.intelligence.fps,
-                "duration_sec": m.intelligence.duration_sec,
-                "has_audio": m.intelligence.has_audio,
-                "is_log_footage": m.intelligence.is_log_footage,
-                "silences": m.intelligence.silences,
-                "transcript_words": m.intelligence.transcript.len(),
-                "transcript": transcript_preview,
-            })
-        })
-        .collect();
+    let media_pool = crate::media_summary::summarize_media_pool(
+        &project.media_pool,
+        crate::media_summary::MediaSummaryPreset::Refine,
+    );
 
     let omitted = total - refs.len();
     json!({
