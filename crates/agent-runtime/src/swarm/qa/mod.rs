@@ -766,14 +766,14 @@ fn finalize_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{BoxFuture, CapturedFrame, KeyframeResult};
+    use crate::backend::{BoxFuture, CapturedFrame};
     use crate::error::AgentError;
+    use crate::test_support::{TestBackendAdapter, TestBackendDelegate};
     use serde_json::json;
     use solaris_core_ir::{
         AspectPreset, AudioSettings, BrandPlaybook, CaptionBlock, CaptionPreset, CaptionWord, Clip,
-        ClipKind, ExportJobStatus, ExportRequest, GfxInstance, MediaAsset,
-        MediaIntelligenceManifest, MediaKind, OpResult, Project, ProjectEngine, SavedCodeAsset,
-        TranscriptWord, Transform2D,
+        ClipKind, GfxInstance, MediaAsset, MediaIntelligenceManifest, MediaKind, OpResult, Project,
+        ProjectEngine, SavedCodeAsset, Transform2D,
     };
     use std::collections::HashMap;
     use tokio::sync::RwLock;
@@ -782,23 +782,11 @@ mod tests {
         engine: RwLock<ProjectEngine>,
     }
 
-    impl SolarisBackend for QaMockBackend {
-        fn list_projects(&self) -> BoxFuture<'_, Result<Vec<serde_json::Value>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn create_project(
-            &self,
-            _name: String,
-            _aspect: Option<AspectPreset>,
-            _brand: Option<String>,
-            _prompt: Option<String>,
-            _template: Option<String>,
-        ) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
+    impl TestBackendDelegate for QaMockBackend {
         fn get_project(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
             Box::pin(async { Ok(self.engine.read().await.project().clone()) })
         }
+
         fn apply_op(
             &self,
             _id: &str,
@@ -813,12 +801,7 @@ mod tests {
                 Ok((res, g.project().clone()))
             })
         }
-        fn undo(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn redo(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
+
         fn acquire_track_lock(
             &self,
             _pid: &str,
@@ -837,6 +820,7 @@ mod tests {
                     .map_err(|e| AgentError::ToolError(e.to_string()))
             })
         }
+
         fn release_track_lock(
             &self,
             _pid: &str,
@@ -854,29 +838,7 @@ mod tests {
                     .map_err(|e| AgentError::ToolError(e.to_string()))
             })
         }
-        fn import_media_paths(
-            &self,
-            _pid: &str,
-            _paths: Vec<(String, Option<String>)>,
-        ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn transcribe_media(
-            &self,
-            _pid: &str,
-            _mid: &str,
-            _lang: Option<String>,
-        ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn extract_keyframes(
-            &self,
-            _pid: &str,
-            _mid: &str,
-            _ts: Vec<f64>,
-        ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
+
         fn capture_preview_frame(
             &self,
             _pid: &str,
@@ -892,46 +854,13 @@ mod tests {
                 })
             })
         }
+
         fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
             Box::pin(async { Ok(vec![BrandPlaybook::solaris_default()]) })
         }
+
         fn get_brand(&self, _bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
             Box::pin(async { Ok(BrandPlaybook::solaris_default()) })
-        }
-        fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn save_asset(
-            &self,
-            a: SavedCodeAsset,
-        ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
-            Box::pin(async { Ok(a) })
-        }
-        fn start_export(
-            &self,
-            _pid: &str,
-            _req: ExportRequest,
-        ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn emit_cursor_pulse(
-            &self,
-            _pid: &str,
-            _aid: &str,
-            _role: AgentRole,
-            _anchor: &str,
-            _label: &str,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn emit_playhead_seek(
-            &self,
-            _pid: &str,
-            _ts: f64,
-            _aid: &str,
-            _role: AgentRole,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
         }
     }
 
@@ -1076,9 +1005,9 @@ mod tests {
             )
             .unwrap();
 
-        let backend = QaMockBackend {
+        let backend = TestBackendAdapter(QaMockBackend {
             engine: RwLock::new(engine),
-        };
+        });
         let report = run_qa_pass(
             &backend,
             None,
@@ -1184,9 +1113,9 @@ mod tests {
             )
             .unwrap();
 
-        let backend = QaMockBackend {
+        let backend = TestBackendAdapter(QaMockBackend {
             engine: RwLock::new(engine),
-        };
+        });
         let report = run_qa_pass(
             &backend,
             None,
@@ -1284,9 +1213,9 @@ mod tests {
             )
             .unwrap();
 
-        let backend = QaMockBackend {
+        let backend = TestBackendAdapter(QaMockBackend {
             engine: RwLock::new(engine),
-        };
+        });
         let report = run_qa_pass(
             &backend,
             None,
@@ -1349,9 +1278,9 @@ mod tests {
             )
             .unwrap();
 
-        let backend = QaMockBackend {
+        let backend = TestBackendAdapter(QaMockBackend {
             engine: RwLock::new(engine),
-        };
+        });
         let errs = vec!["gfx-01: truncated JSON".to_string()];
         let report = run_qa_pass_with_options(
             &backend,
@@ -1659,9 +1588,9 @@ mod tests {
         // 2. Cancelled QA returns passed=false with qa-cancelled warning
         let proj = Project::new_default("qa_cancel", AspectPreset::Vertical9x16);
         let pid = proj.id.clone();
-        let backend = QaMockBackend {
+        let backend = TestBackendAdapter(QaMockBackend {
             engine: RwLock::new(ProjectEngine::new(proj)),
-        };
+        });
         let cancel = CancellationToken::new();
         cancel.cancel();
         let report_cancelled = run_qa_pass(&backend, None, None, &pid, true, &cancel, None).await;
@@ -1732,9 +1661,9 @@ mod tests {
                 meta,
             )
             .unwrap();
-        let backend2 = QaMockBackend {
+        let backend2 = TestBackendAdapter(QaMockBackend {
             engine: RwLock::new(engine2),
-        };
+        });
         let report_blocked = run_qa_pass(
             &backend2,
             None,
@@ -1839,9 +1768,9 @@ mod tests {
             )
             .unwrap();
 
-        let backend = QaMockBackend {
+        let backend = TestBackendAdapter(QaMockBackend {
             engine: RwLock::new(engine),
-        };
+        });
         let report = run_qa_pass(
             &backend,
             None,
@@ -2084,9 +2013,9 @@ mod tests {
             )
             .unwrap();
 
-        let backend = QaMockBackend {
+        let backend = TestBackendAdapter(QaMockBackend {
             engine: RwLock::new(engine),
-        };
+        });
         let report = run_qa_pass(
             &backend,
             None,
@@ -2388,85 +2317,18 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct VisionBatchBackend {
-            inner: QaMockBackend,
+            inner: TestBackendAdapter<QaMockBackend>,
             single_calls: AtomicUsize,
             batch_calls: AtomicUsize,
             cursor_pulses: AtomicUsize,
             playhead_seeks: AtomicUsize,
         }
 
-        impl SolarisBackend for VisionBatchBackend {
-            fn list_projects(&self) -> BoxFuture<'_, Result<Vec<serde_json::Value>, AgentError>> {
-                self.inner.list_projects()
+        impl TestBackendDelegate for VisionBatchBackend {
+            fn inner(&self) -> &dyn SolarisBackend {
+                &self.inner
             }
-            fn create_project(
-                &self,
-                name: String,
-                aspect: Option<AspectPreset>,
-                brand: Option<String>,
-                prompt: Option<String>,
-                template: Option<String>,
-            ) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner
-                    .create_project(name, aspect, brand, prompt, template)
-            }
-            fn get_project(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner.get_project(id)
-            }
-            fn apply_op(
-                &self,
-                id: &str,
-                cmd: TimelineCommand,
-                meta: CommandMeta,
-            ) -> BoxFuture<'_, Result<(OpResult, Project), AgentError>> {
-                self.inner.apply_op(id, cmd, meta)
-            }
-            fn undo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner.undo(id)
-            }
-            fn redo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner.redo(id)
-            }
-            fn acquire_track_lock(
-                &self,
-                pid: &str,
-                tid: &str,
-                aid: &str,
-                role: AgentRole,
-            ) -> BoxFuture<'_, Result<(), AgentError>> {
-                self.inner.acquire_track_lock(pid, tid, aid, role)
-            }
-            fn release_track_lock(
-                &self,
-                pid: &str,
-                tid: &str,
-                aid: &str,
-            ) -> BoxFuture<'_, Result<(), AgentError>> {
-                self.inner.release_track_lock(pid, tid, aid)
-            }
-            fn import_media_paths(
-                &self,
-                pid: &str,
-                paths: Vec<(String, Option<String>)>,
-            ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
-                self.inner.import_media_paths(pid, paths)
-            }
-            fn transcribe_media(
-                &self,
-                pid: &str,
-                mid: &str,
-                lang: Option<String>,
-            ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
-                self.inner.transcribe_media(pid, mid, lang)
-            }
-            fn extract_keyframes(
-                &self,
-                pid: &str,
-                mid: &str,
-                ts: Vec<f64>,
-            ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
-                self.inner.extract_keyframes(pid, mid, ts)
-            }
+
             fn capture_preview_frame(
                 &self,
                 pid: &str,
@@ -2475,6 +2337,7 @@ mod tests {
                 self.single_calls.fetch_add(1, Ordering::SeqCst);
                 self.inner.capture_preview_frame(pid, ts)
             }
+
             fn capture_preview_frames(
                 &self,
                 _pid: &str,
@@ -2500,28 +2363,7 @@ mod tests {
                     Ok(out)
                 })
             }
-            fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
-                self.inner.list_brands()
-            }
-            fn get_brand(&self, bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
-                self.inner.get_brand(bid)
-            }
-            fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
-                self.inner.list_assets()
-            }
-            fn save_asset(
-                &self,
-                a: SavedCodeAsset,
-            ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
-                self.inner.save_asset(a)
-            }
-            fn start_export(
-                &self,
-                pid: &str,
-                req: ExportRequest,
-            ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
-                self.inner.start_export(pid, req)
-            }
+
             fn emit_cursor_pulse(
                 &self,
                 pid: &str,
@@ -2533,6 +2375,7 @@ mod tests {
                 self.cursor_pulses.fetch_add(1, Ordering::SeqCst);
                 self.inner.emit_cursor_pulse(pid, aid, role, anchor, label)
             }
+
             fn emit_playhead_seek(
                 &self,
                 pid: &str,
@@ -2568,15 +2411,15 @@ mod tests {
                 .unwrap();
         }
         let proj_snapshot = engine.project().clone();
-        let backend = VisionBatchBackend {
-            inner: QaMockBackend {
+        let backend = TestBackendAdapter(VisionBatchBackend {
+            inner: TestBackendAdapter(QaMockBackend {
                 engine: RwLock::new(engine),
-            },
+            }),
             single_calls: AtomicUsize::new(0),
             batch_calls: AtomicUsize::new(0),
             cursor_pulses: AtomicUsize::new(0),
             playhead_seeks: AtomicUsize::new(0),
-        };
+        });
         let cancel = CancellationToken::new();
         let mut checks = Vec::new();
 

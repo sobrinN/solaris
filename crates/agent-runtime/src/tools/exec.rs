@@ -2771,20 +2771,43 @@ pub async fn execute_tool(
                 .await
                 .map_err(|_| AgentError::ToolError(REF_ACCESS_DENIED_ERR.to_string()))?;
 
-            // Confinement: must be in project media pool, brand reference_media, or workspace media/exports dirs
+            // Confinement: check workspace media/exports dirs first, then project media pool and brand reference_media
+            // without triggering remote S3 downloads or cache evictions.
+            let allowed_dirs = backend.allowed_reference_dirs();
+            let in_allowed_dirs = if allowed_dirs.is_empty() {
+                false
+            } else {
+                let canonical_ref_clone = canonical_ref.clone();
+                tokio::task::spawn_blocking(move || {
+                    allowed_dirs.iter().any(|dir| {
+                        std::fs::canonicalize(dir)
+                            .map(|canon_dir| canonical_ref_clone.starts_with(&canon_dir))
+                            .unwrap_or(false)
+                    })
+                })
+                .await
+                .map_err(|e| {
+                    AgentError::ToolError(format!("allowed reference dir check task failed: {e}"))
+                })?
+            };
             let mut in_media_pool = false;
-            for m in &proj.media_pool {
-                if let Ok(p) = backend.resolve_readable_path(&m.path).await
-                    && p == canonical_ref
-                {
-                    in_media_pool = true;
-                    break;
+            if !in_allowed_dirs {
+                for m in &proj.media_pool {
+                    if let Ok(p) = backend.resolve_existing_readable_path(&m.path).await
+                        && p == canonical_ref
+                    {
+                        in_media_pool = true;
+                        break;
+                    }
                 }
             }
             let mut in_brand_refs = false;
-            if !in_media_pool && let Ok(brand) = backend.get_brand(&proj.brand_playbook_id).await {
+            if !in_allowed_dirs
+                && !in_media_pool
+                && let Ok(brand) = backend.get_brand(&proj.brand_playbook_id).await
+            {
                 for r in &brand.reference_media {
-                    if let Ok(p) = backend.resolve_readable_path(&r.path).await
+                    if let Ok(p) = backend.resolve_existing_readable_path(&r.path).await
                         && p == canonical_ref
                     {
                         in_brand_refs = true;
@@ -2792,30 +2815,7 @@ pub async fn execute_tool(
                     }
                 }
             }
-            let in_allowed_dirs = if in_media_pool || in_brand_refs {
-                false
-            } else {
-                let allowed_dirs = backend.allowed_reference_dirs();
-                if allowed_dirs.is_empty() {
-                    false
-                } else {
-                    let canonical_ref_clone = canonical_ref.clone();
-                    tokio::task::spawn_blocking(move || {
-                        allowed_dirs.iter().any(|dir| {
-                            std::fs::canonicalize(dir)
-                                .map(|canon_dir| canonical_ref_clone.starts_with(&canon_dir))
-                                .unwrap_or(false)
-                        })
-                    })
-                    .await
-                    .map_err(|e| {
-                        AgentError::ToolError(format!(
-                            "allowed reference dir check task failed: {e}"
-                        ))
-                    })?
-                }
-            };
-            if !in_media_pool && !in_brand_refs && !in_allowed_dirs {
+            if !in_allowed_dirs && !in_media_pool && !in_brand_refs {
                 return Err(AgentError::ToolError(REF_ACCESS_DENIED_ERR.to_string()));
             }
 
@@ -3133,10 +3133,8 @@ fn parse_motion_assertions(args: &Value) -> Result<Option<Vec<MotionAssertion>>,
 mod tests {
     use super::*;
     use crate::backend::{BoxFuture, CapturedFrame, KeyframeResult};
-    use solaris_core_ir::{
-        AgentRole, ExportJobStatus, ExportRequest, MediaIntelligenceManifest, OpResult,
-        ProjectEngine,
-    };
+    use crate::test_support::{TestBackendAdapter, TestBackendDelegate};
+    use solaris_core_ir::{MediaIntelligenceManifest, OpResult, ProjectEngine};
     use tokio::sync::RwLock;
 
     struct ExecMockBackend {
@@ -3145,23 +3143,11 @@ mod tests {
         assets: Vec<SavedCodeAsset>,
     }
 
-    impl SolarisBackend for ExecMockBackend {
-        fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Value>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn create_project(
-            &self,
-            _name: String,
-            _aspect: Option<AspectPreset>,
-            _brand: Option<String>,
-            _prompt: Option<String>,
-            _template: Option<String>,
-        ) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
+    impl TestBackendDelegate for ExecMockBackend {
         fn get_project(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
             Box::pin(async { Ok(self.engine.read().await.project().clone()) })
         }
+
         fn apply_op(
             &self,
             _id: &str,
@@ -3176,6 +3162,7 @@ mod tests {
                 Ok((res, g.project().clone()))
             })
         }
+
         fn undo(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
             Box::pin(async move {
                 let mut g = self.engine.write().await;
@@ -3183,41 +3170,7 @@ mod tests {
                 Ok(g.project().clone())
             })
         }
-        fn redo(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn acquire_track_lock(
-            &self,
-            _pid: &str,
-            _tid: &str,
-            _aid: &str,
-            _role: AgentRole,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn release_track_lock(
-            &self,
-            _pid: &str,
-            _tid: &str,
-            _aid: &str,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn import_media_paths(
-            &self,
-            _pid: &str,
-            _paths: Vec<(String, Option<String>)>,
-        ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn transcribe_media(
-            &self,
-            _pid: &str,
-            _mid: &str,
-            _lang: Option<String>,
-        ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
+
         fn extract_keyframes(
             &self,
             _pid: &str,
@@ -3227,6 +3180,7 @@ mod tests {
             let frames = self.keyframes.clone();
             Box::pin(async move { Ok(frames) })
         }
+
         fn capture_preview_frame(
             &self,
             _pid: &str,
@@ -3244,48 +3198,20 @@ mod tests {
                 })
             })
         }
+
         fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
             Box::pin(async { Ok(vec![BrandPlaybook::solaris_default()]) })
         }
+
         fn get_brand(&self, _bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
             Box::pin(async { Ok(BrandPlaybook::solaris_default()) })
         }
+
         fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
             let assets = self.assets.clone();
             Box::pin(async move { Ok(assets) })
         }
-        fn save_asset(
-            &self,
-            a: SavedCodeAsset,
-        ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
-            Box::pin(async { Ok(a) })
-        }
-        fn start_export(
-            &self,
-            _pid: &str,
-            _req: ExportRequest,
-        ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn emit_cursor_pulse(
-            &self,
-            _pid: &str,
-            _aid: &str,
-            _role: AgentRole,
-            _anchor: &str,
-            _label: &str,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn emit_playhead_seek(
-            &self,
-            _pid: &str,
-            _ts: f64,
-            _aid: &str,
-            _role: AgentRole,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
+
         fn resolve_readable_path(
             &self,
             raw_path: &str,
@@ -3324,7 +3250,7 @@ mod tests {
                 ..MediaIntelligenceManifest::default()
             },
         });
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(proj)),
             keyframes: vec![
                 KeyframeResult {
@@ -3337,7 +3263,7 @@ mod tests {
                 },
             ],
             assets: Vec::new(),
-        };
+        });
 
         let p_out = execute_tool(
             &backend,
@@ -3443,11 +3369,11 @@ mod tests {
                 .unwrap();
         }
 
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(engine),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         let out = execute_tool(
             &backend,
@@ -3513,11 +3439,11 @@ mod tests {
     async fn captions_place_script_preserves_segment_and_clause_boundaries_without_orphans() {
         let project = Project::new_default("script_caps", AspectPreset::Vertical9x16);
         let pid = project.id.clone();
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(project)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
         let meta = CommandMeta {
             agent_id: "caps-test".into(),
             role: AgentRole::Caps,
@@ -3566,11 +3492,11 @@ mod tests {
     async fn captions_place_script_handles_overlaps_dense_words_validation_and_truncation() {
         let project = Project::new_default("script_overlap_test", AspectPreset::Vertical9x16);
         let pid = project.id.clone();
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(project)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
         let meta = CommandMeta {
             agent_id: "caps-test".into(),
             role: AgentRole::Caps,
@@ -3712,11 +3638,11 @@ mod tests {
             default_duration_sec: 2.0,
             created_at: project.created_at,
         };
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(project)),
             keyframes: Vec::new(),
             assets: vec![asset],
-        };
+        });
         let meta = CommandMeta::default();
 
         // Explicit `"props": null` must preserve `default_props` rather than replacing with null
@@ -3957,11 +3883,11 @@ mod tests {
             )
             .unwrap();
         // Also place a non-GFX clip on g1 via PlaceClip? No, place a caption clip on t1 to test unknown id on g1.
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(engine),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         // Rejects unknown clip id
         assert!(
@@ -4078,11 +4004,11 @@ mod tests {
                 meta.clone(),
             )
             .unwrap();
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(engine),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         // Rejects unknown / non-caption clip
         assert!(
@@ -4170,11 +4096,11 @@ mod tests {
     async fn batch_atomicity_through_backend_apply_op_rolls_back_on_error() {
         let project = Project::new_default("batch_atomic_test", AspectPreset::Vertical9x16);
         let pid = project.id.clone();
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(project)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
         let rev_before = backend.get_project(&pid).await.unwrap().revision;
         let err = backend
             .apply_op(
@@ -4220,11 +4146,11 @@ mod tests {
     async fn gfx_place_rejects_descendant_svg_trap_and_accepts_direct_child_selector() {
         let project = Project::new_default("gfx_trap_tool_test", AspectPreset::Vertical9x16);
         let pid = project.id.clone();
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(project)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         let trapped_html = r##"<style>.funnel svg { position: absolute; inset: 0; width: 100%; height: 100%; }</style><div class="clip funnel" data-start="0" data-duration="4" style="color:var(--brand-ink)"><svg viewBox="0 0 100 100"></svg><div class="ic"><svg viewBox="0 0 24 24"></svg></div></div>"##;
         let err = execute_tool(
@@ -4265,11 +4191,11 @@ mod tests {
     async fn timeline_batch_dry_run_validates_without_mutating_live_project() {
         let project = Project::new_default("batch_dry_run_test", AspectPreset::Vertical9x16);
         let pid = project.id.clone();
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(project)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
         let rev_before = backend.get_project(&pid).await.unwrap().revision;
 
         // Valid dry-run
@@ -4407,11 +4333,11 @@ mod tests {
             speed_ramp: None,
         });
 
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(project)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         let out = execute_tool(
             &backend,
@@ -4457,11 +4383,11 @@ mod tests {
             intelligence: MediaIntelligenceManifest::default(),
         });
 
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(project)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         let captured = backend.capture_preview_frame(&pid, 0.5).await.unwrap();
         let png_bytes = base64::engine::general_purpose::STANDARD
@@ -4509,20 +4435,20 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn preview_compare_reference_does_not_stall_single_worker_runtime() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+    #[tokio::test]
+    async fn preview_compare_reference_checks_allowed_dirs_first_and_avoids_fetching() {
+        use solaris_core_ir::{BrandReferenceAsset, BrandReferenceKind};
+        use std::sync::Mutex;
 
-        struct FullFrameBackend {
+        struct TrackingBackend {
             inner: ExecMockBackend,
-            width: u32,
-            height: u32,
-            png_base64: String,
+            allowed_dirs: Vec<std::path::PathBuf>,
+            brand: BrandPlaybook,
+            fetch_calls: Mutex<Vec<String>>,
+            existing_calls: Mutex<Vec<String>>,
         }
 
-        impl SolarisBackend for FullFrameBackend {
+        impl SolarisBackend for TrackingBackend {
             fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Value>, AgentError>> {
                 self.inner.list_projects()
             }
@@ -4537,22 +4463,22 @@ mod tests {
                 self.inner
                     .create_project(name, aspect, brand, prompt, template)
             }
-            fn get_project(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner.get_project(id)
+            fn get_project(&self, pid: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.get_project(pid)
             }
             fn apply_op(
                 &self,
-                id: &str,
+                pid: &str,
                 cmd: TimelineCommand,
                 meta: CommandMeta,
             ) -> BoxFuture<'_, Result<(OpResult, Project), AgentError>> {
-                self.inner.apply_op(id, cmd, meta)
+                self.inner.apply_op(pid, cmd, meta)
             }
-            fn undo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner.undo(id)
+            fn undo(&self, pid: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.undo(pid)
             }
-            fn redo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner.redo(id)
+            fn redo(&self, pid: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.redo(pid)
             }
             fn acquire_track_lock(
                 &self,
@@ -4596,27 +4522,18 @@ mod tests {
             }
             fn capture_preview_frame(
                 &self,
-                _pid: &str,
+                pid: &str,
                 ts: f64,
             ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
-                let width = self.width;
-                let height = self.height;
-                let png_base64 = self.png_base64.clone();
-                Box::pin(async move {
-                    Ok(CapturedFrame {
-                        time_sec: ts,
-                        width,
-                        height,
-                        png_base64,
-                        note: "full-frame-mock".to_string(),
-                    })
-                })
+                self.inner.capture_preview_frame(pid, ts)
             }
             fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
-                self.inner.list_brands()
+                let b = self.brand.clone();
+                Box::pin(async move { Ok(vec![b]) })
             }
-            fn get_brand(&self, bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
-                self.inner.get_brand(bid)
+            fn get_brand(&self, _bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
+                let b = self.brand.clone();
+                Box::pin(async move { Ok(b) })
             }
             fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
                 self.inner.list_assets()
@@ -4631,7 +4548,7 @@ mod tests {
                 &self,
                 pid: &str,
                 req: ExportRequest,
-            ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
+            ) -> BoxFuture<'_, Result<solaris_core_ir::ExportJobStatus, AgentError>> {
                 self.inner.start_export(pid, req)
             }
             fn emit_cursor_pulse(
@@ -4653,11 +4570,170 @@ mod tests {
             ) -> BoxFuture<'_, Result<(), AgentError>> {
                 self.inner.emit_playhead_seek(pid, ts, aid, role)
             }
+            fn allowed_reference_dirs(&self) -> Vec<std::path::PathBuf> {
+                self.allowed_dirs.clone()
+            }
             fn resolve_readable_path(
                 &self,
                 raw_path: &str,
             ) -> BoxFuture<'_, Result<std::path::PathBuf, AgentError>> {
+                self.fetch_calls.lock().unwrap().push(raw_path.to_string());
                 self.inner.resolve_readable_path(raw_path)
+            }
+            fn resolve_existing_readable_path(
+                &self,
+                raw_path: &str,
+            ) -> BoxFuture<'_, Result<std::path::PathBuf, AgentError>> {
+                self.existing_calls
+                    .lock()
+                    .unwrap()
+                    .push(raw_path.to_string());
+                self.inner.resolve_readable_path(raw_path)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "solaris_exec_confine_order_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let uploads_dir = tmp.join("uploads");
+        let cache_dir = tmp.join(".s3-cache");
+        std::fs::create_dir_all(&uploads_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let png_bytes = solaris_media_engine::encode_png_rgba(1, 1, &[42, 128, 200, 255]).unwrap();
+        let local_upload = uploads_dir.join("local.png");
+        let cached_brand_ref = cache_dir.join("brand_ref.png");
+        std::fs::write(&local_upload, &png_bytes).unwrap();
+        std::fs::write(&cached_brand_ref, &png_bytes).unwrap();
+
+        let mut project = Project::new_default("order_test", AspectPreset::Vertical9x16);
+        let pid = project.id.clone();
+        project.media_pool.push(MediaAsset {
+            id: "m_remote".to_string(),
+            name: "remote.png".to_string(),
+            path: tmp
+                .join("nonexistent_remote.png")
+                .to_string_lossy()
+                .to_string(),
+            kind: MediaKind::Image,
+            role_hint: String::new(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.reference_media = vec![BrandReferenceAsset {
+            id: "br1".to_string(),
+            name: "brand_ref.png".to_string(),
+            kind: BrandReferenceKind::StyleFrame,
+            path: cached_brand_ref.to_string_lossy().to_string(),
+            notes: String::new(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        }];
+
+        let backend = TrackingBackend {
+            inner: ExecMockBackend {
+                engine: RwLock::new(ProjectEngine::new(project)),
+                keyframes: Vec::new(),
+                assets: Vec::new(),
+            },
+            allowed_dirs: vec![uploads_dir.clone()],
+            brand,
+            fetch_calls: Mutex::new(Vec::new()),
+            existing_calls: Mutex::new(Vec::new()),
+        };
+
+        // Case 1: file inside allowed_reference_dirs must short-circuit before scanning media_pool or brand_refs
+        let out_local = execute_tool(
+            &backend,
+            "preview.compare_reference",
+            json!({
+                "project_id": pid,
+                "time_sec": 0.5,
+                "reference_path": local_upload.to_string_lossy(),
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_local.structured["available"], true);
+        assert_eq!(
+            backend.fetch_calls.lock().unwrap().len(),
+            1,
+            "only raw_ref should call resolve_readable_path"
+        );
+        assert!(
+            backend.existing_calls.lock().unwrap().is_empty(),
+            "allowed_reference_dirs hit must skip scanning media_pool and brand.reference_media"
+        );
+
+        // Case 2: file outside allowed_reference_dirs (e.g. .s3-cache brand ref) must only use resolve_existing_readable_path for loops
+        backend.fetch_calls.lock().unwrap().clear();
+        backend.existing_calls.lock().unwrap().clear();
+        let out_brand = execute_tool(
+            &backend,
+            "preview.compare_reference",
+            json!({
+                "project_id": pid,
+                "time_sec": 0.5,
+                "reference_path": cached_brand_ref.to_string_lossy(),
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_brand.structured["available"], true);
+        assert_eq!(
+            backend.fetch_calls.lock().unwrap().as_slice(),
+            &[cached_brand_ref.to_string_lossy().to_string()],
+            "confinement loops must never call resolve_readable_path"
+        );
+        assert_eq!(
+            backend.existing_calls.lock().unwrap().len(),
+            2,
+            "expected media_pool + brand.reference_media to use resolve_existing_readable_path"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn preview_compare_reference_does_not_stall_single_worker_runtime() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct FullFrameBackend {
+            inner: TestBackendAdapter<ExecMockBackend>,
+            width: u32,
+            height: u32,
+            png_base64: String,
+        }
+
+        impl TestBackendDelegate for FullFrameBackend {
+            fn inner(&self) -> &dyn SolarisBackend {
+                &self.inner
+            }
+
+            fn capture_preview_frame(
+                &self,
+                _pid: &str,
+                ts: f64,
+            ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
+                let width = self.width;
+                let height = self.height;
+                let png_base64 = self.png_base64.clone();
+                Box::pin(async move {
+                    Ok(CapturedFrame {
+                        time_sec: ts,
+                        width,
+                        height,
+                        png_base64,
+                        note: "full-frame-mock".to_string(),
+                    })
+                })
             }
         }
 
@@ -4701,16 +4777,16 @@ mod tests {
             intelligence: MediaIntelligenceManifest::default(),
         });
 
-        let backend = FullFrameBackend {
-            inner: ExecMockBackend {
+        let backend = TestBackendAdapter(FullFrameBackend {
+            inner: TestBackendAdapter(ExecMockBackend {
                 engine: RwLock::new(ProjectEngine::new(project)),
                 keyframes: Vec::new(),
                 assets: Vec::new(),
-            },
+            }),
             width: proj_w,
             height: proj_h,
             png_base64: proj_b64,
-        };
+        });
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_timer = Arc::clone(&stop);
@@ -4813,11 +4889,11 @@ mod tests {
         // Exercise execution paths end-to-end
         let project = Project::new_default("parity_test", AspectPreset::Vertical9x16);
         let pid = project.id.clone();
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(project)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         // color.place_grade_clip persists vignette, grain, look_preset
         execute_tool(
@@ -4931,11 +5007,11 @@ mod tests {
     async fn t2_track_supports_captions_and_gfx_title_placement_and_updates() {
         let project = Project::new_default("t2_tools_test", AspectPreset::Vertical9x16);
         let pid = project.id.clone();
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(project)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
         let meta = CommandMeta::default();
 
         // 1. captions.place_script onto track_id: "t2" leaves T1 untouched and places on T2
@@ -5177,11 +5253,11 @@ mod tests {
                 meta.clone(),
             )
             .unwrap();
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(engine),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         // 1. generate_from_transcript with editorial_serif defaults Sora -> Instrument Serif + #E8C57B
         execute_tool(
@@ -5340,11 +5416,11 @@ mod tests {
                 meta.clone(),
             )
             .unwrap();
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(engine),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         let down_out = execute_tool(
             &backend,
@@ -5391,84 +5467,17 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct BatchCountingBackend {
-            inner: ExecMockBackend,
+            inner: TestBackendAdapter<ExecMockBackend>,
             single_calls: AtomicUsize,
             batch_calls: AtomicUsize,
             batch_timestamps_len: AtomicUsize,
         }
 
-        impl SolarisBackend for BatchCountingBackend {
-            fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Value>, AgentError>> {
-                self.inner.list_projects()
+        impl TestBackendDelegate for BatchCountingBackend {
+            fn inner(&self) -> &dyn SolarisBackend {
+                &self.inner
             }
-            fn create_project(
-                &self,
-                name: String,
-                aspect: Option<AspectPreset>,
-                brand: Option<String>,
-                prompt: Option<String>,
-                template: Option<String>,
-            ) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner
-                    .create_project(name, aspect, brand, prompt, template)
-            }
-            fn get_project(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner.get_project(id)
-            }
-            fn apply_op(
-                &self,
-                id: &str,
-                cmd: TimelineCommand,
-                meta: CommandMeta,
-            ) -> BoxFuture<'_, Result<(OpResult, Project), AgentError>> {
-                self.inner.apply_op(id, cmd, meta)
-            }
-            fn undo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner.undo(id)
-            }
-            fn redo(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-                self.inner.redo(id)
-            }
-            fn acquire_track_lock(
-                &self,
-                pid: &str,
-                tid: &str,
-                aid: &str,
-                role: AgentRole,
-            ) -> BoxFuture<'_, Result<(), AgentError>> {
-                self.inner.acquire_track_lock(pid, tid, aid, role)
-            }
-            fn release_track_lock(
-                &self,
-                pid: &str,
-                tid: &str,
-                aid: &str,
-            ) -> BoxFuture<'_, Result<(), AgentError>> {
-                self.inner.release_track_lock(pid, tid, aid)
-            }
-            fn import_media_paths(
-                &self,
-                pid: &str,
-                paths: Vec<(String, Option<String>)>,
-            ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
-                self.inner.import_media_paths(pid, paths)
-            }
-            fn transcribe_media(
-                &self,
-                pid: &str,
-                mid: &str,
-                lang: Option<String>,
-            ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
-                self.inner.transcribe_media(pid, mid, lang)
-            }
-            fn extract_keyframes(
-                &self,
-                pid: &str,
-                mid: &str,
-                ts: Vec<f64>,
-            ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
-                self.inner.extract_keyframes(pid, mid, ts)
-            }
+
             fn capture_preview_frame(
                 &self,
                 pid: &str,
@@ -5477,6 +5486,7 @@ mod tests {
                 self.single_calls.fetch_add(1, Ordering::SeqCst);
                 self.inner.capture_preview_frame(pid, ts)
             }
+
             fn capture_preview_frames(
                 &self,
                 pid: &str,
@@ -5494,47 +5504,6 @@ mod tests {
                     }
                     Ok(out)
                 })
-            }
-            fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
-                self.inner.list_brands()
-            }
-            fn get_brand(&self, bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
-                self.inner.get_brand(bid)
-            }
-            fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
-                self.inner.list_assets()
-            }
-            fn save_asset(
-                &self,
-                a: SavedCodeAsset,
-            ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
-                self.inner.save_asset(a)
-            }
-            fn start_export(
-                &self,
-                pid: &str,
-                req: ExportRequest,
-            ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
-                self.inner.start_export(pid, req)
-            }
-            fn emit_cursor_pulse(
-                &self,
-                pid: &str,
-                aid: &str,
-                role: AgentRole,
-                anchor: &str,
-                label: &str,
-            ) -> BoxFuture<'_, Result<(), AgentError>> {
-                self.inner.emit_cursor_pulse(pid, aid, role, anchor, label)
-            }
-            fn emit_playhead_seek(
-                &self,
-                pid: &str,
-                t: f64,
-                aid: &str,
-                role: AgentRole,
-            ) -> BoxFuture<'_, Result<(), AgentError>> {
-                self.inner.emit_playhead_seek(pid, t, aid, role)
             }
         }
 
@@ -5563,16 +5532,16 @@ mod tests {
                 .unwrap();
         }
 
-        let backend = BatchCountingBackend {
-            inner: ExecMockBackend {
+        let backend = TestBackendAdapter(BatchCountingBackend {
+            inner: TestBackendAdapter(ExecMockBackend {
                 engine: RwLock::new(engine),
                 keyframes: Vec::new(),
                 assets: Vec::new(),
-            },
+            }),
             single_calls: AtomicUsize::new(0),
             batch_calls: AtomicUsize::new(0),
             batch_timestamps_len: AtomicUsize::new(0),
-        };
+        });
 
         let out = execute_tool(
             &backend,
@@ -5774,11 +5743,11 @@ mod tests {
             speed_ramp: None,
         });
         let initial_rev = proj.revision;
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(proj)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         let out = execute_tool(
             &backend,
@@ -5847,11 +5816,11 @@ mod tests {
             playback_rate: Some(1.25),
             speed_ramp: Some(SpeedRampPreset::EaseOut),
         });
-        let backend = ExecMockBackend {
+        let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(proj)),
             keyframes: Vec::new(),
             assets: Vec::new(),
-        };
+        });
 
         execute_tool(
             &backend,
