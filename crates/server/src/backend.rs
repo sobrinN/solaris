@@ -715,11 +715,44 @@ impl SolarisBackend for AppState {
             let mut join_set: JoinSet<(usize, Result<CapturedFrame, AgentError>)> = JoinSet::new();
             let mut unique_results: Vec<Option<Result<CapturedFrame, AgentError>>> =
                 vec![None; unique_count];
-            let mut resolved_path_cache: HashMap<String, Result<PathBuf, String>> = HashMap::new();
+
+            let mut unique_effective_grades = Vec::with_capacity(unique_count);
+            let mut paths_to_resolve = Vec::new();
+            for u_idx in 0..unique_count {
+                if let Some((raw_path, _, _, _)) = &unique_targets[u_idx] {
+                    paths_to_resolve.push(raw_path.clone());
+                    let effective_grade = resolve_effective_preview_grade(
+                        &project,
+                        unique_timestamps[u_idx],
+                        brand_default_lut.as_deref(),
+                    );
+                    if let Some(raw_lut) = effective_grade
+                        .lut_path
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        paths_to_resolve.push(raw_lut.to_string());
+                    }
+                    unique_effective_grades.push(Some(effective_grade));
+                } else {
+                    unique_effective_grades.push(None);
+                }
+            }
+
+            let mut resolved_path_cache: HashMap<String, Result<PathBuf, String>> = self
+                .resolve_readable_paths_concurrent(
+                    paths_to_resolve,
+                    crate::state::DEFAULT_BATCH_RESOLVE_CONCURRENCY,
+                )
+                .await
+                .into_iter()
+                .map(|(k, v)| (k, v.map_err(|e| e.to_string())))
+                .collect();
 
             for u_idx in 0..unique_count {
                 let time_sec = unique_timestamps[u_idx];
                 let target = unique_targets[u_idx].take();
+                let effective_grade_opt = unique_effective_grades[u_idx].take();
                 let has_active_overlays = unique_has_overlays[u_idx];
                 let overlay_pngs = std::mem::take(&mut per_unique_overlays[u_idx]);
                 let overlay_render_error = per_unique_overlay_errors[u_idx].take();
@@ -749,11 +782,13 @@ impl SolarisBackend for AppState {
                         }
                     };
 
-                    let effective_grade = resolve_effective_preview_grade(
-                        &project,
-                        time_sec,
-                        brand_default_lut.as_deref(),
-                    );
+                    let effective_grade = effective_grade_opt.unwrap_or_else(|| {
+                        resolve_effective_preview_grade(
+                            &project,
+                            time_sec,
+                            brand_default_lut.as_deref(),
+                        )
+                    });
                     let resolved_lut = match effective_grade.lut_path.as_deref() {
                         Some(raw_lut) if !raw_lut.trim().is_empty() => {
                             resolve_cached_readable_path(self, &mut resolved_path_cache, raw_lut)

@@ -27,7 +27,9 @@ impl Drop for TempDirCleanupGuard {
 }
 
 use crate::routes::media::{sanitize_file_name, stream_file_with_range};
-use crate::state::{AppState, map_storage_error, validate_safe_id};
+use crate::state::{
+    AppState, DEFAULT_BATCH_RESOLVE_CONCURRENCY, map_storage_error, validate_safe_id,
+};
 
 async fn update_existing_export_job(
     state: &AppState,
@@ -87,7 +89,7 @@ pub async fn enqueue_export_job(
             }
         }
     }
-    let mut resolved_media_paths: HashMap<String, String> = HashMap::new();
+    let mut paths_to_resolve: Vec<String> = Vec::new();
     for asset in &project.media_pool {
         if referenced_media_ids.contains(&asset.id) {
             if asset.path.trim().is_empty() {
@@ -99,16 +101,53 @@ pub async fn enqueue_export_job(
                     ),
                 ));
             }
-            let safe = state
-                .resolve_readable_path_async(asset.path.clone())
-                .await
-                .map_err(map_storage_error)?;
-            resolved_media_paths.insert(asset.id.clone(), safe.to_string_lossy().to_string());
+            paths_to_resolve.push(asset.path.clone());
         }
     }
+    for track in &project.tracks {
+        if track.muted {
+            continue;
+        }
+        for clip in &track.clips {
+            if let ClipKind::Grade { grade } = &clip.payload
+                && let Some(raw_clip_lut) =
+                    grade.lut_path.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                paths_to_resolve.push(raw_clip_lut.to_string());
+            }
+        }
+    }
+
+    let raw_default_lut = project
+        .active_grade
+        .lut_path
+        .clone()
+        .or(brand_default_lut)
+        .filter(|s| !s.trim().is_empty());
+    if let Some(ref p) = raw_default_lut {
+        paths_to_resolve.push(p.clone());
+    }
+
+    let resolved_paths: HashMap<String, Result<PathBuf, (StatusCode, String)>> = state
+        .resolve_readable_paths_concurrent(paths_to_resolve, DEFAULT_BATCH_RESOLVE_CONCURRENCY)
+        .await
+        .into_iter()
+        .map(|(k, v)| (k, v.map_err(map_storage_error)))
+        .collect();
+
     for asset in &mut project.media_pool {
-        if let Some(local_path) = resolved_media_paths.get(&asset.id) {
-            asset.path = local_path.clone();
+        if referenced_media_ids.contains(&asset.id) {
+            let safe = match resolved_paths.get(&asset.path) {
+                Some(Ok(path)) => path,
+                Some(Err(err)) => return Err(err.clone()),
+                None => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("missing resolved path for media '{}'", asset.name),
+                    ));
+                }
+            };
+            asset.path = safe.to_string_lossy().to_string();
         }
     }
     for track in &mut project.tracks {
@@ -119,23 +158,35 @@ pub async fn enqueue_export_job(
             if let ClipKind::Grade { grade } = &mut clip.payload
                 && let Some(raw_clip_lut) = grade.lut_path.clone().filter(|s| !s.trim().is_empty())
             {
-                let safe_lut = state
-                    .resolve_readable_path_async(raw_clip_lut)
-                    .await
-                    .map_err(map_storage_error)?;
+                let safe_lut = match resolved_paths.get(&raw_clip_lut) {
+                    Some(Ok(path)) => path,
+                    Some(Err(err)) => return Err(err.clone()),
+                    None => {
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("missing resolved path for clip LUT '{raw_clip_lut}'"),
+                        ));
+                    }
+                };
                 grade.lut_path = Some(safe_lut.to_string_lossy().to_string());
             }
         }
     }
 
-    let raw_lut = project.active_grade.lut_path.clone().or(brand_default_lut);
-    let resolved_lut_path: Option<PathBuf> = match raw_lut.filter(|s| !s.trim().is_empty()) {
-        Some(p) => Some(
-            state
-                .resolve_readable_path_async(p)
-                .await
-                .map_err(map_storage_error)?,
-        ),
+    let resolved_lut_path: Option<PathBuf> = match raw_default_lut {
+        Some(p) => {
+            let safe_lut = match resolved_paths.get(&p) {
+                Some(Ok(path)) => path.clone(),
+                Some(Err(err)) => return Err(err.clone()),
+                None => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("missing resolved path for LUT '{p}'"),
+                    ));
+                }
+            };
+            Some(safe_lut)
+        }
         None => None,
     };
 

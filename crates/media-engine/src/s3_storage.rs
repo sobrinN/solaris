@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
@@ -193,6 +194,8 @@ pub struct S3Storage {
     config: S3StorageConfig,
     local_cache: LocalFsStorage,
     http_client: Arc<reqwest::Client>,
+    eviction_running: Arc<AtomicBool>,
+    eviction_dirty: Arc<AtomicBool>,
 }
 
 impl S3Storage {
@@ -217,6 +220,8 @@ impl S3Storage {
             config,
             local_cache: LocalFsStorage::new(cache_root, allow_external_reads),
             http_client: Arc::new(http_client),
+            eviction_running: Arc::new(AtomicBool::new(false)),
+            eviction_dirty: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -290,11 +295,44 @@ impl S3Storage {
         }
     }
 
-    fn evict_s3_cache_if_needed(&self) {
-        if let Ok(root) = self.local_cache.canonical_root() {
-            let cache_dir = root.join(".s3-cache");
-            evict_cache_dir_lru(&cache_dir, configured_cache_max_bytes());
+    fn run_coalesced_eviction(&self, evict_fn: impl Fn()) {
+        self.eviction_dirty.store(true, Ordering::SeqCst);
+        loop {
+            if self
+                .eviction_running
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+
+            struct EvictionRunningGuard<'a>(&'a AtomicBool);
+            impl Drop for EvictionRunningGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let guard = EvictionRunningGuard(&self.eviction_running);
+
+            while self.eviction_dirty.swap(false, Ordering::SeqCst) {
+                evict_fn();
+            }
+
+            drop(guard);
+
+            if !self.eviction_dirty.load(Ordering::SeqCst) {
+                return;
+            }
         }
+    }
+
+    fn evict_s3_cache_if_needed(&self) {
+        self.run_coalesced_eviction(|| {
+            if let Ok(root) = self.local_cache.canonical_root() {
+                let cache_dir = root.join(".s3-cache");
+                evict_cache_dir_lru(&cache_dir, configured_cache_max_bytes());
+            }
+        });
     }
 
     fn parse_s3_uri(&self, uri: &str) -> Result<(String, String), MediaError> {
@@ -2113,6 +2151,175 @@ mod tests {
             .expect("local file should resolve");
         assert_eq!(local_resolved, fs::canonicalize(&local_file).unwrap());
         assert_eq!(*get_count.lock().unwrap(), 0);
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn coalesced_eviction_serializes_concurrent_scans_and_limits_trailing_passes() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = std::env::temp_dir().join(format!(
+            "solaris_s3_evict_coalesce_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        let s3 = S3Storage::new(
+            sample_config(Some("http://127.0.0.1:9".into())),
+            &temp,
+            false,
+        );
+
+        let barrier = Arc::new(Barrier::new(8));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let total_passes = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s3_t = s3.clone();
+            let barrier_t = Arc::clone(&barrier);
+            let active_t = Arc::clone(&active);
+            let max_active_t = Arc::clone(&max_active);
+            let total_t = Arc::clone(&total_passes);
+            handles.push(std::thread::spawn(move || {
+                barrier_t.wait();
+                s3_t.run_coalesced_eviction(|| {
+                    let cur = active_t.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active_t.fetch_max(cur, Ordering::SeqCst);
+                    total_t.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(25));
+                    active_t.fetch_sub(1, Ordering::SeqCst);
+                });
+            }));
+        }
+        for h in handles {
+            h.join().expect("eviction thread should not panic");
+        }
+
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "at most one eviction scan may run concurrently"
+        );
+        let passes = total_passes.load(Ordering::SeqCst);
+        assert!(
+            (1..=2).contains(&passes),
+            "8 overlapping eviction requests should coalesce into 1..=2 passes, got {passes}"
+        );
+        assert!(!s3.eviction_running.load(Ordering::SeqCst));
+        assert!(!s3.eviction_dirty.load(Ordering::SeqCst));
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_resolve_readable_path_cache_misses_coalesce_eviction_without_corruption() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut objects = HashMap::new();
+        for i in 0..8 {
+            let key = format!("/solaris-media/studio/uploads/batch/clip_{i}.bin");
+            let payload =
+                format!("solaris-concurrent-payload-{i:02}-{}", "x".repeat(1024)).into_bytes();
+            objects.insert(key, payload);
+        }
+        let store = Arc::new(objects);
+        let get_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let store_bg = Arc::clone(&store);
+        let counts_bg = Arc::clone(&get_counts);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let store_conn = Arc::clone(&store_bg);
+                let counts_conn = Arc::clone(&counts_bg);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf);
+                    let req_line = head.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").to_string();
+
+                    if method == "GET" {
+                        *counts_conn.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        if let Some(bytes) = store_conn.get(&path) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(bytes).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let temp = std::env::temp_dir().join(format!(
+            "solaris_s3_concurrent_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        let cfg = sample_config(Some(format!("http://{addr}")));
+        let s3 = S3Storage::new(cfg, &temp, false);
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for i in 0..8 {
+            let s3_clone = s3.clone();
+            let uri = format!("s3://solaris-media/studio/uploads/batch/clip_{i}.bin");
+            join_set.spawn_blocking(move || (i, s3_clone.resolve_readable_path(&uri)));
+        }
+
+        let mut resolved_count = 0usize;
+        while let Some(joined) = join_set.join_next().await {
+            let (i, res) = joined.expect("blocking task should not panic");
+            let local_path = res.unwrap_or_else(|e| panic!("clip_{i} failed to resolve: {e}"));
+            let actual = fs::read(&local_path).expect("resolved file must be readable");
+            let expected = store
+                .get(&format!("/solaris-media/studio/uploads/batch/clip_{i}.bin"))
+                .unwrap();
+            assert_eq!(&actual, expected, "payload corrupted for clip_{i}");
+            resolved_count += 1;
+        }
+        assert_eq!(resolved_count, 8);
+
+        let counts = get_counts.lock().unwrap();
+        assert_eq!(counts.len(), 8);
+        for (k, &v) in counts.iter() {
+            assert_eq!(v, 1, "expected exactly 1 GET for {k}, got {v}");
+        }
+        assert!(
+            !s3.eviction_running
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
 
         server_task.abort();
         let _ = fs::remove_dir_all(&temp);
