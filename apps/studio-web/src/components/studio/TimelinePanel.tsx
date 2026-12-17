@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -47,6 +47,7 @@ import {
 } from "../../lib/timelineSelection";
 
 interface TimelinePanelProps {
+  containerRef?: Ref<HTMLElement>;
   tracks: Track[];
   activeTrackIds?: string[];
   mediaPool?: MediaAsset[];
@@ -200,6 +201,7 @@ function sliceWaveformPeaks(
 }
 
 export function TimelinePanel({
+  containerRef,
   tracks,
   activeTrackIds = [],
   mediaPool = [],
@@ -630,10 +632,12 @@ export function TimelinePanel({
 
   return (
     <section
+      ref={containerRef}
+      tabIndex={-1}
       aria-label="Timeline"
       data-cursor-anchor="timeline"
       style={heightPx ? { height: `${heightPx}px` } : undefined}
-      className="solaris-panel flex min-h-0 flex-col overflow-hidden rounded-xl"
+      className="solaris-panel flex min-h-0 flex-col overflow-hidden rounded-xl focus:outline-none"
     >
       {/* Transport Bar */}
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-areia/[0.08] px-3">

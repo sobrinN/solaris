@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { CaptionPreset, MediaAsset } from "@solaris/engine-client";
 import { formatCompactDuration } from "../../lib/timelineFormat";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
 
 export interface MediaBinPanelProps {
@@ -28,7 +29,7 @@ export interface MediaBinPanelProps {
   onUpdateRole: (mediaId: string, roleHint: string) => Promise<void>;
   onTranscribe: (mediaId: string) => Promise<void>;
   onAutoCaptions: (media: MediaAsset) => Promise<void>;
-  onDeleteMedia: (mediaId: string) => Promise<void>;
+  onDeleteMedia: (mediaId: string) => Promise<boolean | void>;
   captionPreset?: CaptionPreset;
 }
 
@@ -68,7 +69,31 @@ export function MediaBinPanel({
   onDeleteMedia,
 }: MediaBinPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const importButtonRef = useRef<HTMLButtonElement | null>(null);
+  const emptyStateButtonRef = useRef<HTMLButtonElement | null>(null);
+  const removeButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const [dragActive, setDragActive] = useState(false);
+
+  const handleDeleteClick = async (
+    mediaId: string,
+    index: number,
+    triggerEl: HTMLButtonElement,
+  ) => {
+    const nextMediaId = mediaPool[index + 1]?.id ?? null;
+    const prevMediaId = mediaPool[index - 1]?.id ?? null;
+    const deleted = await onDeleteMedia(mediaId);
+    if (deleted === false) return;
+    scheduleFocusHandoff(
+      [
+        nextMediaId ? () => removeButtonRefs.current.get(nextMediaId) : null,
+        prevMediaId ? () => removeButtonRefs.current.get(prevMediaId) : null,
+        () => emptyStateButtonRef.current,
+        () => importButtonRef.current,
+      ],
+      { removedControl: triggerEl },
+    );
+  };
 
   const handleFiles = (list: FileList | null) => {
     if (!list || list.length === 0) return;
@@ -110,6 +135,7 @@ export function MediaBinPanel({
           Project Media ({mediaPool.length})
         </div>
         <button
+          ref={importButtonRef}
           type="button"
           disabled={importing}
           onClick={() => fileInputRef.current?.click()}
@@ -131,6 +157,7 @@ export function MediaBinPanel({
       >
         {mediaPool.length === 0 ? (
           <button
+            ref={emptyStateButtonRef}
             type="button"
             onClick={() => fileInputRef.current?.click()}
             className="flex w-full flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-areia/20 bg-void/45 px-4 py-8 text-center transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
@@ -142,7 +169,7 @@ export function MediaBinPanel({
             </p>
           </button>
         ) : (
-          mediaPool.map((media) => {
+          mediaPool.map((media, mediaIndex) => {
             const isSelected = selectedMediaId === media.id;
             const intel = media.intelligence;
             const hasSpeechCapable =
@@ -203,9 +230,16 @@ export function MediaBinPanel({
                   </button>
 
                   <CompactIconButton
+                    ref={(el) => {
+                      if (el) {
+                        removeButtonRefs.current.set(media.id, el);
+                      } else {
+                        removeButtonRefs.current.delete(media.id);
+                      }
+                    }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void onDeleteMedia(media.id);
+                      void handleDeleteClick(media.id, mediaIndex, e.currentTarget);
                     }}
                     aria-label={`Remove ${media.name} from project`}
                     title="Remove media from project"

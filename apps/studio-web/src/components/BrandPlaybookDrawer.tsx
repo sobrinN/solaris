@@ -22,6 +22,7 @@ import { SolarDialog } from "./ui/SolarDialog";
 import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
+import { useRemovalFocusHandoff } from "../lib/useRemovalFocusHandoff";
 
 interface BrandPlaybookDrawerProps {
   open: boolean;
@@ -64,6 +65,9 @@ export function BrandPlaybookDrawer({
   const [uploading, setUploading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const attachButtonRef = useRef<HTMLButtonElement | null>(null);
+  const deleteButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
@@ -148,10 +152,24 @@ export function BrandPlaybookDrawer({
 
   const handleDeleteRef = async (assetId: string) => {
     if (!draft) return;
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const items = draft.reference_media ?? [];
+    const idx = items.findIndex((r) => r.id === assetId);
+    const nextId = idx >= 0 ? (items[idx + 1]?.id ?? null) : null;
+    const prevId = idx > 0 ? (items[idx - 1]?.id ?? null) : null;
     setErrorMsg(null);
     try {
       const updated = await client.deleteBrandMedia(draft.id, assetId);
       mergeServerMediaFields(updated);
+      scheduleFocusHandoff(
+        [
+          nextId ? () => deleteButtonRefs.current.get(nextId) : null,
+          prevId ? () => deleteButtonRefs.current.get(prevId) : null,
+          () => attachButtonRef.current,
+        ],
+        { removedControl },
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to delete reference asset");
     }
@@ -269,6 +287,7 @@ export function BrandPlaybookDrawer({
             />
 
             <button
+              ref={attachButtonRef}
               type="button"
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
@@ -366,6 +385,13 @@ export function BrandPlaybookDrawer({
                       </div>
 
                       <button
+                        ref={(el) => {
+                          if (el) {
+                            deleteButtonRefs.current.set(item.id, el);
+                          } else {
+                            deleteButtonRefs.current.delete(item.id);
+                          }
+                        }}
                         type="button"
                         onClick={() => void handleDeleteRef(item.id)}
                         className="rounded-lg p-1 text-icon-muted hover:bg-vermelho-foco/20 hover:text-areia"
