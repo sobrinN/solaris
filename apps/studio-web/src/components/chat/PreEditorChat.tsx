@@ -1,5 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { inferCanvasFromVideo } from "../../lib/canvasMatch";
+import { focusFirstInContainer, restoreFocus } from "../../lib/focusManagement";
+import { usePopoverFocus } from "../../lib/usePopoverFocus";
 import {
   ArrowUp,
   Clock,
@@ -70,6 +78,9 @@ const ASPECT_OPTIONS: Array<{ value: AspectPreset; label: string }> = [
   { value: "square1x1", label: "1:1 Square" },
 ];
 
+const RECENT_PROJECTS_PANEL_ID = "solaris-recent-projects-popover";
+const RECENT_PROJECTS_HEADING_ID = "solaris-recent-projects-heading";
+
 export function PreEditorChat({
   health,
   agentStatus,
@@ -103,6 +114,12 @@ export function PreEditorChat({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const recentMenuRef = useRef<HTMLDivElement | null>(null);
+  const recentTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const recentPanelRef = useRef<HTMLDivElement | null>(null);
+  const aiSettingsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const brandPlaybookButtonRef = useRef<HTMLButtonElement | null>(null);
+  const deleteButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const prevConfirmDeleteIdRef = useRef<string | null>(null);
   const userLockedAspectRef = useRef(false);
   const autoMatchedDraftVideoIdRef = useRef<string | null>(null);
 
@@ -148,35 +165,86 @@ export function PreEditorChat({
         selectedModelOverride || modelAdvisor?.director.primary || "",
       );
 
+  usePopoverFocus({
+    open: recentOpen,
+    onClose: () => setRecentOpen(false),
+    containerRef: recentMenuRef,
+    panelRef: recentPanelRef,
+    triggerRef: recentTriggerRef,
+  });
+
   useEffect(() => {
     if (!recentOpen) {
       setConfirmDeleteId(null);
+    }
+  }, [recentOpen]);
+
+  useEffect(() => {
+    if (recentOpen && recentProjects.length === 0) {
+      setRecentOpen(false);
+      setConfirmDeleteId(null);
+      if (!restoreFocus(brandPlaybookButtonRef.current)) {
+        restoreFocus(aiSettingsButtonRef.current);
+      }
+    }
+  }, [recentOpen, recentProjects.length]);
+
+  useEffect(() => {
+    if (!recentOpen) {
+      prevConfirmDeleteIdRef.current = null;
       return;
     }
-    const onPointerDown = (e: PointerEvent) => {
-      if (
-        recentMenuRef.current &&
-        !recentMenuRef.current.contains(e.target as Node)
-      ) {
-        setRecentOpen(false);
+    const prevConfirmId = prevConfirmDeleteIdRef.current;
+    prevConfirmDeleteIdRef.current = confirmDeleteId;
+
+    if (deletingId !== null) return;
+    const panel = recentPanelRef.current;
+    if (!panel) return;
+
+    if (confirmDeleteId && confirmDeleteId !== prevConfirmId) {
+      const cancelButton = panel.querySelector<HTMLElement>('button[aria-label="Cancel delete"]');
+      if (!restoreFocus(cancelButton)) {
+        focusFirstInContainer(panel);
       }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (confirmDeleteId) {
-          setConfirmDeleteId(null);
-        } else {
-          setRecentOpen(false);
-        }
+    } else if (!confirmDeleteId && prevConfirmId) {
+      const deleteButton = deleteButtonRefs.current.get(prevConfirmId) ?? null;
+      if (!restoreFocus(deleteButton)) {
+        focusFirstInContainer(panel);
       }
-    };
-    window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [recentOpen, confirmDeleteId]);
+    } else if (confirmDeleteId && !panel.contains(document.activeElement)) {
+      const cancelButton = panel.querySelector<HTMLElement>('button[aria-label="Cancel delete"]');
+      if (!restoreFocus(cancelButton)) {
+        focusFirstInContainer(panel);
+      }
+    }
+  }, [confirmDeleteId, deletingId, recentOpen]);
+
+  const handleRecentKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!recentOpen || e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (confirmDeleteId) {
+      setConfirmDeleteId(null);
+    } else {
+      setRecentOpen(false);
+    }
+  };
+
+  const handleDeleteRecentProject = async (projectId: string) => {
+    if (!onDeleteProject) return;
+    setDeletingId(projectId);
+    setErrorMsg(null);
+    try {
+      await onDeleteProject(projectId);
+      setConfirmDeleteId(null);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to delete project",
+      );
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const handleFilesAdded = (incoming: FileList | null) => {
     if (!incoming || incoming.length === 0) return;
@@ -277,6 +345,7 @@ export function PreEditorChat({
           </div>
 
           <button
+            ref={aiSettingsButtonRef}
             type="button"
             onClick={onOpenAiSettings}
             className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-border-control bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-amarelo-ideias/45 hover:bg-accent motion-reduce:transition-none"
@@ -289,11 +358,17 @@ export function PreEditorChat({
           </button>
 
           {recentProjects.length > 0 && (
-            <div ref={recentMenuRef} className="relative">
+            <div
+              ref={recentMenuRef}
+              onKeyDown={handleRecentKeyDown}
+              className="relative"
+            >
               <SolarToggleButton
+                ref={recentTriggerRef}
                 mode="expanded"
                 active={recentOpen}
-                aria-haspopup="menu"
+                aria-haspopup="dialog"
+                aria-controls={RECENT_PROJECTS_PANEL_ID}
                 onClick={() => setRecentOpen((v) => !v)}
                 className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-border-control bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
               >
@@ -301,8 +376,18 @@ export function PreEditorChat({
                 <span>Recent ({recentProjects.length})</span>
               </SolarToggleButton>
               {recentOpen && (
-                <div className="absolute right-0 mt-2 w-72 rounded-2xl border border-areia/14 bg-carbono/95 p-2 shadow-2xl backdrop-blur-xl">
-                  <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/55">
+                <div
+                  ref={recentPanelRef}
+                  id={RECENT_PROJECTS_PANEL_ID}
+                  role="dialog"
+                  aria-labelledby={RECENT_PROJECTS_HEADING_ID}
+                  tabIndex={-1}
+                  className="absolute right-0 mt-2 w-72 rounded-2xl border border-areia/14 bg-carbono/95 p-2 shadow-2xl backdrop-blur-xl"
+                >
+                  <div
+                    id={RECENT_PROJECTS_HEADING_ID}
+                    className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/55"
+                  >
                     Saved Projects
                   </div>
                   <div className="max-h-64 space-y-1 overflow-y-auto">
@@ -341,20 +426,7 @@ export function PreEditorChat({
                                 <>
                                   <CompactTabButton
                                     disabled={deletingId !== null}
-                                    onClick={() => {
-                                      setDeletingId(proj.id);
-                                      setErrorMsg(null);
-                                      void onDeleteProject(proj.id)
-                                        .then(() => setConfirmDeleteId(null))
-                                        .catch((err) => {
-                                          setErrorMsg(
-                                            err instanceof Error
-                                              ? err.message
-                                              : "Failed to delete project",
-                                          );
-                                        })
-                                        .finally(() => setDeletingId(null));
-                                    }}
+                                    onClick={() => void handleDeleteRecentProject(proj.id)}
                                     className="bg-vermelho-foco px-2 text-[10px] font-semibold text-areia hover:brightness-110"
                                   >
                                     {isDeleting ? "..." : "Delete"}
@@ -370,6 +442,13 @@ export function PreEditorChat({
                                 </>
                               ) : (
                                 <button
+                                  ref={(el) => {
+                                    if (el) {
+                                      deleteButtonRefs.current.set(proj.id, el);
+                                    } else {
+                                      deleteButtonRefs.current.delete(proj.id);
+                                    }
+                                  }}
                                   type="button"
                                   disabled={deletingId !== null}
                                   onClick={(e) => {
@@ -395,6 +474,7 @@ export function PreEditorChat({
           )}
 
           <button
+            ref={brandPlaybookButtonRef}
             type="button"
             onClick={onOpenBrandDrawer}
             aria-label="Brand Playbook"
