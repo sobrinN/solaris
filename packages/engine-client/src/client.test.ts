@@ -327,4 +327,61 @@ describe("SolarisEngineClient", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("caches registerGfxSandbox by compact cacheKey and falls back to hashGfxHtml when omitted", async () => {
+    const origFetch = globalThis.fetch;
+    let postCount = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/gfx/sandbox") && init?.method === "POST") {
+        postCount += 1;
+        return jsonResponse({
+          id: `sb-${postCount}`,
+          token: `tok-${postCount}`,
+          expires_in_sec: 300,
+        });
+      }
+      return jsonResponse({}, 404);
+    }) as typeof fetch;
+
+    const client = new SolarisEngineClient({ baseUrl: "http://127.0.0.1:41731" });
+
+    try {
+      const html1 = `<html><body>${"A".repeat(256_000)}</body></html>`;
+      const html2 = `<html><body>${"B".repeat(256_000)}</body></html>`;
+
+      // 1. Register with compact cacheKey -> POST once, then cache hit on repeat
+      const url1 = await client.registerGfxSandbox(html1, "compact-key-1");
+      assert.equal(postCount, 1);
+      assert.equal(url1, "http://127.0.0.1:41731/api/v1/gfx/sandbox/sb-1?token=tok-1");
+
+      const url1Repeat = await client.registerGfxSandbox(html1, "compact-key-1");
+      assert.equal(postCount, 1);
+      assert.equal(url1Repeat, url1);
+
+      // 2. Different HTML with same cacheKey still detects mismatch and re-registers safely
+      const url1Changed = await client.registerGfxSandbox(html2, "compact-key-1");
+      assert.equal(postCount, 2);
+      assert.equal(url1Changed, "http://127.0.0.1:41731/api/v1/gfx/sandbox/sb-2?token=tok-2");
+
+      // 3. Fallback when cacheKey is omitted still deduplicates via compact hashGfxHtml
+      const urlFallback1 = await client.registerGfxSandbox(html1);
+      const urlFallback2 = await client.registerGfxSandbox(html1);
+      assert.equal(postCount, 3);
+      assert.equal(urlFallback1, urlFallback2);
+
+      // 4. Verify internal gfxSandboxCache keys are compact (never raw multi-KB HTML)
+      const cacheMap = (client as unknown as { gfxSandboxCache: Map<string, unknown> })
+        .gfxSandboxCache;
+      assert.ok(cacheMap.size >= 2);
+      for (const key of cacheMap.keys()) {
+        assert.ok(key.length < 128, `Expected compact cache key, got length ${key.length}`);
+        assert.ok(!key.includes("<html>"), "Cache key must not contain raw HTML");
+      }
+    } finally {
+      client.dispose();
+      globalThis.fetch = origFetch;
+    }
+  });
 });

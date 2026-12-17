@@ -10,9 +10,17 @@ import type {
   ParsedCubeLut,
   SolarisEngineClient,
 } from "@solaris/engine-client";
-import { escapeHtml } from "@solaris/gfx-runtime/compile";
 import { computeClipSourceTiming } from "../../lib/clipSpeed";
 import { resolveEffectiveColorGrade } from "../../lib/colorLooks";
+import {
+  buildActiveGfxPlan,
+  compileActiveGfxIncremental,
+  computeBrandFontCssDigest,
+  GfxClipCompileCache,
+  reconcileCompiledGfxMap,
+  resolveCachedGfxMap,
+  type CompiledGfxDoc,
+} from "../../lib/gfxCompileCache";
 import { resolveCaptionFontFamily } from "../../lib/inspectorConstants";
 import type { StageOverlayClip } from "../../lib/overlayLayers";
 import { usePlayheadSelector, type PlayheadStore } from "../../lib/playheadStore";
@@ -899,49 +907,64 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
     syncGfxIframesAt(playheadStore.getTime());
   }, [playheadStore, normalizedGfxClips, syncGfxIframesAt]);
 
-  // Stable GFX srcDoc generation (includes trackId & start_sec so moved clips re-sync cleanly)
-  const gfxKeySignature = normalizedGfxClips
-    .map(({ trackId, clip: c }) => {
-      const gfx = c.payload.kind === "gfx" ? c.payload.gfx : null;
-      return `${trackId}:${c.id}:${c.start_sec}:${c.duration_sec}:${c.label}:${gfx?.inline_html ?? ""}:${JSON.stringify(gfx?.props ?? {})}`;
-    })
-    .join("|");
+  // Per-clip incremental GFX compilation cache (excludes start_sec & trackId; seeks use postMessage)
+  const brandTokensKey = useMemo(() => JSON.stringify(brandTokens), [brandTokens]);
+  const brandFontCssDigest = useMemo(
+    () => computeBrandFontCssDigest(brandFontCss),
+    [brandFontCss],
+  );
+  const activeGfxPlan = useMemo(
+    () => buildActiveGfxPlan(normalizedGfxClips, brandTokensKey, brandFontCssDigest),
+    [normalizedGfxClips, brandTokensKey, brandFontCssDigest],
+  );
+  const activeGfxPlanRef = useRef(activeGfxPlan);
+  activeGfxPlanRef.current = activeGfxPlan;
+  const brandTokensRef = useRef(brandTokens);
+  brandTokensRef.current = brandTokens;
+  const brandFontCssRef = useRef(brandFontCss);
+  brandFontCssRef.current = brandFontCss;
 
-  const [gfxDocByClipId, setGfxDocByClipId] = useState<Map<string, string>>(
+  const gfxCompileCacheRef = useRef<GfxClipCompileCache | null>(null);
+  if (!gfxCompileCacheRef.current) {
+    gfxCompileCacheRef.current = new GfxClipCompileCache();
+  }
+
+  const [gfxDocByClipId, setGfxDocByClipId] = useState<Map<string, CompiledGfxDoc>>(
     () => new Map(),
   );
 
   useEffect(() => {
-    if (normalizedGfxClips.length === 0) {
+    const { descriptors } = activeGfxPlanRef.current;
+    const cache = gfxCompileCacheRef.current!;
+    if (descriptors.length === 0) {
       setGfxDocByClipId((prev) => (prev.size === 0 ? prev : new Map()));
       return;
     }
 
+    const cachedCheck = resolveCachedGfxMap(descriptors, cache, new Map());
+    if (cachedCheck.resolvedMap) {
+      const entries = cachedCheck.entries as Array<readonly [string, CompiledGfxDoc]>;
+      setGfxDocByClipId((prev) => reconcileCompiledGfxMap(prev, entries));
+      return;
+    }
+
     let cancelled = false;
-    const clipsSnapshot = normalizedGfxClips;
+    const tokensSnapshot = brandTokensRef.current;
+    const fontCssSnapshot = brandFontCssRef.current;
 
     void import("../../lib/gfxBrowserCompiler")
       .then(async ({ compileSandboxedGfxDocInBrowser }) => {
-        const entries = await Promise.all(
-          clipsSnapshot.map(async ({ clip }) => {
-            const gfx = clip.payload.kind === "gfx" ? clip.payload.gfx : null;
-            const html =
-              gfx?.inline_html ??
-              `<div style="padding:12px 18px;border-radius:14px;background:rgba(8,4,4,0.85);border:1px solid var(--brand-accent);font-weight:600;">${escapeHtml(clip.label)}</div>`;
-            const props = { ...(gfx?.props ?? {}) };
-            const doc = await compileSandboxedGfxDocInBrowser({
-              htmlSource: html,
-              props,
-              brandTokens,
-              fontCss: brandFontCss,
-              durationSec: clip.duration_sec,
-              initialTimeSec: 0,
-            });
-            return [clip.id, doc] as const;
-          }),
-        );
+        const nextMap = await compileActiveGfxIncremental({
+          descriptors,
+          cache,
+          brandTokens: tokensSnapshot,
+          brandFontCss: fontCssSnapshot,
+          compileDoc: compileSandboxedGfxDocInBrowser,
+          prevMap: new Map(),
+        });
         if (!cancelled) {
-          setGfxDocByClipId(new Map(entries));
+          const entries = Array.from(nextMap.entries());
+          setGfxDocByClipId((prev) => reconcileCompiledGfxMap(prev, entries));
         }
       })
       .catch(() => {
@@ -951,8 +974,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gfxKeySignature, brandTokens, brandFontCss]);
+  }, [activeGfxPlan.signature]);
 
   // Canonical virtual design coordinate space matching the canvas aspect ratio so GFX
   // overlays scale identically across narrow 9:16 monitors, widescreen panes, and exports.
@@ -1112,8 +1134,8 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
         const isPortrait = height > width;
 
         const renderGfxFrame = (clip: Clip, zIndex: number) => {
-          const doc = gfxDocByClipId.get(clip.id);
-          if (!doc) return null;
+          const compiled = gfxDocByClipId.get(clip.id);
+          if (!compiled) return null;
           const tr = clip.transform;
           return (
             <div
@@ -1129,7 +1151,8 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
             >
               <SandboxedGfxFrame
                 client={client}
-                doc={doc}
+                doc={compiled.doc}
+                cacheKey={compiled.cacheKey}
                 title={formatGfxOverlayTitle(clip.label)}
                 tabIndex={-1}
                 iframeRef={(el) => {
