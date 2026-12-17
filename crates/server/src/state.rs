@@ -229,7 +229,8 @@ impl BroadcastEvent {
         self.json.as_str()
     }
 
-    pub fn decode_envelope(&self) -> Result<EngineEventEnvelope, serde_json::Error> {
+    #[cfg(test)]
+    pub(crate) fn decode_envelope(&self) -> Result<EngineEventEnvelope, serde_json::Error> {
         serde_json::from_str(self.json.as_str())
     }
 }
@@ -945,65 +946,6 @@ impl AppState {
         self.persist_project_with_lock(lock, project).await;
     }
 
-    pub async fn force_persist_project_with_lock(
-        &self,
-        lock: Arc<Mutex<ProjectPersistState>>,
-        project: Arc<Project>,
-    ) {
-        let io_lock = {
-            let state = lock.lock().await;
-            if state.deleted {
-                return;
-            }
-            state.io_lock.clone()
-        };
-        let _io_guard = io_lock.lock().await;
-        {
-            let state = lock.lock().await;
-            if state.deleted {
-                return;
-            }
-        }
-        let path = self.project_file_path(&project.id);
-        let project_id = project.id.clone();
-        let revision = project.revision;
-        let res =
-            tokio::task::spawn_blocking(move || save_project_atomic(project.as_ref(), &path)).await;
-        let mut state = lock.lock().await;
-        match res {
-            Ok(Ok(())) => {
-                self.inner
-                    .project_disk_flushes
-                    .fetch_add(1, Ordering::Relaxed);
-                if !state.deleted {
-                    state.last_revision = Some(revision);
-                    if state
-                        .pending
-                        .as_ref()
-                        .is_some_and(|p| p.revision <= revision)
-                    {
-                        state.pending = None;
-                        state.first_dirty_at = None;
-                        state.last_dirty_at = None;
-                    }
-                }
-            }
-            Ok(Err(err)) => {
-                state.last_revision = None;
-                tracing::error!(project_id = %project_id, "failed to force-persist project: {err}");
-            }
-            Err(err) => {
-                state.last_revision = None;
-                tracing::error!(project_id = %project_id, "project force-persist task failed: {err}");
-            }
-        }
-    }
-
-    pub async fn force_persist_project(&self, project: Arc<Project>) {
-        let lock = self.project_persist_lock(&project.id);
-        self.force_persist_project_with_lock(lock, project).await;
-    }
-
     /// Removes the project's persistence lock entry from the outer map, marks it deleted
     /// (canceling any pending debounced save), serializes against any in-flight save via
     /// `io_lock`, and deletes `projects/<project_id>.json` in `spawn_blocking`.
@@ -1617,22 +1559,6 @@ impl AppState {
 
     pub async fn verify_session_id(&self, candidate: &str) -> bool {
         verify_bounded_token(&self.inner.sessions, candidate).await
-    }
-
-    /// Persists updates to the local OpenRouter API key and/or default model inside
-    /// `<workspace_dir>/agent_credentials.json` with owner-only (`0o600`) file permissions.
-    /// `None` leaves a field unchanged; `Some(None)` clears it; `Some(Some(val))` updates it.
-    pub async fn persist_agent_credentials(
-        &self,
-        update_api_key: Option<Option<String>>,
-        update_default_model: Option<Option<String>>,
-    ) -> Result<(), (StatusCode, String)> {
-        if update_api_key.is_none() && update_default_model.is_none() {
-            return Ok(());
-        }
-        let _guard = self.inner.credentials_persist_lock.lock().await;
-        self.write_agent_credentials_locked(update_api_key, update_default_model)
-            .await
     }
 
     /// Atomically persists agent credential updates to disk and applies them to the
@@ -2268,12 +2194,22 @@ mod tests {
 
         let state_first = AppState::initialize(&cfg).expect("init first state");
         state_first
-            .persist_agent_credentials(
+            .update_agent_credentials(
                 Some(Some("sk-or-v1-persisted-test-key".to_string())),
                 Some(Some("google/gemini-4-hydrogen".to_string())),
             )
             .await
             .expect("persist key and model");
+        assert!(state_first.inner.openrouter.is_configured());
+        assert_eq!(
+            state_first
+                .inner
+                .openrouter
+                .config()
+                .default_model
+                .as_deref(),
+            Some("google/gemini-4-hydrogen")
+        );
 
         let cred_path = dir.join(AGENT_CREDENTIALS_FILE);
         assert!(cred_path.is_file());
@@ -2308,9 +2244,19 @@ mod tests {
 
         // Clearing API key preserves saved default_model
         state_restarted
-            .persist_agent_credentials(Some(None), None)
+            .update_agent_credentials(Some(None), None)
             .await
             .expect("clear api key only");
+        assert!(!state_restarted.inner.openrouter.is_configured());
+        assert_eq!(
+            state_restarted
+                .inner
+                .openrouter
+                .config()
+                .default_model
+                .as_deref(),
+            Some("google/gemini-4-hydrogen")
+        );
         let after_key_clear = load_persisted_credentials(&dir);
         assert!(after_key_clear.openrouter_api_key.is_none());
         assert_eq!(
@@ -2320,10 +2266,18 @@ mod tests {
 
         // Clearing default_model too removes the credentials file cleanly
         state_restarted
-            .persist_agent_credentials(None, Some(None))
+            .update_agent_credentials(None, Some(None))
             .await
             .expect("clear model too");
         assert!(!cred_path.exists());
+        assert!(
+            state_restarted
+                .inner
+                .openrouter
+                .config()
+                .default_model
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2890,8 +2844,7 @@ mod tests {
         assert!(lock_b.lock().await.deleted);
 
         // Case 2: A task that already obtained the per-project lock Arc before deletion
-        // observes `deleted == true` and skips writing in both persist_project_locked and
-        // force_persist_project.
+        // observes `deleted == true` and skips writing in persist_project_locked.
         {
             state
                 .inner
@@ -2903,17 +2856,10 @@ mod tests {
         let mut project_b_rev3 = project_b.clone();
         project_b_rev3.revision = 3;
         let project_b_rev3 = Arc::new(project_b_rev3);
-        state
-            .persist_project_locked(Arc::clone(&project_b_rev3))
-            .await;
+        state.persist_project_locked(project_b_rev3).await;
         assert!(
             !state.project_file_path(&project_b.id).exists(),
             "persist_project_locked must not recreate a deleted project's JSON file"
-        );
-        state.force_persist_project(project_b_rev3).await;
-        assert!(
-            !state.project_file_path(&project_b.id).exists(),
-            "force_persist_project must not recreate a deleted project's JSON file"
         );
         state
             .inner
@@ -2990,16 +2936,6 @@ mod tests {
         let after_newer = load_project(&path).expect("load after newer");
         assert_eq!(after_newer.revision, 6);
         assert_eq!(after_newer.name, "fresh-rev-6");
-
-        // force_persist_project bypasses the revision check.
-        let mut forced = project.clone();
-        forced.revision = 4;
-        forced.name = "forced-rev-4".to_string();
-        state.force_persist_project(Arc::new(forced)).await;
-
-        let after_forced = load_project(&path).expect("load after forced");
-        assert_eq!(after_forced.revision, 4);
-        assert_eq!(after_forced.name, "forced-rev-4");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3172,18 +3108,11 @@ mod tests {
 
         // Now the in-flight mutator resumes and attempts to persist with its captured lock.
         state
-            .persist_project_with_lock(Arc::clone(&persist_lock), Arc::clone(&mutated_snapshot))
+            .persist_project_with_lock(persist_lock, mutated_snapshot)
             .await;
         assert!(
             !state.project_file_path(&pid).exists(),
             "persist_project_with_lock must not resurrect deleted project JSON"
-        );
-        state
-            .force_persist_project_with_lock(persist_lock, mutated_snapshot)
-            .await;
-        assert!(
-            !state.project_file_path(&pid).exists(),
-            "force_persist_project_with_lock must not resurrect deleted project JSON"
         );
         assert!(
             !state

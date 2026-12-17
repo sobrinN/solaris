@@ -4043,4 +4043,393 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn shared_media_ingestion_multipart_skips_unknown_fields_and_preserves_metadata() {
+        let (app, dir) = test_app("shared_ingest_multipart", None);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"ingest_mp"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Project multipart upload: unknown non-file field is skipped; trailing role_hint applies.
+        let boundary = "----SolarisSharedIngestMp1";
+        let project_body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"extra_field\"\r\n\r\n\
+             should-be-ignored\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"hero.png\"\r\n\
+             Content-Type: image/png\r\n\r\n\
+             png-bytes\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"role_hint\"\r\n\r\n\
+             a_roll\r\n\
+             --{boundary}--\r\n"
+        );
+        let proj_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/media/import", created.id))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(project_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proj_res.status(), StatusCode::OK);
+        let proj_assets: Vec<solaris_core_ir::MediaAsset> = serde_json::from_slice(
+            &axum::body::to_bytes(proj_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proj_assets.len(), 1);
+        assert_eq!(proj_assets[0].name, "hero.png");
+        assert_eq!(proj_assets[0].role_hint, "a_roll");
+        let project_upload_files: Vec<_> = std::fs::read_dir(dir.join("uploads").join(&created.id))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(project_upload_files.len(), 1);
+
+        // 2. Brand multipart upload: unknown non-file field does NOT write ref-<uuid>.bin; notes applies.
+        let brand_body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"unknown_meta\"\r\n\r\n\
+             ignore-me\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"warm.cube\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n\
+             LUT_3D_SIZE 2\n\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"notes\"\r\n\r\n\
+             Warm solar grade\r\n\
+             --{boundary}--\r\n"
+        );
+        let brand_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(brand_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(brand_res.status(), StatusCode::OK);
+        let updated_brand: BrandPlaybook = serde_json::from_slice(
+            &axum::body::to_bytes(brand_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated_brand.reference_media.len(), 1);
+        assert_eq!(updated_brand.reference_media[0].name, "warm.cube");
+        assert_eq!(updated_brand.reference_media[0].notes, "Warm solar grade");
+        assert_eq!(
+            updated_brand.reference_media[0].kind,
+            BrandReferenceKind::LutCube
+        );
+        assert!(updated_brand.default_lut.is_some());
+
+        let brand_upload_files: Vec<_> =
+            std::fs::read_dir(dir.join("brands_media").join("solaris-default"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+        assert_eq!(brand_upload_files.len(), 1);
+        assert!(
+            !brand_upload_files[0]
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".bin"),
+            "unknown non-file multipart fields must not write .bin files"
+        );
+
+        // 3. Brand multipart upload with ONLY unknown non-file field writes nothing and adds 0 assets.
+        let unknown_only_body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"stray_field\"\r\n\r\n\
+             just-text\r\n\
+             --{boundary}--\r\n"
+        );
+        let brand_noop_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(unknown_only_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(brand_noop_res.status(), StatusCode::OK);
+        let brand_after_noop: BrandPlaybook = serde_json::from_slice(
+            &axum::body::to_bytes(brand_noop_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(brand_after_noop.reference_media.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_media_ingestion_local_json_415_and_413_caps_on_both_routes() {
+        let (app, dir) = test_app("shared_ingest_json_limits", None);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"ingest_json"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Local JSON path import on both routes preserves role_hint and notes.
+        let sample_img = dir.join("style_frame.png");
+        std::fs::write(&sample_img, b"fake-png").unwrap();
+
+        let proj_json = serde_json::json!({
+            "paths": [{ "path": sample_img.to_string_lossy(), "role_hint": "b_roll" }]
+        })
+        .to_string();
+        let proj_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/media/import", created.id))
+                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                    .body(Body::from(proj_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proj_res.status(), StatusCode::OK);
+        let proj_assets: Vec<solaris_core_ir::MediaAsset> = serde_json::from_slice(
+            &axum::body::to_bytes(proj_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proj_assets.len(), 1);
+        assert_eq!(proj_assets[0].name, "style_frame.png");
+        assert_eq!(proj_assets[0].role_hint, "b_roll");
+
+        let brand_json = serde_json::json!({
+            "paths": [{ "path": sample_img.to_string_lossy() }],
+            "notes": "Key art reference"
+        })
+        .to_string();
+        let brand_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                    .body(Body::from(brand_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(brand_res.status(), StatusCode::OK);
+        let updated_brand: BrandPlaybook = serde_json::from_slice(
+            &axum::body::to_bytes(brand_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated_brand.reference_media.len(), 1);
+        assert_eq!(updated_brand.reference_media[0].name, "style_frame.png");
+        assert_eq!(updated_brand.reference_media[0].notes, "Key art reference");
+
+        // 2. 415 UNSUPPORTED_MEDIA_TYPE on both routes.
+        for uri in [
+            format!("/api/v1/projects/{}/media/import", created.id),
+            "/api/v1/brands/solaris-default/media".to_string(),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(&uri)
+                        .header(header::CONTENT_TYPE, "text/plain")
+                        .body(Body::from(r#"{"paths":[]}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "uri={uri}"
+            );
+        }
+
+        // 3. 413 PAYLOAD_TOO_LARGE when JSON body exceeds shared 2 MiB limit on both routes.
+        let oversized_json = format!(
+            r#"{{"paths":[],"notes":"{}"}}"#,
+            "x".repeat(media::MAX_JSON_IMPORT_BYTES + 64)
+        );
+        for uri in [
+            format!("/api/v1/projects/{}/media/import", created.id),
+            "/api/v1/brands/solaris-default/media".to_string(),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(&uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(oversized_json.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE, "uri={uri}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_media_ingestion_rolls_back_uploaded_files_on_multipart_error() {
+        let (app, dir) = test_app("shared_ingest_rollback", None);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"ingest_rollback"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // First file completes and is written to disk; second part is truncated without closing boundary.
+        let boundary = "----SolarisRollbackBoundary";
+        let truncated_body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"first.png\"\r\n\
+             Content-Type: image/png\r\n\r\n\
+             first-file-bytes\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"second.png\"\r\n\
+             Content-Type: image/png\r\n\r\n\
+             partial-second-file-without-end-boundary"
+        );
+
+        let proj_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/media/import", created.id))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(truncated_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proj_res.status(), StatusCode::BAD_REQUEST);
+
+        let proj_uploads_dir = dir.join("uploads").join(&created.id);
+        let remaining_proj_files = std::fs::read_dir(&proj_uploads_dir)
+            .map(|rd| rd.filter_map(|e| e.ok()).count())
+            .unwrap_or(0);
+        assert_eq!(
+            remaining_proj_files, 0,
+            "UploadedFilesGuard must unlink earlier files when a later multipart field fails on project route"
+        );
+
+        let brand_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(truncated_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(brand_res.status(), StatusCode::BAD_REQUEST);
+
+        let brand_uploads_dir = dir.join("brands_media").join("solaris-default");
+        let remaining_brand_files = std::fs::read_dir(&brand_uploads_dir)
+            .map(|rd| rd.filter_map(|e| e.ok()).count())
+            .unwrap_or(0);
+        assert_eq!(
+            remaining_brand_files, 0,
+            "UploadedFilesGuard must unlink earlier files when a later multipart field fails on brand route"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
