@@ -8,6 +8,7 @@ import {
   stepColorWheelByKey,
 } from "../../lib/studioAccessibility";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { SolarNumericInput } from "../ui/SolarNumericInput";
 
 interface ColorWheelControlProps {
   label: string;
@@ -225,9 +226,9 @@ export function ColorWheelControl({
               >
                 {short}
               </label>
-              <input
+              <SolarNumericInput
                 id={inputId}
-                type="number"
+                density="compact"
                 step="0.01"
                 min={COLOR_WHEEL_MIN}
                 max={COLOR_WHEEL_MAX}
@@ -270,7 +271,6 @@ export function ColorWheelControl({
                     onCommit?.(latestRef.current);
                   }
                 }}
-                className="solaris-target-24 h-6 w-full min-w-0 rounded border border-border-control bg-carbono/90 px-1 text-right text-[9px] tabular-nums text-areia focus:border-laranja-criacao focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
               />
             </div>
           );
