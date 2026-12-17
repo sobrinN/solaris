@@ -1,5 +1,5 @@
 import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Captions, Loader2, Lock, Plus, RotateCcw, Volume2, VolumeX } from "lucide-react";
+import { Captions, LoaderCircle, Lock, Plus, RotateCcw, TriangleAlert, Volume2, VolumeX } from "lucide-react";
 import type {
   AudioSettings,
   CaptionBlock,
@@ -26,8 +26,12 @@ import {
 } from "../../lib/colorLooks";
 import {
   CAPTION_PRESETS,
+  formatHighpassHz,
   getCaptionFontOptions,
+  normalizeHighpassHz,
+  normalizePresenceDb,
   resolveCaptionFontForPreset,
+  resolveColorEffectValue,
   resolveSelectedCaptionFont,
   SLIDER_COMMIT_KEYS,
 } from "../../lib/inspectorConstants";
@@ -43,6 +47,7 @@ import { CompactTabButton } from "../ui/CompactTabButton";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 import { SolarField } from "../ui/SolarField";
+import { SolarNumericInput } from "../ui/SolarNumericInput";
 import { SolarSelect } from "../ui/SolarSelect";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
@@ -155,6 +160,250 @@ const TIMING_FIELD_LABELS: Record<TimingField, string> = {
   duration: "Duration",
   source_in: "Trim In",
 };
+
+type AudioSliderSpec =
+  | {
+      field: "gain_db" | "duck_target_db" | "fade_in_sec" | "fade_out_sec";
+      label: string;
+      min: number;
+      max: number;
+      step: number;
+    }
+  | {
+      field: "highpass_hz" | "presence_db";
+      label: string;
+      min: number;
+      max: number;
+      step: number;
+      normalize: (val: number) => number | null;
+      formatValue?: (val: number | null | undefined) => string;
+    };
+
+const AUDIO_SLIDER_SPECS: readonly AudioSliderSpec[] = [
+  { field: "gain_db", label: "Gain dB", min: -48, max: 12, step: 0.5 },
+  { field: "duck_target_db", label: "Duck dB", min: -36, max: -6, step: 1 },
+  { field: "fade_in_sec", label: "Fade In", min: 0, max: 3, step: 0.05 },
+  { field: "fade_out_sec", label: "Fade Out", min: 0, max: 3, step: 0.05 },
+  {
+    field: "highpass_hz",
+    label: "HPF Hz",
+    min: 0,
+    max: 200,
+    step: 5,
+    normalize: normalizeHighpassHz,
+    formatValue: formatHighpassHz,
+  },
+  {
+    field: "presence_db",
+    label: "3kHz dB",
+    min: -6,
+    max: 6,
+    step: 0.5,
+    normalize: normalizePresenceDb,
+  },
+];
+
+function applyAudioSliderValue(
+  audio: AudioSettings,
+  spec: AudioSliderSpec,
+  val: number,
+): AudioSettings {
+  if ("normalize" in spec) {
+    return { ...audio, [spec.field]: spec.normalize(val) };
+  }
+  return { ...audio, [spec.field]: val };
+}
+
+function AudioSliderRow({
+  spec,
+  audio,
+  onDraft,
+  onCommit,
+  onBlurCommit,
+}: {
+  spec: AudioSliderSpec;
+  audio: AudioSettings;
+  onDraft: (next: AudioSettings) => void;
+  onCommit: (next: AudioSettings) => void;
+  onBlurCommit: () => void;
+}) {
+  const { label, min, max, step } = spec;
+  const rawValue = audio[spec.field];
+  const clampedValue = Math.max(min, Math.min(max, rawValue ?? 0));
+  const displayValue =
+    "formatValue" in spec && spec.formatValue
+      ? spec.formatValue(rawValue)
+      : (rawValue ?? 0).toFixed(1);
+  return (
+    <label className="flex items-center gap-2">
+      <span className="w-14 text-areia/60">{label}</span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={clampedValue}
+        onChange={(e) => {
+          const val = parseFloat(e.target.value);
+          if (!Number.isFinite(val)) return;
+          onDraft(applyAudioSliderValue(audio, spec, val));
+        }}
+        onPointerUp={(e) => {
+          const val = parseFloat(e.currentTarget.value);
+          if (!Number.isFinite(val)) return;
+          onCommit(applyAudioSliderValue(audio, spec, val));
+        }}
+        onKeyUp={(e) => {
+          if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
+          const val = parseFloat(e.currentTarget.value);
+          if (!Number.isFinite(val)) return;
+          onCommit(applyAudioSliderValue(audio, spec, val));
+        }}
+        onBlur={onBlurCommit}
+        className="solaris-slider solaris-slider--gold flex-1 cursor-pointer"
+      />
+      <span className="w-10 text-right tabular-nums text-areia/80">
+        {displayValue}
+      </span>
+    </label>
+  );
+}
+
+type ColorGradeSliderField =
+  | "temp"
+  | "tint"
+  | "contrast"
+  | "saturation"
+  | "exposure"
+  | "brightness"
+  | "vignette"
+  | "grain";
+
+interface ColorGradeSliderSpec {
+  field: ColorGradeSliderField;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  neutral: number;
+  resolveValue?: (grade: ColorGrade, effectiveGrade: ColorGrade) => number;
+}
+
+const COLOR_GRADE_SLIDER_SPECS: readonly ColorGradeSliderSpec[] = [
+  { field: "temp", label: "Temp", min: -1, max: 1, step: 0.02, neutral: 0 },
+  { field: "tint", label: "Tint", min: -1, max: 1, step: 0.02, neutral: 0 },
+  { field: "contrast", label: "Contrast", min: 0.4, max: 1.6, step: 0.02, neutral: 1 },
+  { field: "saturation", label: "Saturation", min: 0, max: 2, step: 0.02, neutral: 1 },
+  { field: "exposure", label: "Exposure", min: -1, max: 1, step: 0.02, neutral: 0 },
+  { field: "brightness", label: "Brightness", min: -0.5, max: 0.5, step: 0.01, neutral: 0 },
+  {
+    field: "vignette",
+    label: "Vignette",
+    min: 0,
+    max: 1,
+    step: 0.02,
+    neutral: 0,
+    resolveValue: (grade, effectiveGrade) =>
+      resolveColorEffectValue(grade, effectiveGrade, "vignette"),
+  },
+  {
+    field: "grain",
+    label: "Grain",
+    min: 0,
+    max: 1,
+    step: 0.02,
+    neutral: 0,
+    resolveValue: (grade, effectiveGrade) =>
+      resolveColorEffectValue(grade, effectiveGrade, "grain"),
+  },
+];
+
+function ColorGradeSliderRow({
+  spec,
+  grade,
+  effectiveGrade,
+  idPrefix,
+  onPreviewGrade,
+  onCommitGrade,
+}: {
+  spec: ColorGradeSliderSpec;
+  grade: ColorGrade;
+  effectiveGrade: ColorGrade;
+  idPrefix: string;
+  onPreviewGrade: (next: ColorGrade) => void;
+  onCommitGrade: (next: ColorGrade) => void;
+}) {
+  const { field, label, min, max, step, neutral } = spec;
+  const val = spec.resolveValue
+    ? spec.resolveValue(grade, effectiveGrade)
+    : (grade[field] ?? neutral);
+  const isChanged = Math.abs(val - neutral) > 0.005;
+  const trackBg = sliderTrackGradient(val, min, max, neutral);
+  const sliderId = `${idPrefix}-color-${field}`;
+  const handleReset = () => {
+    const next = { ...grade, [field]: neutral };
+    onPreviewGrade(next);
+    onCommitGrade(next);
+  };
+  return (
+    <div className="flex items-center gap-1.5 text-caption">
+      <label
+        htmlFor={sliderId}
+        onDoubleClick={handleReset}
+        title="Double-click label to reset"
+        className="w-14 shrink-0 cursor-pointer select-none text-2xs text-areia/65 hover:text-areia"
+      >
+        {label}
+      </label>
+      <input
+        id={sliderId}
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={val}
+        style={{ "--slider-track": trackBg } as React.CSSProperties}
+        onChange={(e) =>
+          onPreviewGrade({
+            ...grade,
+            [field]: parseFloat(e.target.value),
+          })
+        }
+        onPointerUp={(e) =>
+          onCommitGrade({
+            ...grade,
+            [field]: parseFloat(e.currentTarget.value),
+          })
+        }
+        onKeyUp={(e) => {
+          if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
+          onCommitGrade({
+            ...grade,
+            [field]: parseFloat(e.currentTarget.value),
+          });
+        }}
+        className="solaris-slider min-w-0 flex-1 cursor-pointer"
+      />
+      <span
+        className={`w-8 shrink-0 text-right tabular-nums text-2xs ${
+          isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
+        }`}
+      >
+        {val.toFixed(2)}
+      </span>
+      <CompactIconButton
+        shape="pill"
+        aria-label={`Reset ${label}`}
+        title={`Reset ${label}`}
+        disabled={!isChanged}
+        onClick={handleReset}
+        className="border border-areia/10 bg-carbono/80 text-areia/60 hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
+      >
+        <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
+      </CompactIconButton>
+    </div>
+  );
+}
 
 export const InspectorPanel = memo(function InspectorPanel({
   client,
@@ -825,45 +1074,34 @@ export const InspectorPanel = memo(function InspectorPanel({
                   >
                     {label}
                   </span>
-                  <div className="relative">
-                    <input
-                      type="number"
-                      step="0.1"
-                      min={minVal}
-                      disabled={selectedClipLocked}
-                      aria-label={`${label} seconds`}
-                      value={timingDrafts[field]}
-                      onFocus={() => {
-                        editingTimingFieldRef.current = field;
-                        setActiveTimingField(field);
-                      }}
-                      onChange={(e) =>
-                        setTimingDrafts((prev) => ({ ...prev, [field]: e.target.value }))
-                      }
-                      onBlur={(e) => {
+                  <SolarNumericInput
+                    density="default"
+                    step="0.1"
+                    min={minVal}
+                    disabled={selectedClipLocked}
+                    aria-label={`${label} seconds`}
+                    value={timingDrafts[field]}
+                    active={isActive}
+                    suffix="s"
+                    onFocus={() => {
+                      editingTimingFieldRef.current = field;
+                      setActiveTimingField(field);
+                    }}
+                    onChange={(e) =>
+                      setTimingDrafts((prev) => ({ ...prev, [field]: e.target.value }))
+                    }
+                    onBlur={(e) => {
+                      editingTimingFieldRef.current = null;
+                      commitTimingField(field, e.currentTarget.value);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
                         editingTimingFieldRef.current = null;
                         commitTimingField(field, e.currentTarget.value);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          editingTimingFieldRef.current = null;
-                          commitTimingField(field, e.currentTarget.value);
-                        }
-                      }}
-                      className={`tabular-nums w-full rounded-lg border bg-carbono py-1 pr-4 pl-2 text-caption text-areia outline-none transition-colors disabled:opacity-45 motion-reduce:transition-none ${
-                        isActive
-                          ? "border-laranja-criacao/65 focus:border-laranja-criacao"
-                          : "border-border-control focus:border-laranja-criacao"
-                      }`}
-                    />
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2 text-3xs text-text-muted"
-                    >
-                      s
-                    </span>
-                  </div>
+                      }
+                    }}
+                  />
                 </label>
               );
             })}
@@ -905,7 +1143,7 @@ export const InspectorPanel = memo(function InspectorPanel({
 
           {gfxLintIssues.length > 0 && (
             <div className="flex items-start gap-1.5 rounded-lg border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-2 py-1.5 text-2xs text-areia/85">
-              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amarelo-ideias" />
+              <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0 text-amarelo-ideias" />
               <span>{gfxLintIssues[0].message}</span>
             </div>
           )}
@@ -1195,156 +1433,23 @@ export const InspectorPanel = memo(function InspectorPanel({
             </div>
           </div>
           <div className="space-y-0 text-2xs">
-            {(
-              [
-                ["gain_db", "Gain dB", -48, 12, 0.5],
-                ["duck_target_db", "Duck dB", -36, -6, 1],
-                ["fade_in_sec", "Fade In", 0, 3, 0.05],
-                ["fade_out_sec", "Fade Out", 0, 3, 0.05],
-              ] as const
-            ).map(([field, label, min, max, step]) => (
-              <label key={field} className="flex items-center gap-2">
-                <span className="w-14 text-areia/60">{label}</span>
-                <input
-                  type="range"
-                  min={min}
-                  max={max}
-                  step={step}
-                  value={Math.max(min, Math.min(max, effectiveAudio[field]))}
-                  onChange={(e) => {
-                    const val = parseFloat(e.target.value);
-                    if (!Number.isFinite(val)) return;
-                    editingAudioRef.current = true;
-                    setAudioDraft({
-                      ...effectiveAudio,
-                      [field]: val,
-                    });
-                  }}
-                  onPointerUp={(e) => {
-                    const val = parseFloat(e.currentTarget.value);
-                    if (!Number.isFinite(val)) return;
-                    commitAudio({
-                      ...effectiveAudio,
-                      [field]: val,
-                    });
-                  }}
-                  onKeyUp={(e) => {
-                    if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                    const val = parseFloat(e.currentTarget.value);
-                    if (!Number.isFinite(val)) return;
-                    commitAudio({
-                      ...effectiveAudio,
-                      [field]: val,
-                    });
-                  }}
-                  onBlur={() => {
-                    if (editingAudioRef.current) {
-                      commitAudio(effectiveAudio);
-                    }
-                  }}
-                  className="solaris-slider solaris-slider--gold flex-1 cursor-pointer"
-                />
-                <span className="w-10 text-right tabular-nums text-areia/80">
-                  {effectiveAudio[field].toFixed(1)}
-                </span>
-              </label>
+            {AUDIO_SLIDER_SPECS.map((spec) => (
+              <AudioSliderRow
+                key={spec.field}
+                spec={spec}
+                audio={effectiveAudio}
+                onDraft={(next) => {
+                  editingAudioRef.current = true;
+                  setAudioDraft(next);
+                }}
+                onCommit={commitAudio}
+                onBlurCommit={() => {
+                  if (editingAudioRef.current) {
+                    commitAudio(effectiveAudio);
+                  }
+                }}
+              />
             ))}
-
-            {/* Highpass Rumble Cleanup (Hz) */}
-            <label className="flex items-center gap-2">
-              <span className="w-14 text-areia/60">HPF Hz</span>
-              <input
-                type="range"
-                min={0}
-                max={200}
-                step={5}
-                value={Math.max(0, Math.min(200, effectiveAudio.highpass_hz ?? 0))}
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value);
-                  if (!Number.isFinite(val)) return;
-                  editingAudioRef.current = true;
-                  setAudioDraft({
-                    ...effectiveAudio,
-                    highpass_hz: val <= 0 ? null : val,
-                  });
-                }}
-                onPointerUp={(e) => {
-                  const val = parseFloat(e.currentTarget.value);
-                  if (!Number.isFinite(val)) return;
-                  commitAudio({
-                    ...effectiveAudio,
-                    highpass_hz: val <= 0 ? null : val,
-                  });
-                }}
-                onKeyUp={(e) => {
-                  if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                  const val = parseFloat(e.currentTarget.value);
-                  if (!Number.isFinite(val)) return;
-                  commitAudio({
-                    ...effectiveAudio,
-                    highpass_hz: val <= 0 ? null : val,
-                  });
-                }}
-                onBlur={() => {
-                  if (editingAudioRef.current) {
-                    commitAudio(effectiveAudio);
-                  }
-                }}
-                className="solaris-slider solaris-slider--gold flex-1 cursor-pointer"
-              />
-              <span className="w-10 text-right tabular-nums text-areia/80">
-                {effectiveAudio.highpass_hz && effectiveAudio.highpass_hz > 0
-                  ? `${Math.round(effectiveAudio.highpass_hz)}`
-                  : "Off"}
-              </span>
-            </label>
-
-            {/* Vocal Presence Boost/Cut (~3 kHz, dB) */}
-            <label className="flex items-center gap-2">
-              <span className="w-14 text-areia/60">3kHz dB</span>
-              <input
-                type="range"
-                min={-6}
-                max={6}
-                step={0.5}
-                value={Math.max(-6, Math.min(6, effectiveAudio.presence_db ?? 0))}
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value);
-                  if (!Number.isFinite(val)) return;
-                  editingAudioRef.current = true;
-                  setAudioDraft({
-                    ...effectiveAudio,
-                    presence_db: Math.abs(val) < 0.05 ? null : val,
-                  });
-                }}
-                onPointerUp={(e) => {
-                  const val = parseFloat(e.currentTarget.value);
-                  if (!Number.isFinite(val)) return;
-                  commitAudio({
-                    ...effectiveAudio,
-                    presence_db: Math.abs(val) < 0.05 ? null : val,
-                  });
-                }}
-                onKeyUp={(e) => {
-                  if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                  const val = parseFloat(e.currentTarget.value);
-                  if (!Number.isFinite(val)) return;
-                  commitAudio({
-                    ...effectiveAudio,
-                    presence_db: Math.abs(val) < 0.05 ? null : val,
-                  });
-                }}
-                onBlur={() => {
-                  if (editingAudioRef.current) {
-                    commitAudio(effectiveAudio);
-                  }
-                }}
-                className="solaris-slider solaris-slider--gold flex-1 cursor-pointer"
-              />
-              <span className="w-10 text-right tabular-nums text-areia/80">
-                {(effectiveAudio.presence_db ?? 0).toFixed(1)}
-              </span>
-            </label>
           </div>
         </div>
       )}
@@ -1689,160 +1794,17 @@ export const InspectorPanel = memo(function InspectorPanel({
         </div>
 
         <div className="space-y-0 rounded-lg border border-areia/[0.07] bg-void/55 px-2 py-1">
-          {(
-            [
-              ["temp", "Temp", -1, 1, 0.02, 0],
-              ["tint", "Tint", -1, 1, 0.02, 0],
-              ["contrast", "Contrast", 0.4, 1.6, 0.02, 1],
-              ["saturation", "Saturation", 0, 2, 0.02, 1],
-              ["exposure", "Exposure", -1, 1, 0.02, 0],
-              ["brightness", "Brightness", -0.5, 0.5, 0.01, 0],
-            ] as const
-          ).map(([field, label, min, max, step, neutral]) => {
-            const val = grade[field] ?? neutral;
-            const isChanged = Math.abs(val - neutral) > 0.005;
-            const trackBg = sliderTrackGradient(val, min, max, neutral);
-            const sliderId = `${colorSliderIdPrefix}-color-${field}`;
-            const handleReset = () => {
-              const next = { ...grade, [field]: neutral };
-              onPreviewGrade(next);
-              onCommitGrade(next);
-            };
-            return (
-              <div key={field} className="flex items-center gap-1.5 text-caption">
-                <label
-                  htmlFor={sliderId}
-                  onDoubleClick={handleReset}
-                  title="Double-click label to reset"
-                  className="w-14 shrink-0 cursor-pointer select-none text-2xs text-areia/65 hover:text-areia"
-                >
-                  {label}
-                </label>
-                <input
-                  id={sliderId}
-                  type="range"
-                  min={min}
-                  max={max}
-                  step={step}
-                  value={val}
-                  style={{ "--slider-track": trackBg } as React.CSSProperties}
-                  onChange={(e) =>
-                    onPreviewGrade({
-                      ...grade,
-                      [field]: parseFloat(e.target.value),
-                    })
-                  }
-                  onPointerUp={(e) =>
-                    onCommitGrade({
-                      ...grade,
-                      [field]: parseFloat(e.currentTarget.value),
-                    })
-                  }
-                  onKeyUp={(e) => {
-                    if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                    onCommitGrade({
-                      ...grade,
-                      [field]: parseFloat(e.currentTarget.value),
-                    });
-                  }}
-                  className="solaris-slider min-w-0 flex-1 cursor-pointer"
-                />
-                <span
-                  className={`w-8 shrink-0 text-right tabular-nums text-2xs ${
-                    isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
-                  }`}
-                >
-                  {val.toFixed(2)}
-                </span>
-                <CompactIconButton
-                  shape="pill"
-                  aria-label={`Reset ${label}`}
-                  title={`Reset ${label}`}
-                  disabled={!isChanged}
-                  onClick={handleReset}
-                  className="border border-areia/10 bg-carbono/80 text-areia/60 hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
-                >
-                  <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
-                </CompactIconButton>
-              </div>
-            );
-          })}
-
-          {(
-            [
-              ["vignette", "Vignette"],
-              ["grain", "Grain"],
-            ] as const
-          ).map(([field, label]) => {
-            const rawVal = grade[field] ?? 0;
-            const val = rawVal > 0.001 ? rawVal : (effectiveGrade[field] ?? 0);
-            const isChanged = Math.abs(val) > 0.005;
-            const trackBg = sliderTrackGradient(val, 0, 1, 0);
-            const sliderId = `${colorSliderIdPrefix}-color-${field}`;
-            const handleReset = () => {
-              const next = { ...grade, [field]: 0 };
-              onPreviewGrade(next);
-              onCommitGrade(next);
-            };
-            return (
-              <div key={field} className="flex items-center gap-1.5 text-caption">
-                <label
-                  htmlFor={sliderId}
-                  onDoubleClick={handleReset}
-                  title="Double-click label to reset"
-                  className="w-14 shrink-0 cursor-pointer select-none text-2xs text-areia/65 hover:text-areia"
-                >
-                  {label}
-                </label>
-                <input
-                  id={sliderId}
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.02}
-                  value={val}
-                  style={{ "--slider-track": trackBg } as React.CSSProperties}
-                  onChange={(e) =>
-                    onPreviewGrade({
-                      ...grade,
-                      [field]: parseFloat(e.target.value),
-                    })
-                  }
-                  onPointerUp={(e) =>
-                    onCommitGrade({
-                      ...grade,
-                      [field]: parseFloat(e.currentTarget.value),
-                    })
-                  }
-                  onKeyUp={(e) => {
-                    if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                    onCommitGrade({
-                      ...grade,
-                      [field]: parseFloat(e.currentTarget.value),
-                    });
-                  }}
-                  className="solaris-slider min-w-0 flex-1 cursor-pointer"
-                />
-                <span
-                  className={`w-8 shrink-0 text-right tabular-nums text-2xs ${
-                    isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
-                  }`}
-                >
-                  {val.toFixed(2)}
-                </span>
-                <CompactIconButton
-                  shape="pill"
-                  aria-label={`Reset ${label}`}
-                  title={`Reset ${label}`}
-                  disabled={!isChanged}
-                  onClick={handleReset}
-                  className="border border-areia/10 bg-carbono/80 text-areia/60 hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
-                >
-                  <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
-                </CompactIconButton>
-              </div>
-            );
-          })}
+          {COLOR_GRADE_SLIDER_SPECS.map((spec) => (
+            <ColorGradeSliderRow
+              key={spec.field}
+              spec={spec}
+              grade={grade}
+              effectiveGrade={effectiveGrade}
+              idPrefix={colorSliderIdPrefix}
+              onPreviewGrade={onPreviewGrade}
+              onCommitGrade={onCommitGrade}
+            />
+          ))}
 
           {hasBrandLut && (
             <label className="flex items-center gap-2 text-caption">
@@ -1961,7 +1923,7 @@ export const InspectorPanel = memo(function InspectorPanel({
             className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-track-t1/45 bg-track-t1/15 px-3 text-caption font-semibold text-areia transition-colors hover:bg-track-t1/25 disabled:opacity-45 motion-reduce:transition-none"
           >
             {autoCaptionsBusy ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+              <LoaderCircle className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
             ) : (
               <Captions className="h-3.5 w-3.5 text-amarelo-ideias" />
             )}

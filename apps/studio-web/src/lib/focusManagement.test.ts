@@ -139,6 +139,28 @@ describe("focusManagement", () => {
     assert.equal(restoreFocus(null), false);
   });
 
+  it("falls back to first focusable in panel or adjacent control when prior button unmounts", () => {
+    const removedDeleteBtn = new MockElement({ connected: false });
+    const remainingProjectBtn = new MockElement();
+    const panel = new MockElement({
+      attrs: { tabindex: "-1" },
+      tabIndex: -1,
+      children: [remainingProjectBtn],
+    });
+
+    const restored = restoreFocus(removedDeleteBtn as unknown as HTMLElement);
+    assert.equal(restored, false);
+    const fallback = focusFirstInContainer(panel as unknown as HTMLElement);
+    assert.equal(fallback, remainingProjectBtn as unknown as HTMLElement);
+    assert.equal(remainingProjectBtn.focused, true);
+
+    const unmountedTrigger = new MockElement({ connected: false });
+    const adjacentHeaderBtn = new MockElement();
+    assert.equal(restoreFocus(unmountedTrigger as unknown as HTMLElement), false);
+    assert.equal(restoreFocus(adjacentHeaderBtn as unknown as HTMLElement), true);
+    assert.equal(adjacentHeaderBtn.focused, true);
+  });
+
   it("restoreFocusAfterRemoval follows candidate order, skips disconnected/disabled/inert nodes, and supports tabindex=-1 fallbacks", () => {
     const disconnected = new MockElement({ connected: false });
     const disabled = new MockElement({ attrs: { disabled: "" } });

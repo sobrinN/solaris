@@ -46,7 +46,7 @@ import {
   compileWorkspaceBoundaryIndex,
   createPlayheadStore,
 } from "../../lib/playheadStore";
-import { computeStudioGridLayout } from "../../lib/studioLayout";
+import { areScopesVisible, computeStudioGridLayout } from "../../lib/studioLayout";
 import {
   isReducedMotionPreferred,
   nextSwarmCursorPreference,
@@ -303,7 +303,12 @@ export function StudioWorkspace({
     w: number;
     h: number;
     viewportW: number;
-  }>({ w: 0, h: 0, viewportW: 0 });
+  }>(() => ({
+    w: 0,
+    h: 0,
+    viewportW: typeof window !== "undefined" ? window.innerWidth : 0,
+  }));
+  const scopesVisible = areScopesVisible(scopesOpen, studioGridSize.viewportW);
   const scopesRef = useRef<BroadcastScopesHandle | null>(null);
   const audioEngineRef = useRef<SolarisAudioEngine | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -646,9 +651,9 @@ export function StudioWorkspace({
     playheadStore,
   ]);
 
-  // Sample real Web Audio AnalyserNode levels during playback and push imperatively to BroadcastScopes
+  // Sample real Web Audio AnalyserNode levels during playback only when scopes are visible
   useEffect(() => {
-    if (!isPlaying) {
+    if (!isPlaying || !scopesVisible) {
       scopesRef.current?.setLiveMeters(null);
       return;
     }
@@ -657,7 +662,7 @@ export function StudioWorkspace({
       if (levels) scopesRef.current?.setLiveMeters(levels);
     }, 90);
     return () => clearInterval(timer);
-  }, [isPlaying]);
+  }, [isPlaying, scopesVisible]);
 
   const activityLog = useMemo<ActivityEntry[]>(() => {
     const fromProject: ActivityEntry[] = (project.activity_log ?? []).map(
@@ -2509,7 +2514,11 @@ export function StudioWorkspace({
               brandTokens={fallbackTokens}
               brandFontCss={brandFontCss}
               brandLut={brandLut}
-              onPixelFrame={handlePixelFrame}
+              onPixelFrame={
+                scopesVisible && viewerMode === "program"
+                  ? handlePixelFrame
+                  : undefined
+              }
             />
           </div>
           {viewerMode === "source" && project.media_pool.length > 0 && (
@@ -2535,8 +2544,8 @@ export function StudioWorkspace({
           )}
         </div>
 
-        {/* Optional Broadcast Scopes Column (toggleable on xl+) */}
-        {scopesOpen && (
+        {/* Optional Broadcast Scopes Column (mounted only when visible on xl+) */}
+        {scopesVisible && (
           <div className="hidden min-h-0 xl:block">
             <BroadcastScopes
               scopesRef={scopesRef}
