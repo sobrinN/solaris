@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
+import { memo, useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { Activity } from "lucide-react";
 import type { ColorGrade } from "@solaris/engine-client";
 import type { LiveAudioLevels } from "../../lib/audioEngine";
@@ -62,7 +62,7 @@ function buildWaveformCache(w: number, h: number): ScopeRenderCache | null {
     gCtx.lineTo(w - WAVEFORM_PAD_R, y);
     gCtx.stroke();
     if (ire === "50") gCtx.setLineDash([]);
-    gCtx.fillStyle = "rgba(247,245,239,0.38)";
+    gCtx.fillStyle = "#968f86";
     gCtx.fillText(ire, WAVEFORM_PAD_L - 5, y);
   }
 
@@ -173,7 +173,7 @@ interface BroadcastScopesProps {
   musicLevelPct?: number;
 }
 
-export function BroadcastScopes({
+export const BroadcastScopes = memo(function BroadcastScopes({
   scopesRef,
   grade,
   playheadStore,
@@ -425,4 +425,4 @@ export function BroadcastScopes({
       </div>
     </div>
   );
-}
+});

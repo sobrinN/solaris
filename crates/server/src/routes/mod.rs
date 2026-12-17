@@ -4043,4 +4043,1022 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preview_compare_reference_s3_avoids_fetching_unrelated_assets() {
+        use solaris_core_ir::{
+            AspectPreset, BrandPlaybook, BrandReferenceAsset, BrandReferenceKind, MediaAsset,
+            MediaIntelligenceManifest, MediaKind, Project,
+        };
+        use solaris_media_engine::S3StorageConfig;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, SystemTime};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let png_bytes = solaris_media_engine::encode_png_rgba(4, 4, &[42u8; 4 * 4 * 4]).unwrap();
+
+        let mut initial_objects: HashMap<String, Vec<u8>> = HashMap::new();
+        for i in 0..8 {
+            initial_objects.insert(
+                format!("/solaris-media/studio/uploads/p1/unrelated_pool_{i}.png"),
+                png_bytes.clone(),
+            );
+        }
+        for i in 0..4 {
+            initial_objects.insert(
+                format!("/solaris-media/studio/brands_media/b1/unrelated_brand_{i}.png"),
+                png_bytes.clone(),
+            );
+        }
+        initial_objects.insert(
+            "/solaris-media/studio/brands_media/b1/target_ref.png".to_string(),
+            png_bytes.clone(),
+        );
+        initial_objects.insert(
+            "/solaris-media/studio/uploads/p1/already_cached.png".to_string(),
+            png_bytes.clone(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = Arc::new(Mutex::new(initial_objects));
+        let get_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let store_bg = store.clone();
+        let gets_bg = get_paths.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let store_conn = store_bg.clone();
+                let gets_conn = gets_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let req_line = head.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").to_string();
+
+                    if method == "GET" {
+                        gets_conn.lock().unwrap().push(path.clone());
+                        let data = store_conn.lock().unwrap().get(&path).cloned();
+                        if let Some(bytes) = data {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&bytes).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_s3_compare_ref_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("projects")).unwrap();
+        std::fs::create_dir_all(dir.join("brands")).unwrap();
+        std::fs::create_dir_all(dir.join("uploads").join("p1")).unwrap();
+
+        // Pre-populate one unrelated cached file in .s3-cache with an older mtime
+        let cached_unrelated = dir
+            .join(".s3-cache")
+            .join("studio")
+            .join("uploads")
+            .join("p1")
+            .join("already_cached.png");
+        std::fs::create_dir_all(cached_unrelated.parent().unwrap()).unwrap();
+        std::fs::write(&cached_unrelated, &png_bytes).unwrap();
+        let old_mtime = SystemTime::now() - Duration::from_secs(300);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cached_unrelated)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let recorded_old_mtime = std::fs::metadata(&cached_unrelated)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        // Local file inside uploads/ (allowed_reference_dirs)
+        let local_upload = dir.join("uploads").join("p1").join("local_upload.png");
+        std::fs::write(&local_upload, &png_bytes).unwrap();
+
+        // Unregistered file directly in workspace root (not in allowed_reference_dirs, media_pool, or brand_refs)
+        let unregistered_ws_file = dir.join("unregistered.png");
+        std::fs::write(&unregistered_ws_file, &png_bytes).unwrap();
+
+        // Build brand with multiple uncached remote references + the target reference
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.id = "s3-brand".to_string();
+        brand.reference_media.clear();
+        for i in 0..4 {
+            brand.reference_media.push(BrandReferenceAsset {
+                id: format!("br_unrelated_{i}"),
+                name: format!("unrelated_brand_{i}.png"),
+                path: format!("s3://solaris-media/studio/brands_media/b1/unrelated_brand_{i}.png"),
+                kind: BrandReferenceKind::StyleFrame,
+                notes: String::new(),
+                added_at: chrono::Utc::now(),
+                intelligence: MediaIntelligenceManifest::default(),
+            });
+        }
+        let target_s3_uri = "s3://solaris-media/studio/brands_media/b1/target_ref.png".to_string();
+        brand.reference_media.push(BrandReferenceAsset {
+            id: "br_target".to_string(),
+            name: "target_ref.png".to_string(),
+            path: target_s3_uri.clone(),
+            kind: BrandReferenceKind::StyleFrame,
+            notes: String::new(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        std::fs::write(
+            dir.join("brands").join("s3-brand.json"),
+            serde_json::to_string_pretty(&brand).unwrap(),
+        )
+        .unwrap();
+
+        // Build project with 8 uncached remote media_pool entries + 1 already-cached entry
+        let mut project = Project::new_default("s3_compare_ref", AspectPreset::Vertical9x16);
+        project.brand_playbook_id = "s3-brand".to_string();
+        if let Some(g1) = project.tracks.iter_mut().find(|t| t.id == "g1") {
+            g1.clips.push(Clip {
+                id: "c_gfx".to_string(),
+                label: "Preview Frame".to_string(),
+                start_sec: 0.0,
+                duration_sec: 2.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Gfx {
+                    gfx: solaris_core_ir::GfxInstance {
+                        asset_id: None,
+                        inline_html: Some(
+                            "<!doctype html><html><body style=\"margin:0;background:#111;\"></body></html>"
+                                .to_string(),
+                        ),
+                        props: serde_json::json!({}),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        }
+        project.media_pool.push(MediaAsset {
+            id: "m_cached".to_string(),
+            name: "already_cached.png".to_string(),
+            path: "s3://solaris-media/studio/uploads/p1/already_cached.png".to_string(),
+            kind: MediaKind::Image,
+            role_hint: String::new(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        for i in 0..8 {
+            let path = if i % 2 == 0 {
+                format!("s3://solaris-media/studio/uploads/p1/unrelated_pool_{i}.png")
+            } else {
+                format!("uploads/p1/unrelated_pool_{i}.png")
+            };
+            project.media_pool.push(MediaAsset {
+                id: format!("m_unrelated_{i}"),
+                name: format!("unrelated_pool_{i}.png"),
+                path,
+                kind: MediaKind::Image,
+                role_hint: String::new(),
+                added_at: chrono::Utc::now(),
+                intelligence: MediaIntelligenceManifest::default(),
+            });
+        }
+        std::fs::write(
+            dir.join("projects").join(format!("{}.json", project.id)),
+            serde_json::to_string_pretty(&project).unwrap(),
+        )
+        .unwrap();
+
+        let s3_cfg = S3StorageConfig {
+            bucket: "solaris-media".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: Some(format!("http://{addr}")),
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            session_token: None,
+            key_prefix: "studio".to_string(),
+            force_path_style: true,
+            timeout_secs: 30,
+            multipart_concurrency: 4,
+        };
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            allow_external_media_reads: false,
+            s3_config: Some(s3_cfg),
+            ..ServerConfig::default()
+        })
+        .expect("init S3-backed state");
+
+        // 1) Comparing against an uncached S3 brand reference must trigger at most 1 S3 GET (only for target_ref.png)
+        let res = solaris_agent_runtime::execute_tool(
+            &state,
+            "preview.compare_reference",
+            serde_json::json!({
+                "project_id": project.id,
+                "time_sec": 0.5,
+                "reference_path": target_s3_uri,
+            }),
+            solaris_core_ir::CommandMeta::default(),
+        )
+        .await
+        .expect("S3 brand reference comparison should succeed");
+        assert_eq!(res.structured["available"], true);
+
+        let gets_after_brand_ref = get_paths.lock().unwrap().clone();
+        assert_eq!(
+            gets_after_brand_ref,
+            vec!["/solaris-media/studio/brands_media/b1/target_ref.png".to_string()],
+            "must only GET the target reference and never fetch unrelated media_pool or brand_refs"
+        );
+
+        // Unrelated cached file's mtime must NOT be bumped by confinement scan
+        let mtime_after = std::fs::metadata(&cached_unrelated)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            mtime_after, recorded_old_mtime,
+            "confinement scan must not bump mtime of unrelated cached files"
+        );
+
+        // 2) Comparing against a local file in allowed_reference_dirs (uploads/) must trigger 0 S3 GETs
+        get_paths.lock().unwrap().clear();
+        let local_res = solaris_agent_runtime::execute_tool(
+            &state,
+            "preview.compare_reference",
+            serde_json::json!({
+                "project_id": project.id,
+                "time_sec": 0.5,
+                "reference_path": local_upload.to_string_lossy(),
+            }),
+            solaris_core_ir::CommandMeta::default(),
+        )
+        .await
+        .expect("local uploads/ reference comparison should succeed");
+        assert_eq!(local_res.structured["available"], true);
+        let gets_after_local = get_paths.lock().unwrap().clone();
+        assert!(
+            gets_after_local.is_empty(),
+            "local allowed_reference_dirs check must issue zero S3 GETs, got {gets_after_local:?}"
+        );
+
+        // 3) Unauthorized unregistered path must return REF_ACCESS_DENIED_ERR with 0 S3 GETs
+        get_paths.lock().unwrap().clear();
+        let denied = solaris_agent_runtime::execute_tool(
+            &state,
+            "preview.compare_reference",
+            serde_json::json!({
+                "project_id": project.id,
+                "time_sec": 0.5,
+                "reference_path": unregistered_ws_file.to_string_lossy(),
+            }),
+            solaris_core_ir::CommandMeta::default(),
+        )
+        .await
+        .expect_err("unregistered workspace file must be denied");
+        assert!(
+            denied
+                .to_string()
+                .contains("reference_path is not accessible or not permitted"),
+            "unexpected error: {denied}"
+        );
+        let gets_after_denied = get_paths.lock().unwrap().clone();
+        assert!(
+            gets_after_denied.is_empty(),
+            "denied path confinement scan must issue zero S3 GETs, got {gets_after_denied:?}"
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn brand_mutation_routes_invalidate_brand_font_cache() {
+        let dir = std::env::temp_dir().join(format!("solaris_brand_inv_{}", uuid::Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let app = build_router(state.clone());
+
+        let font_dir = dir.join("brands_media").join("inv-brand");
+        std::fs::create_dir_all(&font_dir).unwrap();
+        let font_a = font_dir.join("Alpha.ttf");
+        let font_b = font_dir.join("Beta.woff2");
+        std::fs::write(&font_a, b"alpha-font-bytes").unwrap();
+        std::fs::write(&font_b, b"beta-font-bytes").unwrap();
+
+        // 1) upsert_brand creates brand with Alpha.ttf
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.id = "inv-brand".to_string();
+        brand.name = "Invalidation Brand".to_string();
+        brand.reference_media = vec![solaris_core_ir::BrandReferenceAsset {
+            id: "font-alpha".to_string(),
+            name: "Alpha.ttf".to_string(),
+            kind: BrandReferenceKind::Font,
+            path: font_a.to_string_lossy().to_string(),
+            notes: String::new(),
+            added_at: Utc::now(),
+            intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+        }];
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&brand).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Prime cache
+        let fonts = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert_eq!(fonts.len(), 1);
+        assert_eq!(fonts[0].family, "Alpha");
+        assert_eq!(state.brand_font_disk_loads(), 1);
+
+        // Warm hit does not increment disk loads
+        let _ = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert_eq!(state.brand_font_disk_loads(), 1);
+
+        // 2) update_brand invalidates cache even when font list is unchanged
+        brand.name = "Invalidation Brand v2".to_string();
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PUT")
+                    .uri("/api/v1/brands/inv-brand")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&brand).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            2,
+            "update_brand must invalidate cached brand fonts"
+        );
+
+        // 3) upload_brand_media (JSON path import) adds Beta.woff2 and invalidates cache
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/inv-brand/media")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&serde_json::json!({
+                            "paths": [{ "path": font_b.to_string_lossy() }]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let updated: BrandPlaybook = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let beta_id = updated
+            .reference_media
+            .iter()
+            .find(|r| r.name == "Beta.woff2")
+            .expect("Beta.woff2 added")
+            .id
+            .clone();
+
+        let fonts = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert_eq!(fonts.len(), 2);
+        assert_eq!(fonts[1].family, "Beta");
+        assert_eq!(fonts[1].mime, "font/woff2");
+        assert_eq!(state.brand_font_disk_loads(), 4);
+
+        // 4) update_brand_media changes Beta kind away from Font and invalidates cache
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/brands/inv-brand/media/{beta_id}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"style_frame"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let fonts = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert_eq!(fonts.len(), 1);
+        assert_eq!(fonts[0].family, "Alpha");
+        assert_eq!(state.brand_font_disk_loads(), 5);
+
+        // 5) delete_brand_media removes Alpha and invalidates cache
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/brands/inv-brand/media/font-alpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let fonts = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert!(
+            fonts.is_empty(),
+            "delete_brand_media must invalidate cached fonts immediately"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preview_and_export_skip_brand_font_loads_without_active_overlays() {
+        let dir =
+            std::env::temp_dir().join(format!("solaris_overlay_gate_{}", uuid::Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let font_dir = dir.join("brands_media").join("gated-brand");
+        std::fs::create_dir_all(&font_dir).unwrap();
+        let font_path = font_dir.join("Heavy.ttf");
+        std::fs::write(&font_path, b"heavy-font-payload").unwrap();
+
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.id = "gated-brand".to_string();
+        brand.reference_media = vec![solaris_core_ir::BrandReferenceAsset {
+            id: "f-heavy".to_string(),
+            name: "Heavy.ttf".to_string(),
+            kind: BrandReferenceKind::Font,
+            path: font_path.to_string_lossy().to_string(),
+            notes: String::new(),
+            added_at: Utc::now(),
+            intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+        }];
+        state
+            .inner
+            .brands
+            .write()
+            .await
+            .insert(brand.id.clone(), brand);
+
+        // Create a workspace dummy media file and a project with ONLY a video clip (no active GFX/Text overlays).
+        let uploads_dir = dir.join("uploads");
+        std::fs::create_dir_all(&uploads_dir).unwrap();
+        let media_path = uploads_dir.join("dummy.mp4");
+        std::fs::write(&media_path, b"not-a-real-mp4").unwrap();
+
+        let mut project = Project::new_default(
+            "no_overlay_proj",
+            solaris_core_ir::AspectPreset::Landscape16x9,
+        );
+        project.brand_playbook_id = "gated-brand".to_string();
+        project.media_pool.push(solaris_core_ir::MediaAsset {
+            id: "m1".to_string(),
+            name: "dummy.mp4".to_string(),
+            kind: solaris_core_ir::MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: media_path.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: solaris_core_ir::MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 10.0,
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30.0),
+                ..Default::default()
+            },
+        });
+        if let Some(v1) = project.tracks.iter_mut().find(|t| t.id == "v1") {
+            v1.clips.push(solaris_core_ir::Clip {
+                id: "c1".to_string(),
+                label: "Main video".to_string(),
+                start_sec: 0.0,
+                duration_sec: 5.0,
+                source_in_sec: 0.0,
+                transform: solaris_core_ir::Transform2D::default(),
+                audio: solaris_core_ir::AudioSettings::default(),
+                payload: solaris_core_ir::ClipKind::Media {
+                    media_id: "m1".to_string(),
+                    ken_burns: false,
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        }
+        let pid = project.id.clone();
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid.clone(), solaris_core_ir::ProjectEngine::new(project));
+
+        // 1) capture_preview_frame without active overlays must not load brand fonts.
+        let _ = state.capture_preview_frame(&pid, 1.0).await;
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            0,
+            "capture_preview_frame without active overlays must skip font loading"
+        );
+
+        // 2) capture_preview_frames without active overlays must not load brand fonts.
+        let _ = state.capture_preview_frames(&pid, vec![0.5, 2.0]).await;
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            0,
+            "capture_preview_frames without active overlays must skip font loading"
+        );
+
+        // 3) enqueue_export_job without active overlays must not load brand fonts.
+        let export_job = crate::routes::exports::enqueue_export_job(
+            &state,
+            &pid,
+            solaris_core_ir::ExportRequest {
+                format: solaris_core_ir::ExportFormat::Mp4,
+                quality: solaris_core_ir::ExportQuality::High,
+                target_lufs: -14.0,
+                output_name: None,
+            },
+        )
+        .await
+        .expect("enqueue export");
+        // Wait briefly for the background export task to pass the overlay check (and finish/fail on ffmpeg).
+        for _ in 0..40 {
+            let done = {
+                let jobs = state.inner.export_jobs.read().await;
+                jobs.get(&export_job.id).is_some_and(|j| {
+                    matches!(
+                        j.state,
+                        solaris_core_ir::ExportState::Completed
+                            | solaris_core_ir::ExportState::Failed
+                    )
+                })
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            0,
+            "enqueue_export_job without active overlays must skip font loading"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_media_ingestion_multipart_skips_unknown_fields_and_preserves_metadata() {
+        let (app, dir) = test_app("shared_ingest_multipart", None);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"ingest_mp"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Project multipart upload: unknown non-file field is skipped; trailing role_hint applies.
+        let boundary = "----SolarisSharedIngestMp1";
+        let project_body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"extra_field\"\r\n\r\n\
+             should-be-ignored\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"hero.png\"\r\n\
+             Content-Type: image/png\r\n\r\n\
+             png-bytes\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"role_hint\"\r\n\r\n\
+             a_roll\r\n\
+             --{boundary}--\r\n"
+        );
+        let proj_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/media/import", created.id))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(project_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proj_res.status(), StatusCode::OK);
+        let proj_assets: Vec<solaris_core_ir::MediaAsset> = serde_json::from_slice(
+            &axum::body::to_bytes(proj_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proj_assets.len(), 1);
+        assert_eq!(proj_assets[0].name, "hero.png");
+        assert_eq!(proj_assets[0].role_hint, "a_roll");
+        let project_upload_files: Vec<_> = std::fs::read_dir(dir.join("uploads").join(&created.id))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(project_upload_files.len(), 1);
+
+        // 2. Brand multipart upload: unknown non-file field does NOT write ref-<uuid>.bin; notes applies.
+        let brand_body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"unknown_meta\"\r\n\r\n\
+             ignore-me\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"warm.cube\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n\
+             LUT_3D_SIZE 2\n\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"notes\"\r\n\r\n\
+             Warm solar grade\r\n\
+             --{boundary}--\r\n"
+        );
+        let brand_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(brand_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(brand_res.status(), StatusCode::OK);
+        let updated_brand: BrandPlaybook = serde_json::from_slice(
+            &axum::body::to_bytes(brand_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated_brand.reference_media.len(), 1);
+        assert_eq!(updated_brand.reference_media[0].name, "warm.cube");
+        assert_eq!(updated_brand.reference_media[0].notes, "Warm solar grade");
+        assert_eq!(
+            updated_brand.reference_media[0].kind,
+            BrandReferenceKind::LutCube
+        );
+        assert!(updated_brand.default_lut.is_some());
+
+        let brand_upload_files: Vec<_> =
+            std::fs::read_dir(dir.join("brands_media").join("solaris-default"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+        assert_eq!(brand_upload_files.len(), 1);
+        assert!(
+            !brand_upload_files[0]
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".bin"),
+            "unknown non-file multipart fields must not write .bin files"
+        );
+
+        // 3. Brand multipart upload with ONLY unknown non-file field writes nothing and adds 0 assets.
+        let unknown_only_body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"stray_field\"\r\n\r\n\
+             just-text\r\n\
+             --{boundary}--\r\n"
+        );
+        let brand_noop_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(unknown_only_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(brand_noop_res.status(), StatusCode::OK);
+        let brand_after_noop: BrandPlaybook = serde_json::from_slice(
+            &axum::body::to_bytes(brand_noop_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(brand_after_noop.reference_media.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_media_ingestion_local_json_415_and_413_caps_on_both_routes() {
+        let (app, dir) = test_app("shared_ingest_json_limits", None);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"ingest_json"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Local JSON path import on both routes preserves role_hint and notes.
+        let sample_img = dir.join("style_frame.png");
+        std::fs::write(&sample_img, b"fake-png").unwrap();
+
+        let proj_json = serde_json::json!({
+            "paths": [{ "path": sample_img.to_string_lossy(), "role_hint": "b_roll" }]
+        })
+        .to_string();
+        let proj_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/media/import", created.id))
+                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                    .body(Body::from(proj_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proj_res.status(), StatusCode::OK);
+        let proj_assets: Vec<solaris_core_ir::MediaAsset> = serde_json::from_slice(
+            &axum::body::to_bytes(proj_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proj_assets.len(), 1);
+        assert_eq!(proj_assets[0].name, "style_frame.png");
+        assert_eq!(proj_assets[0].role_hint, "b_roll");
+
+        let brand_json = serde_json::json!({
+            "paths": [{ "path": sample_img.to_string_lossy() }],
+            "notes": "Key art reference"
+        })
+        .to_string();
+        let brand_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                    .body(Body::from(brand_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(brand_res.status(), StatusCode::OK);
+        let updated_brand: BrandPlaybook = serde_json::from_slice(
+            &axum::body::to_bytes(brand_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated_brand.reference_media.len(), 1);
+        assert_eq!(updated_brand.reference_media[0].name, "style_frame.png");
+        assert_eq!(updated_brand.reference_media[0].notes, "Key art reference");
+
+        // 2. 415 UNSUPPORTED_MEDIA_TYPE on both routes.
+        for uri in [
+            format!("/api/v1/projects/{}/media/import", created.id),
+            "/api/v1/brands/solaris-default/media".to_string(),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(&uri)
+                        .header(header::CONTENT_TYPE, "text/plain")
+                        .body(Body::from(r#"{"paths":[]}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "uri={uri}"
+            );
+        }
+
+        // 3. 413 PAYLOAD_TOO_LARGE when JSON body exceeds shared 2 MiB limit on both routes.
+        let oversized_json = format!(
+            r#"{{"paths":[],"notes":"{}"}}"#,
+            "x".repeat(media::MAX_JSON_IMPORT_BYTES + 64)
+        );
+        for uri in [
+            format!("/api/v1/projects/{}/media/import", created.id),
+            "/api/v1/brands/solaris-default/media".to_string(),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(&uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(oversized_json.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE, "uri={uri}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_media_ingestion_rolls_back_uploaded_files_on_multipart_error() {
+        let (app, dir) = test_app("shared_ingest_rollback", None);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"ingest_rollback"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // First file completes and is written to disk; second part is truncated without closing boundary.
+        let boundary = "----SolarisRollbackBoundary";
+        let truncated_body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"first.png\"\r\n\
+             Content-Type: image/png\r\n\r\n\
+             first-file-bytes\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"second.png\"\r\n\
+             Content-Type: image/png\r\n\r\n\
+             partial-second-file-without-end-boundary"
+        );
+
+        let proj_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/media/import", created.id))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(truncated_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proj_res.status(), StatusCode::BAD_REQUEST);
+
+        let proj_uploads_dir = dir.join("uploads").join(&created.id);
+        let remaining_proj_files = std::fs::read_dir(&proj_uploads_dir)
+            .map(|rd| rd.filter_map(|e| e.ok()).count())
+            .unwrap_or(0);
+        assert_eq!(
+            remaining_proj_files, 0,
+            "UploadedFilesGuard must unlink earlier files when a later multipart field fails on project route"
+        );
+
+        let brand_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(truncated_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(brand_res.status(), StatusCode::BAD_REQUEST);
+
+        let brand_uploads_dir = dir.join("brands_media").join("solaris-default");
+        let remaining_brand_files = std::fs::read_dir(&brand_uploads_dir)
+            .map(|rd| rd.filter_map(|e| e.ok()).count())
+            .unwrap_or(0);
+        assert_eq!(
+            remaining_brand_files, 0,
+            "UploadedFilesGuard must unlink earlier files when a later multipart field fails on brand route"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
