@@ -699,7 +699,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                   type="button"
                   onClick={onSplitSelected}
                   className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
-                  title={`Split selected clip(s) at playhead (${singleKeyShortcuts ? "S" : "Shift+S"})`}
+                  title={`Split selected clip(s) at playhead (${singleKeyShortcuts ? "S or Ctrl/Cmd+Shift+S" : "Ctrl/Cmd+Shift+S"})`}
                 >
                   <Scissors className="h-3 w-3 text-laranja-criacao" />
                   <span>Split</span>
@@ -814,13 +814,13 @@ export const TimelinePanel = memo(function TimelinePanel({
               aria-pressed={singleKeyShortcuts}
               aria-label={
                 singleKeyShortcuts
-                  ? "S single-key split shortcut"
-                  : "Shift+S split shortcut"
+                  ? "Single-key S split shortcut enabled (off by default); Ctrl/Cmd+Shift+S also splits"
+                  : "Single-key S split shortcut off (default); use Ctrl/Cmd+Shift+S to split"
               }
               title={
                 singleKeyShortcuts
-                  ? "Single-key shortcuts enabled (S splits). Click to require Shift+S."
-                  : "Safe shortcuts enabled (Shift+S splits). Click to allow single-key S."
+                  ? "Single-key S split enabled (off by default). Ctrl/Cmd+Shift+S also splits. Click to disable single-key S."
+                  : "Single-key S split is off by default (use Ctrl/Cmd+Shift+S to split). Click to enable single-key S."
               }
               className={`flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
                 singleKeyShortcuts
@@ -829,7 +829,7 @@ export const TimelinePanel = memo(function TimelinePanel({
               }`}
             >
               <Keyboard className="h-3 w-3" />
-              <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "Shift+S"}</span>
+              <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "⌘⇧S"}</span>
             </button>
           )}
         </div>

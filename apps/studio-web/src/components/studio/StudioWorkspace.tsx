@@ -1574,7 +1574,16 @@ export function StudioWorkspace({
         matchesSplitShortcut(e, singleKeyShortcuts) &&
         selectedClipIds.length > 0
       ) {
-        if (!e.shiftKey && (target?.tagName === "BUTTON" || target?.tagName === "A")) {
+        const hasNonPrintableModifier = e.metaKey || e.ctrlKey;
+        if (
+          !hasNonPrintableModifier &&
+          (shouldIgnoreSpaceShortcut(target) ||
+            Boolean(
+              target?.closest?.(
+                'button, a, input[type="range"], [role="button"]:not([data-timeline-clip-id]), [role="link"], [role="slider"], [role="tab"], [role="separator"]',
+              ),
+            ))
+        ) {
           return;
         }
         e.preventDefault();
