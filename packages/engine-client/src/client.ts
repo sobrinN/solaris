@@ -2,19 +2,13 @@ import type {
   AgentRole,
   AgentStatusResponse,
   AspectPreset,
-  AssetDeleteResponse,
-  AssetPackImportResponse,
-  AssetRestoreResponse,
   BrandPlaybook,
   BrandReferenceKind,
   CaptionPreset,
-  CodeAssetPackManifest,
   CommandMeta,
-  CreativePlan,
   EngineEventEnvelope,
   ExportJobStatus,
   ExportRequest,
-  GeneratePlanRequest,
   GfxLintReport,
   GfxSandboxResponse,
   HealthResponse,
@@ -28,8 +22,6 @@ import type {
   ProjectSummary,
   ProjectTemplateInfo,
   QaReport,
-  SavedCodeAsset,
-  SkillSummary,
   SwarmRunRequest,
   SwarmRunStatus,
   TimelineCommand,
@@ -588,47 +580,6 @@ export class SolarisEngineClient {
     );
   }
 
-  listAssets(): Promise<SavedCodeAsset[]> {
-    return this.request<SavedCodeAsset[]>("/api/v1/assets");
-  }
-
-  saveAsset(asset: SavedCodeAsset): Promise<SavedCodeAsset> {
-    return this.request<SavedCodeAsset>("/api/v1/assets", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(asset),
-    });
-  }
-
-  deleteAsset(assetId: string): Promise<AssetDeleteResponse> {
-    return this.request<AssetDeleteResponse>(
-      `/api/v1/assets/${encodeURIComponent(assetId)}`,
-      { method: "DELETE" },
-    );
-  }
-
-  restoreStarterAssets(): Promise<AssetRestoreResponse> {
-    return this.request<AssetRestoreResponse>("/api/v1/assets/restore-starters", {
-      method: "POST",
-    });
-  }
-
-  exportAssetPack(ids?: string[]): Promise<CodeAssetPackManifest> {
-    const query =
-      ids && ids.length > 0
-        ? `?ids=${encodeURIComponent(ids.join(","))}`
-        : "";
-    return this.request<CodeAssetPackManifest>(`/api/v1/assets/export${query}`);
-  }
-
-  importAssetPack(manifest: CodeAssetPackManifest): Promise<AssetPackImportResponse> {
-    return this.request<AssetPackImportResponse>("/api/v1/assets/import", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(manifest),
-    });
-  }
-
   runProjectQa(projectId: string, autoFix = true): Promise<QaReport> {
     return this.request<QaReport>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/qa`,
@@ -664,18 +615,6 @@ export class SolarisEngineClient {
 
   getRecommendedModels(): Promise<ModelAdvisorResponse> {
     return this.request<ModelAdvisorResponse>("/api/v1/agent/models");
-  }
-
-  listSkills(): Promise<SkillSummary[]> {
-    return this.request<SkillSummary[]>("/api/v1/agent/skills");
-  }
-
-  generatePlan(req: GeneratePlanRequest): Promise<CreativePlan> {
-    return this.request<CreativePlan>("/api/v1/agent/plan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(req),
-    });
   }
 
   getLogs(params?: {

@@ -123,3 +123,53 @@ export class LiveAnnouncerController {
     }
   }
 }
+
+export interface LiveAnnouncementSink {
+  commit: (politeness: LivePoliteness, message: string) => void;
+  clear: () => void;
+}
+
+interface RegisteredLiveSink {
+  id: string;
+  sink: LiveAnnouncementSink;
+}
+
+/**
+ * LIFO stack of active dialog-scoped live region sinks.
+ * When a native <dialog> is promoted to the browser top layer via showModal(),
+ * root live regions become inert; routing to the topmost active dialog sink
+ * keeps announcements reachable by assistive technology.
+ */
+export class LiveSinkRegistry {
+  private stack: RegisteredLiveSink[] = [];
+
+  register(id: string, sink: LiveAnnouncementSink): void {
+    const existingIndex = this.stack.findIndex((entry) => entry.id === id);
+    if (existingIndex !== -1) {
+      this.stack.splice(existingIndex, 1);
+    }
+    this.stack.push({ id, sink });
+  }
+
+  unregister(id: string): void {
+    const existingIndex = this.stack.findIndex((entry) => entry.id === id);
+    if (existingIndex !== -1) {
+      this.stack.splice(existingIndex, 1);
+    }
+  }
+
+  getActiveSink(fallback: LiveAnnouncementSink): LiveAnnouncementSink {
+    if (this.stack.length === 0) {
+      return fallback;
+    }
+    return this.stack[this.stack.length - 1].sink;
+  }
+
+  has(id: string): boolean {
+    return this.stack.some((entry) => entry.id === id);
+  }
+
+  size(): number {
+    return this.stack.length;
+  }
+}

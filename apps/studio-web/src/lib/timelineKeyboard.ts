@@ -319,8 +319,11 @@ export function matchesSplitShortcut(
   event: { key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; altKey: boolean },
   singleKeyShortcutsEnabled: boolean,
 ): boolean {
-  if (event.metaKey || event.ctrlKey || event.altKey) return false;
+  if (event.altKey) return false;
   if (event.key.toLowerCase() !== "s") return false;
-  if (event.shiftKey) return true;
+  if (event.metaKey || event.ctrlKey) {
+    return event.shiftKey;
+  }
+  if (event.shiftKey) return false;
   return singleKeyShortcutsEnabled;
 }

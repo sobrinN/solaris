@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -40,11 +40,13 @@ import {
 } from "../../lib/timelineKeyboard";
 import {
   clampGroupDelta,
-  marqueeHits,
+  computeNextMarqueeSelection,
   rangeSelection,
+  snapshotMarqueeClipRects,
   toggleSelection,
   type MarqueeRect,
 } from "../../lib/timelineSelection";
+import { buildWaveformPath, sliceWaveformPeaks } from "../../lib/timelineWaveform";
 
 interface TimelinePanelProps {
   tracks: Track[];
@@ -104,9 +106,24 @@ const TRACK_CLIP_TINTS: Record<TrackKind, string> = {
   music: "bg-track-a2/[0.16] border-track-a2/40 hover:border-track-a2/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
 };
 
+const TRACK_WAVEFORM_COLORS: Record<TrackKind, string> = {
+  text: "text-track-t1",
+  gfx: "text-track-g1",
+  b_roll: "text-track-v2",
+  a_roll: "text-track-v1",
+  grade: "text-track-fx",
+  voice: "text-track-a1",
+  music: "text-track-a2",
+};
+
 function getTrackStripColor(track: Track): string {
   if (track.id === "t2") return "bg-track-t2";
   return TRACK_STRIP_COLORS[track.kind];
+}
+
+function getTrackWaveformColor(track: Track): string {
+  if (track.id === "t2") return "text-track-t2";
+  return TRACK_WAVEFORM_COLORS[track.kind];
 }
 
 function getTrackClipTint(track: Track): string {
@@ -168,38 +185,29 @@ interface MarqueeDraft {
   active: boolean;
 }
 
-function sliceWaveformPeaks(
-  peaks: number[],
-  mediaDurationSec: number,
-  sourceInSec: number,
-  clipDurationSec: number,
-): number[] {
-  if (peaks.length === 0) return [];
-  const safeMediaDur =
-    mediaDurationSec > 0.05 ? mediaDurationSec : Math.max(sourceInSec + clipDurationSec, 1);
-  const startFrac = Math.max(0, Math.min(1, sourceInSec / safeMediaDur));
-  const endFrac = Math.max(
-    startFrac,
-    Math.min(1, (sourceInSec + clipDurationSec) / safeMediaDur),
+const ClipWaveformSvg = memo(function ClipWaveformSvg({
+  peaks,
+  colorClass,
+}: {
+  peaks: readonly number[];
+  colorClass: string;
+}) {
+  const path = useMemo(() => buildWaveformPath(peaks), [peaks]);
+  if (!path) return null;
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 100 100"
+      preserveAspectRatio="none"
+      data-waveform-svg="true"
+      className={`pointer-events-none absolute right-1 bottom-0 left-1 h-3 w-[calc(100%-0.5rem)] opacity-35 ${colorClass}`}
+    >
+      <path d={path} fill="currentColor" />
+    </svg>
   );
-  const startIdx = Math.floor(startFrac * peaks.length);
-  const endIdx = Math.max(startIdx + 1, Math.ceil(endFrac * peaks.length));
-  const slice = peaks.slice(startIdx, Math.min(peaks.length, endIdx));
-  if (slice.length <= 48) return slice;
-  const out: number[] = [];
-  for (let i = 0; i < 48; i++) {
-    const lo = Math.floor((i * slice.length) / 48);
-    const hi = Math.max(lo + 1, Math.floor(((i + 1) * slice.length) / 48));
-    let maxVal = 0;
-    for (let j = lo; j < hi; j++) {
-      if (slice[j] > maxVal) maxVal = slice[j];
-    }
-    out.push(maxVal);
-  }
-  return out;
-}
+});
 
-export function TimelinePanel({
+export const TimelinePanel = memo(function TimelinePanel({
   tracks,
   activeTrackIds = [],
   mediaPool = [],
@@ -230,6 +238,8 @@ export function TimelinePanel({
   const dragPreviewRef = useRef<ClipDragPreview | null>(null);
   const [marquee, setMarquee] = useState<MarqueeDraft | null>(null);
   const marqueeRef = useRef<MarqueeDraft | null>(null);
+  const marqueeClipRectsRef = useRef<MarqueeRect[]>([]);
+  const lastMarqueeSelectionRef = useRef<string[]>(selectedClipIds);
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
   const [dropHoverTrackId, setDropHoverTrackId] = useState<string | null>(null);
   const [emptyDropHover, setEmptyDropHover] = useState(false);
@@ -534,33 +544,21 @@ export function TimelinePanel({
   };
 
   const computeMarqueeSelection = (draft: MarqueeDraft) => {
-    const container = tracksContainerRef.current;
-    if (!container) return;
-    const containerRect = container.getBoundingClientRect();
-    const clipNodes = container.querySelectorAll<HTMLElement>("[data-timeline-clip-id]");
-    const rects: MarqueeRect[] = [];
-    clipNodes.forEach((node) => {
-      const id = node.dataset.timelineClipId;
-      if (!id) return;
-      const r = node.getBoundingClientRect();
-      rects.push({
-        id,
-        x: r.left - containerRect.left + container.scrollLeft,
-        y: r.top - containerRect.top + container.scrollTop,
-        width: r.width,
-        height: r.height,
-      });
-    });
-    const hits = marqueeHits(rects, {
-      x: draft.originX,
-      y: draft.originY,
-      width: draft.curX - draft.originX,
-      height: draft.curY - draft.originY,
-    });
-    const nextIds = draft.additive
-      ? Array.from(new Set([...draft.baseIds, ...hits]))
-      : hits;
-    onSelectionChange(nextIds, nextIds[0] ?? null);
+    const nextSelection = computeNextMarqueeSelection(
+      marqueeClipRectsRef.current,
+      {
+        x: draft.originX,
+        y: draft.originY,
+        width: draft.curX - draft.originX,
+        height: draft.curY - draft.originY,
+      },
+      draft.additive,
+      draft.baseIds,
+      lastMarqueeSelectionRef.current,
+    );
+    if (!nextSelection) return;
+    lastMarqueeSelectionRef.current = nextSelection.ids;
+    onSelectionChange(nextSelection.ids, nextSelection.anchorId);
   };
 
   const beginLanePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -570,7 +568,9 @@ export function TimelinePanel({
       seekFromPointer(e.currentTarget, e.clientX);
       return;
     }
-    const containerRect = container.getBoundingClientRect();
+    const { containerRect, clipRects } = snapshotMarqueeClipRects(container);
+    marqueeClipRectsRef.current = clipRects;
+    lastMarqueeSelectionRef.current = selectedClipIds;
     const x = e.clientX - containerRect.left + container.scrollLeft;
     const y = e.clientY - containerRect.top + container.scrollTop;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -612,6 +612,7 @@ export function TimelinePanel({
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     marqueeRef.current = null;
+    marqueeClipRectsRef.current = [];
     setMarquee(null);
     if (!draft.active) {
       seekFromPointer(e.currentTarget, e.clientX);
@@ -698,7 +699,7 @@ export function TimelinePanel({
                   type="button"
                   onClick={onSplitSelected}
                   className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-[10px] text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
-                  title={`Split selected clip(s) at playhead (${singleKeyShortcuts ? "S" : "Shift+S"})`}
+                  title={`Split selected clip(s) at playhead (${singleKeyShortcuts ? "S or Ctrl/Cmd+Shift+S" : "Ctrl/Cmd+Shift+S"})`}
                 >
                   <Scissors className="h-3 w-3 text-laranja-criacao" />
                   <span>Split</span>
@@ -813,13 +814,13 @@ export function TimelinePanel({
               aria-pressed={singleKeyShortcuts}
               aria-label={
                 singleKeyShortcuts
-                  ? "S single-key split shortcut"
-                  : "Shift+S split shortcut"
+                  ? "Single-key S split shortcut enabled (off by default); Ctrl/Cmd+Shift+S also splits"
+                  : "Single-key S split shortcut off (default); use Ctrl/Cmd+Shift+S to split"
               }
               title={
                 singleKeyShortcuts
-                  ? "Single-key shortcuts enabled (S splits). Click to require Shift+S."
-                  : "Safe shortcuts enabled (Shift+S splits). Click to allow single-key S."
+                  ? "Single-key S split enabled (off by default). Ctrl/Cmd+Shift+S also splits. Click to disable single-key S."
+                  : "Single-key S split is off by default (use Ctrl/Cmd+Shift+S to split). Click to enable single-key S."
               }
               className={`flex h-6 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors motion-reduce:transition-none ${
                 singleKeyShortcuts
@@ -828,7 +829,7 @@ export function TimelinePanel({
               }`}
             >
               <Keyboard className="h-3 w-3" />
-              <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "Shift+S"}</span>
+              <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "⌘⇧S"}</span>
             </button>
           )}
         </div>
@@ -1321,20 +1322,10 @@ export function TimelinePanel({
                         </div>
                       )}
                       {showWave && (
-                        <div
-                          aria-hidden="true"
-                          className="pointer-events-none absolute inset-x-1 bottom-0 flex h-3 items-end gap-[1px] opacity-35"
-                        >
-                          {slicedPeaks.map((peak, i) => (
-                            <span
-                              key={i}
-                              className={`flex-1 rounded-t-xs ${getTrackStripColor(track)}`}
-                              style={{
-                                height: `${Math.max(15, Math.round(peak * 100))}%`,
-                              }}
-                            />
-                          ))}
-                        </div>
+                        <ClipWaveformSvg
+                          peaks={slicedPeaks}
+                          colorClass={getTrackWaveformColor(track)}
+                        />
                       )}
                       <span className="relative truncate font-medium leading-none">
                         {clip.label}
@@ -1366,4 +1357,4 @@ export function TimelinePanel({
       </div>
     </section>
   );
-}
+});

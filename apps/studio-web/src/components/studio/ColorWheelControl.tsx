@@ -1,13 +1,18 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { RgbTriplet } from "@solaris/engine-client";
+import { createRafCoalescer, type RafCoalescer } from "../../lib/rafCoalescer";
 import {
   COLOR_WHEEL_MAX,
   COLOR_WHEEL_MIN,
+  formatColorWheelAnnouncement,
+  formatColorWheelValueText,
+  getColorWheelAriaValueNow,
   isRgbOffset,
   parseRgbChannelInput,
   stepColorWheelByKey,
 } from "../../lib/studioAccessibility";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarNumericInput } from "../ui/SolarNumericInput";
 
 interface ColorWheelControlProps {
@@ -30,17 +35,30 @@ export function ColorWheelControl({
   onCommit,
 }: ColorWheelControlProps) {
   const idPrefix = useId();
+  const hintId = `${idPrefix}-hint`;
+  const { announce } = useLiveAnnouncer();
   const wheelRef = useRef<HTMLDivElement | null>(null);
   const latestRef = useRef<RgbTriplet>(value);
+  const onChangeRef = useRef(onChange);
   const draggingRef = useRef(false);
   const draggedRef = useRef(false);
   const keyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewCoalescerRef = useRef<RafCoalescer<RgbTriplet> | null>(null);
   const [drafts, setDrafts] = useState<Partial<Record<"r" | "g" | "b", string>>>({});
   latestRef.current = value;
+  onChangeRef.current = onChange;
+
+  if (!previewCoalescerRef.current) {
+    previewCoalescerRef.current = createRafCoalescer<RgbTriplet>((next) => {
+      setDrafts((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      onChangeRef.current(next);
+    });
+  }
 
   useEffect(() => {
     return () => {
       if (keyCommitTimerRef.current) clearTimeout(keyCommitTimerRef.current);
+      previewCoalescerRef.current?.cancel();
     };
   }, []);
 
@@ -61,18 +79,20 @@ export function ColorWheelControl({
 
   const resetWheel = () => {
     clearPendingCommit();
+    previewCoalescerRef.current?.cancel();
     draggingRef.current = false;
     draggedRef.current = false;
-    setDrafts({});
+    setDrafts((prev) => (Object.keys(prev).length === 0 ? prev : {}));
     const reset = { r: 0, g: 0, b: 0 };
     latestRef.current = reset;
     onChange(reset);
     onCommit?.(reset);
+    announce(formatColorWheelAnnouncement(label, reset, { reset: true }), "polite");
   };
 
-  const updateFromPointer = (clientX: number, clientY: number) => {
+  const computeFromPointer = (clientX: number, clientY: number): RgbTriplet | null => {
     const el = wheelRef.current;
-    if (!el) return;
+    if (!el) return null;
     const rect = el.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
@@ -91,13 +111,23 @@ export function ColorWheelControl({
     const r = Math.cos(angle) * strength;
     const g = Math.cos(angle - (2 * Math.PI) / 3) * strength;
     const b = Math.cos(angle + (2 * Math.PI) / 3) * strength;
-    const next = {
+    return {
       r: Number(r.toFixed(3)),
       g: Number(g.toFixed(3)),
       b: Number(b.toFixed(3)),
     };
-    setDrafts({});
+  };
+
+  const updateFromPointer = (clientX: number, clientY: number, coalesce = false) => {
+    const next = computeFromPointer(clientX, clientY);
+    if (!next) return;
     latestRef.current = next;
+    if (coalesce) {
+      previewCoalescerRef.current?.schedule(next);
+      return;
+    }
+    previewCoalescerRef.current?.cancel();
+    setDrafts((prev) => (Object.keys(prev).length === 0 ? prev : {}));
     onChange(next);
   };
 
@@ -110,6 +140,8 @@ export function ColorWheelControl({
   const dotY = py * norm * 24;
   const offsetMag = Math.min(1, mag) * 0.35;
   const isOffset = isRgbOffset(value);
+  const ariaValueNow = getColorWheelAriaValueNow(value);
+  const ariaValueText = formatColorWheelValueText(value);
 
   return (
     <div
@@ -132,11 +164,21 @@ export function ColorWheelControl({
         </CompactTabButton>
       </div>
 
+      <span id={hintId} className="sr-only">
+        Drag to grade. Use Arrow keys to nudge hue, Page Up or Page Down to adjust luminance, and Home, 0, Backspace, or double-click to reset.
+      </span>
+
       <div
         ref={wheelRef}
-        role="application"
+        role="slider"
+        aria-roledescription="2D color wheel"
         tabIndex={0}
         aria-label={`${label} color wheel pad`}
+        aria-valuemin={0}
+        aria-valuemax={COLOR_WHEEL_MAX}
+        aria-valuenow={ariaValueNow}
+        aria-valuetext={ariaValueText}
+        aria-describedby={hintId}
         onDoubleClick={(e) => {
           e.stopPropagation();
           resetWheel();
@@ -155,6 +197,12 @@ export function ColorWheelControl({
           } else {
             scheduleCommit(result.next);
           }
+          announce(
+            formatColorWheelAnnouncement(label, result.next, {
+              reset: result.immediateCommit,
+            }),
+            "polite",
+          );
         }}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
@@ -168,7 +216,7 @@ export function ColorWheelControl({
         onPointerMove={(e) => {
           if (draggingRef.current && e.buttons === 1) {
             draggedRef.current = true;
-            updateFromPointer(e.clientX, e.clientY);
+            updateFromPointer(e.clientX, e.clientY, true);
           }
         }}
         onPointerUp={(e) => {
@@ -177,12 +225,18 @@ export function ColorWheelControl({
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
+          const flushed = previewCoalescerRef.current?.flush();
+          if (flushed) {
+            latestRef.current = flushed;
+          }
           if (draggedRef.current) {
             draggedRef.current = false;
             onCommit?.(latestRef.current);
+            announce(formatColorWheelAnnouncement(label, latestRef.current), "polite");
           }
         }}
         onPointerCancel={() => {
+          previewCoalescerRef.current?.cancel();
           draggingRef.current = false;
           draggedRef.current = false;
         }}
