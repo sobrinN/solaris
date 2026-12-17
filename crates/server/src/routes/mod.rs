@@ -4043,4 +4043,301 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn brand_mutation_routes_invalidate_brand_font_cache() {
+        let dir = std::env::temp_dir().join(format!("solaris_brand_inv_{}", uuid::Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let app = build_router(state.clone());
+
+        let font_dir = dir.join("brands_media").join("inv-brand");
+        std::fs::create_dir_all(&font_dir).unwrap();
+        let font_a = font_dir.join("Alpha.ttf");
+        let font_b = font_dir.join("Beta.woff2");
+        std::fs::write(&font_a, b"alpha-font-bytes").unwrap();
+        std::fs::write(&font_b, b"beta-font-bytes").unwrap();
+
+        // 1) upsert_brand creates brand with Alpha.ttf
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.id = "inv-brand".to_string();
+        brand.name = "Invalidation Brand".to_string();
+        brand.reference_media = vec![solaris_core_ir::BrandReferenceAsset {
+            id: "font-alpha".to_string(),
+            name: "Alpha.ttf".to_string(),
+            kind: BrandReferenceKind::Font,
+            path: font_a.to_string_lossy().to_string(),
+            notes: String::new(),
+            added_at: Utc::now(),
+            intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+        }];
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&brand).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Prime cache
+        let fonts = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert_eq!(fonts.len(), 1);
+        assert_eq!(fonts[0].family, "Alpha");
+        assert_eq!(state.brand_font_disk_loads(), 1);
+
+        // Warm hit does not increment disk loads
+        let _ = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert_eq!(state.brand_font_disk_loads(), 1);
+
+        // 2) update_brand invalidates cache even when font list is unchanged
+        brand.name = "Invalidation Brand v2".to_string();
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PUT")
+                    .uri("/api/v1/brands/inv-brand")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&brand).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            2,
+            "update_brand must invalidate cached brand fonts"
+        );
+
+        // 3) upload_brand_media (JSON path import) adds Beta.woff2 and invalidates cache
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/inv-brand/media")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&serde_json::json!({
+                            "paths": [{ "path": font_b.to_string_lossy() }]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let updated: BrandPlaybook = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let beta_id = updated
+            .reference_media
+            .iter()
+            .find(|r| r.name == "Beta.woff2")
+            .expect("Beta.woff2 added")
+            .id
+            .clone();
+
+        let fonts = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert_eq!(fonts.len(), 2);
+        assert_eq!(fonts[1].family, "Beta");
+        assert_eq!(fonts[1].mime, "font/woff2");
+        assert_eq!(state.brand_font_disk_loads(), 4);
+
+        // 4) update_brand_media changes Beta kind away from Font and invalidates cache
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/brands/inv-brand/media/{beta_id}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"style_frame"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let fonts = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert_eq!(fonts.len(), 1);
+        assert_eq!(fonts[0].family, "Alpha");
+        assert_eq!(state.brand_font_disk_loads(), 5);
+
+        // 5) delete_brand_media removes Alpha and invalidates cache
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/brands/inv-brand/media/font-alpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let fonts = state.load_brand_fonts("inv-brand").await.unwrap();
+        assert!(
+            fonts.is_empty(),
+            "delete_brand_media must invalidate cached fonts immediately"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preview_and_export_skip_brand_font_loads_without_active_overlays() {
+        let dir =
+            std::env::temp_dir().join(format!("solaris_overlay_gate_{}", uuid::Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let font_dir = dir.join("brands_media").join("gated-brand");
+        std::fs::create_dir_all(&font_dir).unwrap();
+        let font_path = font_dir.join("Heavy.ttf");
+        std::fs::write(&font_path, b"heavy-font-payload").unwrap();
+
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.id = "gated-brand".to_string();
+        brand.reference_media = vec![solaris_core_ir::BrandReferenceAsset {
+            id: "f-heavy".to_string(),
+            name: "Heavy.ttf".to_string(),
+            kind: BrandReferenceKind::Font,
+            path: font_path.to_string_lossy().to_string(),
+            notes: String::new(),
+            added_at: Utc::now(),
+            intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+        }];
+        state
+            .inner
+            .brands
+            .write()
+            .await
+            .insert(brand.id.clone(), brand);
+
+        // Create a workspace dummy media file and a project with ONLY a video clip (no active GFX/Text overlays).
+        let uploads_dir = dir.join("uploads");
+        std::fs::create_dir_all(&uploads_dir).unwrap();
+        let media_path = uploads_dir.join("dummy.mp4");
+        std::fs::write(&media_path, b"not-a-real-mp4").unwrap();
+
+        let mut project = Project::new_default(
+            "no_overlay_proj",
+            solaris_core_ir::AspectPreset::Landscape16x9,
+        );
+        project.brand_playbook_id = "gated-brand".to_string();
+        project.media_pool.push(solaris_core_ir::MediaAsset {
+            id: "m1".to_string(),
+            name: "dummy.mp4".to_string(),
+            kind: solaris_core_ir::MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: media_path.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: solaris_core_ir::MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 10.0,
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30.0),
+                ..Default::default()
+            },
+        });
+        if let Some(v1) = project.tracks.iter_mut().find(|t| t.id == "v1") {
+            v1.clips.push(solaris_core_ir::Clip {
+                id: "c1".to_string(),
+                label: "Main video".to_string(),
+                start_sec: 0.0,
+                duration_sec: 5.0,
+                source_in_sec: 0.0,
+                transform: solaris_core_ir::Transform2D::default(),
+                audio: solaris_core_ir::AudioSettings::default(),
+                payload: solaris_core_ir::ClipKind::Media {
+                    media_id: "m1".to_string(),
+                    ken_burns: false,
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        }
+        let pid = project.id.clone();
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid.clone(), solaris_core_ir::ProjectEngine::new(project));
+
+        // 1) capture_preview_frame without active overlays must not load brand fonts.
+        let _ = state.capture_preview_frame(&pid, 1.0).await;
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            0,
+            "capture_preview_frame without active overlays must skip font loading"
+        );
+
+        // 2) capture_preview_frames without active overlays must not load brand fonts.
+        let _ = state.capture_preview_frames(&pid, vec![0.5, 2.0]).await;
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            0,
+            "capture_preview_frames without active overlays must skip font loading"
+        );
+
+        // 3) enqueue_export_job without active overlays must not load brand fonts.
+        let export_job = crate::routes::exports::enqueue_export_job(
+            &state,
+            &pid,
+            solaris_core_ir::ExportRequest {
+                format: solaris_core_ir::ExportFormat::Mp4,
+                quality: solaris_core_ir::ExportQuality::High,
+                target_lufs: -14.0,
+                output_name: None,
+            },
+        )
+        .await
+        .expect("enqueue export");
+        // Wait briefly for the background export task to pass the overlay check (and finish/fail on ffmpeg).
+        for _ in 0..40 {
+            let done = {
+                let jobs = state.inner.export_jobs.read().await;
+                jobs.get(&export_job.id).is_some_and(|j| {
+                    matches!(
+                        j.state,
+                        solaris_core_ir::ExportState::Completed
+                            | solaris_core_ir::ExportState::Failed
+                    )
+                })
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            0,
+            "enqueue_export_job without active overlays must skip font loading"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

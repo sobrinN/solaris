@@ -86,6 +86,7 @@ pub async fn upsert_brand(
         .write()
         .await
         .insert(brand.id.clone(), brand.clone());
+    state.invalidate_brand_font_cache(&brand.id).await;
     Ok(Json(brand))
 }
 
@@ -129,6 +130,7 @@ pub async fn update_brand(
         .write()
         .await
         .insert(brand.id.clone(), brand.clone());
+    state.invalidate_brand_font_cache(&brand.id).await;
     Ok(Json(brand))
 }
 
@@ -290,6 +292,7 @@ pub async fn upload_brand_media(
             .write()
             .await
             .insert(brand_id.clone(), next.clone());
+        state.invalidate_brand_font_cache(&brand_id).await;
         upload_guard.commit();
         next
     };
@@ -415,7 +418,8 @@ pub async fn update_brand_media(
         .brands
         .write()
         .await
-        .insert(brand_id, next.clone());
+        .insert(brand_id.clone(), next.clone());
+    state.invalidate_brand_font_cache(&brand_id).await;
     Ok(Json(next))
 }
 
@@ -466,6 +470,7 @@ pub async fn delete_brand_media(
             .write()
             .await
             .insert(brand_id.clone(), next.clone());
+        state.invalidate_brand_font_cache(&brand_id).await;
         (next, removed)
     };
 

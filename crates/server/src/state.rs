@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::SystemTime;
 
 use axum::extract::ws::Utf8Bytes;
 use axum::http::StatusCode;
@@ -35,6 +36,9 @@ const MAX_LOG_ENTRIES: usize = 500;
 const MAX_LOG_DETAILS_CHARS: usize = 12_000;
 pub const MAX_GFX_SANDBOX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_GFX_SANDBOX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BRAND_FONT_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_BRAND_FONT_CACHE_ENTRIES: usize = 32;
+pub const MAX_BRAND_FONT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 2;
 const AGENT_CREDENTIALS_FILE: &str = "agent_credentials.json";
 const DISMISSED_STARTERS_FILE: &str = ".dismissed_starters.json";
@@ -192,10 +196,132 @@ impl BroadcastEvent {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedBrandFontFile {
+    pub resolved_path: PathBuf,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    pub data: BrandFontData,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedBrandFonts {
+    pub brand_id: String,
+    pub font_refs: Vec<(String, String)>,
+    pub files: Vec<CachedBrandFontFile>,
+    pub approx_bytes: usize,
+}
+
+#[derive(Debug)]
+pub struct BrandFontCache {
+    entries: VecDeque<Arc<CachedBrandFonts>>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    generation: u64,
+}
+
+impl BrandFontCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes,
+            generation: 0,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn peek(&self, brand_id: &str) -> Option<Arc<CachedBrandFonts>> {
+        self.entries
+            .iter()
+            .find(|e| e.brand_id == brand_id)
+            .cloned()
+    }
+
+    pub fn touch(&mut self, brand_id: &str) {
+        if let Some(pos) = self.entries.iter().position(|e| e.brand_id == brand_id)
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
+        }
+    }
+
+    pub fn invalidate(&mut self, brand_id: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(pos) = self.entries.iter().position(|e| e.brand_id == brand_id)
+            && let Some(removed) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+        }
+    }
+
+    pub fn insert(&mut self, entry: CachedBrandFonts, expected_generation: u64) {
+        if self.generation != expected_generation {
+            return;
+        }
+        if entry.approx_bytes > self.max_bytes {
+            // Do not cache an oversized brand payload that exceeds the global byte budget.
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.brand_id == entry.brand_id)
+            && let Some(existing) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.approx_bytes);
+        }
+        let incoming_bytes = entry.approx_bytes;
+        while self.entries.len() >= self.max_entries
+            || (!self.entries.is_empty()
+                && self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(incoming_bytes);
+        self.entries.push_back(Arc::new(entry));
+    }
+}
+
+fn default_brand_tokens() -> BrandTokens {
+    BrandTokens {
+        bg: "#080404".into(),
+        surface: "#1A0E0E".into(),
+        ink: "#F7F5EF".into(),
+        accent: "#F05A00".into(),
+        accent_secondary: "#F7B733".into(),
+        font_display: "Sora".into(),
+        font_body: "Sora".into(),
+    }
+}
+
 pub struct AppStateInner {
     pub workspace_dir: PathBuf,
     pub projects: RwLock<HashMap<String, ProjectEngine>>,
     pub brands: RwLock<HashMap<String, BrandPlaybook>>,
+    pub brand_font_cache: RwLock<BrandFontCache>,
+    pub brand_font_disk_loads: AtomicU64,
     pub assets: RwLock<HashMap<String, SavedCodeAsset>>,
     /// Built-in starter GFX IDs the user deleted; persisted so restarts never resurrect them.
     pub dismissed_starters: RwLock<HashSet<String>>,
@@ -393,6 +519,11 @@ impl AppState {
                 workspace_dir,
                 projects: RwLock::new(projects),
                 brands: RwLock::new(brands),
+                brand_font_cache: RwLock::new(BrandFontCache::new(
+                    MAX_BRAND_FONT_CACHE_ENTRIES,
+                    MAX_BRAND_FONT_CACHE_BYTES,
+                )),
+                brand_font_disk_loads: AtomicU64::new(0),
                 assets: RwLock::new(assets),
                 dismissed_starters: RwLock::new(dismissed_starters),
                 export_jobs: RwLock::new(HashMap::new()),
@@ -1020,68 +1151,178 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn load_brand_render_context(
+    pub async fn load_brand_metadata(
         &self,
         brand_playbook_id: &str,
-    ) -> (BrandTokens, Option<String>, Vec<BrandFontData>) {
-        let (brand_tokens, brand_default_lut, brand_font_refs) = {
+    ) -> (BrandTokens, Option<String>) {
+        let guard = self.inner.brands.read().await;
+        if let Some(brand) = guard.get(brand_playbook_id) {
+            (brand.tokens.clone(), brand.default_lut.clone())
+        } else {
+            (default_brand_tokens(), None)
+        }
+    }
+
+    pub async fn invalidate_brand_font_cache(&self, brand_id: &str) {
+        self.inner
+            .brand_font_cache
+            .write()
+            .await
+            .invalidate(brand_id);
+    }
+
+    pub fn brand_font_disk_loads(&self) -> u64 {
+        self.inner.brand_font_disk_loads.load(Ordering::Relaxed)
+    }
+
+    pub async fn load_brand_fonts_cached(&self, brand_playbook_id: &str) -> Vec<BrandFontData> {
+        let brand_font_refs: Vec<(String, String)> = {
             let guard = self.inner.brands.read().await;
-            if let Some(brand) = guard.get(brand_playbook_id) {
-                let fonts: Vec<(String, String)> = brand
+            match guard.get(brand_playbook_id) {
+                Some(brand) => brand
                     .reference_media
                     .iter()
                     .filter(|r| r.kind == BrandReferenceKind::Font)
                     .map(|r| (r.name.clone(), r.path.clone()))
-                    .collect();
-                (brand.tokens.clone(), brand.default_lut.clone(), fonts)
-            } else {
-                (
-                    BrandTokens {
-                        bg: "#080404".into(),
-                        surface: "#1A0E0E".into(),
-                        ink: "#F7F5EF".into(),
-                        accent: "#F05A00".into(),
-                        accent_secondary: "#F7B733".into(),
-                        font_display: "Sora".into(),
-                        font_body: "Sora".into(),
-                    },
-                    None,
-                    Vec::new(),
-                )
+                    .collect(),
+                None => Vec::new(),
             }
         };
 
-        let mut brand_fonts: Vec<BrandFontData> = Vec::new();
-        for (font_name, raw_font_path) in brand_font_refs {
-            if let Ok(resolved_font) = self.resolve_readable_path_async(raw_font_path).await
-                && let Ok(meta) = tokio::fs::metadata(&resolved_font).await
-                && meta.is_file()
-                && meta.len() <= 8 * 1024 * 1024
-                && let Ok(bytes) = tokio::fs::read(&resolved_font).await
-            {
-                let ext = resolved_font
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let mime = match ext.as_str() {
-                    "woff2" => "font/woff2",
-                    "woff" => "font/woff",
-                    "otf" => "font/otf",
-                    _ => "font/ttf",
-                };
-                let stem = Path::new(&font_name)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&font_name)
-                    .to_string();
-                brand_fonts.push(BrandFontData {
-                    family: stem,
-                    mime: mime.to_string(),
-                    data_base64: BASE64_STANDARD.encode(&bytes),
-                });
+        if brand_font_refs.is_empty() {
+            return Vec::new();
+        }
+
+        // Fast path: check cached entry and validate cached file length & mtime without reading bytes.
+        let (cached_entry, captured_generation) = {
+            let guard = self.inner.brand_font_cache.read().await;
+            let entry = guard
+                .peek(brand_playbook_id)
+                .filter(|e| e.font_refs == brand_font_refs);
+            (entry, guard.generation())
+        };
+
+        if let Some(entry) = cached_entry {
+            let is_valid = if entry.files.is_empty() {
+                true
+            } else {
+                let checks: Vec<(PathBuf, u64, Option<SystemTime>)> = entry
+                    .files
+                    .iter()
+                    .map(|f| (f.resolved_path.clone(), f.len, f.modified))
+                    .collect();
+                tokio::task::spawn_blocking(move || {
+                    checks
+                        .into_iter()
+                        .all(|(path, expected_len, expected_mod)| {
+                            fs::metadata(&path).ok().is_some_and(|meta| {
+                                meta.is_file()
+                                    && meta.len() == expected_len
+                                    && meta.modified().ok() == expected_mod
+                            })
+                        })
+                })
+                .await
+                .unwrap_or(false)
+            };
+
+            if is_valid {
+                self.inner
+                    .brand_font_cache
+                    .write()
+                    .await
+                    .touch(brand_playbook_id);
+                return entry.files.iter().map(|f| f.data.clone()).collect();
             }
         }
+
+        // Cache miss: enforce workspace confinement on every path, then read & base64-encode off the async runtime.
+        let mut resolved_refs: Vec<(String, PathBuf)> = Vec::with_capacity(brand_font_refs.len());
+        for (font_name, raw_font_path) in &brand_font_refs {
+            if let Ok(resolved_font) = self
+                .resolve_readable_path_async(raw_font_path.clone())
+                .await
+            {
+                resolved_refs.push((font_name.clone(), resolved_font));
+            }
+        }
+
+        let (loaded_files, disk_reads) = tokio::task::spawn_blocking(move || {
+            let mut files: Vec<CachedBrandFontFile> = Vec::with_capacity(resolved_refs.len());
+            let mut reads: u64 = 0;
+            for (font_name, resolved_font) in resolved_refs {
+                if let Ok(meta) = fs::metadata(&resolved_font)
+                    && meta.is_file()
+                    && meta.len() <= MAX_BRAND_FONT_BYTES
+                    && let Ok(bytes) = fs::read(&resolved_font)
+                    && (bytes.len() as u64) <= MAX_BRAND_FONT_BYTES
+                {
+                    reads += 1;
+                    let ext = resolved_font
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let mime = match ext.as_str() {
+                        "woff2" => "font/woff2",
+                        "woff" => "font/woff",
+                        "otf" => "font/otf",
+                        _ => "font/ttf",
+                    };
+                    let stem = Path::new(&font_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&font_name)
+                        .to_string();
+                    let data = BrandFontData {
+                        family: stem,
+                        mime: mime.to_string(),
+                        data_base64: BASE64_STANDARD.encode(&bytes),
+                    };
+                    files.push(CachedBrandFontFile {
+                        resolved_path: resolved_font,
+                        len: meta.len(),
+                        modified: meta.modified().ok(),
+                        data,
+                    });
+                }
+            }
+            (files, reads)
+        })
+        .await
+        .unwrap_or_default();
+
+        if disk_reads > 0 {
+            self.inner
+                .brand_font_disk_loads
+                .fetch_add(disk_reads, Ordering::Relaxed);
+        }
+
+        let out: Vec<BrandFontData> = loaded_files.iter().map(|f| f.data.clone()).collect();
+        let approx_bytes: usize = loaded_files
+            .iter()
+            .map(|f| f.data.family.len() + f.data.mime.len() + f.data.data_base64.len())
+            .sum();
+
+        self.inner.brand_font_cache.write().await.insert(
+            CachedBrandFonts {
+                brand_id: brand_playbook_id.to_string(),
+                font_refs: brand_font_refs,
+                files: loaded_files,
+                approx_bytes,
+            },
+            captured_generation,
+        );
+
+        out
+    }
+
+    pub async fn load_brand_render_context(
+        &self,
+        brand_playbook_id: &str,
+    ) -> (BrandTokens, Option<String>, Vec<BrandFontData>) {
+        let (brand_tokens, brand_default_lut) = self.load_brand_metadata(brand_playbook_id).await;
+        let brand_fonts = self.load_brand_fonts_cached(brand_playbook_id).await;
         (brand_tokens, brand_default_lut, brand_fonts)
     }
 
@@ -2808,5 +3049,178 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn brand_font_cache_reuses_encoded_fonts_and_reloads_on_file_change() {
+        use solaris_agent_runtime::SolarisBackend;
+
+        let dir = std::env::temp_dir().join(format!("solaris_font_cache_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let font_dir = dir.join("brands_media").join("cached-brand");
+        fs::create_dir_all(&font_dir).unwrap();
+        let woff2_path = font_dir.join("DisplayBold.woff2");
+        let otf_path = font_dir.join("BodySerif.otf");
+        let oversized_path = font_dir.join("TooBig.ttf");
+        fs::write(&woff2_path, b"woff2-v1-bytes").unwrap();
+        fs::write(&otf_path, b"otf-v1-bytes").unwrap();
+        fs::write(
+            &oversized_path,
+            vec![0u8; (MAX_BRAND_FONT_BYTES + 1) as usize],
+        )
+        .unwrap();
+
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.id = "cached-brand".to_string();
+        brand.default_lut = Some("brands_media/cached-brand/look.cube".to_string());
+        brand.reference_media = vec![
+            solaris_core_ir::BrandReferenceAsset {
+                id: "f1".to_string(),
+                name: "DisplayBold.woff2".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: woff2_path.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+            solaris_core_ir::BrandReferenceAsset {
+                id: "f2".to_string(),
+                name: "BodySerif.otf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: otf_path.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+            solaris_core_ir::BrandReferenceAsset {
+                id: "f3".to_string(),
+                name: "TooBig.ttf".to_string(),
+                kind: BrandReferenceKind::Font,
+                path: oversized_path.to_string_lossy().to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+            },
+        ];
+        state
+            .inner
+            .brands
+            .write()
+            .await
+            .insert(brand.id.clone(), brand.clone());
+
+        // Fast metadata lookup must perform zero disk reads.
+        let (meta_tokens, meta_lut) = state.load_brand_metadata("cached-brand").await;
+        assert_eq!(meta_tokens.accent, brand.tokens.accent);
+        assert_eq!(meta_lut, brand.default_lut);
+        assert_eq!(state.brand_font_disk_loads(), 0);
+
+        // Unknown brand falls back to default tokens and zero font reads.
+        let (fallback_tokens, fallback_lut, fallback_fonts) =
+            state.load_brand_render_context("nonexistent-brand").await;
+        assert_eq!(fallback_tokens.font_display, "Sora");
+        assert!(fallback_lut.is_none());
+        assert!(fallback_fonts.is_empty());
+        assert_eq!(state.brand_font_disk_loads(), 0);
+
+        // First load populates the cache (reads the 2 valid fonts, skips >8 MiB font).
+        let (_, _, first_fonts) = state.load_brand_render_context("cached-brand").await;
+        assert_eq!(first_fonts.len(), 2);
+        assert_eq!(first_fonts[0].family, "DisplayBold");
+        assert_eq!(first_fonts[0].mime, "font/woff2");
+        assert_eq!(
+            first_fonts[0].data_base64,
+            BASE64_STANDARD.encode(b"woff2-v1-bytes")
+        );
+        assert_eq!(first_fonts[1].family, "BodySerif");
+        assert_eq!(first_fonts[1].mime, "font/otf");
+        assert_eq!(state.brand_font_disk_loads(), 2);
+
+        // Repeated calls through both load_brand_render_context and SolarisBackend::load_brand_fonts
+        // must hit cache with zero additional disk reads.
+        let (_, _, second_fonts) = state.load_brand_render_context("cached-brand").await;
+        let third_fonts = state.load_brand_fonts("cached-brand").await.unwrap();
+        assert_eq!(second_fonts.len(), first_fonts.len());
+        assert_eq!(third_fonts.len(), first_fonts.len());
+        for i in 0..first_fonts.len() {
+            assert_eq!(second_fonts[i].family, first_fonts[i].family);
+            assert_eq!(second_fonts[i].mime, first_fonts[i].mime);
+            assert_eq!(second_fonts[i].data_base64, first_fonts[i].data_base64);
+            assert_eq!(third_fonts[i].data_base64, first_fonts[i].data_base64);
+        }
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            2,
+            "warm cache hits must perform zero disk reads"
+        );
+
+        // Modifying a cached font file on disk invalidates the entry via length/mtime check.
+        fs::write(&woff2_path, b"woff2-v2-updated-payload").unwrap();
+        let reloaded = state.load_brand_fonts("cached-brand").await.unwrap();
+        assert_eq!(
+            reloaded[0].data_base64,
+            BASE64_STANDARD.encode(b"woff2-v2-updated-payload")
+        );
+        assert_eq!(
+            state.brand_font_disk_loads(),
+            4,
+            "modified font file must trigger a cache reload"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brand_font_cache_enforces_lru_entry_and_byte_caps_and_generation_guard() {
+        let make_entry = |id: &str, bytes: usize| CachedBrandFonts {
+            brand_id: id.to_string(),
+            font_refs: vec![(format!("{id}.ttf"), format!("/tmp/{id}.ttf"))],
+            files: Vec::new(),
+            approx_bytes: bytes,
+        };
+
+        // Entry-cap LRU eviction: max 2 entries, 1000 bytes.
+        let mut cache = BrandFontCache::new(2, 1000);
+        let gen0 = cache.generation();
+        cache.insert(make_entry("a", 100), gen0);
+        cache.insert(make_entry("b", 100), gen0);
+        // Touch "a" so "b" becomes least recently used.
+        cache.touch("a");
+        cache.insert(make_entry("c", 100), gen0);
+        assert_eq!(cache.len(), 2);
+        assert!(
+            cache.peek("a").is_some(),
+            "recently touched 'a' must remain"
+        );
+        assert!(cache.peek("b").is_none(), "LRU 'b' must be evicted");
+        assert!(cache.peek("c").is_some(), "new 'c' must be cached");
+
+        // Byte-cap eviction: inserting 950 bytes must evict both "a" and "c".
+        cache.insert(make_entry("d", 950), gen0);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 950);
+        assert!(cache.peek("d").is_some());
+
+        // Oversized entry (> max_bytes) must not be cached and must not evict existing entries.
+        cache.insert(make_entry("huge", 1001), gen0);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 950);
+        assert!(cache.peek("huge").is_none());
+
+        // Generation guard: invalidation advances generation so stale in-flight insert is ignored.
+        let stale_gen = cache.generation();
+        cache.invalidate("d");
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+        cache.insert(make_entry("d", 100), stale_gen);
+        assert!(
+            cache.peek("d").is_none(),
+            "stale generation insert after invalidation must be dropped"
+        );
     }
 }

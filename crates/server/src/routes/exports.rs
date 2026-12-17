@@ -67,9 +67,8 @@ pub async fn enqueue_export_job(
         engine.project().clone()
     };
 
-    let (brand_tokens, brand_default_lut, brand_fonts) = state
-        .load_brand_render_context(&project.brand_playbook_id)
-        .await;
+    let (brand_tokens, brand_default_lut) =
+        state.load_brand_metadata(&project.brand_playbook_id).await;
 
     let workspace_assets: Vec<SavedCodeAsset> =
         state.inner.assets.read().await.values().cloned().collect();
@@ -329,11 +328,13 @@ pub async fn enqueue_export_job(
             });
 
             let overlay_started = Instant::now();
+            let brand_fonts = state_bg
+                .load_brand_fonts_cached(&project.brand_playbook_id)
+                .await;
             let tc = state_bg.inner.toolchain.clone();
             let proj_clone = project.clone();
             let tokens_clone = brand_tokens.clone();
             let assets_clone = workspace_assets.clone();
-            let fonts_clone = brand_fonts.clone();
             let tmp_clone = overlay_tmp_dir.clone();
             let state_ov = state_bg.clone();
             let job_ov = job_id_bg.clone();
@@ -346,7 +347,7 @@ pub async fn enqueue_export_job(
                     &proj_clone,
                     &tokens_clone,
                     &assets_clone,
-                    &fonts_clone,
+                    &brand_fonts,
                     &tmp_clone,
                     |ov_prog| {
                         let total = ov_prog.total_frames.max(1);
