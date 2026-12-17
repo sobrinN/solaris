@@ -1025,13 +1025,13 @@ fn build_programmatic_scenes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{BoxFuture, CapturedFrame, KeyframeResult};
+    use crate::backend::BoxFuture;
     use crate::lint::lint_gfx_html;
     use crate::swarm::SceneSpec;
-    use serde_json::Value;
+    use crate::test_support::{TestBackendAdapter, TestBackendDelegate};
     use solaris_core_ir::{
-        AspectPreset, CaptionBlock, CaptionPreset, CaptionWord, ExportJobStatus, ExportRequest,
-        MediaIntelligenceManifest, OpResult, ProjectEngine, TranscriptWord,
+        AspectPreset, CaptionBlock, CaptionPreset, CaptionWord, MediaIntelligenceManifest,
+        OpResult, ProjectEngine,
     };
     use tokio::sync::RwLock;
 
@@ -1039,23 +1039,11 @@ mod tests {
         engine: RwLock<ProjectEngine>,
     }
 
-    impl SolarisBackend for DetMockBackend {
-        fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Value>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn create_project(
-            &self,
-            _name: String,
-            _aspect: Option<AspectPreset>,
-            _brand: Option<String>,
-            _prompt: Option<String>,
-            _template: Option<String>,
-        ) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
+    impl TestBackendDelegate for DetMockBackend {
         fn get_project(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
             Box::pin(async { Ok(self.engine.read().await.project().clone()) })
         }
+
         fn apply_op(
             &self,
             _id: &str,
@@ -1070,99 +1058,13 @@ mod tests {
                 Ok((res, g.project().clone()))
             })
         }
-        fn undo(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn redo(&self, _id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn acquire_track_lock(
-            &self,
-            _pid: &str,
-            _tid: &str,
-            _aid: &str,
-            _role: AgentRole,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn release_track_lock(
-            &self,
-            _pid: &str,
-            _tid: &str,
-            _aid: &str,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn import_media_paths(
-            &self,
-            _pid: &str,
-            _paths: Vec<(String, Option<String>)>,
-        ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn transcribe_media(
-            &self,
-            _pid: &str,
-            _mid: &str,
-            _lang: Option<String>,
-        ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn extract_keyframes(
-            &self,
-            _pid: &str,
-            _mid: &str,
-            _ts: Vec<f64>,
-        ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn capture_preview_frame(
-            &self,
-            _pid: &str,
-            _ts: f64,
-        ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
+
         fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
             Box::pin(async { Ok(vec![BrandPlaybook::solaris_default()]) })
         }
+
         fn get_brand(&self, _bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
             Box::pin(async { Ok(BrandPlaybook::solaris_default()) })
-        }
-        fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn save_asset(
-            &self,
-            a: SavedCodeAsset,
-        ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
-            Box::pin(async { Ok(a) })
-        }
-        fn start_export(
-            &self,
-            _pid: &str,
-            _req: ExportRequest,
-        ) -> BoxFuture<'_, Result<ExportJobStatus, AgentError>> {
-            Box::pin(async { Err(AgentError::Backend("unused".into())) })
-        }
-        fn emit_cursor_pulse(
-            &self,
-            _pid: &str,
-            _aid: &str,
-            _role: AgentRole,
-            _anchor: &str,
-            _label: &str,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn emit_playhead_seek(
-            &self,
-            _pid: &str,
-            _ts: f64,
-            _aid: &str,
-            _role: AgentRole,
-        ) -> BoxFuture<'_, Result<(), AgentError>> {
-            Box::pin(async { Ok(()) })
         }
     }
 
@@ -1279,9 +1181,9 @@ mod tests {
             )
             .unwrap();
 
-        let backend: Arc<dyn SolarisBackend> = Arc::new(DetMockBackend {
+        let backend: Arc<dyn SolarisBackend> = Arc::new(TestBackendAdapter(DetMockBackend {
             engine: RwLock::new(engine),
-        });
+        }));
         let brand = BrandPlaybook::solaris_default();
         let plan = DirectorPlan {
             target_duration_sec: 24.0,
@@ -1351,9 +1253,9 @@ mod tests {
             )
             .unwrap();
         let vo_snapshot = vo_engine.project().clone();
-        let vo_backend: Arc<dyn SolarisBackend> = Arc::new(DetMockBackend {
+        let vo_backend: Arc<dyn SolarisBackend> = Arc::new(TestBackendAdapter(DetMockBackend {
             engine: RwLock::new(vo_engine),
-        });
+        }));
         let vo_ops = Arc::new(AtomicU32::new(0));
         let gfx_committed = execute_deterministic_specialist(
             &vo_backend,

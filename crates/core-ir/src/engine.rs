@@ -19,6 +19,7 @@ use crate::registry::MAX_GFX_HTML_BYTES;
 
 const TRACK_LOCK_TTL_SECS: i64 = 300;
 const MAX_UNDO_ENTRIES: usize = 100;
+const MAX_ACTIVITY_LOG_ENTRIES: usize = 200;
 pub const MAX_BATCH_COMMANDS: usize = 256;
 
 fn ensure_finite(val: f64, label: &str) -> Result<(), CoreError> {
@@ -577,6 +578,78 @@ impl ProjectEngine {
         });
     }
 
+    fn push_activity_entry(&mut self, entry: OpLogEntry) {
+        self.project.activity_log.push(entry);
+        if self.project.activity_log.len() > MAX_ACTIVITY_LOG_ENTRIES {
+            let overflow = self.project.activity_log.len() - MAX_ACTIVITY_LOG_ENTRIES;
+            self.project.activity_log.drain(0..overflow);
+        }
+    }
+
+    fn restore_snapshot(
+        &mut self,
+        snapshot: HistorySnapshot,
+        displaced_intel: HashMap<String, MediaIntelligenceManifest>,
+        retain_unused_intel: bool,
+    ) {
+        let name = std::mem::take(&mut self.project.name);
+        let prompt = std::mem::take(&mut self.project.prompt);
+        let log = std::mem::take(&mut self.project.activity_log);
+        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
+            .project
+            .media_pool
+            .drain(..)
+            .map(|m| (m.id, m.intelligence))
+            .collect();
+        for (id, intel) in displaced_intel {
+            live_intel.insert(id, intel);
+        }
+        self.project = snapshot.into_project(
+            name,
+            prompt,
+            log,
+            &mut live_intel,
+            &mut self.removed_media_intel,
+        );
+        if retain_unused_intel {
+            for (id, intel) in live_intel {
+                self.removed_media_intel.insert(id, intel);
+            }
+        }
+    }
+
+    fn apply_history_transition(
+        &mut self,
+        entry: HistoryEntry,
+        direction: &str,
+        prune_removed_intel: bool,
+    ) -> EngineEvent {
+        let next_rev = self.project.revision + 1;
+        self.restore_snapshot(entry.snapshot, HashMap::new(), true);
+        if prune_removed_intel {
+            self.prune_removed_media_intel();
+        }
+        self.project.revision = next_rev;
+        self.project.updated_at = Utc::now();
+        let reason = format!("{direction}: {}", entry.summary);
+        self.push_activity_entry(OpLogEntry {
+            revision: self.project.revision,
+            timestamp: self.project.updated_at,
+            agent_id: "user".to_string(),
+            role: AgentRole::User,
+            command_kind: direction.to_string(),
+            summary: reason.clone(),
+            ui_anchor: "timeline".to_string(),
+        });
+
+        EngineEvent::ProjectReset {
+            project_id: self.project.id.clone(),
+            revision: self.project.revision,
+            reason,
+            project: Arc::new(self.project.clone()),
+        }
+    }
+
     pub fn project(&self) -> &Project {
         &self.project
     }
@@ -809,25 +882,7 @@ impl ProjectEngine {
                 Ok(res) => res,
                 Err(err) => {
                     if let Some(snapshot) = before {
-                        let name = std::mem::take(&mut self.project.name);
-                        let prompt = std::mem::take(&mut self.project.prompt);
-                        let log = std::mem::take(&mut self.project.activity_log);
-                        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
-                            .project
-                            .media_pool
-                            .drain(..)
-                            .map(|m| (m.id, m.intelligence))
-                            .collect();
-                        for (id, intel) in displaced_intel {
-                            live_intel.insert(id, intel);
-                        }
-                        self.project = snapshot.into_project(
-                            name,
-                            prompt,
-                            log,
-                            &mut live_intel,
-                            &mut self.removed_media_intel,
-                        );
+                        self.restore_snapshot(snapshot, displaced_intel, false);
                     }
                     return Err(err);
                 }
@@ -858,11 +913,7 @@ impl ProjectEngine {
             summary: summary.clone(),
             ui_anchor: ui_anchor.clone(),
         };
-        self.project.activity_log.push(activity_entry.clone());
-        if self.project.activity_log.len() > 200 {
-            let overflow = self.project.activity_log.len() - 200;
-            self.project.activity_log.drain(0..overflow);
-        }
+        self.push_activity_entry(activity_entry.clone());
 
         if let Some(snapshot) = before {
             self.undo_stack.push_back(HistoryEntry {
@@ -910,48 +961,7 @@ impl ProjectEngine {
             snapshot: current,
             summary: entry.summary.clone(),
         });
-        let next_rev = self.project.revision + 1;
-        let name = std::mem::take(&mut self.project.name);
-        let prompt = std::mem::take(&mut self.project.prompt);
-        let log = std::mem::take(&mut self.project.activity_log);
-        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
-            .project
-            .media_pool
-            .drain(..)
-            .map(|m| (m.id, m.intelligence))
-            .collect();
-        self.project = entry.snapshot.into_project(
-            name,
-            prompt,
-            log,
-            &mut live_intel,
-            &mut self.removed_media_intel,
-        );
-        for (id, intel) in live_intel {
-            self.removed_media_intel.insert(id, intel);
-        }
-        self.project.revision = next_rev;
-        self.project.updated_at = Utc::now();
-        self.project.activity_log.push(OpLogEntry {
-            revision: self.project.revision,
-            timestamp: self.project.updated_at,
-            agent_id: "user".to_string(),
-            role: AgentRole::User,
-            command_kind: "undo".to_string(),
-            summary: format!("undo: {}", entry.summary),
-            ui_anchor: "timeline".to_string(),
-        });
-        if self.project.activity_log.len() > 200 {
-            let overflow = self.project.activity_log.len() - 200;
-            self.project.activity_log.drain(0..overflow);
-        }
-
-        Ok(EngineEvent::ProjectReset {
-            project_id: self.project.id.clone(),
-            revision: self.project.revision,
-            reason: format!("undo: {}", entry.summary),
-            project: Arc::new(self.project.clone()),
-        })
+        Ok(self.apply_history_transition(entry, "undo", false))
     }
 
     pub fn redo(&mut self) -> Result<EngineEvent, CoreError> {
@@ -967,51 +977,7 @@ impl ProjectEngine {
         } else {
             false
         };
-        let next_rev = self.project.revision + 1;
-        let name = std::mem::take(&mut self.project.name);
-        let prompt = std::mem::take(&mut self.project.prompt);
-        let log = std::mem::take(&mut self.project.activity_log);
-        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
-            .project
-            .media_pool
-            .drain(..)
-            .map(|m| (m.id, m.intelligence))
-            .collect();
-        self.project = entry.snapshot.into_project(
-            name,
-            prompt,
-            log,
-            &mut live_intel,
-            &mut self.removed_media_intel,
-        );
-        for (id, intel) in live_intel {
-            self.removed_media_intel.insert(id, intel);
-        }
-        if evicted {
-            self.prune_removed_media_intel();
-        }
-        self.project.revision = next_rev;
-        self.project.updated_at = Utc::now();
-        self.project.activity_log.push(OpLogEntry {
-            revision: self.project.revision,
-            timestamp: self.project.updated_at,
-            agent_id: "user".to_string(),
-            role: AgentRole::User,
-            command_kind: "redo".to_string(),
-            summary: format!("redo: {}", entry.summary),
-            ui_anchor: "timeline".to_string(),
-        });
-        if self.project.activity_log.len() > 200 {
-            let overflow = self.project.activity_log.len() - 200;
-            self.project.activity_log.drain(0..overflow);
-        }
-
-        Ok(EngineEvent::ProjectReset {
-            project_id: self.project.id.clone(),
-            revision: self.project.revision,
-            reason: format!("redo: {}", entry.summary),
-            project: Arc::new(self.project.clone()),
-        })
+        Ok(self.apply_history_transition(entry, "redo", evicted))
     }
 
     fn apply_inner(
@@ -3794,6 +3760,57 @@ mod tests {
         );
     }
 
+    fn apply_project_delta(project: &mut Project, delta: &ProjectDelta) -> bool {
+        if delta.revision <= project.revision {
+            return true;
+        }
+        if delta.base_revision != project.revision {
+            return false;
+        }
+
+        if !delta.removed_media_ids.is_empty() {
+            project
+                .media_pool
+                .retain(|m| !delta.removed_media_ids.iter().any(|id| id == &m.id));
+        }
+
+        for asset in &delta.upserted_media {
+            if let Some(existing) = project.media_pool.iter_mut().find(|m| m.id == asset.id) {
+                *existing = asset.clone();
+            } else {
+                project.media_pool.push(asset.clone());
+            }
+        }
+
+        for updated_track in &delta.updated_tracks {
+            if let Some(existing) = project.tracks.iter_mut().find(|t| t.id == updated_track.id) {
+                *existing = updated_track.clone();
+            } else {
+                project.tracks.push(updated_track.clone());
+            }
+        }
+
+        if let Some(grade) = &delta.active_grade {
+            project.active_grade = grade.clone();
+        }
+        if let Some(canvas) = &delta.canvas {
+            project.canvas = canvas.clone();
+        }
+        if let Some(playbook_id) = &delta.brand_playbook_id {
+            project.brand_playbook_id = playbook_id.clone();
+        }
+
+        project.revision = delta.revision;
+        project.updated_at = delta.updated_at;
+        project.activity_log.push(delta.activity_entry.clone());
+        if project.activity_log.len() > 200 {
+            let overflow = project.activity_log.len() - 200;
+            project.activity_log.drain(0..overflow);
+        }
+
+        true
+    }
+
     #[test]
     fn op_committed_delta_reproduces_server_state_across_all_command_types() {
         let mut engine = ProjectEngine::new(Project::new_default(
@@ -3821,7 +3838,7 @@ mod tests {
                         );
                     }
                     assert!(
-                        client_project.apply_delta(&delta),
+                        apply_project_delta(&mut client_project, &delta),
                         "delta should apply cleanly on matching base_revision"
                     );
                     assert_eq!(
@@ -4086,62 +4103,6 @@ mod tests {
             false,
         );
         assert!(client_project.media_pool.is_empty());
-    }
-
-    #[test]
-    fn apply_delta_is_idempotent_and_detects_revision_gaps() {
-        let mut engine = ProjectEngine::new(Project::new_default(
-            "Delta Gap",
-            crate::model::AspectPreset::Landscape16x9,
-        ));
-        let mut client_project = engine.project().clone();
-        let meta = CommandMeta::default();
-
-        let (_, ev1) = engine
-            .apply(
-                TimelineCommand::SetTrackFlags {
-                    track_id: "v1".to_string(),
-                    muted: Some(true),
-                    solo: None,
-                    locked: None,
-                },
-                meta.clone(),
-            )
-            .expect("op 1");
-        let (_, ev2) = engine
-            .apply(
-                TimelineCommand::SetTrackFlags {
-                    track_id: "v1".to_string(),
-                    muted: Some(false),
-                    solo: None,
-                    locked: None,
-                },
-                meta,
-            )
-            .expect("op 2");
-
-        let delta1 = match ev1 {
-            EngineEvent::OpCommitted { delta, .. } => delta,
-            _ => unreachable!(),
-        };
-        let delta2 = match ev2 {
-            EngineEvent::OpCommitted { delta, .. } => delta,
-            _ => unreachable!(),
-        };
-
-        // Skipping delta1 and applying delta2 directly detects revision gap
-        assert!(!client_project.apply_delta(&delta2));
-        assert_eq!(client_project.revision, 0);
-
-        // Applying delta1 succeeds, and re-applying delta1 is idempotent
-        assert!(client_project.apply_delta(&delta1));
-        let rev1_snapshot = client_project.clone();
-        assert!(client_project.apply_delta(&delta1));
-        assert_eq!(client_project, rev1_snapshot);
-
-        // Applying delta2 now succeeds and matches server
-        assert!(client_project.apply_delta(&delta2));
-        assert_eq!(&client_project, engine.project());
     }
 
     #[test]

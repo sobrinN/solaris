@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -21,8 +21,7 @@ use solaris_core_ir::{
 use solaris_media_engine::{
     CompositeFrameOptions, capture_composited_frame_png, capture_overlay_only_frame_png,
     extract_audio_for_stt, extract_keyframes_png, generate_llm_video_proxy,
-    render_batch_frame_overlays_via_chromium, render_single_frame_overlays_via_chromium,
-    transcribe_via_ffmpeg_whisper_checked,
+    render_batch_frame_overlays_via_chromium, transcribe_via_ffmpeg_whisper_checked,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -578,198 +577,15 @@ impl SolarisBackend for AppState {
     ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
         let pid = project_id.to_string();
         Box::pin(async move {
-            let project = self.get_project(&pid).await?;
-            let target = resolve_preview_frame_target(&project, time_sec);
-            let has_active_overlays = has_active_preview_overlays(&project, time_sec);
-
-            if target.is_none() && !has_active_overlays {
-                return Err(AgentError::ToolError(format!(
-                    "no active video/image or GFX/caption clip at {time_sec:.2}s"
-                )));
-            }
-
-            let (brand_tokens, brand_default_lut) =
-                self.load_brand_metadata(&project.brand_playbook_id).await;
-
-            let overlay_tmp_dir = self
-                .inner
-                .workspace_dir
-                .join("tmp_frames")
-                .join(format!("ov_{}", Uuid::new_v4()));
-            let _ov_dir_guard = TempDirGuard(overlay_tmp_dir.clone());
-
-            let mut overlay_render_error: Option<String> = None;
-            let overlay_pngs =
-                if has_active_overlays && self.inner.toolchain.chromium_path.is_some() {
-                    let brand_fonts = self
-                        .load_brand_fonts_cached(&project.brand_playbook_id)
-                        .await;
-                    let workspace_assets: Vec<SavedCodeAsset> =
-                        self.inner.assets.read().await.values().cloned().collect();
-                    let tc = self.inner.toolchain.clone();
-                    let proj_clone = project.clone();
-                    let tokens_clone = brand_tokens.clone();
-                    let ov_dir = overlay_tmp_dir.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        render_single_frame_overlays_via_chromium(
-                            &tc,
-                            &proj_clone,
-                            time_sec,
-                            &tokens_clone,
-                            &workspace_assets,
-                            &brand_fonts,
-                            &ov_dir,
-                        )
-                    })
-                    .await
-                    {
-                        Ok(Ok(paths)) => paths,
-                        Ok(Err(err)) => {
-                            let msg = err.to_string();
-                            tracing::warn!(
-                                project_id = %pid,
-                                time_sec,
-                                "single-frame overlay render failed during preview capture: {msg}"
-                            );
-                            overlay_render_error = Some(msg);
-                            Vec::new()
-                        }
-                        Err(err) => {
-                            let msg = format!("single-frame overlay render task failed: {err}");
-                            tracing::warn!(
-                                project_id = %pid,
-                                time_sec,
-                                "{msg}"
-                            );
-                            overlay_render_error = Some(msg);
-                            Vec::new()
-                        }
-                    }
-                } else {
-                    Vec::new()
-                };
-
-            let out_png = self
-                .inner
-                .workspace_dir
-                .join("tmp_frames")
-                .join(format!("preview_{}.png", Uuid::new_v4()));
-            let _png_guard = TempFileGuard(out_png.clone());
-            let canvas_w = project.canvas.width;
-            let canvas_h = project.canvas.height;
-            let overlay_count = overlay_pngs.len();
-
-            let (actual_w, actual_h, note) = if let Some((raw_path, src_t, label, clip_transform)) =
-                target
-            {
-                let safe_path = self
-                    .resolve_readable_path_async(raw_path)
-                    .await
-                    .map_err(|e| AgentError::ToolError(e.to_string()))?;
-
-                let effective_grade = resolve_effective_preview_grade(
-                    &project,
-                    time_sec,
-                    brand_default_lut.as_deref(),
-                );
-
-                let resolved_lut = match effective_grade.lut_path.as_deref() {
-                    Some(raw_lut) if !raw_lut.trim().is_empty() => self
-                        .resolve_readable_path_async(raw_lut.to_string())
-                        .await
-                        .ok(),
-                    _ => None,
-                };
-
-                let tc = self.inner.toolchain.clone();
-                let png_clone = out_png.clone();
-                let (_, w, h) = tokio::task::spawn_blocking(move || {
-                    capture_composited_frame_png(
-                        &tc,
-                        &safe_path,
-                        src_t,
-                        &png_clone,
-                        &CompositeFrameOptions {
-                            canvas_width: canvas_w,
-                            canvas_height: canvas_h,
-                            max_width: Some(720),
-                            transform: Some(&clip_transform),
-                            grade: Some(&effective_grade),
-                            resolved_lut: resolved_lut.as_deref(),
-                            overlay_pngs: &overlay_pngs,
-                        },
-                    )
+            self.capture_preview_frames(&pid, vec![time_sec])
+                .await?
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| {
+                    Err(AgentError::Backend(format!(
+                        "preview frame capture returned no result for {time_sec:.2}s"
+                    )))
                 })
-                .await
-                .map_err(|e| AgentError::Backend(e.to_string()))?
-                .map_err(|e| AgentError::Backend(e.to_string()))?;
-
-                let n = if overlay_count > 0 {
-                    format!(
-                        "Composited frame ({w}x{h}, {overlay_count} overlays) from '{label}' at source {src_t:.2}s"
-                    )
-                } else {
-                    format!(
-                        "Composited graded frame ({w}x{h}) from '{label}' at source {src_t:.2}s"
-                    )
-                };
-                (w, h, n)
-            } else {
-                if overlay_pngs.is_empty() {
-                    let detail = if let Some(err_msg) = overlay_render_error {
-                        format!(
-                            "programmatic overlays active at {time_sec:.2}s, but overlay rendering failed: {err_msg}"
-                        )
-                    } else if self.inner.toolchain.chromium_path.is_none() {
-                        format!(
-                            "programmatic overlays active at {time_sec:.2}s, but headless Chromium is unavailable to render preview frames"
-                        )
-                    } else {
-                        format!(
-                            "programmatic overlays active at {time_sec:.2}s produced no renderable overlay frames"
-                        )
-                    };
-                    return Err(AgentError::ToolError(detail));
-                }
-                let tc = self.inner.toolchain.clone();
-                let png_clone = out_png.clone();
-                let bg_hex = brand_tokens.bg.clone();
-                let (_, w, h) = tokio::task::spawn_blocking(move || {
-                    capture_overlay_only_frame_png(
-                        &tc,
-                        &png_clone,
-                        canvas_w,
-                        canvas_h,
-                        Some(720),
-                        &bg_hex,
-                        &overlay_pngs,
-                    )
-                })
-                .await
-                .map_err(|e| AgentError::Backend(e.to_string()))?
-                .map_err(|e| AgentError::Backend(e.to_string()))?;
-                (
-                    w,
-                    h,
-                    format!(
-                        "Programmatic GFX/caption frame ({w}x{h}, {overlay_count} layer(s)) at {time_sec:.2}s"
-                    ),
-                )
-            };
-
-            let bytes = tokio::fs::read(&out_png)
-                .await
-                .map_err(|e| AgentError::Backend(e.to_string()))?;
-            let _ = tokio::fs::remove_file(&out_png).await;
-            let _ = tokio::fs::remove_dir_all(&overlay_tmp_dir).await;
-
-            Ok(CapturedFrame {
-                time_sec,
-                width: actual_w,
-                height: actual_h,
-                png_base64: BASE64.encode(bytes),
-                note,
-            })
         })
     }
 
@@ -919,27 +735,17 @@ impl SolarisBackend for AppState {
                 let overlay_count = overlay_pngs.len();
 
                 if let Some((raw_path, src_t, label, clip_transform)) = target {
-                    let safe_path = if let Some(cached) = resolved_path_cache.get(&raw_path) {
-                        match cached {
-                            Ok(p) => p.clone(),
-                            Err(msg) => {
-                                unique_results[u_idx] =
-                                    Some(Err(AgentError::ToolError(msg.clone())));
-                                continue;
-                            }
-                        }
-                    } else {
-                        match self.resolve_readable_path_async(raw_path.clone()).await {
-                            Ok(p) => {
-                                resolved_path_cache.insert(raw_path, Ok(p.clone()));
-                                p
-                            }
-                            Err(e) => {
-                                let msg = e.to_string();
-                                resolved_path_cache.insert(raw_path, Err(msg.clone()));
-                                unique_results[u_idx] = Some(Err(AgentError::ToolError(msg)));
-                                continue;
-                            }
+                    let safe_path = match resolve_cached_readable_path(
+                        self,
+                        &mut resolved_path_cache,
+                        &raw_path,
+                    )
+                    .await
+                    {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            unique_results[u_idx] = Some(Err(AgentError::ToolError(msg)));
+                            continue;
                         }
                     };
 
@@ -950,41 +756,30 @@ impl SolarisBackend for AppState {
                     );
                     let resolved_lut = match effective_grade.lut_path.as_deref() {
                         Some(raw_lut) if !raw_lut.trim().is_empty() => {
-                            if let Some(cached) = resolved_path_cache.get(raw_lut) {
-                                cached.as_ref().ok().cloned()
-                            } else {
-                                match self.resolve_readable_path_async(raw_lut.to_string()).await {
-                                    Ok(p) => {
-                                        resolved_path_cache
-                                            .insert(raw_lut.to_string(), Ok(p.clone()));
-                                        Some(p)
-                                    }
-                                    Err(e) => {
-                                        resolved_path_cache
-                                            .insert(raw_lut.to_string(), Err(e.to_string()));
-                                        None
-                                    }
-                                }
-                            }
+                            resolve_cached_readable_path(self, &mut resolved_path_cache, raw_lut)
+                                .await
+                                .ok()
                         }
                         _ => None,
                     };
 
                     let tc = self.inner.toolchain.clone();
-                    let sem = semaphore.clone();
-                    join_set.spawn(async move {
-                        let _permit = match sem.acquire_owned().await {
-                            Ok(p) => p,
-                            Err(e) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
-                        };
-                        let _png_guard = TempFileGuard(out_png.clone());
-                        let png_clone = out_png.clone();
-                        let render_res = tokio::task::spawn_blocking(move || {
+                    join_set.spawn(run_preview_capture_worker(
+                        u_idx,
+                        time_sec,
+                        out_png,
+                        semaphore.clone(),
+                        PreviewNoteSpec::Composited {
+                            label,
+                            src_t,
+                            overlay_count,
+                        },
+                        move |png_path| {
                             capture_composited_frame_png(
                                 &tc,
                                 &safe_path,
                                 src_t,
-                                &png_clone,
+                                png_path,
                                 &CompositeFrameOptions {
                                     canvas_width: canvas_w,
                                     canvas_height: canvas_h,
@@ -995,102 +790,41 @@ impl SolarisBackend for AppState {
                                     overlay_pngs: &overlay_pngs,
                                 },
                             )
-                        })
-                        .await;
-                        let (_, w, h) = match render_res {
-                            Ok(Ok(v)) => v,
-                            Ok(Err(e)) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
-                            Err(e) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
-                        };
-                        let bytes = match tokio::fs::read(&out_png).await {
-                            Ok(b) => b,
-                            Err(e) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
-                        };
-                        let _ = tokio::fs::remove_file(&out_png).await;
-                        let note = if overlay_count > 0 {
-                            format!(
-                                "Composited frame ({w}x{h}, {overlay_count} overlays) from '{label}' at source {src_t:.2}s"
-                            )
-                        } else {
-                            format!(
-                                "Composited graded frame ({w}x{h}) from '{label}' at source {src_t:.2}s"
-                            )
-                        };
-                        (
-                            u_idx,
-                            Ok(CapturedFrame {
-                                time_sec,
-                                width: w,
-                                height: h,
-                                png_base64: BASE64.encode(bytes),
-                                note,
-                            }),
-                        )
-                    });
+                        },
+                    ));
                 } else {
                     if overlay_pngs.is_empty() {
-                        let detail = if let Some(err_msg) = overlay_render_error {
-                            format!(
-                                "programmatic overlays active at {time_sec:.2}s, but overlay rendering failed: {err_msg}"
-                            )
-                        } else if self.inner.toolchain.chromium_path.is_none() {
-                            format!(
-                                "programmatic overlays active at {time_sec:.2}s, but headless Chromium is unavailable to render preview frames"
-                            )
-                        } else {
-                            format!(
-                                "programmatic overlays active at {time_sec:.2}s produced no renderable overlay frames"
-                            )
-                        };
-                        unique_results[u_idx] = Some(Err(AgentError::ToolError(detail)));
+                        unique_results[u_idx] = Some(Err(missing_overlay_frame_error(
+                            time_sec,
+                            overlay_render_error.as_deref(),
+                            self.inner.toolchain.chromium_path.is_some(),
+                        )));
                         continue;
                     }
 
                     let tc = self.inner.toolchain.clone();
                     let bg_hex = brand_tokens.bg.clone();
-                    let sem = semaphore.clone();
-                    join_set.spawn(async move {
-                        let _permit = match sem.acquire_owned().await {
-                            Ok(p) => p,
-                            Err(e) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
-                        };
-                        let _png_guard = TempFileGuard(out_png.clone());
-                        let png_clone = out_png.clone();
-                        let render_res = tokio::task::spawn_blocking(move || {
+                    join_set.spawn(run_preview_capture_worker(
+                        u_idx,
+                        time_sec,
+                        out_png,
+                        semaphore.clone(),
+                        PreviewNoteSpec::OverlayOnly {
+                            time_sec,
+                            overlay_count,
+                        },
+                        move |png_path| {
                             capture_overlay_only_frame_png(
                                 &tc,
-                                &png_clone,
+                                png_path,
                                 canvas_w,
                                 canvas_h,
                                 Some(720),
                                 &bg_hex,
                                 &overlay_pngs,
                             )
-                        })
-                        .await;
-                        let (_, w, h) = match render_res {
-                            Ok(Ok(v)) => v,
-                            Ok(Err(e)) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
-                            Err(e) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
-                        };
-                        let bytes = match tokio::fs::read(&out_png).await {
-                            Ok(b) => b,
-                            Err(e) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
-                        };
-                        let _ = tokio::fs::remove_file(&out_png).await;
-                        (
-                            u_idx,
-                            Ok(CapturedFrame {
-                                time_sec,
-                                width: w,
-                                height: h,
-                                png_base64: BASE64.encode(bytes),
-                                note: format!(
-                                    "Programmatic GFX/caption frame ({w}x{h}, {overlay_count} layer(s)) at {time_sec:.2}s"
-                                ),
-                            }),
-                        )
-                    });
+                        },
+                    ));
                 }
             }
 
@@ -1105,7 +839,7 @@ impl SolarisBackend for AppState {
                 }
             }
 
-            let _ = tokio::fs::remove_dir_all(&batch_tmp_dir).await;
+            remove_temp_dir_best_effort(&batch_tmp_dir).await;
 
             let mut out = Vec::with_capacity(timestamps_sec.len());
             for (req_ts, maybe_u_idx) in timestamps_sec.into_iter().zip(slot_to_unique) {
@@ -1781,7 +1515,132 @@ fn extract_pdf_literal_text(bytes: &[u8]) -> String {
     out
 }
 
+async fn remove_temp_dir_best_effort(dir: &Path) {
+    for attempt in 0..5 {
+        match tokio::fs::remove_dir_all(dir).await {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 4 => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 const MAX_PREVIEW_FFMPEG_CONCURRENCY: usize = 4;
+
+enum PreviewNoteSpec {
+    Composited {
+        label: String,
+        src_t: f64,
+        overlay_count: usize,
+    },
+    OverlayOnly {
+        time_sec: f64,
+        overlay_count: usize,
+    },
+}
+
+fn format_preview_frame_note(spec: &PreviewNoteSpec, width: u32, height: u32) -> String {
+    match spec {
+        PreviewNoteSpec::Composited {
+            label,
+            src_t,
+            overlay_count,
+        } if *overlay_count > 0 => format!(
+            "Composited frame ({width}x{height}, {overlay_count} overlays) from '{label}' at source {src_t:.2}s"
+        ),
+        PreviewNoteSpec::Composited { label, src_t, .. } => format!(
+            "Composited graded frame ({width}x{height}) from '{label}' at source {src_t:.2}s"
+        ),
+        PreviewNoteSpec::OverlayOnly {
+            time_sec,
+            overlay_count,
+        } => format!(
+            "Programmatic GFX/caption frame ({width}x{height}, {overlay_count} layer(s)) at {time_sec:.2}s"
+        ),
+    }
+}
+
+fn missing_overlay_frame_error(
+    time_sec: f64,
+    overlay_render_error: Option<&str>,
+    chromium_available: bool,
+) -> AgentError {
+    let detail = if let Some(err_msg) = overlay_render_error {
+        format!(
+            "programmatic overlays active at {time_sec:.2}s, but overlay rendering failed: {err_msg}"
+        )
+    } else if !chromium_available {
+        format!(
+            "programmatic overlays active at {time_sec:.2}s, but headless Chromium is unavailable to render preview frames"
+        )
+    } else {
+        format!(
+            "programmatic overlays active at {time_sec:.2}s produced no renderable overlay frames"
+        )
+    };
+    AgentError::ToolError(detail)
+}
+
+async fn resolve_cached_readable_path(
+    state: &AppState,
+    cache: &mut HashMap<String, Result<PathBuf, String>>,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    if let Some(cached) = cache.get(raw_path) {
+        return cached.clone();
+    }
+    let resolved = state
+        .resolve_readable_path_async(raw_path.to_string())
+        .await
+        .map_err(|e| e.to_string());
+    cache.insert(raw_path.to_string(), resolved.clone());
+    resolved
+}
+
+async fn run_preview_capture_worker<F, E>(
+    u_idx: usize,
+    time_sec: f64,
+    out_png: PathBuf,
+    semaphore: Arc<Semaphore>,
+    note_spec: PreviewNoteSpec,
+    render: F,
+) -> (usize, Result<CapturedFrame, AgentError>)
+where
+    F: FnOnce(&Path) -> Result<(PathBuf, u32, u32), E> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    let _permit = match semaphore.acquire_owned().await {
+        Ok(p) => p,
+        Err(e) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
+    };
+    let _png_guard = TempFileGuard(out_png.clone());
+    let png_clone = out_png.clone();
+    let render_res = tokio::task::spawn_blocking(move || render(&png_clone)).await;
+    let (_, w, h) = match render_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
+        Err(e) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
+    };
+    let bytes = match tokio::fs::read(&out_png).await {
+        Ok(b) => b,
+        Err(e) => return (u_idx, Err(AgentError::Backend(e.to_string()))),
+    };
+    let _ = tokio::fs::remove_file(&out_png).await;
+    let note = format_preview_frame_note(&note_spec, w, h);
+    (
+        u_idx,
+        Ok(CapturedFrame {
+            time_sec,
+            width: w,
+            height: h,
+            png_base64: BASE64.encode(bytes),
+            note,
+        }),
+    )
+}
 
 fn preview_timestamp_ms_key(time_sec: f64) -> Option<u64> {
     if !time_sec.is_finite() || time_sec < 0.0 {
@@ -1982,6 +1841,117 @@ mod tests {
         assert_eq!(preview_timestamp_ms_key(-0.01), None);
         assert_eq!(preview_timestamp_ms_key(f64::NAN), None);
         assert_eq!(preview_timestamp_ms_key(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn preview_helper_notes_and_missing_overlay_errors_match_contract() {
+        use super::{PreviewNoteSpec, format_preview_frame_note, missing_overlay_frame_error};
+        use solaris_agent_runtime::AgentError;
+
+        assert_eq!(
+            format_preview_frame_note(
+                &PreviewNoteSpec::Composited {
+                    label: "clip.mp4".into(),
+                    src_t: 2.5,
+                    overlay_count: 2,
+                },
+                720,
+                1280,
+            ),
+            "Composited frame (720x1280, 2 overlays) from 'clip.mp4' at source 2.50s"
+        );
+        assert_eq!(
+            format_preview_frame_note(
+                &PreviewNoteSpec::Composited {
+                    label: "clip.mp4".into(),
+                    src_t: 2.5,
+                    overlay_count: 0,
+                },
+                720,
+                1280,
+            ),
+            "Composited graded frame (720x1280) from 'clip.mp4' at source 2.50s"
+        );
+        assert_eq!(
+            format_preview_frame_note(
+                &PreviewNoteSpec::OverlayOnly {
+                    time_sec: 1.5,
+                    overlay_count: 1,
+                },
+                720,
+                1280,
+            ),
+            "Programmatic GFX/caption frame (720x1280, 1 layer(s)) at 1.50s"
+        );
+
+        match missing_overlay_frame_error(1.25, Some("cdp timeout"), true) {
+            AgentError::ToolError(msg) => assert_eq!(
+                msg,
+                "programmatic overlays active at 1.25s, but overlay rendering failed: cdp timeout"
+            ),
+            other => panic!("expected ToolError, got {other:?}"),
+        }
+        match missing_overlay_frame_error(1.25, None, false) {
+            AgentError::ToolError(msg) => assert_eq!(
+                msg,
+                "programmatic overlays active at 1.25s, but headless Chromium is unavailable to render preview frames"
+            ),
+            other => panic!("expected ToolError, got {other:?}"),
+        }
+        match missing_overlay_frame_error(1.25, None, true) {
+            AgentError::ToolError(msg) => assert_eq!(
+                msg,
+                "programmatic overlays active at 1.25s produced no renderable overlay frames"
+            ),
+            other => panic!("expected ToolError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_preview_frame_matches_batch_errors_for_invalid_and_empty_timestamps() {
+        use crate::state::{AppState, ServerConfig};
+        use solaris_agent_runtime::{AgentError, SolarisBackend};
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("solaris_single_err_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let project = state
+            .create_project(
+                "single_err".into(),
+                Some(AspectPreset::Vertical9x16),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("create project");
+        let pid = project.id.clone();
+
+        for ts in [-0.5, f64::NAN, f64::INFINITY, 5.0] {
+            let single = state.capture_preview_frame(&pid, ts).await;
+            let batch = state
+                .capture_preview_frames(&pid, vec![ts])
+                .await
+                .expect("batch wrapper should succeed")
+                .into_iter()
+                .next()
+                .expect("batch should return one slot");
+            match (single, batch) {
+                (Err(AgentError::ToolError(single_msg)), Err(AgentError::ToolError(batch_msg))) => {
+                    assert_eq!(
+                        single_msg, batch_msg,
+                        "single and batch errors must match for {ts}"
+                    );
+                }
+                (s, b) => panic!("expected matching ToolError for {ts}, got ({s:?}, {b:?})"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

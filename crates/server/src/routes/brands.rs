@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 
 use axum::Json;
-use axum::extract::{Multipart, Path as AxumPath, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::Utc;
 use serde::Deserialize;
-use uuid::Uuid;
 
 use solaris_core_ir::{
     BrandPlaybook, BrandReferenceAsset, BrandReferenceKind, MediaIntelligenceManifest, MediaKind,
@@ -14,12 +13,9 @@ use solaris_core_ir::{
 use solaris_media_engine::{ParsedCubeLut, parse_cube_file, probe_and_analyze_fast};
 
 use crate::routes::media::{
-    LocalPathItem, UploadedFilesGuard, sanitize_file_name, stream_file_with_range,
-    stream_multipart_field_to_workspace,
+    IngestedMediaBatch, MediaIngestionConfig, ingest_media_request, stream_file_with_range,
 };
 use crate::state::{AppState, map_storage_error, save_json_atomic_async, validate_safe_id};
-
-const MAX_BRAND_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 pub async fn list_brands(State(state): State<AppState>) -> Json<Vec<BrandPlaybook>> {
     let guard = state.inner.brands.read().await;
@@ -150,115 +146,38 @@ pub async fn upload_brand_media(
         }
     }
 
-    let content_type = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let IngestedMediaBatch {
+        items,
+        metadata: notes,
+        mut upload_guard,
+    } = ingest_media_request(
+        &state,
+        req,
+        MediaIngestionConfig {
+            storage_key_prefix: format!("brands_media/{brand_id}"),
+            metadata_field: "notes",
+            default_json_filename: "reference",
+        },
+    )
+    .await?;
 
-    let mut added: Vec<(BrandReferenceAsset, PathBuf)> = Vec::new();
-    let mut upload_guard = UploadedFilesGuard::new();
-
-    if content_type.starts_with("multipart/form-data") {
-        let mut multipart =
-            <Multipart as axum::extract::FromRequest<AppState>>::from_request(req, &state)
-                .await
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-
-        let mut pending_notes = String::new();
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
-        {
-            if field.name() == Some("notes") {
-                pending_notes = field.text().await.unwrap_or_default();
-                continue;
-            }
-            let file_name = field
-                .file_name()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("ref-{}.bin", Uuid::new_v4()));
-            let asset_id = Uuid::new_v4().to_string();
-            let safe_name = sanitize_file_name(&file_name);
-            let rel_key = format!("brands_media/{brand_id}/{asset_id}_{safe_name}");
-            let saved_path =
-                stream_multipart_field_to_workspace(&state.inner.workspace_dir, &rel_key, field)
-                    .await?;
-            upload_guard.push(saved_path.clone());
-            let storage = state.inner.storage.clone();
-            let rel_clone = rel_key.clone();
-            let local_clone = saved_path.clone();
-            let synced_path =
-                tokio::task::spawn_blocking(move || storage.sync_file(&rel_clone, &local_clone))
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            let kind = infer_brand_reference_kind(&safe_name);
+    let asset_notes = notes.unwrap_or_default();
+    let added: Vec<(BrandReferenceAsset, PathBuf)> = items
+        .into_iter()
+        .map(|item| {
+            let kind = infer_brand_reference_kind(&item.name);
             let asset = BrandReferenceAsset {
-                id: asset_id,
-                name: safe_name,
+                id: item.id,
+                name: item.name,
                 kind,
-                path: synced_path,
-                notes: String::new(),
+                path: item.stored_path,
+                notes: asset_notes.clone(),
                 added_at: Utc::now(),
                 intelligence: MediaIntelligenceManifest::default(),
             };
-            added.push((asset, saved_path));
-        }
-        if !pending_notes.is_empty() {
-            for (asset, _) in &mut added {
-                asset.notes = pending_notes.clone();
-            }
-        }
-    } else {
-        let is_json = content_type
-            .split(';')
-            .next()
-            .is_some_and(|mt| mt.trim().eq_ignore_ascii_case("application/json"));
-        if !is_json {
-            return Err((
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "expected Content-Type: application/json or multipart/form-data".to_string(),
-            ));
-        }
-        #[derive(Deserialize)]
-        struct BrandPathImport {
-            paths: Vec<LocalPathItem>,
-            #[serde(default)]
-            notes: String,
-        }
-        let bytes = axum::body::to_bytes(req.into_body(), MAX_BRAND_JSON_BYTES)
-            .await
-            .map_err(|e| (StatusCode::PAYLOAD_TOO_LARGE, e.to_string()))?;
-        let body: BrandPathImport =
-            serde_json::from_slice(&bytes).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-
-        for item in body.paths {
-            let resolved = state
-                .resolve_readable_path_async(item.path)
-                .await
-                .map_err(map_storage_error)?;
-            let name = resolved
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("reference")
-                .to_string();
-            let kind = infer_brand_reference_kind(&name);
-            let asset = BrandReferenceAsset {
-                id: Uuid::new_v4().to_string(),
-                name,
-                kind,
-                path: resolved.to_string_lossy().to_string(),
-                notes: body.notes.clone(),
-                added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest::default(),
-            };
-            added.push((asset, resolved));
-        }
-    }
+            (asset, item.local_path)
+        })
+        .collect();
 
     let updated_brand = {
         let _persist = state.inner.brand_persist_lock.lock().await;
