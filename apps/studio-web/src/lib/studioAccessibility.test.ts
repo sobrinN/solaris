@@ -4,12 +4,15 @@ import {
   COLOR_WHEEL_MAX,
   COLOR_WHEEL_MIN,
   clampRgbChannel,
+  formatColorWheelAnnouncement,
+  formatColorWheelValueText,
   formatGfxOverlayTitle,
   formatLoudnessMeterText,
   formatProgramStageAriaLabel,
   formatSourceMediaAriaLabel,
   formatVectorscopeAriaLabel,
   formatWaveformAriaLabel,
+  getColorWheelAriaValueNow,
   isRgbOffset,
   parseRgbChannelInput,
   stepColorWheelByKey,
@@ -104,6 +107,56 @@ describe("isRgbOffset and stepColorWheelByKey", () => {
         next: { r: -0.35, g: -0.35, b: -0.35 },
         immediateCommit: false,
       },
+    );
+  });
+});
+
+describe("color wheel ARIA value and announcement formatters", () => {
+  it("computes clamped aria-valuenow from maximum absolute channel magnitude", () => {
+    assert.equal(getColorWheelAriaValueNow({ r: 0, g: 0, b: 0 }), 0);
+    assert.equal(getColorWheelAriaValueNow({ r: 0.06, g: 0.06, b: 0.06 }), 0.06);
+    assert.equal(getColorWheelAriaValueNow({ r: -0.06, g: -0.06, b: -0.06 }), 0.06);
+    assert.equal(getColorWheelAriaValueNow({ r: 0.03, g: -0.18, b: 0.12 }), 0.18);
+    assert.equal(getColorWheelAriaValueNow({ r: 0.9, g: -0.1, b: 0 }), COLOR_WHEEL_MAX);
+    assert.equal(getColorWheelAriaValueNow({ r: 0, g: -0.8, b: 0 }), COLOR_WHEEL_MAX);
+    assert.equal(getColorWheelAriaValueNow({ r: Number.NaN, g: 0.1, b: -0.2 }), 0.2);
+  });
+
+  it("formats neutral, positive, and negative RGB offsets consistently", () => {
+    assert.equal(
+      formatColorWheelValueText({ r: 0, g: 0, b: 0 }),
+      "Neutral (Red 0.00, Green 0.00, Blue 0.00)",
+    );
+    assert.equal(
+      formatColorWheelValueText({ r: 0.12, g: -0.05, b: 0 }),
+      "Red +0.12, Green -0.05, Blue 0.00",
+    );
+    assert.equal(
+      formatColorWheelValueText({ r: -0.25, g: 0.06, b: -0.14 }),
+      "Red -0.25, Green +0.06, Blue -0.14",
+    );
+    assert.equal(
+      formatColorWheelValueText({ r: 0.9, g: -0.9, b: Number.NaN }),
+      "Red +0.35, Green -0.35, Blue 0.00",
+    );
+  });
+
+  it("formats live announcements for steps, resets, and blank labels", () => {
+    assert.equal(
+      formatColorWheelAnnouncement("LIFT", { r: 0.03, g: -0.015, b: -0.015 }),
+      "LIFT color wheel: Red +0.03, Green -0.01, Blue -0.01",
+    );
+    assert.equal(
+      formatColorWheelAnnouncement("GAMMA", { r: 0, g: 0, b: 0 }, { reset: true }),
+      "GAMMA color wheel reset to neutral",
+    );
+    assert.equal(
+      formatColorWheelAnnouncement("GAIN", { r: 0, g: 0, b: 0 }),
+      "GAIN color wheel: Neutral (Red 0.00, Green 0.00, Blue 0.00)",
+    );
+    assert.equal(
+      formatColorWheelAnnouncement("   ", { r: 0.06, g: 0.06, b: 0.06 }),
+      "Color wheel: Red +0.06, Green +0.06, Blue +0.06",
     );
   });
 });
