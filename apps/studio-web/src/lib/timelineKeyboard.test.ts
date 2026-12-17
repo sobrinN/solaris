@@ -194,12 +194,38 @@ describe("shortcut guards", () => {
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "DIV" }), false);
   });
 
-  it("requires Shift+S by default and allows S only when single-key shortcuts are enabled", () => {
+  it("requires Ctrl/Cmd+Shift+S by default, rejects Shift+S/Ctrl+S/Alt+S, and allows bare S only when single-key shortcuts are enabled", () => {
     const bareS = { key: "s", shiftKey: false, metaKey: false, ctrlKey: false, altKey: false };
     const shiftS = { key: "S", shiftKey: true, metaKey: false, ctrlKey: false, altKey: false };
+    const ctrlShiftS = { key: "S", shiftKey: true, metaKey: false, ctrlKey: true, altKey: false };
+    const cmdShiftS = { key: "S", shiftKey: true, metaKey: true, ctrlKey: false, altKey: false };
+    const ctrlS = { key: "s", shiftKey: false, metaKey: false, ctrlKey: true, altKey: false };
+    const cmdS = { key: "s", shiftKey: false, metaKey: true, ctrlKey: false, altKey: false };
+    const altS = { key: "s", shiftKey: false, metaKey: false, ctrlKey: false, altKey: true };
+    const altShiftS = { key: "S", shiftKey: true, metaKey: false, ctrlKey: false, altKey: true };
+    const ctrlAltShiftS = { key: "S", shiftKey: true, metaKey: false, ctrlKey: true, altKey: true };
+    const cmdAltShiftS = { key: "S", shiftKey: true, metaKey: true, ctrlKey: false, altKey: true };
+
     assert.equal(matchesSplitShortcut(bareS, false), false);
-    assert.equal(matchesSplitShortcut(shiftS, false), true);
+    assert.equal(matchesSplitShortcut(shiftS, false), false);
+    assert.equal(matchesSplitShortcut(ctrlShiftS, false), true);
+    assert.equal(matchesSplitShortcut(cmdShiftS, false), true);
+    assert.equal(matchesSplitShortcut(ctrlS, false), false);
+    assert.equal(matchesSplitShortcut(cmdS, false), false);
+    assert.equal(matchesSplitShortcut(altS, false), false);
+    assert.equal(matchesSplitShortcut(altShiftS, false), false);
+    assert.equal(matchesSplitShortcut(ctrlAltShiftS, false), false);
+    assert.equal(matchesSplitShortcut(cmdAltShiftS, false), false);
+
     assert.equal(matchesSplitShortcut(bareS, true), true);
-    assert.equal(matchesSplitShortcut(shiftS, true), true);
+    assert.equal(matchesSplitShortcut(shiftS, true), false);
+    assert.equal(matchesSplitShortcut(ctrlShiftS, true), true);
+    assert.equal(matchesSplitShortcut(cmdShiftS, true), true);
+    assert.equal(matchesSplitShortcut(ctrlS, true), false);
+    assert.equal(matchesSplitShortcut(cmdS, true), false);
+    assert.equal(matchesSplitShortcut(altS, true), false);
+    assert.equal(matchesSplitShortcut(altShiftS, true), false);
+    assert.equal(matchesSplitShortcut(ctrlAltShiftS, true), false);
+    assert.equal(matchesSplitShortcut(cmdAltShiftS, true), false);
   });
 });

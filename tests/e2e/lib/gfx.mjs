@@ -2,10 +2,12 @@ import * as gfxRuntime from "../../../packages/gfx-runtime/dist/index.js";
 
 export const {
   brandTokensToCss,
-  buildSandboxedGfxDoc,
+  buildBundledFontsCss,
+  buildSandboxedGfxDocCore,
   escapeHtml,
   extractPropFields,
   interpolateProps,
+  selectBundledFontIds,
 } = gfxRuntime;
 
 export const DEFAULT_BRAND_TOKENS = {
@@ -19,7 +21,7 @@ export const DEFAULT_BRAND_TOKENS = {
 };
 
 /**
- * Compiles a sandboxed HTML document via `@solaris/gfx-runtime`'s `buildSandboxedGfxDoc` with sensible defaults.
+ * Compiles a sandboxed HTML document via `@solaris/gfx-runtime`'s `buildSandboxedGfxDocCore` with sensible defaults.
  */
 export function compileTestGfxDoc({
   htmlSource,
@@ -28,14 +30,18 @@ export function compileTestGfxDoc({
   durationSec = 3,
   initialTimeSec = 0,
   fontCss = "",
+  bundledFontsCss = "",
+  gsapSource = "",
 }) {
-  return buildSandboxedGfxDoc({
+  return buildSandboxedGfxDocCore({
     htmlSource,
     props,
     brandTokens,
     durationSec,
     initialTimeSec,
     fontCss,
+    bundledFontsCss,
+    gsapSource,
   });
 }
 

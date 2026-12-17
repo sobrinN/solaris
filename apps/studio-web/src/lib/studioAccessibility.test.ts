@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   COLOR_WHEEL_MAX,
   COLOR_WHEEL_MIN,
   clampRgbChannel,
+  formatColorWheelAnnouncement,
+  formatColorWheelValueText,
   formatGfxOverlayTitle,
   formatLoudnessMeterText,
   formatProgramStageAriaLabel,
   formatSourceMediaAriaLabel,
   formatVectorscopeAriaLabel,
   formatWaveformAriaLabel,
+  getColorWheelAriaValueNow,
   isRgbOffset,
   parseRgbChannelInput,
   stepColorWheelByKey,
@@ -108,6 +114,56 @@ describe("isRgbOffset and stepColorWheelByKey", () => {
   });
 });
 
+describe("color wheel ARIA value and announcement formatters", () => {
+  it("computes clamped aria-valuenow from maximum absolute channel magnitude", () => {
+    assert.equal(getColorWheelAriaValueNow({ r: 0, g: 0, b: 0 }), 0);
+    assert.equal(getColorWheelAriaValueNow({ r: 0.06, g: 0.06, b: 0.06 }), 0.06);
+    assert.equal(getColorWheelAriaValueNow({ r: -0.06, g: -0.06, b: -0.06 }), 0.06);
+    assert.equal(getColorWheelAriaValueNow({ r: 0.03, g: -0.18, b: 0.12 }), 0.18);
+    assert.equal(getColorWheelAriaValueNow({ r: 0.9, g: -0.1, b: 0 }), COLOR_WHEEL_MAX);
+    assert.equal(getColorWheelAriaValueNow({ r: 0, g: -0.8, b: 0 }), COLOR_WHEEL_MAX);
+    assert.equal(getColorWheelAriaValueNow({ r: Number.NaN, g: 0.1, b: -0.2 }), 0.2);
+  });
+
+  it("formats neutral, positive, and negative RGB offsets consistently", () => {
+    assert.equal(
+      formatColorWheelValueText({ r: 0, g: 0, b: 0 }),
+      "Neutral (Red 0.00, Green 0.00, Blue 0.00)",
+    );
+    assert.equal(
+      formatColorWheelValueText({ r: 0.12, g: -0.05, b: 0 }),
+      "Red +0.12, Green -0.05, Blue 0.00",
+    );
+    assert.equal(
+      formatColorWheelValueText({ r: -0.25, g: 0.06, b: -0.14 }),
+      "Red -0.25, Green +0.06, Blue -0.14",
+    );
+    assert.equal(
+      formatColorWheelValueText({ r: 0.9, g: -0.9, b: Number.NaN }),
+      "Red +0.35, Green -0.35, Blue 0.00",
+    );
+  });
+
+  it("formats live announcements for steps, resets, and blank labels", () => {
+    assert.equal(
+      formatColorWheelAnnouncement("LIFT", { r: 0.03, g: -0.015, b: -0.015 }),
+      "LIFT color wheel: Red +0.03, Green -0.01, Blue -0.01",
+    );
+    assert.equal(
+      formatColorWheelAnnouncement("GAMMA", { r: 0, g: 0, b: 0 }, { reset: true }),
+      "GAMMA color wheel reset to neutral",
+    );
+    assert.equal(
+      formatColorWheelAnnouncement("GAIN", { r: 0, g: 0, b: 0 }),
+      "GAIN color wheel: Neutral (Red 0.00, Green 0.00, Blue 0.00)",
+    );
+    assert.equal(
+      formatColorWheelAnnouncement("   ", { r: 0.06, g: 0.06, b: 0.06 }),
+      "Color wheel: Red +0.06, Green +0.06, Blue +0.06",
+    );
+  });
+});
+
 describe("accessible label formatters", () => {
   it("formats waveform, vectorscope, and loudness meter labels", () => {
     assert.match(formatWaveformAriaLabel(true), /live WebGL2/i);
@@ -137,6 +193,78 @@ describe("accessible label formatters", () => {
     assert.equal(
       formatSourceMediaAriaLabel("audio", ""),
       "Source audio preview",
+    );
+  });
+});
+
+function collectSourceFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath));
+    } else if (/\.(tsx?|css)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+describe("rem typography tokens and static resize-text guard (WCAG 1.4.4)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+  it("defines rem typography tokens in globals.css @theme", () => {
+    const globalsCssPath = path.join(srcRoot, "styles", "globals.css");
+    const css = fs.readFileSync(globalsCssPath, "utf8");
+    const themeMatch = css.match(/@theme\s*\{([\s\S]*?)\}/);
+    assert.ok(themeMatch, "Expected @theme block in globals.css");
+    const themeBlock = themeMatch[1];
+
+    const expectedTokens: Record<string, string> = {
+      "--text-4xs": "0.5rem",
+      "--text-3xs": "0.5625rem",
+      "--text-2xs": "0.625rem",
+      "--text-caption": "0.6875rem",
+      "--text-timecode": "0.8125rem",
+    };
+
+    for (const [token, expectedValue] of Object.entries(expectedTokens)) {
+      const pattern = new RegExp(`${token}\\s*:\\s*${expectedValue.replace(".", "\\.")}\\s*;`);
+      assert.match(
+        themeBlock,
+        pattern,
+        `Expected ${token}: ${expectedValue}; inside @theme in globals.css`,
+      );
+    }
+  });
+
+  it("forbids pixel-locked text-[Npx] utilities and pixel font-size declarations in studio-web/src", () => {
+    const pixelTextClassRe = /\btext-\[\d+(?:\.\d+)?px\]/g;
+    const pixelCssFontSizeRe = /\bfont-size\s*:\s*\d+(?:\.\d+)?px\b/gi;
+    const pixelInlineFontSizeRe = /\bfontSize\s*:\s*["'`]\d+(?:\.\d+)?px["'`]/g;
+
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(srcRoot)) {
+      const relPath = path.relative(srcRoot, filePath);
+      const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+      lines.forEach((line, index) => {
+        const lineNo = index + 1;
+        for (const match of line.matchAll(pixelTextClassRe)) {
+          violations.push(`${relPath}:${lineNo}: pixel text utility "${match[0]}"`);
+        }
+        for (const match of line.matchAll(pixelCssFontSizeRe)) {
+          violations.push(`${relPath}:${lineNo}: pixel CSS font-size "${match[0]}"`);
+        }
+        for (const match of line.matchAll(pixelInlineFontSizeRe)) {
+          violations.push(`${relPath}:${lineNo}: pixel inline fontSize "${match[0]}"`);
+        }
+      });
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Found pixel-locked font size declarations that block 200% text scaling:\n${violations.join("\n")}`,
     );
   });
 });
