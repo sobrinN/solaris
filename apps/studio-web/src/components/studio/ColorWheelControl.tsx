@@ -4,11 +4,15 @@ import { createRafCoalescer, type RafCoalescer } from "../../lib/rafCoalescer";
 import {
   COLOR_WHEEL_MAX,
   COLOR_WHEEL_MIN,
+  formatColorWheelAnnouncement,
+  formatColorWheelValueText,
+  getColorWheelAriaValueNow,
   isRgbOffset,
   parseRgbChannelInput,
   stepColorWheelByKey,
 } from "../../lib/studioAccessibility";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 
 interface ColorWheelControlProps {
   label: string;
@@ -30,6 +34,8 @@ export function ColorWheelControl({
   onCommit,
 }: ColorWheelControlProps) {
   const idPrefix = useId();
+  const hintId = `${idPrefix}-hint`;
+  const { announce } = useLiveAnnouncer();
   const wheelRef = useRef<HTMLDivElement | null>(null);
   const latestRef = useRef<RgbTriplet>(value);
   const onChangeRef = useRef(onChange);
@@ -80,6 +86,7 @@ export function ColorWheelControl({
     latestRef.current = reset;
     onChange(reset);
     onCommit?.(reset);
+    announce(formatColorWheelAnnouncement(label, reset, { reset: true }), "polite");
   };
 
   const computeFromPointer = (clientX: number, clientY: number): RgbTriplet | null => {
@@ -132,6 +139,8 @@ export function ColorWheelControl({
   const dotY = py * norm * 24;
   const offsetMag = Math.min(1, mag) * 0.35;
   const isOffset = isRgbOffset(value);
+  const ariaValueNow = getColorWheelAriaValueNow(value);
+  const ariaValueText = formatColorWheelValueText(value);
 
   return (
     <div
@@ -154,11 +163,21 @@ export function ColorWheelControl({
         </CompactTabButton>
       </div>
 
+      <span id={hintId} className="sr-only">
+        Drag to grade. Use Arrow keys to nudge hue, Page Up or Page Down to adjust luminance, and Home, 0, Backspace, or double-click to reset.
+      </span>
+
       <div
         ref={wheelRef}
-        role="application"
+        role="slider"
+        aria-roledescription="2D color wheel"
         tabIndex={0}
         aria-label={`${label} color wheel pad`}
+        aria-valuemin={0}
+        aria-valuemax={COLOR_WHEEL_MAX}
+        aria-valuenow={ariaValueNow}
+        aria-valuetext={ariaValueText}
+        aria-describedby={hintId}
         onDoubleClick={(e) => {
           e.stopPropagation();
           resetWheel();
@@ -177,6 +196,12 @@ export function ColorWheelControl({
           } else {
             scheduleCommit(result.next);
           }
+          announce(
+            formatColorWheelAnnouncement(label, result.next, {
+              reset: result.immediateCommit,
+            }),
+            "polite",
+          );
         }}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
@@ -206,6 +231,7 @@ export function ColorWheelControl({
           if (draggedRef.current) {
             draggedRef.current = false;
             onCommit?.(latestRef.current);
+            announce(formatColorWheelAnnouncement(label, latestRef.current), "polite");
           }
         }}
         onPointerCancel={() => {
