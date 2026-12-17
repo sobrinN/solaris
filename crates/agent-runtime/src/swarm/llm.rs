@@ -314,40 +314,10 @@ pub(crate) async fn build_openrouter_director_plan(
     }
     let skill_text = skill_sections.join("\n\n");
 
-    let media_summary: Vec<serde_json::Value> = project
-        .media_pool
-        .iter()
-        .map(|m| {
-            let transcript_preview: Vec<serde_json::Value> = m
-                .intelligence
-                .transcript
-                .iter()
-                .take(400)
-                .map(|w| json!({ "w": w.word, "s": w.start_sec, "e": w.end_sec }))
-                .collect();
-            json!({
-                "id": m.id,
-                "name": m.name,
-                "kind": m.kind,
-                "role_hint": m.role_hint,
-                "width": m.intelligence.width,
-                "height": m.intelligence.height,
-                "fps": m.intelligence.fps,
-                "codec": m.intelligence.codec,
-                "color_space": m.intelligence.color_space,
-                "default_reframe": m.intelligence.default_reframe,
-                "duration_sec": m.intelligence.duration_sec,
-                "is_log_footage": m.intelligence.is_log_footage,
-                "has_audio": m.intelligence.has_audio,
-                "silences": m.intelligence.silences,
-                "beats": m.intelligence.beats.iter().take(64).copied().collect::<Vec<_>>(),
-                "scene_cuts": m.intelligence.scene_cuts.iter().take(48).copied().collect::<Vec<_>>(),
-                "transcript_words": m.intelligence.transcript.len(),
-                "transcript": transcript_preview,
-                "integrated_lufs": m.intelligence.integrated_lufs,
-            })
-        })
-        .collect();
+    let media_summary = crate::media_summary::summarize_media_pool(
+        &project.media_pool,
+        crate::media_summary::MediaSummaryPreset::Director,
+    );
 
     let prepared = prepare_director_media(
         backend.as_ref(),
@@ -1373,40 +1343,10 @@ pub(crate) async fn run_llm_worker_loop(
     }
     let skills = skill_sections.join("\n\n");
 
-    let compact_media: Vec<serde_json::Value> = project
-        .media_pool
-        .iter()
-        .map(|m| {
-            let transcript_preview: Vec<serde_json::Value> = m
-                .intelligence
-                .transcript
-                .iter()
-                .take(250)
-                .map(|w| json!({ "w": w.word, "s": w.start_sec, "e": w.end_sec }))
-                .collect();
-            json!({
-                "id": m.id,
-                "name": m.name,
-                "kind": m.kind,
-                "role_hint": m.role_hint,
-                "width": m.intelligence.width,
-                "height": m.intelligence.height,
-                "fps": m.intelligence.fps,
-                "codec": m.intelligence.codec,
-                "color_space": m.intelligence.color_space,
-                "default_reframe": m.intelligence.default_reframe,
-                "duration_sec": m.intelligence.duration_sec,
-                "is_log_footage": m.intelligence.is_log_footage,
-                "has_audio": m.intelligence.has_audio,
-                "silences": m.intelligence.silences,
-                "beats": m.intelligence.beats.iter().take(48).copied().collect::<Vec<_>>(),
-                "scene_cuts": m.intelligence.scene_cuts.iter().take(32).copied().collect::<Vec<_>>(),
-                "integrated_lufs": m.intelligence.integrated_lufs,
-                "transcript_words": m.intelligence.transcript.len(),
-                "transcript": transcript_preview,
-            })
-        })
-        .collect();
+    let compact_media = crate::media_summary::summarize_media_pool(
+        &project.media_pool,
+        crate::media_summary::MediaSummaryPreset::Worker,
+    );
 
     let compact_tracks: Vec<serde_json::Value> = project
         .tracks

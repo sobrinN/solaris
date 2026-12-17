@@ -79,41 +79,6 @@ fn build_skills_brief() -> (Vec<String>, String) {
     (names, sections.join("\n\n"))
 }
 
-fn media_summary_json(media_pool: &[MediaAsset]) -> Vec<serde_json::Value> {
-    media_pool
-        .iter()
-        .take(24)
-        .map(|m| {
-            let transcript_preview: String = m
-                .intelligence
-                .transcript
-                .iter()
-                .take(40)
-                .map(|w| w.word.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            json!({
-                "id": m.id,
-                "name": m.name,
-                "kind": m.kind,
-                "role_hint": m.role_hint,
-                "width": m.intelligence.width,
-                "height": m.intelligence.height,
-                "fps": m.intelligence.fps,
-                "codec": m.intelligence.codec,
-                "color_space": m.intelligence.color_space,
-                "default_reframe": m.intelligence.default_reframe,
-                "duration_sec": m.intelligence.duration_sec,
-                "has_audio": m.intelligence.has_audio,
-                "is_log_footage": m.intelligence.is_log_footage,
-                "silence_count": m.intelligence.silences.len(),
-                "beat_count": m.intelligence.beats.len(),
-                "transcript_preview": transcript_preview,
-            })
-        })
-        .collect()
-}
-
 fn aspect_label(aspect: AspectPreset) -> &'static str {
     match aspect {
         AspectPreset::Vertical9x16 => "9:16 vertical (1080x1920)",
@@ -434,7 +399,10 @@ pub async fn generate_creative_plan(
             "pacing_rules": input.brand.pacing_rules,
             "brand_md": input.brand.brand_md.chars().take(1800).collect::<String>(),
         },
-        "attached_media": media_summary_json(input.media_pool),
+        "attached_media": crate::media_summary::summarize_media_pool(
+            input.media_pool,
+            crate::media_summary::MediaSummaryPreset::Planner,
+        ),
         "saved_gfx_assets": saved_asset_names,
         "refinement_note": input.refinement_note,
         "previous_plan": input.previous_plan,
