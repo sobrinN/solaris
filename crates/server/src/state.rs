@@ -564,6 +564,16 @@ impl AppState {
             .map_err(|e| MediaError::StorageError(format!("storage task error: {e}")))?
     }
 
+    pub async fn resolve_existing_readable_path_async(
+        &self,
+        raw_path: String,
+    ) -> Result<PathBuf, MediaError> {
+        let storage = self.inner.storage.clone();
+        tokio::task::spawn_blocking(move || storage.resolve_existing_readable_path(&raw_path))
+            .await
+            .map_err(|e| MediaError::StorageError(format!("storage task error: {e}")))?
+    }
+
     pub fn project_file_path(&self, project_id: &str) -> PathBuf {
         self.inner
             .workspace_dir

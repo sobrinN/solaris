@@ -2771,20 +2771,43 @@ pub async fn execute_tool(
                 .await
                 .map_err(|_| AgentError::ToolError(REF_ACCESS_DENIED_ERR.to_string()))?;
 
-            // Confinement: must be in project media pool, brand reference_media, or workspace media/exports dirs
+            // Confinement: check workspace media/exports dirs first, then project media pool and brand reference_media
+            // without triggering remote S3 downloads or cache evictions.
+            let allowed_dirs = backend.allowed_reference_dirs();
+            let in_allowed_dirs = if allowed_dirs.is_empty() {
+                false
+            } else {
+                let canonical_ref_clone = canonical_ref.clone();
+                tokio::task::spawn_blocking(move || {
+                    allowed_dirs.iter().any(|dir| {
+                        std::fs::canonicalize(dir)
+                            .map(|canon_dir| canonical_ref_clone.starts_with(&canon_dir))
+                            .unwrap_or(false)
+                    })
+                })
+                .await
+                .map_err(|e| {
+                    AgentError::ToolError(format!("allowed reference dir check task failed: {e}"))
+                })?
+            };
             let mut in_media_pool = false;
-            for m in &proj.media_pool {
-                if let Ok(p) = backend.resolve_readable_path(&m.path).await
-                    && p == canonical_ref
-                {
-                    in_media_pool = true;
-                    break;
+            if !in_allowed_dirs {
+                for m in &proj.media_pool {
+                    if let Ok(p) = backend.resolve_existing_readable_path(&m.path).await
+                        && p == canonical_ref
+                    {
+                        in_media_pool = true;
+                        break;
+                    }
                 }
             }
             let mut in_brand_refs = false;
-            if !in_media_pool && let Ok(brand) = backend.get_brand(&proj.brand_playbook_id).await {
+            if !in_allowed_dirs
+                && !in_media_pool
+                && let Ok(brand) = backend.get_brand(&proj.brand_playbook_id).await
+            {
                 for r in &brand.reference_media {
-                    if let Ok(p) = backend.resolve_readable_path(&r.path).await
+                    if let Ok(p) = backend.resolve_existing_readable_path(&r.path).await
                         && p == canonical_ref
                     {
                         in_brand_refs = true;
@@ -2792,30 +2815,7 @@ pub async fn execute_tool(
                     }
                 }
             }
-            let in_allowed_dirs = if in_media_pool || in_brand_refs {
-                false
-            } else {
-                let allowed_dirs = backend.allowed_reference_dirs();
-                if allowed_dirs.is_empty() {
-                    false
-                } else {
-                    let canonical_ref_clone = canonical_ref.clone();
-                    tokio::task::spawn_blocking(move || {
-                        allowed_dirs.iter().any(|dir| {
-                            std::fs::canonicalize(dir)
-                                .map(|canon_dir| canonical_ref_clone.starts_with(&canon_dir))
-                                .unwrap_or(false)
-                        })
-                    })
-                    .await
-                    .map_err(|e| {
-                        AgentError::ToolError(format!(
-                            "allowed reference dir check task failed: {e}"
-                        ))
-                    })?
-                }
-            };
-            if !in_media_pool && !in_brand_refs && !in_allowed_dirs {
+            if !in_allowed_dirs && !in_media_pool && !in_brand_refs {
                 return Err(AgentError::ToolError(REF_ACCESS_DENIED_ERR.to_string()));
             }
 
@@ -4433,6 +4433,270 @@ mod tests {
             rejected.is_err(),
             "unregistered temp_dir file must be rejected by preview.compare_reference"
         );
+    }
+
+    #[tokio::test]
+    async fn preview_compare_reference_checks_allowed_dirs_first_and_avoids_fetching() {
+        use solaris_core_ir::{BrandReferenceAsset, BrandReferenceKind};
+        use std::sync::Mutex;
+
+        struct TrackingBackend {
+            inner: ExecMockBackend,
+            allowed_dirs: Vec<std::path::PathBuf>,
+            brand: BrandPlaybook,
+            fetch_calls: Mutex<Vec<String>>,
+            existing_calls: Mutex<Vec<String>>,
+        }
+
+        impl SolarisBackend for TrackingBackend {
+            fn list_projects(&self) -> BoxFuture<'_, Result<Vec<Value>, AgentError>> {
+                self.inner.list_projects()
+            }
+            fn create_project(
+                &self,
+                name: String,
+                aspect: Option<AspectPreset>,
+                brand: Option<String>,
+                prompt: Option<String>,
+                template: Option<String>,
+            ) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner
+                    .create_project(name, aspect, brand, prompt, template)
+            }
+            fn get_project(&self, pid: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.get_project(pid)
+            }
+            fn apply_op(
+                &self,
+                pid: &str,
+                cmd: TimelineCommand,
+                meta: CommandMeta,
+            ) -> BoxFuture<'_, Result<(OpResult, Project), AgentError>> {
+                self.inner.apply_op(pid, cmd, meta)
+            }
+            fn undo(&self, pid: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.undo(pid)
+            }
+            fn redo(&self, pid: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+                self.inner.redo(pid)
+            }
+            fn acquire_track_lock(
+                &self,
+                pid: &str,
+                tid: &str,
+                aid: &str,
+                role: AgentRole,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.acquire_track_lock(pid, tid, aid, role)
+            }
+            fn release_track_lock(
+                &self,
+                pid: &str,
+                tid: &str,
+                aid: &str,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.release_track_lock(pid, tid, aid)
+            }
+            fn import_media_paths(
+                &self,
+                pid: &str,
+                paths: Vec<(String, Option<String>)>,
+            ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
+                self.inner.import_media_paths(pid, paths)
+            }
+            fn transcribe_media(
+                &self,
+                pid: &str,
+                mid: &str,
+                lang: Option<String>,
+            ) -> BoxFuture<'_, Result<Vec<TranscriptWord>, AgentError>> {
+                self.inner.transcribe_media(pid, mid, lang)
+            }
+            fn extract_keyframes(
+                &self,
+                pid: &str,
+                mid: &str,
+                ts: Vec<f64>,
+            ) -> BoxFuture<'_, Result<Vec<KeyframeResult>, AgentError>> {
+                self.inner.extract_keyframes(pid, mid, ts)
+            }
+            fn capture_preview_frame(
+                &self,
+                pid: &str,
+                ts: f64,
+            ) -> BoxFuture<'_, Result<CapturedFrame, AgentError>> {
+                self.inner.capture_preview_frame(pid, ts)
+            }
+            fn list_brands(&self) -> BoxFuture<'_, Result<Vec<BrandPlaybook>, AgentError>> {
+                let b = self.brand.clone();
+                Box::pin(async move { Ok(vec![b]) })
+            }
+            fn get_brand(&self, _bid: &str) -> BoxFuture<'_, Result<BrandPlaybook, AgentError>> {
+                let b = self.brand.clone();
+                Box::pin(async move { Ok(b) })
+            }
+            fn list_assets(&self) -> BoxFuture<'_, Result<Vec<SavedCodeAsset>, AgentError>> {
+                self.inner.list_assets()
+            }
+            fn save_asset(
+                &self,
+                a: SavedCodeAsset,
+            ) -> BoxFuture<'_, Result<SavedCodeAsset, AgentError>> {
+                self.inner.save_asset(a)
+            }
+            fn start_export(
+                &self,
+                pid: &str,
+                req: ExportRequest,
+            ) -> BoxFuture<'_, Result<solaris_core_ir::ExportJobStatus, AgentError>> {
+                self.inner.start_export(pid, req)
+            }
+            fn emit_cursor_pulse(
+                &self,
+                pid: &str,
+                aid: &str,
+                role: AgentRole,
+                anchor: &str,
+                label: &str,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.emit_cursor_pulse(pid, aid, role, anchor, label)
+            }
+            fn emit_playhead_seek(
+                &self,
+                pid: &str,
+                ts: f64,
+                aid: &str,
+                role: AgentRole,
+            ) -> BoxFuture<'_, Result<(), AgentError>> {
+                self.inner.emit_playhead_seek(pid, ts, aid, role)
+            }
+            fn allowed_reference_dirs(&self) -> Vec<std::path::PathBuf> {
+                self.allowed_dirs.clone()
+            }
+            fn resolve_readable_path(
+                &self,
+                raw_path: &str,
+            ) -> BoxFuture<'_, Result<std::path::PathBuf, AgentError>> {
+                self.fetch_calls.lock().unwrap().push(raw_path.to_string());
+                self.inner.resolve_readable_path(raw_path)
+            }
+            fn resolve_existing_readable_path(
+                &self,
+                raw_path: &str,
+            ) -> BoxFuture<'_, Result<std::path::PathBuf, AgentError>> {
+                self.existing_calls
+                    .lock()
+                    .unwrap()
+                    .push(raw_path.to_string());
+                self.inner.resolve_readable_path(raw_path)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "solaris_exec_confine_order_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let uploads_dir = tmp.join("uploads");
+        let cache_dir = tmp.join(".s3-cache");
+        std::fs::create_dir_all(&uploads_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let png_bytes = solaris_media_engine::encode_png_rgba(1, 1, &[42, 128, 200, 255]).unwrap();
+        let local_upload = uploads_dir.join("local.png");
+        let cached_brand_ref = cache_dir.join("brand_ref.png");
+        std::fs::write(&local_upload, &png_bytes).unwrap();
+        std::fs::write(&cached_brand_ref, &png_bytes).unwrap();
+
+        let mut project = Project::new_default("order_test", AspectPreset::Vertical9x16);
+        let pid = project.id.clone();
+        project.media_pool.push(MediaAsset {
+            id: "m_remote".to_string(),
+            name: "remote.png".to_string(),
+            path: tmp
+                .join("nonexistent_remote.png")
+                .to_string_lossy()
+                .to_string(),
+            kind: MediaKind::Image,
+            role_hint: String::new(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.reference_media = vec![BrandReferenceAsset {
+            id: "br1".to_string(),
+            name: "brand_ref.png".to_string(),
+            kind: BrandReferenceKind::StyleFrame,
+            path: cached_brand_ref.to_string_lossy().to_string(),
+            notes: String::new(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        }];
+
+        let backend = TrackingBackend {
+            inner: ExecMockBackend {
+                engine: RwLock::new(ProjectEngine::new(project)),
+                keyframes: Vec::new(),
+                assets: Vec::new(),
+            },
+            allowed_dirs: vec![uploads_dir.clone()],
+            brand,
+            fetch_calls: Mutex::new(Vec::new()),
+            existing_calls: Mutex::new(Vec::new()),
+        };
+
+        // Case 1: file inside allowed_reference_dirs must short-circuit before scanning media_pool or brand_refs
+        let out_local = execute_tool(
+            &backend,
+            "preview.compare_reference",
+            json!({
+                "project_id": pid,
+                "time_sec": 0.5,
+                "reference_path": local_upload.to_string_lossy(),
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_local.structured["available"], true);
+        assert_eq!(
+            backend.fetch_calls.lock().unwrap().len(),
+            1,
+            "only raw_ref should call resolve_readable_path"
+        );
+        assert!(
+            backend.existing_calls.lock().unwrap().is_empty(),
+            "allowed_reference_dirs hit must skip scanning media_pool and brand.reference_media"
+        );
+
+        // Case 2: file outside allowed_reference_dirs (e.g. .s3-cache brand ref) must only use resolve_existing_readable_path for loops
+        backend.fetch_calls.lock().unwrap().clear();
+        backend.existing_calls.lock().unwrap().clear();
+        let out_brand = execute_tool(
+            &backend,
+            "preview.compare_reference",
+            json!({
+                "project_id": pid,
+                "time_sec": 0.5,
+                "reference_path": cached_brand_ref.to_string_lossy(),
+            }),
+            CommandMeta::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_brand.structured["available"], true);
+        assert_eq!(
+            backend.fetch_calls.lock().unwrap().as_slice(),
+            &[cached_brand_ref.to_string_lossy().to_string()],
+            "confinement loops must never call resolve_readable_path"
+        );
+        assert_eq!(
+            backend.existing_calls.lock().unwrap().len(),
+            2,
+            "expected media_pool + brand.reference_media to use resolve_existing_readable_path"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test(flavor = "current_thread")]

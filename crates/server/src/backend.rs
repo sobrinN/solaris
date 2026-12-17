@@ -1309,6 +1309,18 @@ impl SolarisBackend for AppState {
         })
     }
 
+    fn resolve_existing_readable_path(
+        &self,
+        raw_path: &str,
+    ) -> BoxFuture<'_, Result<PathBuf, AgentError>> {
+        let raw = raw_path.to_string();
+        Box::pin(async move {
+            self.resolve_existing_readable_path_async(raw)
+                .await
+                .map_err(|e| AgentError::ToolError(e.to_string()))
+        })
+    }
+
     fn audit_gfx_clip_via_chromium(
         &self,
         project_id: &str,

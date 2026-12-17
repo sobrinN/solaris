@@ -1080,13 +1080,13 @@ fn build_programmatic_scenes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::BoxFuture;
+    use crate::backend::{BoxFuture, CapturedFrame, KeyframeResult};
     use crate::lint::lint_gfx_html;
     use crate::swarm::SceneSpec;
     use crate::test_support::{TestBackendAdapter, TestBackendDelegate};
     use solaris_core_ir::{
-        AspectPreset, CaptionBlock, CaptionPreset, CaptionWord, MediaIntelligenceManifest,
-        OpResult, ProjectEngine,
+        AspectPreset, CaptionBlock, CaptionPreset, CaptionWord, ExportJobStatus, ExportRequest,
+        MediaIntelligenceManifest, OpResult, ProjectEngine, TranscriptWord,
     };
     use tokio::sync::RwLock;
 

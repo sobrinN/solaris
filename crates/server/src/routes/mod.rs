@@ -4044,6 +4044,338 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preview_compare_reference_s3_avoids_fetching_unrelated_assets() {
+        use solaris_core_ir::{
+            AspectPreset, BrandPlaybook, BrandReferenceAsset, BrandReferenceKind, MediaAsset,
+            MediaIntelligenceManifest, MediaKind, Project,
+        };
+        use solaris_media_engine::S3StorageConfig;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, SystemTime};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let png_bytes = solaris_media_engine::encode_png_rgba(4, 4, &[42u8; 4 * 4 * 4]).unwrap();
+
+        let mut initial_objects: HashMap<String, Vec<u8>> = HashMap::new();
+        for i in 0..8 {
+            initial_objects.insert(
+                format!("/solaris-media/studio/uploads/p1/unrelated_pool_{i}.png"),
+                png_bytes.clone(),
+            );
+        }
+        for i in 0..4 {
+            initial_objects.insert(
+                format!("/solaris-media/studio/brands_media/b1/unrelated_brand_{i}.png"),
+                png_bytes.clone(),
+            );
+        }
+        initial_objects.insert(
+            "/solaris-media/studio/brands_media/b1/target_ref.png".to_string(),
+            png_bytes.clone(),
+        );
+        initial_objects.insert(
+            "/solaris-media/studio/uploads/p1/already_cached.png".to_string(),
+            png_bytes.clone(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = Arc::new(Mutex::new(initial_objects));
+        let get_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let store_bg = store.clone();
+        let gets_bg = get_paths.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let store_conn = store_bg.clone();
+                let gets_conn = gets_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let req_line = head.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").to_string();
+
+                    if method == "GET" {
+                        gets_conn.lock().unwrap().push(path.clone());
+                        let data = store_conn.lock().unwrap().get(&path).cloned();
+                        if let Some(bytes) = data {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&bytes).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_s3_compare_ref_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("projects")).unwrap();
+        std::fs::create_dir_all(dir.join("brands")).unwrap();
+        std::fs::create_dir_all(dir.join("uploads").join("p1")).unwrap();
+
+        // Pre-populate one unrelated cached file in .s3-cache with an older mtime
+        let cached_unrelated = dir
+            .join(".s3-cache")
+            .join("studio")
+            .join("uploads")
+            .join("p1")
+            .join("already_cached.png");
+        std::fs::create_dir_all(cached_unrelated.parent().unwrap()).unwrap();
+        std::fs::write(&cached_unrelated, &png_bytes).unwrap();
+        let old_mtime = SystemTime::now() - Duration::from_secs(300);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cached_unrelated)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let recorded_old_mtime = std::fs::metadata(&cached_unrelated)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        // Local file inside uploads/ (allowed_reference_dirs)
+        let local_upload = dir.join("uploads").join("p1").join("local_upload.png");
+        std::fs::write(&local_upload, &png_bytes).unwrap();
+
+        // Unregistered file directly in workspace root (not in allowed_reference_dirs, media_pool, or brand_refs)
+        let unregistered_ws_file = dir.join("unregistered.png");
+        std::fs::write(&unregistered_ws_file, &png_bytes).unwrap();
+
+        // Build brand with multiple uncached remote references + the target reference
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.id = "s3-brand".to_string();
+        brand.reference_media.clear();
+        for i in 0..4 {
+            brand.reference_media.push(BrandReferenceAsset {
+                id: format!("br_unrelated_{i}"),
+                name: format!("unrelated_brand_{i}.png"),
+                path: format!("s3://solaris-media/studio/brands_media/b1/unrelated_brand_{i}.png"),
+                kind: BrandReferenceKind::StyleFrame,
+                notes: String::new(),
+                added_at: chrono::Utc::now(),
+                intelligence: MediaIntelligenceManifest::default(),
+            });
+        }
+        let target_s3_uri = "s3://solaris-media/studio/brands_media/b1/target_ref.png".to_string();
+        brand.reference_media.push(BrandReferenceAsset {
+            id: "br_target".to_string(),
+            name: "target_ref.png".to_string(),
+            path: target_s3_uri.clone(),
+            kind: BrandReferenceKind::StyleFrame,
+            notes: String::new(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        std::fs::write(
+            dir.join("brands").join("s3-brand.json"),
+            serde_json::to_string_pretty(&brand).unwrap(),
+        )
+        .unwrap();
+
+        // Build project with 8 uncached remote media_pool entries + 1 already-cached entry
+        let mut project = Project::new_default("s3_compare_ref", AspectPreset::Vertical9x16);
+        project.brand_playbook_id = "s3-brand".to_string();
+        if let Some(g1) = project.tracks.iter_mut().find(|t| t.id == "g1") {
+            g1.clips.push(Clip {
+                id: "c_gfx".to_string(),
+                label: "Preview Frame".to_string(),
+                start_sec: 0.0,
+                duration_sec: 2.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Gfx {
+                    gfx: solaris_core_ir::GfxInstance {
+                        asset_id: None,
+                        inline_html: Some(
+                            "<!doctype html><html><body style=\"margin:0;background:#111;\"></body></html>"
+                                .to_string(),
+                        ),
+                        props: serde_json::json!({}),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        }
+        project.media_pool.push(MediaAsset {
+            id: "m_cached".to_string(),
+            name: "already_cached.png".to_string(),
+            path: "s3://solaris-media/studio/uploads/p1/already_cached.png".to_string(),
+            kind: MediaKind::Image,
+            role_hint: String::new(),
+            added_at: chrono::Utc::now(),
+            intelligence: MediaIntelligenceManifest::default(),
+        });
+        for i in 0..8 {
+            let path = if i % 2 == 0 {
+                format!("s3://solaris-media/studio/uploads/p1/unrelated_pool_{i}.png")
+            } else {
+                format!("uploads/p1/unrelated_pool_{i}.png")
+            };
+            project.media_pool.push(MediaAsset {
+                id: format!("m_unrelated_{i}"),
+                name: format!("unrelated_pool_{i}.png"),
+                path,
+                kind: MediaKind::Image,
+                role_hint: String::new(),
+                added_at: chrono::Utc::now(),
+                intelligence: MediaIntelligenceManifest::default(),
+            });
+        }
+        std::fs::write(
+            dir.join("projects").join(format!("{}.json", project.id)),
+            serde_json::to_string_pretty(&project).unwrap(),
+        )
+        .unwrap();
+
+        let s3_cfg = S3StorageConfig {
+            bucket: "solaris-media".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: Some(format!("http://{addr}")),
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            session_token: None,
+            key_prefix: "studio".to_string(),
+            force_path_style: true,
+            timeout_secs: 30,
+            multipart_concurrency: 4,
+        };
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            allow_external_media_reads: false,
+            s3_config: Some(s3_cfg),
+            ..ServerConfig::default()
+        })
+        .expect("init S3-backed state");
+
+        // 1) Comparing against an uncached S3 brand reference must trigger at most 1 S3 GET (only for target_ref.png)
+        let res = solaris_agent_runtime::execute_tool(
+            &state,
+            "preview.compare_reference",
+            serde_json::json!({
+                "project_id": project.id,
+                "time_sec": 0.5,
+                "reference_path": target_s3_uri,
+            }),
+            solaris_core_ir::CommandMeta::default(),
+        )
+        .await
+        .expect("S3 brand reference comparison should succeed");
+        assert_eq!(res.structured["available"], true);
+
+        let gets_after_brand_ref = get_paths.lock().unwrap().clone();
+        assert_eq!(
+            gets_after_brand_ref,
+            vec!["/solaris-media/studio/brands_media/b1/target_ref.png".to_string()],
+            "must only GET the target reference and never fetch unrelated media_pool or brand_refs"
+        );
+
+        // Unrelated cached file's mtime must NOT be bumped by confinement scan
+        let mtime_after = std::fs::metadata(&cached_unrelated)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            mtime_after, recorded_old_mtime,
+            "confinement scan must not bump mtime of unrelated cached files"
+        );
+
+        // 2) Comparing against a local file in allowed_reference_dirs (uploads/) must trigger 0 S3 GETs
+        get_paths.lock().unwrap().clear();
+        let local_res = solaris_agent_runtime::execute_tool(
+            &state,
+            "preview.compare_reference",
+            serde_json::json!({
+                "project_id": project.id,
+                "time_sec": 0.5,
+                "reference_path": local_upload.to_string_lossy(),
+            }),
+            solaris_core_ir::CommandMeta::default(),
+        )
+        .await
+        .expect("local uploads/ reference comparison should succeed");
+        assert_eq!(local_res.structured["available"], true);
+        let gets_after_local = get_paths.lock().unwrap().clone();
+        assert!(
+            gets_after_local.is_empty(),
+            "local allowed_reference_dirs check must issue zero S3 GETs, got {gets_after_local:?}"
+        );
+
+        // 3) Unauthorized unregistered path must return REF_ACCESS_DENIED_ERR with 0 S3 GETs
+        get_paths.lock().unwrap().clear();
+        let denied = solaris_agent_runtime::execute_tool(
+            &state,
+            "preview.compare_reference",
+            serde_json::json!({
+                "project_id": project.id,
+                "time_sec": 0.5,
+                "reference_path": unregistered_ws_file.to_string_lossy(),
+            }),
+            solaris_core_ir::CommandMeta::default(),
+        )
+        .await
+        .expect_err("unregistered workspace file must be denied");
+        assert!(
+            denied
+                .to_string()
+                .contains("reference_path is not accessible or not permitted"),
+            "unexpected error: {denied}"
+        );
+        let gets_after_denied = get_paths.lock().unwrap().clone();
+        assert!(
+            gets_after_denied.is_empty(),
+            "denied path confinement scan must issue zero S3 GETs, got {gets_after_denied:?}"
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn shared_media_ingestion_multipart_skips_unknown_fields_and_preserves_metadata() {
         let (app, dir) = test_app("shared_ingest_multipart", None);
