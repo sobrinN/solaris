@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { inferCanvasFromVideo } from "../../lib/canvasMatch";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import {
   ArrowUp,
   Clock,
@@ -102,6 +103,9 @@ export function PreEditorChat({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const attachmentRailRef = useRef<HTMLDivElement | null>(null);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const recentMenuRef = useRef<HTMLDivElement | null>(null);
   const userLockedAspectRef = useRef(false);
   const autoMatchedDraftVideoIdRef = useRef<string | null>(null);
@@ -192,6 +196,24 @@ export function PreEditorChat({
 
   const handleRemoveFile = (index: number) => {
     const removed = files[index];
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    scheduleFocusHandoff(
+      [
+        () =>
+          attachmentRailRef.current?.querySelectorAll<HTMLButtonElement>(
+            "[data-attachment-remove]",
+          )[index] ?? null,
+        () =>
+          index > 0
+            ? (attachmentRailRef.current?.querySelectorAll<HTMLButtonElement>(
+                "[data-attachment-remove]",
+              )[index - 1] ?? null)
+            : null,
+        () => promptTextareaRef.current,
+      ],
+      { removedControl },
+    );
     setFiles((prev) => prev.filter((_, idx) => idx !== index));
     if (removed && onRemoveFile) {
       void onRemoveFile(removed).catch((err) => {
@@ -256,7 +278,7 @@ export function PreEditorChat({
                   ? `Solaris Core v${health.version} · FFmpeg not found on PATH or SOLARIS_FFMPEG_PATH`
                   : "Connecting to local Solaris engine"
             }
-            className="hidden h-8 items-center gap-2 whitespace-nowrap rounded-full border border-areia/10 bg-carbono/65 px-3 text-[11px] text-areia/75 lg:flex"
+            className="hidden h-8 items-center gap-2 whitespace-nowrap rounded-full border border-areia/10 bg-carbono/65 px-3 text-caption text-areia/75 lg:flex"
           >
             <span
               className={`h-1.5 w-1.5 rounded-full ${
@@ -302,7 +324,7 @@ export function PreEditorChat({
               </SolarToggleButton>
               {recentOpen && (
                 <div className="fixed inset-x-3 mt-2 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-areia/14 bg-carbono/95 p-2 shadow-2xl backdrop-blur-xl sm:absolute sm:inset-x-auto sm:right-0 sm:w-72">
-                  <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-areia/55">
+                  <div className="px-2.5 py-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/55">
                     Saved Projects
                   </div>
                   <div className="max-h-64 space-y-1 overflow-y-auto">
@@ -331,7 +353,7 @@ export function PreEditorChat({
                             className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
                           >
                             <span className="truncate font-medium">{proj.name}</span>
-                            <span className="shrink-0 tabular-nums text-[10px] text-areia/50">
+                            <span className="shrink-0 tabular-nums text-2xs text-areia/50">
                               rev {proj.revision}
                             </span>
                           </button>
@@ -355,7 +377,7 @@ export function PreEditorChat({
                                         })
                                         .finally(() => setDeletingId(null));
                                     }}
-                                    className="bg-vermelho-foco px-2 text-[10px] font-semibold text-areia hover:brightness-110"
+                                    className="bg-vermelho-foco px-2 text-2xs font-semibold text-areia hover:brightness-110"
                                   >
                                     {isDeleting ? "..." : "Delete"}
                                   </CompactTabButton>
@@ -432,7 +454,7 @@ export function PreEditorChat({
           {/* Background Media Indexing Live Progress Pill */}
           <SolarLiveRegion
             variant="status"
-            className="mb-2.5 flex flex-wrap items-center gap-2 rounded-2xl border border-amarelo-ideias/25 bg-carbono/80 px-3.5 py-2 text-[11px] text-areia/85 backdrop-blur-md"
+            className="mb-2.5 flex flex-wrap items-center gap-2 rounded-2xl border border-amarelo-ideias/25 bg-carbono/80 px-3.5 py-2 text-caption text-areia/85 backdrop-blur-md"
           >
             {(draftUploading || (files.length > 0 && indexingStats.total > 0)) && (
               <>
@@ -474,7 +496,7 @@ export function PreEditorChat({
                           ? "Sees raw footage, hears pacing, and inspects QA frames natively"
                           : "Fast, low-cost programmatic video & GFX editing using keyframes, transcripts, and silence/beat telemetry"
                       }
-                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] ${
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-2xs font-semibold uppercase tracking-[0.1em] ${
                         activeIsOmni
                           ? "bg-amarelo-ideias/15 text-amarelo-ideias ring-1 ring-amarelo-ideias/30"
                           : "bg-laranja-criacao/15 text-areia/90 ring-1 ring-laranja-criacao/35"
@@ -512,14 +534,14 @@ export function PreEditorChat({
                         })}
                       </SolarSelect>
                     ) : (
-                      <span className="truncate text-[11px] text-areia/60">
+                      <span className="truncate text-caption text-areia/60">
                         OpenRouter Swarm
                       </span>
                     )}
                   </>
                 ) : (
-                  <div className="flex items-center gap-2 text-[11px] text-areia/80">
-                    <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-laranja-criacao/15 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-areia ring-1 ring-laranja-criacao/35">
+                  <div className="flex items-center gap-2 text-caption text-areia/80">
+                    <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-laranja-criacao/15 px-2.5 py-0.5 text-2xs font-semibold uppercase tracking-[0.1em] text-areia ring-1 ring-laranja-criacao/35">
                       <span className="h-1.5 w-1.5 rounded-full bg-laranja-criacao" />
                       External MCP
                     </span>
@@ -532,7 +554,7 @@ export function PreEditorChat({
 
               <SolarToggleGroup
                 label="Agent mode"
-                className="inline-flex shrink-0 items-center rounded-full border border-border-control bg-void/70 p-0.5 text-[10px]"
+                className="inline-flex shrink-0 items-center rounded-full border border-border-control bg-void/70 p-0.5 text-2xs"
               >
                 <SolarToggleButton
                   active={agentMode === "openrouter"}
@@ -563,7 +585,7 @@ export function PreEditorChat({
             <div className="p-3.5">
               {/* Attachment Rail */}
               {files.length > 0 && (
-                <div className="mb-3 flex gap-2 overflow-x-auto pb-1">
+                <div ref={attachmentRailRef} className="mb-3 flex gap-2 overflow-x-auto pb-1">
                   {files.map((file, idx) => (
                     <div
                       key={`${file.name}-${idx}`}
@@ -573,11 +595,12 @@ export function PreEditorChat({
                       <span className="max-w-[140px] truncate text-areia/90">
                         {file.name}
                       </span>
-                      <span className="tabular-nums text-[10px] text-text-muted">
+                      <span className="tabular-nums text-2xs text-text-muted">
                         {(file.size / (1024 * 1024)).toFixed(1)} MB
                       </span>
                       <CompactIconButton
                         shape="pill"
+                        data-attachment-remove=""
                         onClick={() => handleRemoveFile(idx)}
                         className="text-areia/50 hover:bg-grafite hover:text-areia"
                         aria-label={`Remove ${file.name}`}
@@ -593,6 +616,7 @@ export function PreEditorChat({
                 {(field) => (
                   <textarea
                     {...field}
+                    ref={promptTextareaRef}
                     rows={3}
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
@@ -660,7 +684,7 @@ export function PreEditorChat({
                 </div>
 
                 <div className="ml-auto flex items-center gap-2">
-                  <span className="hidden text-[10px] text-text-muted sm:inline">
+                  <span className="hidden text-2xs text-text-muted sm:inline">
                     ⌘↵ to launch
                   </span>
                   <button
@@ -688,7 +712,7 @@ export function PreEditorChat({
             label="Starter templates"
             className="mt-4 flex flex-wrap items-center justify-center gap-2"
           >
-            <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-text-muted">
+            <span className="text-2xs font-medium uppercase tracking-[0.14em] text-text-muted">
               Templates
             </span>
             {templates.map((tpl) => {
@@ -717,7 +741,7 @@ export function PreEditorChat({
                 >
                   <Sparkles className="h-3 w-3 text-amarelo-ideias" aria-hidden="true" />
                   <span>{tpl.name}</span>
-                  <span className="tabular-nums text-[10px] text-areia/50">
+                  <span className="tabular-nums text-2xs text-areia/50">
                     {tpl.aspect_preset === "vertical9x16"
                       ? "9:16"
                       : tpl.aspect_preset === "square1x1"

@@ -21,7 +21,7 @@ const VARIANT_CLASSES: Record<NonNullable<SolarSelectProps["variant"]>, string> 
   field:
     "h-9 w-full rounded-xl border border-border-control bg-void/75 pl-3 pr-8 text-xs text-areia hover:border-areia/50",
   ghost:
-    "h-7 rounded-full border border-transparent bg-transparent pl-2 pr-6 text-[11px] font-medium text-areia hover:bg-areia/[0.06]",
+    "h-7 rounded-full border border-transparent bg-transparent pl-2 pr-6 text-caption font-medium text-areia hover:bg-areia/[0.06]",
 };
 
 export function SolarSelect({
@@ -65,7 +65,7 @@ export function SolarSelect({
         <label
           htmlFor={selectId}
           className={`block font-medium uppercase text-areia/60 ${
-            labelClassName ?? "mb-1.5 text-[11px] tracking-[0.14em]"
+            labelClassName ?? "mb-1.5 text-caption tracking-[0.14em]"
           }`.trim()}
         >
           {label}

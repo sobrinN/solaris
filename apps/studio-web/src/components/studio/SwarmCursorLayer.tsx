@@ -474,7 +474,7 @@ export function SwarmCursorLayer({
             />
           </svg>
           <div
-            className="mt-2.5 flex items-center gap-1.5 rounded-full border border-void/70 px-2 py-0.5 text-[10px] font-semibold tracking-tight text-void shadow-lg"
+            className="mt-2.5 flex items-center gap-1.5 rounded-full border border-void/70 px-2 py-0.5 text-2xs font-semibold tracking-tight text-void shadow-lg"
             style={{ backgroundColor: cursor.color }}
           >
             <span>{cursor.agentId}</span>

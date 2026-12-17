@@ -1,9 +1,15 @@
 import { useEffect, useRef, useState, type CSSProperties, type SyntheticEvent } from "react";
 import type { SolarisEngineClient } from "@solaris/engine-client";
+import {
+  getOrRegisterSandboxUrl,
+  resolveSandboxedGfxDisplay,
+  type SandboxedGfxState,
+} from "../../lib/sandboxedGfxRegistry";
 
 interface SandboxedGfxFrameProps {
   client?: SolarisEngineClient;
   doc: string;
+  cacheKey?: string;
   title: string;
   lazy?: boolean;
   iframeRef?: (el: HTMLIFrameElement | null) => void;
@@ -14,28 +20,10 @@ interface SandboxedGfxFrameProps {
   tabIndex?: number;
 }
 
-const inFlightSandboxRegistrations = new Map<string, Promise<string>>();
-
-function getOrRegisterSandboxUrl(
-  client: SolarisEngineClient,
-  doc: string,
-): Promise<string> {
-  const key = `${client.getBaseUrl()}:${doc}`;
-  const inFlight = inFlightSandboxRegistrations.get(key);
-  if (inFlight) return inFlight;
-
-  const pending = client.registerGfxSandbox(doc).finally(() => {
-    if (inFlightSandboxRegistrations.get(key) === pending) {
-      inFlightSandboxRegistrations.delete(key);
-    }
-  });
-  inFlightSandboxRegistrations.set(key, pending);
-  return pending;
-}
-
 export function SandboxedGfxFrame({
   client,
   doc,
+  cacheKey,
   title,
   lazy = false,
   iframeRef,
@@ -47,11 +35,7 @@ export function SandboxedGfxFrame({
 }: SandboxedGfxFrameProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [visible, setVisible] = useState(!lazy);
-  const [sandboxState, setSandboxState] = useState<{
-    doc: string;
-    url: string | null;
-    fallbackSrcDoc: boolean;
-  }>({
+  const [sandboxState, setSandboxState] = useState<SandboxedGfxState>({
     doc,
     url: null,
     fallbackSrcDoc: !client,
@@ -84,7 +68,7 @@ export function SandboxedGfxFrame({
       return;
     }
     let cancelled = false;
-    void getOrRegisterSandboxUrl(client, doc)
+    void getOrRegisterSandboxUrl(client, doc, cacheKey)
       .then((url) => {
         if (!cancelled) {
           setSandboxState({ doc, url, fallbackSrcDoc: false });
@@ -98,26 +82,27 @@ export function SandboxedGfxFrame({
     return () => {
       cancelled = true;
     };
-  }, [client, doc, visible]);
+  }, [client, doc, cacheKey, visible]);
 
-  const isCurrent = sandboxState.doc === doc;
-  const resolvedUrl = isCurrent ? sandboxState.url : null;
-  const useSrcDoc = !client || (isCurrent && sandboxState.fallbackSrcDoc);
+  const display = resolveSandboxedGfxDisplay(sandboxState, {
+    hasClient: Boolean(client),
+    doc,
+    visible,
+  });
 
-  const iframeNode =
-    visible && (resolvedUrl || useSrcDoc) ? (
-      <iframe
-        ref={iframeRef}
-        title={title}
-        sandbox="allow-scripts"
-        src={resolvedUrl ?? undefined}
-        srcDoc={resolvedUrl ? undefined : doc}
-        onLoad={onLoad}
-        style={{ colorScheme: "dark", ...style }}
-        className={className}
-        tabIndex={tabIndex}
-      />
-    ) : null;
+  const iframeNode = display.shouldRender ? (
+    <iframe
+      ref={iframeRef}
+      title={title}
+      sandbox="allow-scripts"
+      src={display.src}
+      srcDoc={display.srcDoc}
+      onLoad={onLoad}
+      style={{ colorScheme: "dark", ...style }}
+      className={className}
+      tabIndex={tabIndex}
+    />
+  ) : null;
 
   if (lazy) {
     return (
