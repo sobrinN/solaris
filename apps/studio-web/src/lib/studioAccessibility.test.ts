@@ -9,6 +9,7 @@ import {
   clampRgbChannel,
   formatColorWheelAnnouncement,
   formatColorWheelValueText,
+  formatDiagnosticLogsAriaLabel,
   formatGfxOverlayTitle,
   formatLoudnessMeterText,
   formatProgramStageAriaLabel,
@@ -194,6 +195,28 @@ describe("accessible label formatters", () => {
       formatSourceMediaAriaLabel("audio", ""),
       "Source audio preview",
     );
+  });
+
+  it("formats Diagnostic Logs aria-label with error count and clamps invalid counts", () => {
+    assert.equal(formatDiagnosticLogsAriaLabel(0), "Diagnostic Logs");
+    assert.equal(formatDiagnosticLogsAriaLabel(1), "Diagnostic Logs, 1 error");
+    assert.equal(formatDiagnosticLogsAriaLabel(3), "Diagnostic Logs, 3 errors");
+    assert.equal(formatDiagnosticLogsAriaLabel(12), "Diagnostic Logs, 12 errors");
+
+    // Negative, fractional, and non-finite values clamp to zero
+    assert.equal(formatDiagnosticLogsAriaLabel(-1), "Diagnostic Logs");
+    assert.equal(formatDiagnosticLogsAriaLabel(-42), "Diagnostic Logs");
+    assert.equal(formatDiagnosticLogsAriaLabel(0.5), "Diagnostic Logs");
+    assert.equal(formatDiagnosticLogsAriaLabel(2.7), "Diagnostic Logs");
+    assert.equal(formatDiagnosticLogsAriaLabel(Number.NaN), "Diagnostic Logs");
+    assert.equal(formatDiagnosticLogsAriaLabel(Number.POSITIVE_INFINITY), "Diagnostic Logs");
+    assert.equal(formatDiagnosticLogsAriaLabel(Number.NEGATIVE_INFINITY), "Diagnostic Logs");
+
+    // Verify "Logs" and the numeric count appear in order with no intervening words (WCAG 2.5.3)
+    for (const count of [1, 2, 15]) {
+      const label = formatDiagnosticLogsAriaLabel(count);
+      assert.match(label, new RegExp(`Logs,\\s*${count}\\b`));
+    }
   });
 });
 

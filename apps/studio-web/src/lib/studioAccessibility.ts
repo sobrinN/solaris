@@ -197,3 +197,14 @@ export function formatSourceMediaAriaLabel(
   const base = kind === "video" ? "Source video preview" : "Source audio preview";
   return trimmed ? `${base}: ${trimmed}` : base;
 }
+
+export function formatDiagnosticLogsAriaLabel(errorCount: number): string {
+  const count =
+    Number.isFinite(errorCount) && Number.isInteger(errorCount) && errorCount > 0
+      ? errorCount
+      : 0;
+  if (count === 0) return "Diagnostic Logs";
+  return count === 1
+    ? "Diagnostic Logs, 1 error"
+    : `Diagnostic Logs, ${count} errors`;
+}
