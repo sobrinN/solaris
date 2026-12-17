@@ -647,7 +647,7 @@ export function ExportModal({
             )}
           </SolarField>
 
-          <div className="grid grid-cols-2 items-end gap-3">
+          <div className="grid grid-cols-2 items-start gap-3">
             <SolarField label="Quality">
               {(field) => (
                 <SolarSelect
@@ -671,7 +671,10 @@ export function ExportModal({
               )}
             </SolarField>
 
-            <SolarField label="Target LUFS">
+            <SolarField
+              label="Target LUFS"
+              hint="Range: -24 to -8 LUFS (default -14)"
+            >
               {(field) => (
                 <input
                   {...field}

@@ -31,7 +31,7 @@ import { inferCanvasFromVideo } from "./lib/canvasMatch";
 import { directorHistoryKey } from "./lib/directorHistory";
 import { PreEditorChat } from "./components/chat/PreEditorChat";
 import { SolarisWordmark } from "./components/SolarisBrand";
-import { SolarLiveRegion } from "./components/ui/SolarLiveRegion";
+import { SolarField } from "./components/ui/SolarField";
 import { createEngineClient } from "./lib/engineBridge";
 import {
   applyProjectDelta,
@@ -350,6 +350,12 @@ export function App() {
       unsubscribe();
     };
   }, [client, activeProject, draftProject?.id]);
+
+  useEffect(() => {
+    if (authRequired) {
+      setAuthError(null);
+    }
+  }, [authRequired]);
 
   const handleEngineSignIn = async (e: FormEvent) => {
     e.preventDefault();
@@ -1047,34 +1053,35 @@ export function App() {
             This server requires an access token (<span className="text-areia/85">SOLARIS_AUTH_TOKEN</span>).
             Your token is exchanged for an HttpOnly session cookie and is never stored in localStorage.
           </p>
-          <div className="mt-4">
-            <label
-              htmlFor="solaris-auth-token-input"
-              className="mb-1.5 block text-[11px] font-medium uppercase tracking-wider text-areia/60"
-            >
-              Engine Access Token
-            </label>
-            <div className="relative">
-              <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-icon-muted" />
-              <input
-                ref={authTokenInputRef}
-                id="solaris-auth-token-input"
-                type="password"
-                autoFocus
-                autoComplete="current-password"
-                value={authTokenInput}
-                onChange={(e) => setAuthTokenInput(e.target.value)}
-                placeholder="Enter SOLARIS_AUTH_TOKEN"
-                className="solaris-focus-ring w-full rounded-xl border border-border-control bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-text-muted"
-              />
-            </div>
-          </div>
-          <SolarLiveRegion
-            variant="alert"
-            className="mt-3 rounded-lg border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-xs text-areia"
+          <SolarField
+            id="solaris-auth-token-input"
+            label="Engine Access Token"
+            error={authError}
+            className="mt-4"
+            labelClassName="mb-1.5 text-[11px] tracking-wider"
           >
-            {authError}
-          </SolarLiveRegion>
+            {(field) => (
+              <div className="relative">
+                <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-icon-muted" />
+                <input
+                  {...field}
+                  ref={authTokenInputRef}
+                  type="password"
+                  autoFocus
+                  autoComplete="current-password"
+                  value={authTokenInput}
+                  onChange={(e) => {
+                    setAuthTokenInput(e.target.value);
+                    if (authError) setAuthError(null);
+                  }}
+                  placeholder="Enter SOLARIS_AUTH_TOKEN"
+                  className={`solaris-focus-ring w-full rounded-xl border bg-grafite/80 py-2.5 pr-3 pl-9 text-sm text-areia placeholder:text-text-muted ${
+                    authError ? "border-vermelho-foco" : "border-border-control"
+                  }`}
+                />
+              </div>
+            )}
+          </SolarField>
           <div className="mt-5 flex justify-end">
             <button
               type="submit"
