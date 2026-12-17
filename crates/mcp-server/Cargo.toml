@@ -22,3 +22,6 @@ solaris-core-ir = { path = "../core-ir" }
 tokio.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid.workspace = true
+
+[dev-dependencies]
+solaris-agent-runtime = { path = "../agent-runtime", features = ["test-support"] }

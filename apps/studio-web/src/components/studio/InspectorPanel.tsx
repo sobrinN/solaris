@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Captions, Loader2, Lock, Plus, RotateCcw, Volume2, VolumeX } from "lucide-react";
 import type {
   AudioSettings,
@@ -147,7 +147,7 @@ const TIMING_FIELD_LABELS: Record<TimingField, string> = {
   source_in: "Trim In",
 };
 
-export function InspectorPanel({
+export const InspectorPanel = memo(function InspectorPanel({
   client,
   grade,
   gradeTargetLabel = "Master Grade",
@@ -2038,4 +2038,4 @@ export function InspectorPanel({
     </aside>
     </SolarTabs>
   );
-}
+});
