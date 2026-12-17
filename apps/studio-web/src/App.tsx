@@ -16,7 +16,6 @@ import {
   type BrandPlaybook,
   type ExportJobStatus,
   type HealthResponse,
-  type LogEntry,
   type ModelAdvisorResponse,
   type Project,
   type ProjectSummary,
@@ -33,6 +32,7 @@ import { PreEditorChat } from "./components/chat/PreEditorChat";
 import { SolarisWordmark } from "./components/SolarisBrand";
 import { SolarField } from "./components/ui/SolarField";
 import { createEngineClient } from "./lib/engineBridge";
+import { createLogStore, type LogStore } from "./lib/logStore";
 import {
   applyProjectDelta,
   toLightweightStudioEvent,
@@ -67,19 +67,6 @@ const SWARM_STATE_RANK: Record<SwarmRunStatus["state"], number> = {
   cancelled: 5,
 };
 
-function mergeLogEntries(existing: LogEntry[], incoming: LogEntry[]): LogEntry[] {
-  const byId = new Map<string, LogEntry>();
-  for (const entry of existing) {
-    byId.set(entry.id, entry);
-  }
-  for (const entry of incoming) {
-    byId.set(entry.id, entry);
-  }
-  const merged = Array.from(byId.values());
-  merged.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-  return merged.length > 400 ? merged.slice(-400) : merged;
-}
-
 export function App() {
   const [client, setClient] = useState<SolarisEngineClient | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
@@ -96,7 +83,11 @@ export function App() {
   const [draftProject, setDraftProject] = useState<Project | null>(null);
   const [draftUploading, setDraftUploading] = useState(false);
   const [events, setEvents] = useState<LightweightStudioEvent[]>([]);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const logStoreRef = useRef<LogStore | null>(null);
+  if (!logStoreRef.current) {
+    logStoreRef.current = createLogStore();
+  }
+  const logStore = logStoreRef.current;
   const [wsConnected, setWsConnected] = useState(false);
   const [brandDrawerOpen, setBrandDrawerOpen] = useState(false);
   const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
@@ -387,7 +378,7 @@ export function App() {
     void client
       .getLogs({ projectId: pid, limit: 250 })
       .then((initialLogs) => {
-        if (active) setLogs((prev) => mergeLogEntries(prev, initialLogs));
+        if (active) logStore.merge(initialLogs);
       })
       .catch(() => {});
 
@@ -454,11 +445,7 @@ export function App() {
             seq: (prev?.seq ?? 0) + 1,
           }));
         } else if (envelope.payload.event === "log_emitted") {
-          const entry = envelope.payload.entry;
-          setLogs((prev) => {
-            if (prev.some((existing) => existing.id === entry.id)) return prev;
-            return [...prev.slice(-399), entry];
-          });
+          logStore.append(envelope.payload.entry);
         }
       },
       (connected) => {
@@ -477,7 +464,7 @@ export function App() {
           .getLogs({ projectId: pid, limit: 250 })
           .then((refreshedLogs) => {
             if (!active) return;
-            setLogs((prev) => mergeLogEntries(prev, refreshedLogs));
+            logStore.merge(refreshedLogs);
           })
           .catch(() => {});
         const curExport = exportJobRef.current;
@@ -517,7 +504,7 @@ export function App() {
       active = false;
       unsubscribe();
     };
-  }, [client, activeProject?.id, applyProjectIfNewer, applyExportJobIfNewer, applySwarmRunIfNewer]);
+  }, [client, activeProject?.id, applyProjectIfNewer, applyExportJobIfNewer, applySwarmRunIfNewer, logStore]);
 
   const handleOpenExistingProject = useCallback(async (projectId: string) => {
     if (!client) return;
@@ -525,7 +512,7 @@ export function App() {
     const proj = await client.getProject(projectId);
     if (projectSwitchSeqRef.current !== seq) return;
     setEvents([]);
-    setLogs([]);
+    logStore.clear();
     setExportJob(null);
     setActiveSwarmRun(null);
     setSwarmStartError(null);
@@ -541,7 +528,7 @@ export function App() {
     activeProjectIdRef.current = proj.id;
     activeProjectRef.current = proj;
     setActiveProject(proj);
-  }, [client]);
+  }, [client, logStore]);
 
   const handleCreateBlankProject = useCallback(async (name: string, aspect: AspectPreset) => {
     if (!client) return;
@@ -549,7 +536,7 @@ export function App() {
     const created = await client.createProject(name.trim(), aspect, selectedBrandId);
     if (projectSwitchSeqRef.current !== seq) return;
     setEvents([]);
-    setLogs([]);
+    logStore.clear();
     setExportJob(null);
     setActiveSwarmRun(null);
     setSwarmStartError(null);
@@ -563,7 +550,7 @@ export function App() {
     activeProjectRef.current = created;
     setActiveProject(created);
     void client.listProjects().then(setRecentProjects).catch(() => {});
-  }, [client, selectedBrandId]);
+  }, [client, selectedBrandId, logStore]);
 
   const handleRenameActiveProject = useCallback(async (name: string) => {
     const current = activeProjectRef.current;
@@ -598,7 +585,7 @@ export function App() {
       activeProjectRef.current = null;
       setActiveProject(null);
       setEvents([]);
-      setLogs([]);
+      logStore.clear();
       setExportJob(null);
       setActiveSwarmRun(null);
       setSwarmStartError(null);
@@ -607,14 +594,14 @@ export function App() {
     }
     setRecentProjects((prev) => prev.filter((p) => p.id !== projectId));
     void client.listProjects().then(setRecentProjects).catch(() => {});
-  }, [client]);
+  }, [client, logStore]);
 
   const handleClearLogs = useCallback(async () => {
     const pid = activeProjectIdRef.current;
     if (!client || !pid) return;
     await client.clearLogs(pid);
-    setLogs((prev) => prev.filter((entry) => entry.project_id !== pid));
-  }, [client]);
+    logStore.clearProject(pid);
+  }, [client, logStore]);
 
   const handleClearSwarmError = useCallback(() => {
     setSwarmStartError(null);
@@ -880,7 +867,7 @@ export function App() {
 
     if (projectSwitchSeqRef.current !== seq) return;
     setEvents([]);
-    setLogs([]);
+    logStore.clear();
     setExportJob(null);
     setActiveSwarmRun(null);
     setSwarmStartError(null);
@@ -963,7 +950,7 @@ export function App() {
             projects={recentProjects}
             activeBrand={activeBrand}
             events={events}
-            logs={logs}
+            logStore={logStore}
             onClearLogs={handleClearLogs}
             wsConnected={wsConnected}
             exportJob={exportJob}

@@ -11,7 +11,6 @@ import type {
   Clip,
   ColorGrade,
   ExportJobStatus,
-  LogEntry,
   MediaAsset,
   ParsedCubeLut,
   Project,
@@ -32,6 +31,7 @@ import { composeEffectiveGrade } from "../../lib/colorLooks";
 import { computePostDeleteClipOrder } from "../../lib/focusManagement";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { resolveCaptionFontForPreset } from "../../lib/inspectorConstants";
+import type { LogStore } from "../../lib/logStore";
 import type { LightweightStudioEvent } from "../../lib/projectDelta";
 import {
   collectActiveCaptionOverlays,
@@ -117,7 +117,7 @@ interface StudioWorkspaceProps {
   projects: ProjectSummary[];
   activeBrand: BrandPlaybook | null;
   events: LightweightStudioEvent[];
-  logs: LogEntry[];
+  logStore: LogStore;
   onClearLogs: () => Promise<void>;
   wsConnected: boolean;
   exportJob: ExportJobStatus | null;
@@ -160,7 +160,7 @@ export function StudioWorkspace({
   projects,
   activeBrand,
   events,
-  logs,
+  logStore,
   onClearLogs,
   wsConnected,
   exportJob,
@@ -2307,7 +2307,7 @@ export function StudioWorkspace({
 
       <LogsDrawer
         open={logsDrawerOpen}
-        logs={logs}
+        logStore={logStore}
         onClear={onClearLogs}
         onClose={() => setLogsDrawerOpen(false)}
       />
@@ -2367,7 +2367,7 @@ export function StudioWorkspace({
         onToggleSwarmCursors={handleToggleSwarmCursors}
         isSwarmActive={isSwarmActive}
         activeRoles={activeSwarmRun?.active_roles ?? EMPTY_ROLES}
-        logs={logs}
+        logStore={logStore}
         onOpenLogsDrawer={handleOpenLogsDrawer}
         agentStatus={agentStatus}
         onOpenAiSettings={onOpenAiSettings}
