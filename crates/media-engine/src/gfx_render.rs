@@ -28,6 +28,11 @@ const CHROMIUM_CDP_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_ANIMATED_FRAMES: usize = 180;
 const MAX_WS_FRAME_BYTES: usize = 128 * 1024 * 1024;
 const GSAP_MIN_JS: &str = include_str!("../vendor/gsap.min.js");
+const GFX_HARNESS_CSP: &str = include_str!("../../core-ir/data/gfx_harness_csp.txt");
+const GFX_HARNESS_RESET_CSS: &str = include_str!("../../core-ir/data/gfx_harness_reset.css");
+const GFX_HARNESS_PRE_BODY_JS: &str = include_str!("../../core-ir/data/gfx_harness_pre_body.js");
+const GFX_HARNESS_SEEK_RUNTIME_JS: &str =
+    include_str!("../../core-ir/data/gfx_harness_seek_runtime.js");
 const SORA_WOFF2_BYTES: &[u8] = include_bytes!("../vendor/sora-latin-wght-normal.woff2");
 const INSTRUMENT_SERIF_REGULAR_WOFF2_BYTES: &[u8] =
     include_bytes!("../vendor/instrument-serif-latin-400-normal.woff2");
@@ -1049,9 +1054,49 @@ fn bundled_fonts_css_for(body_html: &str, brand_tokens: &BrandTokens) -> String 
     blocks.join("\n")
 }
 
+fn escape_closing_script_tags(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let needle = "</script";
+    if !lower.contains(needle) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut last = 0;
+    for (idx, _) in lower.match_indices(needle) {
+        out.push_str(&raw[last..idx]);
+        out.push_str("<\\/");
+        out.push_str(&raw[idx + 2..idx + needle.len()]);
+        last = idx + needle.len();
+    }
+    out.push_str(&raw[last..]);
+    out
+}
+
 fn safe_gsap_script() -> &'static str {
-    static SAFE: LazyLock<String> = LazyLock::new(|| GSAP_MIN_JS.replace("</script", "<\\/script"));
+    static SAFE: LazyLock<String> = LazyLock::new(|| escape_closing_script_tags(GSAP_MIN_JS));
     SAFE.as_str()
+}
+
+fn safe_harness_pre_body_script() -> &'static str {
+    static SAFE: LazyLock<String> =
+        LazyLock::new(|| escape_closing_script_tags(GFX_HARNESS_PRE_BODY_JS.trim_end()));
+    SAFE.as_str()
+}
+
+fn safe_harness_seek_runtime_script() -> &'static str {
+    static SAFE: LazyLock<String> =
+        LazyLock::new(|| escape_closing_script_tags(GFX_HARNESS_SEEK_RUNTIME_JS.trim_end()));
+    SAFE.as_str()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GfxHarnessConfig {
+    duration: f64,
+    initial_time: f64,
+    enable_post_message_bridge: bool,
+    preserve_last_seek_on_reload: bool,
+    fallback_to_initial_on_non_finite: bool,
 }
 
 fn escape_html(raw: &str) -> String {
@@ -1496,6 +1541,21 @@ pub fn build_overlay_html(
     let bundled_fonts = bundled_fonts_css_for(body_html, brand_tokens);
     let custom_fonts_css = build_brand_fonts_css(brand_fonts);
     let gsap_js = safe_gsap_script();
+    let csp = GFX_HARNESS_CSP.trim();
+    let reset_css = GFX_HARNESS_RESET_CSS.trim_end();
+    let pre_body_js = safe_harness_pre_body_script();
+    let seek_runtime_js = safe_harness_seek_runtime_script();
+    let harness_config = GfxHarnessConfig {
+        duration: safe_duration,
+        initial_time: safe_seek,
+        enable_post_message_bridge: false,
+        preserve_last_seek_on_reload: false,
+        fallback_to_initial_on_non_finite: true,
+    };
+    let config_json = escape_closing_script_tags(
+        &serde_json::to_string(&harness_config)
+            .expect("GfxHarnessConfig serialization is infallible"),
+    );
 
     format!(
         r#"<!doctype html>
@@ -1503,7 +1563,7 @@ pub fn build_overlay_html(
 <head>
 <meta charset="utf-8" />
 <meta name="color-scheme" content="dark" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:;" />
+<meta http-equiv="Content-Security-Policy" content="{csp}" />
 <style>
 {bundled_fonts}
 {custom_fonts_css}
@@ -1517,82 +1577,18 @@ pub fn build_overlay_html(
   --brand-font-display: "{font_display}", "Sora", sans-serif;
   --brand-font-body: "{font_body}", "Sora", sans-serif;
 }}
-* {{ box-sizing: border-box; margin: 0; padding: 0; }}
-html, body {{
-  color-scheme: dark;
-  width: 100%;
-  height: 100%;
-  background: transparent !important;
-  overflow: hidden;
-  display: grid;
-  place-items: center;
-  font-family: var(--brand-font-body);
-  color: var(--brand-ink);
-}}
+{reset_css}
 </style>
 <script>{gsap_js}</script>
 <script>
-(function() {{
-  window.__solarisAutoTimelines = [];
-  window.__solarisScriptErrors = [];
-  window.addEventListener("error", function(ev) {{
-    if (ev && ev.message) window.__solarisScriptErrors.push(String(ev.message));
-  }});
-  if (window.gsap && typeof window.gsap.timeline === "function") {{
-    const origTl = window.gsap.timeline.bind(window.gsap);
-    window.gsap.timeline = function() {{
-      const tl = origTl.apply(this, arguments);
-      window.__solarisAutoTimelines.push(tl);
-      return tl;
-    }};
-  }}
-}})();
+{pre_body_js}
 </script>
 </head>
 <body>
 {body_html}
 <script>
-(function() {{
-  const DURATION = {safe_duration:.3};
-  window.__solarisDuration = DURATION;
-  const authoredEl = document.querySelector("[data-duration]");
-  const authoredRaw = authoredEl ? parseFloat(authoredEl.getAttribute("data-duration") || "") : NaN;
-  const AUTHORED_DURATION = Number.isFinite(authoredRaw) && authoredRaw > 0.05 ? authoredRaw : DURATION;
-  const TIME_SCALE = DURATION > 0.05 ? AUTHORED_DURATION / DURATION : 1;
-  const INITIAL_T = {safe_seek:.3};
-  window.__solarisSeek = function(sec) {{
-    const raw = typeof sec === "number" && isFinite(sec) ? sec : INITIAL_T;
-    const clamped = Math.max(0, Math.min(DURATION, raw));
-    const t = Math.max(0, Math.min(AUTHORED_DURATION, clamped * TIME_SCALE));
-    if (typeof document.getAnimations === "function") {{
-      for (const anim of document.getAnimations()) {{
-        try {{ anim.pause(); anim.currentTime = t * 1000; }} catch (_) {{}}
-      }}
-    }}
-    if (window.gsap && window.gsap.globalTimeline && typeof window.gsap.globalTimeline.pause === "function") {{
-      try {{ window.gsap.globalTimeline.pause(t, false); }} catch (_) {{}}
-    }}
-    const seenTls = new Set();
-    const scrubTl = function(tl) {{
-      if (!tl || seenTls.has(tl) || typeof tl.pause !== "function" || typeof tl.seek !== "function") return;
-      seenTls.add(tl);
-      tl.pause();
-      tl.seek(t, false);
-    }};
-    if (window.__timelines && typeof window.__timelines === "object") {{
-      for (const tl of Object.values(window.__timelines)) scrubTl(tl);
-    }}
-    if (Array.isArray(window.__solarisAutoTimelines)) {{
-      for (const tl of window.__solarisAutoTimelines) scrubTl(tl);
-    }}
-    if (typeof window.__solarisOnSeek === "function") {{
-      window.__solarisOnSeek(t, AUTHORED_DURATION);
-    }}
-  }};
-  window.__solarisSeek(INITIAL_T);
-  document.addEventListener("DOMContentLoaded", function() {{ window.__solarisSeek(INITIAL_T); }});
-  window.addEventListener("load", function() {{ window.__solarisSeek(INITIAL_T); }});
-}})();
+window.__solarisHarnessConfig = {config_json};
+{seek_runtime_js}
 </script>
 </body>
 </html>"#
@@ -7603,14 +7599,14 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         for invalid_dur in [f64::NAN, -2.0, 0.0, f64::INFINITY] {
             let html = build_overlay_html("<div>Hi</div>", &tokens, &[], invalid_dur, 0.0);
             assert!(
-                html.contains("const DURATION = 3.000;"),
+                html.contains("\"duration\":3.0"),
                 "expected invalid duration {invalid_dur:?} to fall back to 3.0s"
             );
         }
 
         let tiny_html = build_overlay_html("<div>Hi</div>", &tokens, &[], 0.02, 0.0);
         assert!(
-            tiny_html.contains("const DURATION = 0.100;"),
+            tiny_html.contains("\"duration\":0.1"),
             "expected tiny positive duration to clamp to >= 0.1s"
         );
     }

@@ -88,9 +88,8 @@ test("buildSandboxedGfxDocCore sanitizes NaN timings, re-seeks on DOMContentLoad
     gsapSource: "",
   });
 
-  assert.match(doc, /const DURATION = 3;/);
-  assert.match(doc, /let lastSeekTime = 0;/);
-  assert.doesNotMatch(doc, /const DURATION = NaN/);
+  assert.match(doc, /window\.__solarisHarnessConfig = \{"duration":3,"initialTime":0,"enablePostMessageBridge":true,"preserveLastSeekOnReload":true,"fallbackToInitialOnNonFinite":false\};/);
+  assert.doesNotMatch(doc, /"duration":NaN/);
   assert.match(doc, /DOMContentLoaded/);
   assert.match(doc, /window\.addEventListener\("load"/);
   assert.match(doc, /ev\.source !== window\.parent/);
@@ -432,7 +431,7 @@ test("interpolateProps and safeDuration match Rust export parity for missing/nul
       durationSec: invalidDur,
       gsapSource: "",
     });
-    assert.match(doc, /const DURATION = 3;/, `expected duration ${invalidDur} to fall back to 3`);
+    assert.match(doc, /"duration":3\b/, `expected duration ${invalidDur} to fall back to 3`);
   }
 
   const tinyDoc = buildSandboxedGfxDocCore({
@@ -442,7 +441,135 @@ test("interpolateProps and safeDuration match Rust export parity for missing/nul
     durationSec: 0.02,
     gsapSource: "",
   });
-  assert.match(tinyDoc, /const DURATION = 0\.1;/, "expected tiny positive duration to clamp to >= 0.1");
+  assert.match(tinyDoc, /"duration":0\.1\b/, "expected tiny positive duration to clamp to >= 0.1");
+});
+
+test("canonical harness assets under crates/core-ir/data parse cleanly and preserve export vs preview runtime behavior", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const url = await import("node:url");
+  const vm = await import("node:vm");
+
+  const testDir = path.dirname(url.fileURLToPath(import.meta.url));
+  const dataDir = path.resolve(testDir, "../../../crates/core-ir/data");
+
+  const csp = fs.readFileSync(path.join(dataDir, "gfx_harness_csp.txt"), "utf8").trim();
+  const resetCss = fs.readFileSync(path.join(dataDir, "gfx_harness_reset.css"), "utf8");
+  const preBodyJs = fs.readFileSync(path.join(dataDir, "gfx_harness_pre_body.js"), "utf8");
+  const seekRuntimeJs = fs.readFileSync(path.join(dataDir, "gfx_harness_seek_runtime.js"), "utf8");
+
+  assert.equal(
+    csp,
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:;",
+  );
+  assert.match(resetCss, /box-sizing:\s*border-box/);
+  assert.match(resetCss, /color-scheme:\s*dark/);
+  assert.equal(
+    (resetCss.match(/\{/g) || []).length,
+    (resetCss.match(/\}/g) || []).length,
+    "reset CSS braces must be balanced",
+  );
+
+  // Direct syntax validation without template rendering
+  assert.doesNotThrow(() => new vm.Script(preBodyJs, { filename: "gfx_harness_pre_body.js" }));
+  assert.doesNotThrow(() => new vm.Script(seekRuntimeJs, { filename: "gfx_harness_seek_runtime.js" }));
+
+  // Export mode: fallbackToInitialOnNonFinite=true, preserveLastSeekOnReload=false, enablePostMessageBridge=false
+  const exportSeeks = [];
+  const exportWinListeners = new Map();
+  const exportDocListeners = new Map();
+  const exportPosted = [];
+  const exportParent = { postMessage: (msg, origin) => exportPosted.push({ msg, origin }) };
+  const exportWin = {
+    parent: exportParent,
+    __solarisHarnessConfig: {
+      duration: 4.0,
+      initialTime: 1.25,
+      enablePostMessageBridge: false,
+      preserveLastSeekOnReload: false,
+      fallbackToInitialOnNonFinite: true,
+    },
+    addEventListener: (type, fn) => exportWinListeners.set(type, fn),
+    __solarisOnSeek: (t, dur) => exportSeeks.push({ t, dur }),
+  };
+  const exportDoc = {
+    querySelector: () => null,
+    getAnimations: () => [],
+    addEventListener: (type, fn) => exportDocListeners.set(type, fn),
+  };
+  vm.runInNewContext(seekRuntimeJs, { window: exportWin, document: exportDoc, Number, Math });
+
+  assert.equal(exportWin.__solarisDuration, 4.0);
+  assert.equal(exportWinListeners.has("message"), false, "export mode must not attach message bridge");
+  assert.equal(exportPosted.length, 0, "export mode must not post solaris:gfx-ready");
+  assert.deepEqual(exportSeeks, [{ t: 1.25, dur: 4.0 }]);
+
+  exportSeeks.length = 0;
+  exportWin.__solarisSeek(2.5);
+  // Non-finite or string inputs in export mode fall back to initialTime (1.25)
+  exportWin.__solarisSeek(Number.NaN);
+  exportWin.__solarisSeek("2.0");
+  // Reload events in export mode always seek back to initialTime (1.25), not last seek
+  exportWin.__solarisSeek(3.5);
+  exportDocListeners.get("DOMContentLoaded")();
+  exportWinListeners.get("load")();
+  assert.deepEqual(exportSeeks, [
+    { t: 2.5, dur: 4.0 },
+    { t: 1.25, dur: 4.0 },
+    { t: 1.25, dur: 4.0 },
+    { t: 3.5, dur: 4.0 },
+    { t: 1.25, dur: 4.0 },
+    { t: 1.25, dur: 4.0 },
+  ]);
+
+  // Preview mode: fallbackToInitialOnNonFinite=false, preserveLastSeekOnReload=true, enablePostMessageBridge=true
+  const previewSeeks = [];
+  const previewWinListeners = new Map();
+  const previewDocListeners = new Map();
+  const previewPosted = [];
+  const previewParent = {
+    postMessage: (msg, origin) => previewPosted.push({ type: msg?.type, origin }),
+  };
+  const previewWin = {
+    parent: previewParent,
+    __solarisHarnessConfig: {
+      duration: 4.0,
+      initialTime: 1.25,
+      enablePostMessageBridge: true,
+      preserveLastSeekOnReload: true,
+      fallbackToInitialOnNonFinite: false,
+    },
+    addEventListener: (type, fn) => previewWinListeners.set(type, fn),
+    __solarisOnSeek: (t, dur) => previewSeeks.push({ t, dur }),
+  };
+  const previewDoc = {
+    querySelector: () => null,
+    getAnimations: () => [],
+    addEventListener: (type, fn) => previewDocListeners.set(type, fn),
+  };
+  vm.runInNewContext(seekRuntimeJs, { window: previewWin, document: previewDoc, Number, Math });
+
+  assert.equal(previewWinListeners.has("message"), true, "preview mode must attach message bridge");
+  assert.deepEqual(previewPosted, [{ type: "solaris:gfx-ready", origin: "*" }]);
+  assert.deepEqual(previewSeeks, [{ t: 1.25, dur: 4.0 }]);
+
+  previewSeeks.length = 0;
+  // Preview coerces string via Number(t) and falls back to 0 on non-finite
+  previewWin.__solarisSeek("2.5");
+  previewWin.__solarisSeek(Number.NaN);
+  // Message from non-parent source is ignored
+  previewWinListeners.get("message")({ source: {}, data: { type: "solaris:seek", time: 3.0 } });
+  // Message from parent seeks and updates lastSeekTime used by reload events
+  previewWinListeners.get("message")({ source: previewParent, data: { type: "solaris:seek", time: 3.0 } });
+  previewDocListeners.get("DOMContentLoaded")();
+  previewWinListeners.get("load")();
+  assert.deepEqual(previewSeeks, [
+    { t: 2.5, dur: 4.0 },
+    { t: 0, dur: 4.0 },
+    { t: 3.0, dur: 4.0 },
+    { t: 3.0, dur: 4.0 },
+    { t: 3.0, dur: 4.0 },
+  ]);
 });
 
 
