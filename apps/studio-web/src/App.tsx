@@ -506,11 +506,14 @@ export function App() {
     };
   }, [client, activeProject?.id, applyProjectIfNewer, applyExportJobIfNewer, applySwarmRunIfNewer, logStore]);
 
-  const handleOpenExistingProject = useCallback(async (projectId: string) => {
-    if (!client) return;
-    const seq = ++projectSwitchSeqRef.current;
-    const proj = await client.getProject(projectId);
-    if (projectSwitchSeqRef.current !== seq) return;
+  const clearDraftState = useCallback(() => {
+    setDraftProject(null);
+    draftProjectRef.current = null;
+    draftCreatePromiseRef.current = null;
+    draftFileMediaMapRef.current.clear();
+  }, []);
+
+  const resetProjectSessionState = useCallback(() => {
     setEvents([]);
     logStore.clear();
     setExportJob(null);
@@ -518,39 +521,38 @@ export function App() {
     setSwarmStartError(null);
     setQaReport(null);
     setExternalPlayheadSeek(null);
-    setDraftProject(null);
-    draftProjectRef.current = null;
-    draftCreatePromiseRef.current = null;
-    draftFileMediaMapRef.current.clear();
-    if (proj.brand_playbook_id) {
-      setSelectedBrandId(proj.brand_playbook_id);
-    }
-    activeProjectIdRef.current = proj.id;
-    activeProjectRef.current = proj;
-    setActiveProject(proj);
-  }, [client, logStore]);
+  }, [logStore]);
+
+  const activateProject = useCallback(
+    (project: Project, options?: { syncBrandPlaybook?: boolean }) => {
+      resetProjectSessionState();
+      clearDraftState();
+      if (options?.syncBrandPlaybook && project.brand_playbook_id) {
+        setSelectedBrandId(project.brand_playbook_id);
+      }
+      activeProjectIdRef.current = project.id;
+      activeProjectRef.current = project;
+      setActiveProject(project);
+    },
+    [resetProjectSessionState, clearDraftState],
+  );
+
+  const handleOpenExistingProject = useCallback(async (projectId: string) => {
+    if (!client) return;
+    const seq = ++projectSwitchSeqRef.current;
+    const proj = await client.getProject(projectId);
+    if (projectSwitchSeqRef.current !== seq) return;
+    activateProject(proj, { syncBrandPlaybook: true });
+  }, [client, activateProject]);
 
   const handleCreateBlankProject = useCallback(async (name: string, aspect: AspectPreset) => {
     if (!client) return;
     const seq = ++projectSwitchSeqRef.current;
     const created = await client.createProject(name.trim(), aspect, selectedBrandId);
     if (projectSwitchSeqRef.current !== seq) return;
-    setEvents([]);
-    logStore.clear();
-    setExportJob(null);
-    setActiveSwarmRun(null);
-    setSwarmStartError(null);
-    setQaReport(null);
-    setExternalPlayheadSeek(null);
-    setDraftProject(null);
-    draftProjectRef.current = null;
-    draftCreatePromiseRef.current = null;
-    draftFileMediaMapRef.current.clear();
-    activeProjectIdRef.current = created.id;
-    activeProjectRef.current = created;
-    setActiveProject(created);
+    activateProject(created);
     void client.listProjects().then(setRecentProjects).catch(() => {});
-  }, [client, selectedBrandId, logStore]);
+  }, [client, selectedBrandId, activateProject]);
 
   const handleRenameActiveProject = useCallback(async (name: string) => {
     const current = activeProjectRef.current;
@@ -574,27 +576,18 @@ export function App() {
       // Ignore storage access errors
     }
     if (draftProjectRef.current?.id === projectId) {
-      setDraftProject(null);
-      draftProjectRef.current = null;
-      draftCreatePromiseRef.current = null;
-      draftFileMediaMapRef.current.clear();
+      clearDraftState();
     }
     if (activeProjectIdRef.current === projectId) {
       projectSwitchSeqRef.current += 1;
       activeProjectIdRef.current = null;
       activeProjectRef.current = null;
       setActiveProject(null);
-      setEvents([]);
-      logStore.clear();
-      setExportJob(null);
-      setActiveSwarmRun(null);
-      setSwarmStartError(null);
-      setQaReport(null);
-      setExternalPlayheadSeek(null);
+      resetProjectSessionState();
     }
     setRecentProjects((prev) => prev.filter((p) => p.id !== projectId));
     void client.listProjects().then(setRecentProjects).catch(() => {});
-  }, [client, logStore]);
+  }, [client, clearDraftState, resetProjectSessionState]);
 
   const handleClearLogs = useCallback(async () => {
     const pid = activeProjectIdRef.current;
@@ -866,20 +859,7 @@ export function App() {
     }
 
     if (projectSwitchSeqRef.current !== seq) return;
-    setEvents([]);
-    logStore.clear();
-    setExportJob(null);
-    setActiveSwarmRun(null);
-    setSwarmStartError(null);
-    setQaReport(null);
-    setExternalPlayheadSeek(null);
-    setDraftProject(null);
-    draftProjectRef.current = null;
-    draftCreatePromiseRef.current = null;
-    draftFileMediaMapRef.current.clear();
-    activeProjectIdRef.current = project.id;
-    activeProjectRef.current = project;
-    setActiveProject(project);
+    activateProject(project);
 
     // Auto-start Swarm whenever the user provided a directing prompt (including zero-asset programmatic videos!)
     const shouldAutoRunSwarm =
