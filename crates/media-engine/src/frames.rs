@@ -313,6 +313,21 @@ pub fn render_look_comparison_sheet(
     output_png: &Path,
     tile_width: u32,
 ) -> Result<PathBuf, MediaError> {
+    let temp_root = std::env::temp_dir();
+    render_look_comparison_sheet_in_temp_root(
+        toolchain, project, time_sec, presets, output_png, tile_width, &temp_root,
+    )
+}
+
+fn render_look_comparison_sheet_in_temp_root(
+    toolchain: &MediaToolchain,
+    project: &Project,
+    time_sec: f64,
+    presets: &[String],
+    output_png: &Path,
+    tile_width: u32,
+    temp_root: &Path,
+) -> Result<PathBuf, MediaError> {
     let ffmpeg = toolchain
         .ffmpeg_path
         .as_ref()
@@ -330,7 +345,7 @@ pub fn render_look_comparison_sheet(
         ));
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("solaris_looks_{}", uuid::Uuid::new_v4()));
+    let tmp_dir = temp_root.join(format!("solaris_looks_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir)?;
     let _tmp_guard = TempDirGuard(tmp_dir.clone());
     let base_png = tmp_dir.join("base.png");
@@ -2580,44 +2595,42 @@ mod tests {
         }
 
         // Verify render_look_comparison_sheet validation and zero leaked temp dirs on error
-        let before_count = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("solaris_looks_")
-            })
-            .count();
+        let isolated_tmp_root = std::env::temp_dir().join(format!(
+            "solaris_look_validation_tmp_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&isolated_tmp_root).unwrap();
+        let _tmp_root_guard = TempDirGuard(isolated_tmp_root.clone());
+
         let fake_tc = MediaToolchain::with_paths(Some(PathBuf::from("/nonexistent/ffmpeg")), None);
-        let err = render_look_comparison_sheet(
+        let err = render_look_comparison_sheet_in_temp_root(
             &fake_tc,
             &p,
             2.5,
             &["solar-warm".into()],
             Path::new("sheet.png"),
             320,
+            &isolated_tmp_root,
         );
         assert!(err.is_err());
-        let bad_t = render_look_comparison_sheet(
+        let bad_t = render_look_comparison_sheet_in_temp_root(
             &fake_tc,
             &p,
             -1.0,
             &["solar-warm".into()],
             Path::new("sheet.png"),
             320,
+            &isolated_tmp_root,
         );
         assert!(matches!(bad_t, Err(MediaError::ParseError(_))));
-        let after_count = std::fs::read_dir(std::env::temp_dir())
+        let leaked_count = std::fs::read_dir(&isolated_tmp_root)
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("solaris_looks_")
-            })
             .count();
-        assert_eq!(before_count, after_count);
+        assert_eq!(
+            leaked_count, 0,
+            "failed look comparison validation leaked temp directory"
+        );
     }
 
     #[test]
@@ -3303,21 +3316,10 @@ rmdir "$lock"
     fn render_look_comparison_sheet_fail_fast_aborts_returns_first_index_error_and_cleans_up() {
         use solaris_core_ir::AspectPreset;
 
-        let count_look_tmp_dirs = || {
-            std::fs::read_dir(std::env::temp_dir())
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .starts_with("solaris_looks_")
-                })
-                .count()
-        };
-
         let root =
             std::env::temp_dir().join(format!("solaris_look_failfast_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        let isolated_tmp_root = root.join("tmp");
+        std::fs::create_dir_all(&isolated_tmp_root).unwrap();
         let _guard = TempDirGuard(root.clone());
 
         let base_fixture = root.join("base.png");
@@ -3354,10 +3356,20 @@ esac
         let tc = MediaToolchain::with_paths(Some(stub), None);
         let out_sheet = root.join("sheet_fail.png");
 
-        let before = count_look_tmp_dirs();
-        let err = render_look_comparison_sheet(&tc, &project, 0.5, &presets, &out_sheet, 160)
-            .unwrap_err();
-        let after = count_look_tmp_dirs();
+        let err = render_look_comparison_sheet_in_temp_root(
+            &tc,
+            &project,
+            0.5,
+            &presets,
+            &out_sheet,
+            160,
+            &isolated_tmp_root,
+        )
+        .unwrap_err();
+        let leaked_count = std::fs::read_dir(&isolated_tmp_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
 
         // Must return first error in index order (tile_0), even though tile_1 failed first in wall-clock time
         let msg = err.to_string();
@@ -3376,7 +3388,7 @@ esac
         );
         assert!(!out_sheet.exists());
         assert_eq!(
-            before, after,
+            leaked_count, 0,
             "failed look comparison render leaked solaris_looks_* temp directory"
         );
     }
