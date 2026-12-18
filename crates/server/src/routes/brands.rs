@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::Utc;
 use serde::Deserialize;
+use tokio::sync::MutexGuard;
 
 use solaris_core_ir::{
     BrandPlaybook, BrandReferenceAsset, BrandReferenceKind, MediaIntelligenceManifest, MediaKind,
@@ -55,19 +56,40 @@ async fn validate_brand_asset_paths(
         .map_err(map_storage_error)
 }
 
-pub async fn upsert_brand(
-    State(state): State<AppState>,
-    Json(mut brand): Json<BrandPlaybook>,
-) -> Result<Json<BrandPlaybook>, (StatusCode, String)> {
-    validate_safe_id(&brand.id)?;
-    validate_brand_asset_paths(&state, &brand).await?;
-    brand.updated_at = Utc::now();
+async fn clone_brand_or_not_found(
+    state: &AppState,
+    brand_id: &str,
+) -> Result<BrandPlaybook, (StatusCode, String)> {
+    let guard = state.inner.brands.read().await;
+    guard.get(brand_id).cloned().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("brand '{brand_id}' not found"),
+        )
+    })
+}
+
+fn recompute_default_lut_if_matches(brand: &mut BrandPlaybook, path: &str) {
+    if brand.default_lut.as_deref() == Some(path) {
+        brand.default_lut = brand
+            .reference_media
+            .iter()
+            .find(|r| r.kind == BrandReferenceKind::LutCube)
+            .map(|r| r.path.clone());
+    }
+}
+
+async fn persist_brand_locked(
+    state: &AppState,
+    _persist_guard: &MutexGuard<'_, ()>,
+    brand: &BrandPlaybook,
+    invalidate_font_cache: bool,
+) -> Result<(), (StatusCode, String)> {
     let path = state
         .inner
         .workspace_dir
         .join("brands")
         .join(format!("{}.json", brand.id));
-    let _persist = state.inner.brand_persist_lock.lock().await;
     save_json_atomic_async(brand.clone(), path)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -77,7 +99,21 @@ pub async fn upsert_brand(
         .write()
         .await
         .insert(brand.id.clone(), brand.clone());
-    state.invalidate_brand_font_cache(&brand.id).await;
+    if invalidate_font_cache {
+        state.invalidate_brand_font_cache(&brand.id).await;
+    }
+    Ok(())
+}
+
+pub async fn upsert_brand(
+    State(state): State<AppState>,
+    Json(mut brand): Json<BrandPlaybook>,
+) -> Result<Json<BrandPlaybook>, (StatusCode, String)> {
+    validate_safe_id(&brand.id)?;
+    validate_brand_asset_paths(&state, &brand).await?;
+    brand.updated_at = Utc::now();
+    let persist_guard = state.inner.brand_persist_lock.lock().await;
+    persist_brand_locked(&state, &persist_guard, &brand, true).await?;
     Ok(Json(brand))
 }
 
@@ -91,7 +127,7 @@ pub async fn update_brand(
     brand.id = id.clone();
     brand.updated_at = Utc::now();
 
-    let _persist = state.inner.brand_persist_lock.lock().await;
+    let persist_guard = state.inner.brand_persist_lock.lock().await;
     {
         let guard = state.inner.brands.read().await;
         if let Some(existing) = guard.get(&id) {
@@ -107,21 +143,7 @@ pub async fn update_brand(
         }
     }
 
-    let path = state
-        .inner
-        .workspace_dir
-        .join("brands")
-        .join(format!("{}.json", brand.id));
-    save_json_atomic_async(brand.clone(), path)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    state
-        .inner
-        .brands
-        .write()
-        .await
-        .insert(brand.id.clone(), brand.clone());
-    state.invalidate_brand_font_cache(&brand.id).await;
+    persist_brand_locked(&state, &persist_guard, &brand, true).await?;
     Ok(Json(brand))
 }
 
@@ -175,16 +197,8 @@ pub async fn upload_brand_media(
         .collect();
 
     let updated_brand = {
-        let _persist = state.inner.brand_persist_lock.lock().await;
-        let mut next = {
-            let guard = state.inner.brands.read().await;
-            guard.get(&brand_id).cloned().ok_or_else(|| {
-                (
-                    StatusCode::NOT_FOUND,
-                    format!("brand '{brand_id}' not found"),
-                )
-            })?
-        };
+        let persist_guard = state.inner.brand_persist_lock.lock().await;
+        let mut next = clone_brand_or_not_found(&state, &brand_id).await?;
         for (asset, _) in &added {
             if asset.kind == BrandReferenceKind::LutCube {
                 next.default_lut = Some(asset.path.clone());
@@ -192,21 +206,7 @@ pub async fn upload_brand_media(
             next.reference_media.push(asset.clone());
         }
         next.updated_at = Utc::now();
-        let path = state
-            .inner
-            .workspace_dir
-            .join("brands")
-            .join(format!("{}.json", next.id));
-        save_json_atomic_async(next.clone(), path)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        state
-            .inner
-            .brands
-            .write()
-            .await
-            .insert(brand_id.clone(), next.clone());
-        state.invalidate_brand_font_cache(&brand_id).await;
+        persist_brand_locked(&state, &persist_guard, &next, true).await?;
         upload_guard.commit();
         next
     };
@@ -250,7 +250,7 @@ pub async fn upload_brand_media(
                 if shutdown.is_cancelled() {
                     return;
                 }
-                let _persist = state_bg.inner.brand_persist_lock.lock().await;
+                let persist_guard = state_bg.inner.brand_persist_lock.lock().await;
                 if shutdown.is_cancelled() {
                     return;
                 }
@@ -264,17 +264,7 @@ pub async fn upload_brand_media(
                     })
                 };
                 if let Some(snapshot) = next_snapshot {
-                    let json_path = state_bg
-                        .inner
-                        .workspace_dir
-                        .join("brands")
-                        .join(format!("{}.json", snapshot.id));
-                    if save_json_atomic_async(snapshot.clone(), json_path)
-                        .await
-                        .is_ok()
-                    {
-                        state_bg.inner.brands.write().await.insert(b_id, snapshot);
-                    }
+                    let _ = persist_brand_locked(&state_bg, &persist_guard, &snapshot, false).await;
                 }
             });
         }
@@ -297,16 +287,8 @@ pub async fn update_brand_media(
     Json(req): Json<UpdateBrandMediaRequest>,
 ) -> Result<Json<BrandPlaybook>, (StatusCode, String)> {
     validate_safe_id(&brand_id)?;
-    let _persist = state.inner.brand_persist_lock.lock().await;
-    let mut next = {
-        let guard = state.inner.brands.read().await;
-        guard.get(&brand_id).cloned().ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("brand '{brand_id}' not found"),
-            )
-        })?
-    };
+    let persist_guard = state.inner.brand_persist_lock.lock().await;
+    let mut next = clone_brand_or_not_found(&state, &brand_id).await?;
     let mut changed_path: Option<String> = None;
     let mut new_kind: Option<BrandReferenceKind> = None;
     {
@@ -334,31 +316,13 @@ pub async fn update_brand_media(
     if let (Some(p), Some(k)) = (changed_path, new_kind) {
         if k == BrandReferenceKind::LutCube {
             next.default_lut = Some(p);
-        } else if next.default_lut.as_deref() == Some(p.as_str()) {
-            next.default_lut = next
-                .reference_media
-                .iter()
-                .find(|r| r.kind == BrandReferenceKind::LutCube)
-                .map(|r| r.path.clone());
+        } else {
+            recompute_default_lut_if_matches(&mut next, &p);
         }
     }
 
     next.updated_at = Utc::now();
-    let path = state
-        .inner
-        .workspace_dir
-        .join("brands")
-        .join(format!("{}.json", next.id));
-    save_json_atomic_async(next.clone(), path)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    state
-        .inner
-        .brands
-        .write()
-        .await
-        .insert(brand_id.clone(), next.clone());
-    state.invalidate_brand_font_cache(&brand_id).await;
+    persist_brand_locked(&state, &persist_guard, &next, true).await?;
     Ok(Json(next))
 }
 
@@ -368,16 +332,8 @@ pub async fn delete_brand_media(
 ) -> Result<Json<BrandPlaybook>, (StatusCode, String)> {
     validate_safe_id(&brand_id)?;
     let (next_brand, removed) = {
-        let _persist = state.inner.brand_persist_lock.lock().await;
-        let mut next = {
-            let guard = state.inner.brands.read().await;
-            guard.get(&brand_id).cloned().ok_or_else(|| {
-                (
-                    StatusCode::NOT_FOUND,
-                    format!("brand '{brand_id}' not found"),
-                )
-            })?
-        };
+        let persist_guard = state.inner.brand_persist_lock.lock().await;
+        let mut next = clone_brand_or_not_found(&state, &brand_id).await?;
         let Some(pos) = next.reference_media.iter().position(|r| r.id == asset_id) else {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -386,30 +342,10 @@ pub async fn delete_brand_media(
         };
         let removed = next.reference_media.remove(pos);
 
-        if next.default_lut.as_deref() == Some(removed.path.as_str()) {
-            next.default_lut = next
-                .reference_media
-                .iter()
-                .find(|r| r.kind == BrandReferenceKind::LutCube)
-                .map(|r| r.path.clone());
-        }
+        recompute_default_lut_if_matches(&mut next, &removed.path);
 
         next.updated_at = Utc::now();
-        let path = state
-            .inner
-            .workspace_dir
-            .join("brands")
-            .join(format!("{}.json", next.id));
-        save_json_atomic_async(next.clone(), path)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        state
-            .inner
-            .brands
-            .write()
-            .await
-            .insert(brand_id.clone(), next.clone());
-        state.invalidate_brand_font_cache(&brand_id).await;
+        persist_brand_locked(&state, &persist_guard, &next, true).await?;
         (next, removed)
     };
 
