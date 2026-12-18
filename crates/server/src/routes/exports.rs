@@ -45,6 +45,132 @@ async fn update_existing_export_job(
     }
 }
 
+#[derive(Clone)]
+struct ExportJobReporter {
+    state: AppState,
+    project_id: String,
+    job_id: String,
+}
+
+impl ExportJobReporter {
+    fn new(state: AppState, project_id: String, job_id: String) -> Self {
+        Self {
+            state,
+            project_id,
+            job_id,
+        }
+    }
+
+    fn build_status(
+        &self,
+        state: ExportState,
+        progress: f32,
+        stage_label: impl Into<String>,
+        output_path: Option<String>,
+        error: Option<String>,
+    ) -> ExportJobStatus {
+        ExportJobStatus {
+            id: self.job_id.clone(),
+            project_id: self.project_id.clone(),
+            state,
+            progress,
+            stage_label: stage_label.into(),
+            output_path,
+            error,
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn log(&self, level: LogLevel, message: impl Into<String>, details: Option<String>) {
+        self.state.push_log(LogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            level,
+            source: "export".to_string(),
+            project_id: Some(self.project_id.clone()),
+            run_id: Some(self.job_id.clone()),
+            agent_id: None,
+            message: message.into(),
+            details,
+        });
+    }
+
+    async fn update_and_emit(&self, status: ExportJobStatus) {
+        if update_existing_export_job(&self.state, &self.job_id, status.clone()).await {
+            self.state.emit(EngineEvent::ExportProgress {
+                project_id: self.project_id.clone(),
+                job: status,
+            });
+        }
+    }
+
+    async fn report_stage(
+        &self,
+        state: ExportState,
+        progress: f32,
+        stage_label: impl Into<String>,
+        log_message: impl Into<String>,
+    ) {
+        let status = self.build_status(state, progress, stage_label, None, None);
+        self.update_and_emit(status).await;
+        self.log(LogLevel::Info, log_message, None);
+    }
+
+    async fn report_failed(
+        &self,
+        progress: f32,
+        stage_label: impl Into<String>,
+        error: impl Into<String>,
+        log_message: impl Into<String>,
+    ) {
+        let error = error.into();
+        let status = self.build_status(
+            ExportState::Failed,
+            progress,
+            stage_label,
+            None,
+            Some(error.clone()),
+        );
+        self.update_and_emit(status).await;
+        self.log(LogLevel::Error, log_message, Some(error));
+    }
+
+    async fn report_completed(&self, output_path: String, log_message: impl Into<String>) {
+        let status = self.build_status(
+            ExportState::Completed,
+            1.0,
+            "Export complete",
+            Some(output_path.clone()),
+            None,
+        );
+        self.update_and_emit(status).await;
+        self.log(LogLevel::Info, log_message, Some(output_path));
+    }
+
+    fn try_report_progress(
+        &self,
+        state: ExportState,
+        progress: f32,
+        stage_label: impl Into<String>,
+    ) {
+        let prog_job = self.build_status(state, progress, stage_label, None, None);
+        let mut existed = true;
+        if let Ok(mut jobs) = self.state.inner.export_jobs.try_write() {
+            if let Some(slot) = jobs.get_mut(&self.job_id) {
+                *slot = prog_job.clone();
+            } else {
+                existed = false;
+            }
+        }
+        if existed {
+            self.state.emit(EngineEvent::ExportProgress {
+                project_id: self.project_id.clone(),
+                job: prog_job,
+            });
+        }
+    }
+}
+
 pub async fn start_export(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -284,6 +410,8 @@ pub async fn enqueue_export_job(
             return;
         }
 
+        let reporter = ExportJobReporter::new(state_bg.clone(), id, job_id_bg.clone());
+
         let export_started = Instant::now();
         let has_overlays = project.tracks.iter().any(|t| {
             !t.muted && matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && !t.clips.is_empty()
@@ -294,20 +422,14 @@ pub async fn enqueue_export_job(
             .unwrap_or("export")
             .to_string();
 
-        state_bg.push_log(LogEntry {
-            id: Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
-            level: LogLevel::Info,
-            source: "export".to_string(),
-            project_id: Some(id.clone()),
-            run_id: Some(job_id_bg.clone()),
-            agent_id: None,
-            message: format!(
+        reporter.log(
+            LogLevel::Info,
+            format!(
                 "Export started ({:?}, {:?}, overlays={}, output={output_file_name})",
                 req.format, req.quality, has_overlays
             ),
-            details: None,
-        });
+            None,
+        );
 
         let overlay_tmp_dir = state_bg
             .inner
@@ -318,66 +440,25 @@ pub async fn enqueue_export_job(
 
         let overlay_images = if has_overlays {
             if state_bg.inner.toolchain.chromium_path.is_none() {
-                let failed = ExportJobStatus {
-                    id: job_id_bg.clone(),
-                    project_id: id.clone(),
-                    state: ExportState::Failed,
-                    progress: 0.1,
-                    stage_label: "Export failed: headless Chromium unavailable".to_string(),
-                    output_path: None,
-                    error: Some(
-                        "Project contains active GFX/Caption overlays, but headless Chromium is not installed (set SOLARIS_CHROME_PATH or install chromium)."
-                            .to_string(),
-                    ),
-                    updated_at: Utc::now(),
-                };
-                if update_existing_export_job(&state_bg, &job_id_bg, failed.clone()).await {
-                    state_bg.emit(EngineEvent::ExportProgress {
-                        project_id: id.clone(),
-                        job: failed.clone(),
-                    });
-                }
-                state_bg.push_log(LogEntry {
-                    id: Uuid::new_v4().to_string(),
-                    timestamp: Utc::now(),
-                    level: LogLevel::Error,
-                    source: "export".to_string(),
-                    project_id: Some(id),
-                    run_id: Some(failed.id),
-                    agent_id: None,
-                    message: failed.stage_label,
-                    details: failed.error,
-                });
+                reporter
+                    .report_failed(
+                        0.1,
+                        "Export failed: headless Chromium unavailable",
+                        "Project contains active GFX/Caption overlays, but headless Chromium is not installed (set SOLARIS_CHROME_PATH or install chromium).",
+                        "Export failed: headless Chromium unavailable",
+                    )
+                    .await;
                 return;
             }
 
-            let rendering_gfx = ExportJobStatus {
-                id: job_id_bg.clone(),
-                project_id: id.clone(),
-                state: ExportState::RenderingGfx,
-                progress: 0.15,
-                stage_label: "Rendering GFX & caption overlays via Chromium".to_string(),
-                output_path: None,
-                error: None,
-                updated_at: Utc::now(),
-            };
-            if update_existing_export_job(&state_bg, &job_id_bg, rendering_gfx.clone()).await {
-                state_bg.emit(EngineEvent::ExportProgress {
-                    project_id: id.clone(),
-                    job: rendering_gfx,
-                });
-            }
-            state_bg.push_log(LogEntry {
-                id: Uuid::new_v4().to_string(),
-                timestamp: Utc::now(),
-                level: LogLevel::Info,
-                source: "export".to_string(),
-                project_id: Some(id.clone()),
-                run_id: Some(job_id_bg.clone()),
-                agent_id: None,
-                message: "Rendering GFX & caption overlays via Chromium".to_string(),
-                details: None,
-            });
+            reporter
+                .report_stage(
+                    ExportState::RenderingGfx,
+                    0.15,
+                    "Rendering GFX & caption overlays via Chromium",
+                    "Rendering GFX & caption overlays via Chromium",
+                )
+                .await;
 
             let overlay_started = Instant::now();
             let brand_fonts = state_bg
@@ -388,9 +469,7 @@ pub async fn enqueue_export_job(
             let tokens_clone = brand_tokens.clone();
             let assets_clone = workspace_assets.clone();
             let tmp_clone = overlay_tmp_dir.clone();
-            let state_ov = state_bg.clone();
-            let job_ov = job_id_bg.clone();
-            let proj_id_ov = id.clone();
+            let reporter_ov = reporter.clone();
             let render_handle = tokio::task::spawn_blocking(move || {
                 let mut last_emit: Option<Instant> = None;
                 let mut next_log_milestone = 25u32;
@@ -408,22 +487,16 @@ pub async fn enqueue_export_job(
                             while pct >= next_log_milestone && next_log_milestone < 100 {
                                 next_log_milestone += 25;
                             }
-                            state_ov.push_log(LogEntry {
-                                id: Uuid::new_v4().to_string(),
-                                timestamp: Utc::now(),
-                                level: LogLevel::Info,
-                                source: "export".to_string(),
-                                project_id: Some(proj_id_ov.clone()),
-                                run_id: Some(job_ov.clone()),
-                                agent_id: None,
-                                message: format!(
+                            reporter_ov.log(
+                                LogLevel::Info,
+                                format!(
                                     "Overlay render progress: {}/{} frames ({pct}%, {:.1}s elapsed)",
                                     ov_prog.completed_frames,
                                     total,
                                     overlay_started.elapsed().as_secs_f64()
                                 ),
-                                details: None,
-                            });
+                                None,
+                            );
                         }
                         let is_final = ov_prog.completed_frames >= ov_prog.total_frames;
                         if is_final
@@ -434,30 +507,11 @@ pub async fn enqueue_export_job(
                             let frac = (ov_prog.completed_frames as f32 / total as f32)
                                 .clamp(0.0, 1.0);
                             let scaled = 0.15 + frac * 0.45;
-                            let prog_job = ExportJobStatus {
-                                id: job_ov.clone(),
-                                project_id: proj_id_ov.clone(),
-                                state: ExportState::RenderingGfx,
-                                progress: scaled,
-                                stage_label: ov_prog.stage_label,
-                                output_path: None,
-                                error: None,
-                                updated_at: Utc::now(),
-                            };
-                            let mut existed = true;
-                            if let Ok(mut jobs) = state_ov.inner.export_jobs.try_write() {
-                                if let Some(slot) = jobs.get_mut(&job_ov) {
-                                    *slot = prog_job.clone();
-                                } else {
-                                    existed = false;
-                                }
-                            }
-                            if existed {
-                                state_ov.emit(EngineEvent::ExportProgress {
-                                    project_id: proj_id_ov.clone(),
-                                    job: prog_job,
-                                });
-                            }
+                            reporter_ov.try_report_progress(
+                                ExportState::RenderingGfx,
+                                scaled,
+                                ov_prog.stage_label,
+                            );
                         }
                     },
                 )
@@ -469,87 +523,43 @@ pub async fn enqueue_export_job(
 
             match render_res {
                 Ok(Ok(specs)) => {
-                    state_bg.push_log(LogEntry {
-                        id: Uuid::new_v4().to_string(),
-                        timestamp: Utc::now(),
-                        level: LogLevel::Info,
-                        source: "export".to_string(),
-                        project_id: Some(id.clone()),
-                        run_id: Some(job_id_bg.clone()),
-                        agent_id: None,
-                        message: format!(
+                    reporter.log(
+                        LogLevel::Info,
+                        format!(
                             "Chromium overlay render complete ({} layer(s) in {:.1}s)",
                             specs.len(),
                             overlay_started.elapsed().as_secs_f64()
                         ),
-                        details: None,
-                    });
+                        None,
+                    );
                     specs
                 }
                 Ok(Err(err)) => {
-                    let failed = ExportJobStatus {
-                        id: job_id_bg.clone(),
-                        project_id: id.clone(),
-                        state: ExportState::Failed,
-                        progress: 0.15,
-                        stage_label: "Export failed during overlay rendering".to_string(),
-                        output_path: None,
-                        error: Some(format!("Overlay render failed: {err}")),
-                        updated_at: Utc::now(),
-                    };
-                    if update_existing_export_job(&state_bg, &job_id_bg, failed.clone()).await {
-                        state_bg.emit(EngineEvent::ExportProgress {
-                            project_id: id.clone(),
-                            job: failed.clone(),
-                        });
-                    }
-                    state_bg.push_log(LogEntry {
-                        id: Uuid::new_v4().to_string(),
-                        timestamp: Utc::now(),
-                        level: LogLevel::Error,
-                        source: "export".to_string(),
-                        project_id: Some(id),
-                        run_id: Some(failed.id),
-                        agent_id: None,
-                        message: format!(
-                            "Export failed during Chromium overlay rendering after {:.1}s",
-                            export_started.elapsed().as_secs_f64()
-                        ),
-                        details: failed.error,
-                    });
+                    reporter
+                        .report_failed(
+                            0.15,
+                            "Export failed during overlay rendering",
+                            format!("Overlay render failed: {err}"),
+                            format!(
+                                "Export failed during Chromium overlay rendering after {:.1}s",
+                                export_started.elapsed().as_secs_f64()
+                            ),
+                        )
+                        .await;
                     return;
                 }
                 Err(join_err) => {
-                    let failed = ExportJobStatus {
-                        id: job_id_bg.clone(),
-                        project_id: id.clone(),
-                        state: ExportState::Failed,
-                        progress: 0.15,
-                        stage_label: "Export overlay render task panicked".to_string(),
-                        output_path: None,
-                        error: Some(format!("Overlay render task panicked: {join_err}")),
-                        updated_at: Utc::now(),
-                    };
-                    if update_existing_export_job(&state_bg, &job_id_bg, failed.clone()).await {
-                        state_bg.emit(EngineEvent::ExportProgress {
-                            project_id: id.clone(),
-                            job: failed.clone(),
-                        });
-                    }
-                    state_bg.push_log(LogEntry {
-                        id: Uuid::new_v4().to_string(),
-                        timestamp: Utc::now(),
-                        level: LogLevel::Error,
-                        source: "export".to_string(),
-                        project_id: Some(id),
-                        run_id: Some(failed.id),
-                        agent_id: None,
-                        message: format!(
-                            "Export failed during Chromium overlay rendering after {:.1}s",
-                            export_started.elapsed().as_secs_f64()
-                        ),
-                        details: failed.error,
-                    });
+                    reporter
+                        .report_failed(
+                            0.15,
+                            "Export overlay render task panicked",
+                            format!("Overlay render task panicked: {join_err}"),
+                            format!(
+                                "Export failed during Chromium overlay rendering after {:.1}s",
+                                export_started.elapsed().as_secs_f64()
+                            ),
+                        )
+                        .await;
                     return;
                 }
             }
@@ -563,40 +573,19 @@ pub async fn enqueue_export_job(
 
         let compose_base = if has_overlays { 0.60_f32 } else { 0.15_f32 };
         let compose_span = 0.98_f32 - compose_base;
-        let mut compositing = ExportJobStatus {
-            id: job_id_bg.clone(),
-            project_id: id.clone(),
-            state: ExportState::Compositing,
-            progress: compose_base,
-            stage_label: "Compositing timeline & -14 LUFS audio master".to_string(),
-            output_path: None,
-            error: None,
-            updated_at: Utc::now(),
-        };
-        if update_existing_export_job(&state_bg, &job_id_bg, compositing.clone()).await {
-            state_bg.emit(EngineEvent::ExportProgress {
-                project_id: id.clone(),
-                job: compositing.clone(),
-            });
-        }
-        state_bg.push_log(LogEntry {
-            id: Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
-            level: LogLevel::Info,
-            source: "export".to_string(),
-            project_id: Some(id.clone()),
-            run_id: Some(job_id_bg.clone()),
-            agent_id: None,
-            message: "Compositing timeline & -14 LUFS audio master via FFmpeg".to_string(),
-            details: None,
-        });
+        reporter
+            .report_stage(
+                ExportState::Compositing,
+                compose_base,
+                "Compositing timeline & -14 LUFS audio master",
+                "Compositing timeline & -14 LUFS audio master via FFmpeg",
+            )
+            .await;
 
         let toolchain = state_bg.inner.toolchain.clone();
         let hw_encoders = state_bg.inner.capabilities.hw_encoders.clone();
         let out_clone = output_path.clone();
-        let state_prog = state_bg.clone();
-        let job_prog = job_id_bg.clone();
-        let proj_id_prog = id.clone();
+        let reporter_prog = reporter.clone();
 
         let compose_handle = tokio::task::spawn_blocking(move || {
             let mut last_emit = Instant::now();
@@ -615,30 +604,11 @@ pub async fn enqueue_export_job(
                     if last_emit.elapsed() >= Duration::from_millis(250) {
                         last_emit = Instant::now();
                         let scaled = compose_base + frac * compose_span;
-                        let prog_job = ExportJobStatus {
-                            id: job_prog.clone(),
-                            project_id: proj_id_prog.clone(),
-                            state: ExportState::Compositing,
-                            progress: scaled,
-                            stage_label: "Compositing timeline & -14 LUFS audio master".to_string(),
-                            output_path: None,
-                            error: None,
-                            updated_at: Utc::now(),
-                        };
-                        let mut existed = true;
-                        if let Ok(mut jobs) = state_prog.inner.export_jobs.try_write() {
-                            if let Some(slot) = jobs.get_mut(&job_prog) {
-                                *slot = prog_job.clone();
-                            } else {
-                                existed = false;
-                            }
-                        }
-                        if existed {
-                            state_prog.emit(EngineEvent::ExportProgress {
-                                project_id: proj_id_prog.clone(),
-                                job: prog_job,
-                            });
-                        }
+                        reporter_prog.try_report_progress(
+                            ExportState::Compositing,
+                            scaled,
+                            "Compositing timeline & -14 LUFS audio master",
+                        );
                     }
                 },
             )
@@ -667,57 +637,36 @@ pub async fn enqueue_export_job(
                         .ok()
                         .and_then(Result::ok)
                         .unwrap_or_else(|| final_path.to_string_lossy().to_string());
-                compositing.state = ExportState::Completed;
-                compositing.progress = 1.0;
-                compositing.stage_label = "Export complete".to_string();
-                compositing.output_path = Some(synced_output);
-                compositing.updated_at = Utc::now();
+                let total_elapsed = export_started.elapsed().as_secs_f64();
+                reporter
+                    .report_completed(
+                        synced_output,
+                        format!("Export completed successfully in {total_elapsed:.1}s"),
+                    )
+                    .await;
             }
             Ok(Err(e)) => {
-                compositing.state = ExportState::Failed;
-                compositing.stage_label = "Export failed".to_string();
-                compositing.error = Some(e.to_string());
-                compositing.updated_at = Utc::now();
+                let total_elapsed = export_started.elapsed().as_secs_f64();
+                reporter
+                    .report_failed(
+                        compose_base,
+                        "Export failed",
+                        e.to_string(),
+                        format!("Export failed ({total_elapsed:.1}s)"),
+                    )
+                    .await;
             }
             Err(e) => {
-                compositing.state = ExportState::Failed;
-                compositing.stage_label = "Export task panicked".to_string();
-                compositing.error = Some(e.to_string());
-                compositing.updated_at = Utc::now();
+                let total_elapsed = export_started.elapsed().as_secs_f64();
+                reporter
+                    .report_failed(
+                        compose_base,
+                        "Export task panicked",
+                        e.to_string(),
+                        format!("Export task panicked ({total_elapsed:.1}s)"),
+                    )
+                    .await;
             }
-        }
-
-        if update_existing_export_job(&state_bg, &job_id_bg, compositing.clone()).await {
-            state_bg.emit(EngineEvent::ExportProgress {
-                project_id: id.clone(),
-                job: compositing.clone(),
-            });
-        }
-        let total_elapsed = export_started.elapsed().as_secs_f64();
-        if compositing.state == ExportState::Failed {
-            state_bg.push_log(LogEntry {
-                id: Uuid::new_v4().to_string(),
-                timestamp: Utc::now(),
-                level: LogLevel::Error,
-                source: "export".to_string(),
-                project_id: Some(id),
-                run_id: Some(compositing.id),
-                agent_id: None,
-                message: format!("{} ({total_elapsed:.1}s)", compositing.stage_label),
-                details: compositing.error,
-            });
-        } else if compositing.state == ExportState::Completed {
-            state_bg.push_log(LogEntry {
-                id: Uuid::new_v4().to_string(),
-                timestamp: Utc::now(),
-                level: LogLevel::Info,
-                source: "export".to_string(),
-                project_id: Some(id),
-                run_id: Some(compositing.id),
-                agent_id: None,
-                message: format!("Export completed successfully in {total_elapsed:.1}s"),
-                details: compositing.output_path,
-            });
         }
     });
 
@@ -776,4 +725,346 @@ pub async fn download_export(
         .to_string();
 
     stream_file_with_range(safe_path, headers, Some(&file_name)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ServerConfig;
+
+    fn test_state(tag: &str) -> (AppState, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("solaris_export_reporter_{tag}_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("initialize test AppState");
+        (state, dir)
+    }
+
+    async fn seed_job(state: &AppState, project_id: &str, job_id: &str) {
+        state.inner.export_jobs.write().await.insert(
+            job_id.to_string(),
+            ExportJobStatus {
+                id: job_id.to_string(),
+                project_id: project_id.to_string(),
+                state: ExportState::Queued,
+                progress: 0.05,
+                stage_label: "Queued".to_string(),
+                output_path: None,
+                error: None,
+                updated_at: Utc::now(),
+            },
+        );
+    }
+
+    fn drain_events(
+        rx: &mut tokio::sync::broadcast::Receiver<std::sync::Arc<crate::state::BroadcastEvent>>,
+    ) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev.decode_envelope().expect("decode event envelope").payload);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn report_stage_updates_status_emits_progress_before_log_and_records_export_log() {
+        let (state, dir) = test_state("stage");
+        let project_id = "proj-stage".to_string();
+        let job_id = "job-stage".to_string();
+        seed_job(&state, &project_id, &job_id).await;
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let reporter = ExportJobReporter::new(state.clone(), project_id.clone(), job_id.clone());
+
+        reporter
+            .report_stage(
+                ExportState::Compositing,
+                0.60,
+                "Compositing timeline & -14 LUFS audio master",
+                "Compositing timeline & -14 LUFS audio master via FFmpeg",
+            )
+            .await;
+
+        let stored = state
+            .inner
+            .export_jobs
+            .read()
+            .await
+            .get(&job_id)
+            .cloned()
+            .expect("job must remain stored");
+        assert_eq!(stored.state, ExportState::Compositing);
+        assert!((stored.progress - 0.60).abs() < f32::EPSILON);
+        assert_eq!(
+            stored.stage_label,
+            "Compositing timeline & -14 LUFS audio master"
+        );
+        assert_eq!(stored.output_path, None);
+        assert_eq!(stored.error, None);
+
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 2, "expected ExportProgress then LogEmitted");
+        match &events[0] {
+            EngineEvent::ExportProgress {
+                project_id: ev_pid,
+                job,
+            } => {
+                assert_eq!(ev_pid, &project_id);
+                assert_eq!(job.id, job_id);
+                assert_eq!(job.state, ExportState::Compositing);
+                assert_eq!(
+                    job.stage_label,
+                    "Compositing timeline & -14 LUFS audio master"
+                );
+            }
+            other => panic!("expected ExportProgress first, got {other:?}"),
+        }
+        match &events[1] {
+            EngineEvent::LogEmitted {
+                project_id: ev_pid,
+                entry,
+            } => {
+                assert_eq!(ev_pid.as_deref(), Some(project_id.as_str()));
+                assert_eq!(entry.source, "export");
+                assert_eq!(entry.level, LogLevel::Info);
+                assert_eq!(entry.run_id.as_deref(), Some(job_id.as_str()));
+                assert_eq!(entry.agent_id, None);
+                assert_eq!(
+                    entry.message,
+                    "Compositing timeline & -14 LUFS audio master via FFmpeg"
+                );
+                assert_eq!(entry.details, None);
+            }
+            other => panic!("expected LogEmitted second, got {other:?}"),
+        }
+
+        let logs = state.list_logs(Some(&project_id), None, 10);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].source, "export");
+        assert_eq!(logs[0].run_id.as_deref(), Some(job_id.as_str()));
+        assert_eq!(logs[0].agent_id, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn report_failed_and_completed_preserve_progress_details_and_distinct_messages() {
+        let (state, dir) = test_state("terminal");
+        let project_id = "proj-term".to_string();
+        let fail_job_id = "job-fail".to_string();
+        let done_job_id = "job-done".to_string();
+        seed_job(&state, &project_id, &fail_job_id).await;
+        seed_job(&state, &project_id, &done_job_id).await;
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let fail_reporter =
+            ExportJobReporter::new(state.clone(), project_id.clone(), fail_job_id.clone());
+        fail_reporter
+            .report_failed(
+                0.60,
+                "Export failed",
+                "ffmpeg exited with status 1",
+                "Export failed (1.2s)",
+            )
+            .await;
+
+        let failed = state
+            .inner
+            .export_jobs
+            .read()
+            .await
+            .get(&fail_job_id)
+            .cloned()
+            .expect("failed job stored");
+        assert_eq!(failed.state, ExportState::Failed);
+        assert!((failed.progress - 0.60).abs() < f32::EPSILON);
+        assert_eq!(failed.stage_label, "Export failed");
+        assert_eq!(failed.error.as_deref(), Some("ffmpeg exited with status 1"));
+
+        let done_reporter =
+            ExportJobReporter::new(state.clone(), project_id.clone(), done_job_id.clone());
+        done_reporter
+            .report_completed(
+                "exports/final.mp4".to_string(),
+                "Export completed successfully in 2.5s",
+            )
+            .await;
+
+        let completed = state
+            .inner
+            .export_jobs
+            .read()
+            .await
+            .get(&done_job_id)
+            .cloned()
+            .expect("completed job stored");
+        assert_eq!(completed.state, ExportState::Completed);
+        assert!((completed.progress - 1.0).abs() < f32::EPSILON);
+        assert_eq!(completed.stage_label, "Export complete");
+        assert_eq!(completed.output_path.as_deref(), Some("exports/final.mp4"));
+        assert_eq!(completed.error, None);
+
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[0], EngineEvent::ExportProgress { .. }));
+        assert!(matches!(events[1], EngineEvent::LogEmitted { .. }));
+        assert!(matches!(events[2], EngineEvent::ExportProgress { .. }));
+        assert!(matches!(events[3], EngineEvent::LogEmitted { .. }));
+
+        let logs = state.list_logs(Some(&project_id), None, 10);
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].level, LogLevel::Error);
+        assert_eq!(logs[0].message, "Export failed (1.2s)");
+        assert_eq!(
+            logs[0].details.as_deref(),
+            Some("ffmpeg exited with status 1")
+        );
+        assert_eq!(logs[1].level, LogLevel::Info);
+        assert_eq!(logs[1].message, "Export completed successfully in 2.5s");
+        assert_eq!(logs[1].details.as_deref(), Some("exports/final.mp4"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_transitions_suppress_progress_event_when_job_removed_but_still_push_log() {
+        let (state, dir) = test_state("removed");
+        let project_id = "proj-removed".to_string();
+        let job_id = "job-removed".to_string();
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let reporter = ExportJobReporter::new(state.clone(), project_id.clone(), job_id.clone());
+
+        reporter
+            .report_stage(
+                ExportState::RenderingGfx,
+                0.15,
+                "Rendering GFX",
+                "Rendering GFX log",
+            )
+            .await;
+        reporter
+            .report_failed(0.15, "Failed", "boom", "Failed log")
+            .await;
+        reporter
+            .report_completed("exports/out.mp4".to_string(), "Completed log")
+            .await;
+
+        assert!(
+            state.inner.export_jobs.read().await.get(&job_id).is_none(),
+            "removed job must not be re-inserted"
+        );
+
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 3, "only LogEmitted events should be emitted");
+        for ev in &events {
+            assert!(
+                matches!(ev, EngineEvent::LogEmitted { .. }),
+                "expected no ExportProgress for removed job, got {ev:?}"
+            );
+        }
+
+        let logs = state.list_logs(Some(&project_id), None, 10);
+        assert_eq!(logs.len(), 3);
+        assert_eq!(logs[0].message, "Rendering GFX log");
+        assert_eq!(logs[1].message, "Failed log");
+        assert_eq!(logs[2].message, "Completed log");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn try_report_progress_handles_present_removed_and_contended_lock() {
+        let (state, dir) = test_state("try_progress");
+        let project_id = "proj-prog".to_string();
+        let job_id = "job-prog".to_string();
+        seed_job(&state, &project_id, &job_id).await;
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let reporter = ExportJobReporter::new(state.clone(), project_id.clone(), job_id.clone());
+
+        // 1) Job present & lock uncontended -> updates map and emits ExportProgress.
+        reporter.try_report_progress(ExportState::RenderingGfx, 0.35, "Overlay frame 5/10");
+        {
+            let jobs = state.inner.export_jobs.read().await;
+            let job = jobs.get(&job_id).expect("job present");
+            assert_eq!(job.state, ExportState::RenderingGfx);
+            assert!((job.progress - 0.35).abs() < f32::EPSILON);
+            assert_eq!(job.stage_label, "Overlay frame 5/10");
+        }
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            EngineEvent::ExportProgress { project_id: pid, job }
+                if pid == &project_id && (job.progress - 0.35).abs() < f32::EPSILON
+        ));
+
+        // 2) Lock contended (holding read guard makes try_write() return Err) ->
+        // skips map write without blocking and still emits ExportProgress.
+        {
+            let _read_guard = state.inner.export_jobs.read().await;
+            reporter.try_report_progress(ExportState::RenderingGfx, 0.50, "Overlay frame 8/10");
+        }
+        {
+            let jobs = state.inner.export_jobs.read().await;
+            let job = jobs.get(&job_id).expect("job still at previous snapshot");
+            assert!((job.progress - 0.35).abs() < f32::EPSILON);
+        }
+        let events = drain_events(&mut rx);
+        assert_eq!(
+            events.len(),
+            1,
+            "try_write contention must still emit ExportProgress"
+        );
+        assert!(matches!(
+            &events[0],
+            EngineEvent::ExportProgress { project_id: pid, job }
+                if pid == &project_id && (job.progress - 0.50).abs() < f32::EPSILON
+        ));
+
+        // 3) Job removed & lock uncontended -> does not insert and suppresses ExportProgress.
+        state.inner.export_jobs.write().await.remove(&job_id);
+        reporter.try_report_progress(ExportState::Compositing, 0.80, "Compositing");
+        assert!(state.inner.export_jobs.read().await.get(&job_id).is_none());
+        let events = drain_events(&mut rx);
+        assert!(
+            events.is_empty(),
+            "removed job must suppress ExportProgress when try_write succeeds"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn log_records_standard_export_metadata() {
+        let (state, dir) = test_state("standalone_log");
+        let project_id = "proj-log".to_string();
+        let job_id = "job-log".to_string();
+        let reporter = ExportJobReporter::new(state.clone(), project_id.clone(), job_id.clone());
+
+        reporter.log(
+            LogLevel::Info,
+            "Export started (Mp4, High, overlays=false, output=test.mp4)",
+            None,
+        );
+
+        let logs = state.list_logs(Some(&project_id), None, 10);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].source, "export");
+        assert_eq!(logs[0].level, LogLevel::Info);
+        assert_eq!(logs[0].project_id.as_deref(), Some(project_id.as_str()));
+        assert_eq!(logs[0].run_id.as_deref(), Some(job_id.as_str()));
+        assert_eq!(logs[0].agent_id, None);
+        assert_eq!(
+            logs[0].message,
+            "Export started (Mp4, High, overlays=false, output=test.mp4)"
+        );
+        assert_eq!(logs[0].details, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
