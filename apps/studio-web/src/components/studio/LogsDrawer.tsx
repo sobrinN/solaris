@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Search, Terminal, Trash2, X } from "lucide-react";
 import type { LogEntry } from "@solaris/engine-client";
+import {
+  useLogEntries,
+  useLogErrorCount,
+  useLogWarnCount,
+  type LogStore,
+} from "../../lib/logStore";
 import { SolarDialog } from "../ui/SolarDialog";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
@@ -9,14 +15,20 @@ import { SolarField } from "../ui/SolarField";
 
 interface LogsDrawerProps {
   open: boolean;
-  logs: LogEntry[];
+  logStore: LogStore;
+  onClear: () => Promise<void>;
+  onClose: () => void;
+}
+
+interface LogsDrawerContentProps {
+  logStore: LogStore;
   onClear: () => Promise<void>;
   onClose: () => void;
 }
 
 type LevelFilter = "all" | "error" | "warn" | "info";
 
-function formatLogsForCopy(logs: LogEntry[]): string {
+function formatLogsForCopy(logs: readonly LogEntry[]): string {
   return logs
     .map((entry) => {
       const header = `[${entry.timestamp}] [${entry.level.toUpperCase()}] [${entry.source}${
@@ -27,7 +39,10 @@ function formatLogsForCopy(logs: LogEntry[]): string {
     .join("\n\n");
 }
 
-export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
+function LogsDrawerContent({ logStore, onClear, onClose }: LogsDrawerContentProps) {
+  const logs = useLogEntries(logStore);
+  const errorCount = useLogErrorCount(logStore);
+  const warnCount = useLogWarnCount(logStore);
   const [filter, setFilter] = useState<LevelFilter>("all");
   const [query, setQuery] = useState("");
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
@@ -59,9 +74,6 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
         );
       });
   }, [logs, filter, query]);
-
-  const errorCount = logs.filter((l) => l.level === "error").length;
-  const warnCount = logs.filter((l) => l.level === "warn").length;
 
   const handleCopyAll = () => {
     const text = formatLogsForCopy([...filtered].reverse());
@@ -106,14 +118,7 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
   };
 
   return (
-    <SolarDialog
-      open={open}
-      onClose={onClose}
-      variant="modal"
-      aria-labelledby="solaris-logs-drawer-title"
-      className="bg-void/80 p-4 backdrop-blur-md"
-    >
-      <div className="flex h-[82dvh] w-full min-w-0 max-w-4xl flex-col overflow-hidden rounded-2xl border border-areia/15 bg-carbono/95 shadow-2xl">
+    <div className="flex h-[82dvh] w-full min-w-0 max-w-4xl flex-col overflow-hidden rounded-2xl border border-areia/15 bg-carbono/95 shadow-2xl">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-areia/10 px-4 py-3">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Terminal className="h-4 w-4 text-amarelo-ideias" />
@@ -232,13 +237,32 @@ export function LogsDrawer({ open, logs, onClear, onClose }: LogsDrawerProps) {
           {clearError}
         </SolarLiveRegion>
 
-        <div className="solaris-scroll min-h-0 flex-1 overflow-y-auto p-4">
-          <DiagnosticLogList
-            logs={filtered}
-            emptyMessage="No diagnostic logs match the current filter."
-          />
-        </div>
+      <div className="solaris-scroll min-h-0 flex-1 overflow-y-auto p-4">
+        <DiagnosticLogList
+          logs={filtered}
+          emptyMessage="No diagnostic logs match the current filter."
+        />
       </div>
+    </div>
+  );
+}
+
+export function LogsDrawer({ open, logStore, onClear, onClose }: LogsDrawerProps) {
+  return (
+    <SolarDialog
+      open={open}
+      onClose={onClose}
+      variant="modal"
+      aria-labelledby="solaris-logs-drawer-title"
+      className="bg-void/80 p-4 backdrop-blur-md"
+    >
+      {open ? (
+        <LogsDrawerContent
+          logStore={logStore}
+          onClear={onClear}
+          onClose={onClose}
+        />
+      ) : null}
     </SolarDialog>
   );
 }
