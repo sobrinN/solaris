@@ -38,10 +38,8 @@ pub use gfx_render::{
     BrandFontData, BrandFontFace, ClipGfxDomAudit, GfxDomAuditFinding, GfxDomAuditReport,
     OverlayImageSpec, OverlayRenderProgress, PropInterpolationOptions,
     audit_project_gfx_via_chromium, audit_single_gfx_clip_via_chromium, build_caption_overlay_html,
-    build_overlay_html, interpolate_props, merge_json_props, path_to_file_uri,
-    render_batch_frame_overlays_via_chromium, render_project_overlays_via_chromium,
-    render_project_overlays_via_chromium_with_assets,
-    render_project_overlays_via_chromium_with_progress, render_single_frame_overlays_via_chromium,
+    build_overlay_html, interpolate_props, merge_json_props,
+    render_batch_frame_overlays_via_chromium, render_project_overlays_via_chromium_with_progress,
     suggest_compliant_foreground_color, wcag_contrast_ratio,
 };
 pub use lut::{ParsedCubeLut, parse_cube_file, parse_cube_str};
