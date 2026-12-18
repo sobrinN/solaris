@@ -1148,38 +1148,6 @@ fn build_brand_fonts_css(fonts: &[BrandFontData]) -> String {
     css
 }
 
-/// Converts a local filesystem path into a canonical, percent-encoded `file:///` URI.
-pub fn path_to_file_uri(path: &Path) -> Result<String, std::io::Error> {
-    let canon = fs::canonicalize(path)?;
-    let raw = canon.to_string_lossy();
-    let normalized = raw.replace('\\', "/");
-    let trimmed = normalized.trim_start_matches('/');
-    let mut encoded = String::with_capacity(trimmed.len() + 16);
-    encoded.push_str("file:///");
-    for (idx, seg) in trimmed.split('/').enumerate() {
-        if idx > 0 {
-            encoded.push('/');
-        }
-        // Preserve Windows drive colon (e.g. "C:") in first segment
-        if idx == 0
-            && seg.len() == 2
-            && seg.as_bytes()[0].is_ascii_alphabetic()
-            && seg.as_bytes()[1] == b':'
-        {
-            encoded.push_str(seg);
-            continue;
-        }
-        for &b in seg.as_bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                encoded.push(b as char);
-            } else {
-                encoded.push_str(&format!("%{b:02X}"));
-            }
-        }
-    }
-    Ok(encoded)
-}
-
 fn should_use_chrome_no_sandbox() -> bool {
     if let Ok(val) = std::env::var("SOLARIS_CHROME_NO_SANDBOX") {
         let lower = val.trim().to_ascii_lowercase();
@@ -1937,45 +1905,6 @@ fn collect_overlay_clips(project: &Project) -> Vec<&Clip> {
     out
 }
 
-/// Renders unmuted `G1` (`Gfx`), `T1` (`Text`), and `T2` (`Text`) clips to transparent RGBA PNGs
-/// (or multi-frame RGBA sequences for animated GFX / word-synced captions) via Headless Chromium.
-/// Enforces bottom-to-top `G1 -> T1 -> T2` Z-order so `T2` renders cleanly on top of `T1`, and
-/// both render on top of `G1`.
-pub fn render_project_overlays_via_chromium(
-    toolchain: &MediaToolchain,
-    project: &Project,
-    brand_tokens: &BrandTokens,
-    temp_dir: &Path,
-) -> Result<Vec<OverlayImageSpec>, MediaError> {
-    render_project_overlays_via_chromium_with_assets(
-        toolchain,
-        project,
-        brand_tokens,
-        &[],
-        &[],
-        temp_dir,
-    )
-}
-
-pub fn render_project_overlays_via_chromium_with_assets(
-    toolchain: &MediaToolchain,
-    project: &Project,
-    brand_tokens: &BrandTokens,
-    assets: &[SavedCodeAsset],
-    brand_fonts: &[BrandFontData],
-    temp_dir: &Path,
-) -> Result<Vec<OverlayImageSpec>, MediaError> {
-    render_project_overlays_via_chromium_with_progress(
-        toolchain,
-        project,
-        brand_tokens,
-        assets,
-        brand_fonts,
-        temp_dir,
-        |_| {},
-    )
-}
-
 const DEFAULT_MAX_OVERLAY_WORKERS: usize = 4;
 const MAX_CONFIGURED_OVERLAY_WORKERS: usize = 8;
 
@@ -2338,6 +2267,10 @@ impl StaticHoldTracker {
     }
 }
 
+/// Renders unmuted `G1` (`Gfx`), `T1` (`Text`), and `T2` (`Text`) clips to transparent RGBA PNGs
+/// (or multi-frame RGBA sequences for animated GFX / word-synced captions) via Headless Chromium.
+/// Enforces bottom-to-top `G1 -> T1 -> T2` Z-order so `T2` renders cleanly on top of `T1`, and
+/// both render on top of `G1`.
 pub fn render_project_overlays_via_chromium_with_progress<F>(
     toolchain: &MediaToolchain,
     project: &Project,
@@ -2555,109 +2488,6 @@ where
     ordered.sort_by_key(|(slot, _)| *slot);
     let specs = ordered.into_iter().flat_map(|(_, v)| v).collect();
     Ok(specs)
-}
-
-/// Renders all unmuted active `G1 -> T1 -> T2` clips at `time_sec` into transparent
-/// RGBA PNGs using the same persistent CDP Chromium pipeline for `preview.capture_frame` & Vision QA.
-pub fn render_single_frame_overlays_via_chromium(
-    toolchain: &MediaToolchain,
-    project: &Project,
-    time_sec: f64,
-    brand_tokens: &BrandTokens,
-    saved_assets: &[SavedCodeAsset],
-    brand_fonts: &[BrandFontFace],
-    temp_dir: &Path,
-) -> Result<Vec<PathBuf>, MediaError> {
-    if !time_sec.is_finite() || time_sec < 0.0 {
-        return Err(MediaError::ParseError(
-            "time_sec must be finite and >= 0".to_string(),
-        ));
-    }
-
-    let active_clips: Vec<&Clip> = collect_overlay_clips(project)
-        .into_iter()
-        .filter(|clip| {
-            clip.start_sec.is_finite()
-                && clip.duration_sec.is_finite()
-                && clip.duration_sec > 0.0
-                && time_sec >= clip.start_sec
-                && time_sec < clip.start_sec + clip.duration_sec
-        })
-        .collect();
-
-    if active_clips.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let chrome = toolchain.chromium_path.as_ref().ok_or_else(|| {
-        MediaError::ToolchainUnavailable(
-            "headless Chromium not found; cannot render single-frame overlays".to_string(),
-        )
-    })?;
-
-    if !temp_dir.as_os_str().is_empty() {
-        fs::create_dir_all(temp_dir)?;
-    }
-
-    let w = project.canvas.width.max(2);
-    let h = project.canvas.height.max(2);
-    let (gfx_w, gfx_h, gfx_dpr) = gfx_design_viewport(w, h);
-    let mut cdp = match ChromiumCdpSession::launch(chrome, w, h, temp_dir) {
-        Ok(session) => Some(session),
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "persistent CDP Chromium session unavailable for single-frame QA; falling back to CLI"
-            );
-            None
-        }
-    };
-
-    let mut pngs = Vec::with_capacity(active_clips.len());
-    for (idx, clip) in active_clips.into_iter().enumerate() {
-        let local_t = (time_sec - clip.start_sec).clamp(0.0, clip.duration_sec);
-        let (body_html, vp_w, vp_h, vp_dpr) = match &clip.payload {
-            ClipKind::Gfx { .. } => {
-                let Some(body) = resolve_gfx_body_html(clip, saved_assets) else {
-                    continue;
-                };
-                (body, gfx_w, gfx_h, gfx_dpr)
-            }
-            ClipKind::Caption { caption } => {
-                let active_idx = find_active_caption_word_at(caption, time_sec);
-                (
-                    build_caption_overlay_html(clip, caption, active_idx, w, h),
-                    w,
-                    h,
-                    1.0,
-                )
-            }
-            _ => continue,
-        };
-
-        let png_path = temp_dir.join(format!("qa_overlay_{idx}.png"));
-        let doc = build_overlay_html(
-            &body_html,
-            brand_tokens,
-            brand_fonts,
-            clip.duration_sec,
-            local_t,
-        );
-
-        if let Some(session) = cdp.as_mut() {
-            session.set_viewport(vp_w, vp_h, vp_dpr)?;
-            session.load_html(&doc)?;
-            session.evaluate_js(&format!(
-                "window.__solarisSeek({local_t:.6}); void document.body.offsetHeight;"
-            ))?;
-            session.capture_png(&png_path)?;
-        } else {
-            run_chromium_screenshot(chrome, &doc, &png_path, vp_w, vp_h, vp_dpr, temp_dir)?;
-        }
-        pngs.push(png_path);
-    }
-
-    Ok(pngs)
 }
 
 struct BatchOverlayClipJob<'a> {
@@ -5388,17 +5218,34 @@ mod tests {
             .unwrap_or_else(|| panic!("missing track '{id}'"))
     }
 
-    #[test]
-    fn canonicalizes_and_percent_encodes_relative_file_uri() {
-        let dir = std::env::temp_dir().join(format!("solaris uri test {}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("overlay #1.html");
-        fs::write(&file, "<div>ok</div>").unwrap();
-        let uri = path_to_file_uri(&file).unwrap();
-        assert!(uri.starts_with("file:///"));
-        assert!(uri.contains("%20"));
-        assert!(uri.contains("%231.html"));
-        let _ = fs::remove_dir_all(&dir);
+    fn test_file_uri(path: &Path) -> String {
+        let canon = fs::canonicalize(path).expect("test path must canonicalize");
+        let raw = canon.to_string_lossy();
+        let normalized = raw.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches('/');
+        let mut encoded = String::with_capacity(trimmed.len() + 16);
+        encoded.push_str("file:///");
+        for (idx, seg) in trimmed.split('/').enumerate() {
+            if idx > 0 {
+                encoded.push('/');
+            }
+            if idx == 0
+                && seg.len() == 2
+                && seg.as_bytes()[0].is_ascii_alphabetic()
+                && seg.as_bytes()[1] == b':'
+            {
+                encoded.push_str(seg);
+                continue;
+            }
+            for &b in seg.as_bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    encoded.push(b as char);
+                } else {
+                    encoded.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+        encoded
     }
 
     #[test]
@@ -5616,21 +5463,37 @@ mod tests {
         let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
         // No overlays -> Ok(empty)
         assert!(
-            render_project_overlays_via_chromium(&no_chrome, &proj, &tokens, Path::new("/tmp"))
-                .unwrap()
-                .is_empty()
+            render_project_overlays_via_chromium_with_progress(
+                &no_chrome,
+                &proj,
+                &tokens,
+                &[],
+                &[],
+                Path::new("/tmp"),
+                |_| {},
+            )
+            .unwrap()
+            .is_empty()
         );
         // With an active overlay -> Err(ToolchainUnavailable)
         track_mut(&mut proj, "t1").clips.push(clip);
         assert!(matches!(
-            render_project_overlays_via_chromium(&no_chrome, &proj, &tokens, Path::new("/tmp")),
+            render_project_overlays_via_chromium_with_progress(
+                &no_chrome,
+                &proj,
+                &tokens,
+                &[],
+                &[],
+                Path::new("/tmp"),
+                |_| {},
+            ),
             Err(MediaError::ToolchainUnavailable(_))
         ));
         assert!(matches!(
-            render_single_frame_overlays_via_chromium(
+            render_batch_frame_overlays_via_chromium(
                 &no_chrome,
                 &proj,
-                0.5,
+                &[0.5],
                 &tokens,
                 &[],
                 &[],
@@ -5919,7 +5782,7 @@ mod tests {
         let secret_file = dir.join("host_secret.txt");
         let secret_marker = "SOLARIS_LOCAL_HOST_SECRET_DO_NOT_DISCLOSE_98765";
         fs::write(&secret_file, secret_marker).unwrap();
-        let secret_uri = path_to_file_uri(&secret_file).unwrap();
+        let secret_uri = test_file_uri(&secret_file);
 
         let mut session = ChromiumCdpSession::launch(chrome, 320, 240, &dir)
             .expect("persistent CDP Chromium session must launch");
@@ -6561,8 +6424,16 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             font_display: "Sora".into(),
             font_body: "Sora".into(),
         };
-        let specs = render_project_overlays_via_chromium(&tc, &p, &tokens, &tmp)
-            .expect("live CDP overlay render should succeed");
+        let specs = render_project_overlays_via_chromium_with_progress(
+            &tc,
+            &p,
+            &tokens,
+            &[],
+            &[],
+            &tmp,
+            |_| {},
+        )
+        .expect("live CDP overlay render should succeed");
         assert_eq!(specs.len(), 1);
         assert!(specs[0].is_sequence);
 
@@ -7429,16 +7300,20 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                 .as_ref()
                 .expect("valid timestamp must succeed");
             let single_dir = tmp_root.join(format!("single_{idx}"));
-            let single_paths = render_single_frame_overlays_via_chromium(
+            let single_paths = render_batch_frame_overlays_via_chromium(
                 &toolchain,
                 &proj,
-                ts,
+                &[ts],
                 &tokens,
                 &[],
                 &[],
                 &single_dir,
             )
-            .expect("single overlay render must succeed");
+            .expect("single-timestamp batch overlay render must succeed")
+            .into_iter()
+            .next()
+            .expect("single-timestamp batch must return one entry")
+            .expect("single-timestamp overlay render must succeed");
             assert_eq!(
                 batch_paths.len(),
                 single_paths.len(),
