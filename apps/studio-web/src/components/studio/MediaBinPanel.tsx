@@ -36,7 +36,7 @@ export interface MediaBinPanelProps {
   ) => void;
   selectedMediaId: string | null;
   importing: boolean;
-  transcribingId: string | null;
+  transcribingIds: ReadonlySet<string>;
   generatingCaptions: boolean;
   onImportFiles: (files: File[]) => Promise<void>;
   onSelectMedia: (mediaId: string) => void;
@@ -76,7 +76,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
   onTargetTrackChange,
   selectedMediaId,
   importing,
-  transcribingId,
+  transcribingIds,
   generatingCaptions,
   onImportFiles,
   onSelectMedia,
@@ -209,7 +209,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
             const intel = media.intelligence;
             const hasSpeechCapable =
               media.kind === "audio" || (media.kind === "video" && intel.has_audio !== false);
-            const isTranscribing = transcribingId === media.id;
+            const isTranscribing = transcribingIds.has(media.id);
             const dims =
               intel.width && intel.height ? `${intel.width}×${intel.height}` : null;
             const fpsLabel = intel.fps ? `${Math.round(intel.fps)}fps` : null;

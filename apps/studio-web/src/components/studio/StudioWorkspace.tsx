@@ -11,7 +11,6 @@ import type {
   Clip,
   ColorGrade,
   ExportJobStatus,
-  LogEntry,
   MediaAsset,
   ParsedCubeLut,
   Project,
@@ -32,6 +31,7 @@ import { composeEffectiveGrade } from "../../lib/colorLooks";
 import { computePostDeleteClipOrder } from "../../lib/focusManagement";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { resolveCaptionFontForPreset } from "../../lib/inspectorConstants";
+import type { LogStore } from "../../lib/logStore";
 import type { LightweightStudioEvent } from "../../lib/projectDelta";
 import {
   collectActiveCaptionOverlays,
@@ -75,6 +75,10 @@ import {
 } from "../../lib/timelineSelection";
 import { createRafCoalescer, type RafCoalescer } from "../../lib/rafCoalescer";
 import {
+  AUTO_CAPTIONS_TRANSCRIBE_CONCURRENCY,
+  transcribeAutoCaptionTargets,
+} from "../../lib/autoCaptions";
+import {
   buildReassignClipTrackBatch,
   DEFAULT_TARGET_TRACKS,
   formatTrackLabel,
@@ -117,7 +121,7 @@ interface StudioWorkspaceProps {
   projects: ProjectSummary[];
   activeBrand: BrandPlaybook | null;
   events: LightweightStudioEvent[];
-  logs: LogEntry[];
+  logStore: LogStore;
   onClearLogs: () => Promise<void>;
   wsConnected: boolean;
   exportJob: ExportJobStatus | null;
@@ -160,7 +164,7 @@ export function StudioWorkspace({
   projects,
   activeBrand,
   events,
-  logs,
+  logStore,
   onClearLogs,
   wsConnected,
   exportJob,
@@ -207,8 +211,26 @@ export function StudioWorkspace({
   const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
   const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
   const [mediaImporting, setMediaImporting] = useState(false);
-  const [transcribingMediaId, setTranscribingMediaId] = useState<string | null>(null);
+  const [transcribingMediaIds, setTranscribingMediaIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [autoCaptionsBusy, setAutoCaptionsBusy] = useState(false);
+  const addTranscribingMediaId = useCallback((mediaId: string) => {
+    setTranscribingMediaIds((prev) => {
+      if (prev.has(mediaId)) return prev;
+      const next = new Set(prev);
+      next.add(mediaId);
+      return next;
+    });
+  }, []);
+  const removeTranscribingMediaId = useCallback((mediaId: string) => {
+    setTranscribingMediaIds((prev) => {
+      if (!prev.has(mediaId)) return prev;
+      const next = new Set(prev);
+      next.delete(mediaId);
+      return next;
+    });
+  }, []);
   const [projectManagerOpen, setProjectManagerOpen] = useState(false);
   const [scopesOpen, setScopesOpen] = useState(true);
   const [timelineHeight, setTimelineHeight] = useState(248);
@@ -1191,24 +1213,37 @@ export function StudioWorkspace({
 
   const handleTranscribeMedia = useCallback(
     async (mediaId: string) => {
-      setTranscribingMediaId(mediaId);
+      const projectId = project.id;
+      addTranscribingMediaId(mediaId);
       try {
-        const res = await client.transcribeMedia(project.id, mediaId);
-        const updated = await client.getProject(project.id);
+        const res = await client.transcribeMedia(projectId, mediaId);
+        if (activeProjectIdRef.current !== projectId) return;
+        const updated = await client.getProject(projectId);
+        if (activeProjectIdRef.current !== projectId) return;
         onProjectUpdate(updated);
         showStatusToast(`Transcribed ${res.word_count} words`);
       } catch (err) {
+        if (activeProjectIdRef.current !== projectId) return;
         showErrorToast(err, "Transcription failed");
       } finally {
-        setTranscribingMediaId((cur) => (cur === mediaId ? null : cur));
+        removeTranscribingMediaId(mediaId);
       }
     },
-    [client, project.id, onProjectUpdate, showStatusToast, showErrorToast],
+    [
+      client,
+      project.id,
+      onProjectUpdate,
+      showStatusToast,
+      showErrorToast,
+      addTranscribingMediaId,
+      removeTranscribingMediaId,
+    ],
   );
 
   const handleAutoCaptions = useCallback(
     async (media?: MediaAsset, preset?: CaptionPreset) => {
       if (autoCaptionsBusy) return;
+      const projectId = project.id;
       setAutoCaptionsBusy(true);
       try {
         const isSpeechCapable = (m: MediaAsset) =>
@@ -1216,9 +1251,10 @@ export function StudioWorkspace({
 
         if (media) {
           if (media.intelligence.transcript.length === 0) {
-            setTranscribingMediaId(media.id);
+            addTranscribingMediaId(media.id);
             try {
-              const stt = await client.transcribeMedia(project.id, media.id);
+              const stt = await client.transcribeMedia(projectId, media.id);
+              if (activeProjectIdRef.current !== projectId) return;
               if (stt.word_count === 0) {
                 showErrorToast(
                   `No spoken words detected in '${media.name}'.`,
@@ -1227,14 +1263,17 @@ export function StudioWorkspace({
                 return;
               }
             } finally {
-              setTranscribingMediaId((cur) => (cur === media.id ? null : cur));
+              removeTranscribingMediaId(media.id);
             }
           }
-          const res = await client.generateCaptions(project.id, {
+          if (activeProjectIdRef.current !== projectId) return;
+          const res = await client.generateCaptions(projectId, {
             media_id: media.id,
             preset,
           });
-          const updated = await client.getProject(project.id);
+          if (activeProjectIdRef.current !== projectId) return;
+          const updated = await client.getProject(projectId);
+          if (activeProjectIdRef.current !== projectId) return;
           onProjectUpdate(updated);
           showStatusToast(`Placed ${res.placed_count} caption burst(s) on T1`);
           return;
@@ -1260,19 +1299,16 @@ export function StudioWorkspace({
           return;
         }
 
-        let hasTranscript = false;
-        for (const target of targets) {
-          if (target.intelligence.transcript.length > 0) {
-            hasTranscript = true;
-            continue;
-          }
-          setTranscribingMediaId(target.id);
-          try {
-            const stt = await client.transcribeMedia(project.id, target.id);
-            if (stt.word_count > 0) hasTranscript = true;
-          } finally {
-            setTranscribingMediaId((cur) => (cur === target.id ? null : cur));
-          }
+        const { hasTranscript } = await transcribeAutoCaptionTargets({
+          targets,
+          concurrency: AUTO_CAPTIONS_TRANSCRIBE_CONCURRENCY,
+          shouldCancel: () => activeProjectIdRef.current !== projectId,
+          onStart: (target) => addTranscribingMediaId(target.id),
+          onFinish: (target) => removeTranscribingMediaId(target.id),
+          transcribe: (target) => client.transcribeMedia(projectId, target.id),
+        });
+        if (activeProjectIdRef.current !== projectId) {
+          return;
         }
         if (!hasTranscript) {
           showErrorToast("No spoken words detected in speech assets.", "Auto Captions");
@@ -1280,13 +1316,20 @@ export function StudioWorkspace({
         }
 
         const res = await client.generateCaptions(
-          project.id,
+          projectId,
           hasPlacedTargets ? { preset } : { media_id: targets[0].id, preset },
         );
-        const updated = await client.getProject(project.id);
+        if (activeProjectIdRef.current !== projectId) {
+          return;
+        }
+        const updated = await client.getProject(projectId);
+        if (activeProjectIdRef.current !== projectId) {
+          return;
+        }
         onProjectUpdate(updated);
         showStatusToast(`Placed ${res.placed_count} caption burst(s) on T1`);
       } catch (err) {
+        if (activeProjectIdRef.current !== projectId) return;
         showErrorToast(err, "Failed to generate captions");
       } finally {
         setAutoCaptionsBusy(false);
@@ -1301,6 +1344,8 @@ export function StudioWorkspace({
       onProjectUpdate,
       showStatusToast,
       showErrorToast,
+      addTranscribingMediaId,
+      removeTranscribingMediaId,
     ],
   );
 
@@ -2242,7 +2287,7 @@ export function StudioWorkspace({
         onTargetTrackChange={handleTargetTrackChange}
         selectedMediaId={selectedMedia?.id ?? null}
         importing={mediaImporting}
-        transcribingId={transcribingMediaId}
+        transcribingIds={transcribingMediaIds}
         generatingCaptions={autoCaptionsBusy}
         onImportFiles={handleImportMediaFiles}
         onSelectMedia={setSelectedMediaId}
@@ -2261,7 +2306,7 @@ export function StudioWorkspace({
       handleTargetTrackChange,
       selectedMedia?.id,
       mediaImporting,
-      transcribingMediaId,
+      transcribingMediaIds,
       autoCaptionsBusy,
       handleImportMediaFiles,
       handlePreviewInSource,
@@ -2307,7 +2352,7 @@ export function StudioWorkspace({
 
       <LogsDrawer
         open={logsDrawerOpen}
-        logs={logs}
+        logStore={logStore}
         onClear={onClearLogs}
         onClose={() => setLogsDrawerOpen(false)}
       />
@@ -2367,7 +2412,7 @@ export function StudioWorkspace({
         onToggleSwarmCursors={handleToggleSwarmCursors}
         isSwarmActive={isSwarmActive}
         activeRoles={activeSwarmRun?.active_roles ?? EMPTY_ROLES}
-        logs={logs}
+        logStore={logStore}
         onOpenLogsDrawer={handleOpenLogsDrawer}
         agentStatus={agentStatus}
         onOpenAiSettings={onOpenAiSettings}

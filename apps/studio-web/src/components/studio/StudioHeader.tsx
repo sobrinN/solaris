@@ -14,10 +14,10 @@ import type {
   AgentStatusResponse,
   AspectPreset,
   ExportJobStatus,
-  LogEntry,
   Project,
   ProjectSummary,
 } from "@solaris/engine-client";
+import { useLogErrorCount, type LogStore } from "../../lib/logStore";
 import { formatDiagnosticLogsAriaLabel } from "../../lib/studioAccessibility";
 import { SolarisWordmark } from "../SolarisBrand";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
@@ -40,7 +40,7 @@ interface StudioHeaderProps {
   onToggleSwarmCursors: () => void;
   isSwarmActive: boolean;
   activeRoles: AgentRole[];
-  logs: LogEntry[];
+  logStore: LogStore;
   onOpenLogsDrawer: () => void;
   agentStatus: AgentStatusResponse | null;
   onOpenAiSettings: () => void;
@@ -56,6 +56,36 @@ const PRESENCE_DOTS: Array<{ role: AgentRole; colorClass: string; label: string 
   { role: "b_roll", colorClass: "bg-track-v2", label: "B-Roll" },
   { role: "caps", colorClass: "bg-track-t1", label: "Audio/Caps" },
 ];
+
+const LogsDrawerButton = memo(function LogsDrawerButton({
+  logStore,
+  onOpenLogsDrawer,
+}: {
+  logStore: LogStore;
+  onOpenLogsDrawer: () => void;
+}) {
+  const errorCount = useLogErrorCount(logStore);
+  return (
+    <button
+      type="button"
+      onClick={onOpenLogsDrawer}
+      className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-caption text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
+      title="Open Diagnostic Logs (OpenRouter, Swarm, QA & Export)"
+      aria-label={formatDiagnosticLogsAriaLabel(errorCount)}
+    >
+      <Terminal className="h-3 w-3 text-amarelo-ideias" aria-hidden="true" />
+      <span className="hidden xl:inline">Logs</span>
+      {errorCount > 0 && (
+        <>
+          {" "}
+          <span className="tabular-nums rounded-full bg-vermelho-foco px-1.5 text-3xs font-semibold text-areia">
+            {errorCount}
+          </span>
+        </>
+      )}
+    </button>
+  );
+});
 
 export const StudioHeader = memo(function StudioHeader({
   project,
@@ -74,7 +104,7 @@ export const StudioHeader = memo(function StudioHeader({
   onToggleSwarmCursors,
   isSwarmActive,
   activeRoles,
-  logs,
+  logStore,
   onOpenLogsDrawer,
   agentStatus,
   onOpenAiSettings,
@@ -83,7 +113,6 @@ export const StudioHeader = memo(function StudioHeader({
   onOpenExportModal,
 }: StudioHeaderProps) {
   const activeRoleSet = new Set(activeRoles);
-  const errorCount = logs.filter((l) => l.level === "error").length;
   const exportInFlight =
     exportJob &&
     (exportJob.state === "queued" ||
@@ -187,24 +216,10 @@ export const StudioHeader = memo(function StudioHeader({
       {/* Right Zone: Studio Utilities + Primary Export CTA */}
       <div className="flex items-center gap-1.5">
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={onOpenLogsDrawer}
-            className="flex h-7 items-center gap-1.5 rounded-full border border-border-control bg-void/60 px-2.5 text-caption text-areia/85 transition-colors hover:bg-accent motion-reduce:transition-none"
-            title="Open Diagnostic Logs (OpenRouter, Swarm, QA & Export)"
-            aria-label={formatDiagnosticLogsAriaLabel(errorCount)}
-          >
-            <Terminal className="h-3 w-3 text-amarelo-ideias" aria-hidden="true" />
-            <span className="hidden xl:inline">Logs</span>
-            {errorCount > 0 && (
-              <>
-                {" "}
-                <span className="tabular-nums rounded-full bg-vermelho-foco px-1.5 text-3xs font-semibold text-areia">
-                  {errorCount}
-                </span>
-              </>
-            )}
-          </button>
+          <LogsDrawerButton
+            logStore={logStore}
+            onOpenLogsDrawer={onOpenLogsDrawer}
+          />
 
           {(() => {
             const aiStatusLabel = agentStatus?.openrouter_configured ? "AI Ready" : "AI Keys";

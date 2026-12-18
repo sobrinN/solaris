@@ -1,6 +1,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -17,6 +19,84 @@ use crate::export::{
     resolve_effective_color_grade, validate_local_media_path,
 };
 use crate::ffmpeg::MediaToolchain;
+
+const MAX_FRAME_FFMPEG_CONCURRENCY: usize = 4;
+
+fn frame_ffmpeg_worker_count(item_count: usize) -> usize {
+    let available_parallelism = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    item_count
+        .min(MAX_FRAME_FFMPEG_CONCURRENCY)
+        .min(available_parallelism)
+        .max(1)
+}
+
+fn run_bounded_indexed<T, E, F>(
+    item_count: usize,
+    fail_fast: bool,
+    worker_fn: F,
+) -> Vec<Option<Result<T, E>>>
+where
+    T: Send,
+    E: Send,
+    F: Fn(usize) -> Result<T, E> + Sync,
+{
+    if item_count == 0 {
+        return Vec::new();
+    }
+
+    let worker_count = frame_ffmpeg_worker_count(item_count);
+    if worker_count <= 1 {
+        let mut results = Vec::with_capacity(item_count);
+        for idx in 0..item_count {
+            let res = worker_fn(idx);
+            let is_err = res.is_err();
+            results.push(Some(res));
+            if fail_fast && is_err {
+                results.resize_with(item_count, || None);
+                break;
+            }
+        }
+        return results;
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let results: Mutex<Vec<Option<Result<T, E>>>> =
+        Mutex::new((0..item_count).map(|_| None).collect());
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let next_idx = &next_idx;
+            let abort = &abort;
+            let results = &results;
+            let worker_fn = &worker_fn;
+            scope.spawn(move || {
+                loop {
+                    if fail_fast && abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= item_count {
+                        break;
+                    }
+                    let res = worker_fn(idx);
+                    if fail_fast && res.is_err() {
+                        abort.store(true, Ordering::Release);
+                    }
+                    if let Ok(mut guard) = results.lock() {
+                        guard[idx] = Some(res);
+                    }
+                }
+            });
+        }
+    });
+
+    results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 struct TempDirGuard(PathBuf);
 
@@ -289,8 +369,8 @@ pub fn render_look_comparison_sheet(
         }
     }
 
-    let mut tiles = Vec::with_capacity(presets.len());
-    for (idx, preset_id) in presets.iter().enumerate() {
+    let tile_results = run_bounded_indexed(presets.len(), true, |idx| {
+        let preset_id = &presets[idx];
         let tile_png = tmp_dir.join(format!("tile_{idx}.png"));
         let mut g = project.active_grade.clone();
         g.look_preset = Some(preset_id.clone());
@@ -315,11 +395,30 @@ pub fn render_look_comparison_sheet(
             )));
         }
         let png_bytes = std::fs::read(&tile_png)?;
-        tiles.push(ReviewSheetTile {
+        Ok(ReviewSheetTile {
             label: preset_id.clone(),
             time_sec,
             png_bytes: Some(png_bytes),
-        });
+        })
+    });
+
+    let mut first_err: Option<MediaError> = None;
+    let mut tiles = Vec::with_capacity(presets.len());
+    for slot in tile_results {
+        match slot {
+            Some(Ok(tile)) if first_err.is_none() => tiles.push(tile),
+            Some(Ok(_)) => {}
+            Some(Err(err)) if first_err.is_none() => first_err = Some(err),
+            Some(Err(_)) | None => {}
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    if tiles.len() != presets.len() {
+        return Err(MediaError::ProcessFailed(
+            "ffmpeg look tile render incomplete".to_string(),
+        ));
     }
 
     let mut config = ReviewSheetConfig::for_mode(
@@ -747,19 +846,17 @@ pub fn extract_keyframes_png(
     if !out_dir.as_os_str().is_empty() {
         std::fs::create_dir_all(out_dir)?;
     }
-    let mut results = Vec::new();
-    let mut last_err: Option<MediaError> = None;
-    for (idx, &ts) in timestamps_sec.iter().take(8).enumerate() {
+    let slice = &timestamps_sec[..timestamps_sec.len().min(8)];
+    if slice.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_width_opt = (max_width > 0).then_some(max_width);
+    let slot_results = run_bounded_indexed(slice.len(), false, |idx| {
+        let ts = slice[idx];
         let clamped = if ts.is_finite() { ts.max(0.0) } else { 0.0 };
         let path = out_dir.join(format!("kf_{idx:02}.png"));
-        match capture_frame_png(
-            toolchain,
-            input,
-            clamped,
-            &path,
-            (max_width > 0).then_some(max_width),
-        ) {
-            Ok(written) => results.push((clamped, written)),
+        match capture_frame_png(toolchain, input, clamped, &path, max_width_opt) {
+            Ok(written) => Ok((clamped, written)),
             Err(err) => {
                 tracing::debug!(
                     time_sec = clamped,
@@ -767,11 +864,21 @@ pub fn extract_keyframes_png(
                     "skipping keyframe timestamp that failed capture"
                 );
                 let _ = std::fs::remove_file(&path);
-                last_err = Some(err);
+                Err(err)
             }
         }
+    });
+
+    let mut results = Vec::with_capacity(slice.len());
+    let mut last_err: Option<MediaError> = None;
+    for slot in slot_results {
+        match slot {
+            Some(Ok(pair)) => results.push(pair),
+            Some(Err(err)) => last_err = Some(err),
+            None => {}
+        }
     }
-    if results.is_empty() && !timestamps_sec.is_empty() {
+    if results.is_empty() {
         return Err(last_err.unwrap_or_else(|| {
             MediaError::ProcessFailed("no keyframes could be extracted".to_string())
         }));
@@ -2851,5 +2958,426 @@ mod tests {
             .expect("clip at end");
         assert_eq!(at_end.clip.id, "c2");
         assert!((at_end.local_time_sec - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn run_bounded_indexed_handles_empty_and_runs_single_item_inline() {
+        let empty: Vec<Option<Result<usize, ()>>> = run_bounded_indexed(0, false, Ok);
+        assert!(empty.is_empty());
+
+        let main_tid = std::thread::current().id();
+        let single: Vec<Option<Result<std::thread::ThreadId, ()>>> =
+            run_bounded_indexed(1, false, |_| Ok(std::thread::current().id()));
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0], Some(Ok(main_tid)));
+
+        assert_eq!(frame_ffmpeg_worker_count(1), 1);
+        assert!(frame_ffmpeg_worker_count(8) <= MAX_FRAME_FFMPEG_CONCURRENCY);
+        assert!(frame_ffmpeg_worker_count(8) >= 1);
+    }
+
+    #[cfg(unix)]
+    fn write_solid_png_fixture(path: &Path, rgba_color: [u8; 4]) {
+        let w = 16u32;
+        let h = 16u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&rgba_color);
+        }
+        let bytes = encode_png_rgba(w, h, &rgba).expect("encode solid png");
+        std::fs::write(path, bytes).expect("write png fixture");
+    }
+
+    #[cfg(unix)]
+    fn write_executable_stub(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).expect("write stub script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub script");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_keyframes_png_parallel_preserves_order_partial_failures_and_edge_cases() {
+        let root = std::env::temp_dir().join(format!("solaris_kf_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        let input = root.join("video.mp4");
+        std::fs::write(&input, b"dummy").unwrap();
+
+        // Write distinct PNG fixtures for indices 0..8
+        let fixtures_dir = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures_dir).unwrap();
+        for idx in 0..8u8 {
+            write_solid_png_fixture(
+                &fixtures_dir.join(format!("kf_{idx:02}.png")),
+                [idx.saturating_mul(30).saturating_add(10), 40, 80, 255],
+            );
+        }
+
+        // Stub script:
+        // - kf_00 sleeps longer than later frames so later frames finish first
+        // - kf_01 and kf_04 fail after creating a partial file (verifying cleanup)
+        let stub = root.join("ffmpeg_kf_partial.sh");
+        write_executable_stub(
+            &stub,
+            &format!(
+                r#"#!/bin/sh
+for arg in "$@"; do out="$arg"; done
+base=$(basename "$out")
+case "$base" in
+  kf_00.png) sleep 0.12 ;;
+  kf_01.png) printf 'partial' > "$out"; echo "fail_kf_01" >&2; exit 1 ;;
+  kf_04.png) printf 'partial' > "$out"; echo "fail_kf_04" >&2; exit 1 ;;
+  *) sleep 0.02 ;;
+esac
+cp "{fixtures}/$base" "$out"
+"#,
+                fixtures = fixtures_dir.display()
+            ),
+        );
+        let tc = MediaToolchain::with_paths(Some(stub), None);
+
+        // 1. Empty timestamps -> Ok(empty) without error
+        let empty_dir = root.join("empty_out");
+        let empty_res = extract_keyframes_png(&tc, &input, &[], &empty_dir, 320).unwrap();
+        assert!(empty_res.is_empty());
+        assert!(empty_dir.is_dir());
+
+        // 2. Single timestamp -> inline execution
+        let single_dir = root.join("single_out");
+        let single_res = extract_keyframes_png(&tc, &input, &[2.5], &single_dir, 320).unwrap();
+        assert_eq!(single_res.len(), 1);
+        assert!((single_res[0].0 - 2.5).abs() < 1e-9);
+        assert_eq!(single_res[0].1, single_dir.join("kf_00.png"));
+
+        // 3. 10 timestamps (capped at 8), including negative and non-finite, with partial failures
+        let out_dir = root.join("partial_out");
+        let timestamps = [
+            -1.0,
+            1.0,
+            f64::NAN,
+            3.0,
+            4.0,
+            f64::INFINITY,
+            6.0,
+            7.0,
+            8.0,
+            9.0,
+        ];
+        let res = extract_keyframes_png(&tc, &input, &timestamps, &out_dir, 320).unwrap();
+
+        let expected_indices = [0usize, 2, 3, 5, 6, 7];
+        let expected_times = [0.0, 0.0, 3.0, 0.0, 6.0, 7.0];
+        assert_eq!(res.len(), expected_indices.len());
+        for ((got_t, got_path), (&exp_idx, &exp_t)) in res
+            .iter()
+            .zip(expected_indices.iter().zip(expected_times.iter()))
+        {
+            assert!((got_t - exp_t).abs() < 1e-9);
+            assert_eq!(*got_path, out_dir.join(format!("kf_{exp_idx:02}.png")));
+            let expected_bytes =
+                std::fs::read(fixtures_dir.join(format!("kf_{exp_idx:02}.png"))).unwrap();
+            assert_eq!(std::fs::read(got_path).unwrap(), expected_bytes);
+        }
+        // Failed files must be cleaned up, and indices >= 8 must never be created
+        assert!(!out_dir.join("kf_01.png").exists());
+        assert!(!out_dir.join("kf_04.png").exists());
+        assert!(!out_dir.join("kf_08.png").exists());
+
+        // 4. All timestamps fail -> returns last error in input index order even if earlier index finishes later
+        let stub_all_fail = root.join("ffmpeg_kf_all_fail.sh");
+        write_executable_stub(
+            &stub_all_fail,
+            r#"#!/bin/sh
+for arg in "$@"; do out="$arg"; done
+base=$(basename "$out")
+case "$base" in
+  kf_00.png) sleep 0.12 ;;
+  *) sleep 0.01 ;;
+esac
+echo "err_$base" >&2
+exit 1
+"#,
+        );
+        let tc_fail = MediaToolchain::with_paths(Some(stub_all_fail), None);
+        let fail_dir = root.join("all_fail_out");
+        let err = extract_keyframes_png(&tc_fail, &input, &[0.0, 1.0, 2.0, 3.0, 4.0], &fail_dir, 0)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("err_kf_04.png"),
+            "expected last error in index order (err_kf_04.png), got: {msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_keyframes_png_enforces_bounded_concurrency() {
+        let root = std::env::temp_dir().join(format!("solaris_kf_conc_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        let fixture = root.join("sample.png");
+        write_solid_png_fixture(&fixture, [100, 150, 200, 255]);
+        let input = root.join("video.mp4");
+        std::fs::write(&input, b"dummy").unwrap();
+        let track_dir = root.join("track");
+        std::fs::create_dir_all(&track_dir).unwrap();
+
+        let stub = root.join("ffmpeg_conc.sh");
+        write_executable_stub(
+            &stub,
+            &format!(
+                r#"#!/bin/sh
+track="{track}"
+lock="$track/lock"
+while ! mkdir "$lock" 2>/dev/null; do sleep 0.005; done
+cur=$(cat "$track/cur" 2>/dev/null || echo 0)
+cur=$((cur + 1))
+echo "$cur" > "$track/cur"
+max=$(cat "$track/max" 2>/dev/null || echo 0)
+if [ "$cur" -gt "$max" ]; then echo "$cur" > "$track/max"; fi
+rmdir "$lock"
+
+sleep 0.15
+for arg in "$@"; do out="$arg"; done
+cp "{fixture}" "$out"
+
+while ! mkdir "$lock" 2>/dev/null; do sleep 0.005; done
+cur=$(cat "$track/cur" 2>/dev/null || echo 1)
+cur=$((cur - 1))
+echo "$cur" > "$track/cur"
+rmdir "$lock"
+"#,
+                track = track_dir.display(),
+                fixture = fixture.display()
+            ),
+        );
+
+        let tc = MediaToolchain::with_paths(Some(stub), None);
+        let out_dir = root.join("out");
+        let timestamps = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
+        let res = extract_keyframes_png(&tc, &input, &timestamps, &out_dir, 320).unwrap();
+        assert_eq!(res.len(), 8);
+
+        let max_conc: usize = std::fs::read_to_string(track_dir.join("max"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            max_conc <= MAX_FRAME_FFMPEG_CONCURRENCY,
+            "max concurrency {max_conc} exceeded cap {MAX_FRAME_FFMPEG_CONCURRENCY}"
+        );
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if cpus >= 2 {
+            assert!(
+                max_conc >= 2,
+                "expected concurrent keyframe extraction on {cpus}-core host, got max concurrency {max_conc}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_look_comparison_sheet_parallel_preserves_order_and_bounds_concurrency() {
+        use solaris_core_ir::AspectPreset;
+
+        let root = std::env::temp_dir().join(format!("solaris_look_conc_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        write_solid_png_fixture(&fixtures.join("base.png"), [128, 128, 128, 255]);
+        let tile_colors: [[u8; 4]; 5] = [
+            [220, 40, 40, 255],
+            [40, 220, 40, 255],
+            [40, 40, 220, 255],
+            [220, 220, 40, 255],
+            [40, 220, 220, 255],
+        ];
+        for (idx, color) in tile_colors.iter().enumerate() {
+            write_solid_png_fixture(&fixtures.join(format!("tile_{idx}.png")), *color);
+        }
+
+        let track_dir = root.join("track");
+        std::fs::create_dir_all(&track_dir).unwrap();
+
+        let stub = root.join("ffmpeg_looks.sh");
+        write_executable_stub(
+            &stub,
+            &format!(
+                r#"#!/bin/sh
+for arg in "$@"; do out="$arg"; done
+base=$(basename "$out")
+if [ "$base" = "base.png" ]; then
+  cp "{fixtures}/base.png" "$out"
+  exit 0
+fi
+
+track="{track}"
+lock="$track/lock"
+while ! mkdir "$lock" 2>/dev/null; do sleep 0.005; done
+cur=$(cat "$track/cur" 2>/dev/null || echo 0)
+cur=$((cur + 1))
+echo "$cur" > "$track/cur"
+max=$(cat "$track/max" 2>/dev/null || echo 0)
+if [ "$cur" -gt "$max" ]; then echo "$cur" > "$track/max"; fi
+rmdir "$lock"
+
+case "$base" in
+  tile_0.png) sleep 0.20 ;;
+  *) sleep 0.12 ;;
+esac
+cp "{fixtures}/$base" "$out"
+
+while ! mkdir "$lock" 2>/dev/null; do sleep 0.005; done
+cur=$(cat "$track/cur" 2>/dev/null || echo 1)
+cur=$((cur - 1))
+echo "$cur" > "$track/cur"
+rmdir "$lock"
+"#,
+                fixtures = fixtures.display(),
+                track = track_dir.display()
+            ),
+        );
+
+        let project = Project::new_default("look_parallel", AspectPreset::Landscape16x9);
+        let presets: Vec<String> = vec![
+            "solar-warm".into(),
+            "teal-orange".into(),
+            "noir-contrast".into(),
+            "clean-editorial".into(),
+            "vintage-film".into(),
+        ];
+        let tc = MediaToolchain::with_paths(Some(stub), None);
+        let out_sheet = root.join("sheet.png");
+
+        let rendered =
+            render_look_comparison_sheet(&tc, &project, 0.5, &presets, &out_sheet, 160).unwrap();
+        assert_eq!(rendered, out_sheet);
+
+        let max_conc: usize = std::fs::read_to_string(track_dir.join("max"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            max_conc <= MAX_FRAME_FFMPEG_CONCURRENCY,
+            "look-sheet max concurrency {max_conc} exceeded cap {MAX_FRAME_FFMPEG_CONCURRENCY}"
+        );
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if cpus >= 2 {
+            assert!(
+                max_conc >= 2,
+                "expected concurrent look-sheet rendering on {cpus}-core host, got max concurrency {max_conc}"
+            );
+        }
+
+        // Verify tiles were composed in exact input preset order [0, 1, 2, 3, 4]
+        let sheet_bytes = std::fs::read(&out_sheet).unwrap();
+        let (sheet_w, sheet_h, rgba) = decode_png_rgba(&sheet_bytes).unwrap();
+        let tile_w = 160u32;
+        let sample_y =
+            SHEET_PADDING + SHEET_LABEL_HEIGHT + (sheet_h - SHEET_PADDING - SHEET_LABEL_HEIGHT) / 2;
+        for (idx, expected) in tile_colors.iter().enumerate() {
+            let sample_x = SHEET_PADDING + (idx as u32) * (tile_w + SHEET_PADDING) + tile_w / 2;
+            let offset = ((sample_y * sheet_w + sample_x) * 4) as usize;
+            let pixel = &rgba[offset..offset + 4];
+            assert_eq!(
+                pixel, expected,
+                "tile {idx} pixel mismatch at ({sample_x}, {sample_y})"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_look_comparison_sheet_fail_fast_aborts_returns_first_index_error_and_cleans_up() {
+        use solaris_core_ir::AspectPreset;
+
+        let count_look_tmp_dirs = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("solaris_looks_")
+                })
+                .count()
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("solaris_look_failfast_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        let base_fixture = root.join("base.png");
+        write_solid_png_fixture(&base_fixture, [90, 90, 90, 255]);
+        let count_file = root.join("invocations.log");
+
+        // Case 1: tile_0 sleeps and fails (err_tile_0), tile_1 fails immediately (err_tile_1),
+        // remaining tiles sleep so abort prevents claiming later indices.
+        let stub = root.join("ffmpeg_failfast.sh");
+        write_executable_stub(
+            &stub,
+            &format!(
+                r#"#!/bin/sh
+for arg in "$@"; do out="$arg"; done
+base=$(basename "$out")
+if [ "$base" = "base.png" ]; then
+  cp "{base_fixture}" "$out"
+  exit 0
+fi
+echo "$base" >> "{count_file}"
+case "$base" in
+  tile_0.png) sleep 0.12; echo "err_tile_0" >&2; exit 1 ;;
+  tile_1.png) echo "err_tile_1" >&2; exit 1 ;;
+  *) sleep 0.15; cp "{base_fixture}" "$out" ;;
+esac
+"#,
+                base_fixture = base_fixture.display(),
+                count_file = count_file.display()
+            ),
+        );
+
+        let project = Project::new_default("look_failfast", AspectPreset::Landscape16x9);
+        let presets: Vec<String> = (0..8).map(|i| format!("preset-{i}")).collect();
+        let tc = MediaToolchain::with_paths(Some(stub), None);
+        let out_sheet = root.join("sheet_fail.png");
+
+        let before = count_look_tmp_dirs();
+        let err = render_look_comparison_sheet(&tc, &project, 0.5, &presets, &out_sheet, 160)
+            .unwrap_err();
+        let after = count_look_tmp_dirs();
+
+        // Must return first error in index order (tile_0), even though tile_1 failed first in wall-clock time
+        let msg = err.to_string();
+        assert!(
+            msg.contains("err_tile_0"),
+            "expected first error in index order (err_tile_0), got: {msg}"
+        );
+        // Abort flag must prevent claiming all 8 presets
+        let invoked = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert!(
+            invoked < presets.len(),
+            "expected fail-fast abort to skip remaining presets, but all {invoked} were invoked"
+        );
+        assert!(!out_sheet.exists());
+        assert_eq!(
+            before, after,
+            "failed look comparison render leaked solaris_looks_* temp directory"
+        );
     }
 }

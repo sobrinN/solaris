@@ -5061,4 +5061,604 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn brand_and_timeline_validation_preserves_status_codes_and_uses_s3_head() {
+        use solaris_agent_runtime::SolarisBackend;
+        use solaris_core_ir::{
+            AudioSettings, BrandPlaybook, BrandReferenceAsset, BrandReferenceKind, Clip, ClipKind,
+            ColorGrade, CommandMeta, GfxInstance, MediaAsset, MediaIntelligenceManifest, MediaKind,
+            TimelineCommand, TrackKind, Transform2D,
+        };
+        use solaris_media_engine::S3StorageConfig;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1) Local workspace regression tests
+        let base =
+            std::env::temp_dir().join(format!("solaris_srv_val_reg_{}", uuid::Uuid::new_v4()));
+        let local_ws = base.join("local_ws");
+        std::fs::create_dir_all(local_ws.join("uploads")).unwrap();
+        let outside_file = base.join("outside_secret.txt");
+        std::fs::write(&outside_file, b"outside").unwrap();
+        let local_cred = local_ws.join("agent_credentials.json");
+        std::fs::write(&local_cred, b"{}").unwrap();
+        let local_clip = local_ws.join("uploads/ok.mp4");
+        std::fs::write(&local_clip, b"video").unwrap();
+
+        let local_state = AppState::initialize(&ServerConfig {
+            workspace_dir: local_ws.clone(),
+            allow_external_media_reads: false,
+            ..ServerConfig::default()
+        })
+        .expect("init local state");
+        let local_app = build_router(local_state.clone());
+
+        let create_proj = local_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"local_val_test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_proj.status(), StatusCode::CREATED);
+        let local_proj: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_proj.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let make_brand = |id: &str, ref_path: &str, proxy: Option<&str>, lut: Option<&str>| {
+            let intel = MediaIntelligenceManifest {
+                proxy_path: proxy.map(str::to_string),
+                ..MediaIntelligenceManifest::default()
+            };
+            let mut brand = BrandPlaybook::solaris_default();
+            brand.id = id.to_string();
+            brand.default_lut = lut.map(str::to_string);
+            brand.reference_media = vec![BrandReferenceAsset {
+                id: "ref-1".into(),
+                name: "ref".into(),
+                kind: BrandReferenceKind::ReferenceVideo,
+                path: ref_path.to_string(),
+                notes: String::new(),
+                added_at: Utc::now(),
+                intelligence: intel,
+            }];
+            brand
+        };
+
+        let make_add_media_op = |path: &str| {
+            serde_json::to_string(&serde_json::json!({
+                "command": TimelineCommand::AddMedia {
+                    asset: MediaAsset {
+                        id: format!("m-{}", uuid::Uuid::new_v4().simple()),
+                        name: "clip.mp4".into(),
+                        kind: MediaKind::Video,
+                        role_hint: "a_roll".into(),
+                        path: path.to_string(),
+                        added_at: Utc::now(),
+                        intelligence: MediaIntelligenceManifest::default(),
+                    }
+                },
+                "meta": { "agent_id": "user", "role": "user" }
+            }))
+            .unwrap()
+        };
+
+        let local_cases = [
+            ("../outside_secret.txt", StatusCode::FORBIDDEN),
+            ("agent_credentials.json", StatusCode::FORBIDDEN),
+            ("http://169.254.169.254/meta", StatusCode::FORBIDDEN),
+            ("uploads", StatusCode::BAD_REQUEST),
+            ("uploads/missing.mp4", StatusCode::NOT_FOUND),
+        ];
+        for (path, expected_status) in local_cases {
+            let brand_body =
+                serde_json::to_string(&make_brand("b-test", path, None, None)).unwrap();
+            let post_brand = local_app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/v1/brands")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brand_body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                post_brand.status(),
+                expected_status,
+                "POST /api/v1/brands for local path '{path}'"
+            );
+
+            let put_brand = local_app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("PUT")
+                        .uri("/api/v1/brands/b-test")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brand_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                put_brand.status(),
+                expected_status,
+                "PUT /api/v1/brands/b-test for local path '{path}'"
+            );
+
+            let op_res = local_app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/projects/{}/ops", local_proj.id))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(make_add_media_op(path)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                op_res.status(),
+                expected_status,
+                "POST /ops for local path '{path}'"
+            );
+        }
+
+        // Empty batch, nested batch, and invalid GFX HTML return 400
+        let bad_cmds = [
+            TimelineCommand::Batch {
+                commands: vec![],
+                summary: None,
+            },
+            TimelineCommand::Batch {
+                commands: vec![TimelineCommand::Batch {
+                    commands: vec![],
+                    summary: None,
+                }],
+                summary: None,
+            },
+            TimelineCommand::Batch {
+                commands: vec![TimelineCommand::PlaceGfx {
+                    track_id: "g1".into(),
+                    clip_id: "c1".into(),
+                    label: "Bad".into(),
+                    start_sec: 0.0,
+                    duration_sec: 1.0,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: serde_json::json!({}),
+                        inline_html: Some(
+                            "<script src=\"https://evil.test/a.js\"></script>".into(),
+                        ),
+                        motion_assertions: Vec::new(),
+                    },
+                }],
+                summary: None,
+            },
+        ];
+        for bad_cmd in bad_cmds {
+            let body = serde_json::to_string(&serde_json::json!({
+                "command": bad_cmd,
+                "meta": { "agent_id": "user", "role": "user" }
+            }))
+            .unwrap();
+            let res = local_app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/projects/{}/ops", local_proj.id))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // SolarisBackend::apply_op rejects invalid path and accepts valid local file
+        let err = local_state
+            .apply_op(
+                &local_proj.id,
+                TimelineCommand::AddMedia {
+                    asset: MediaAsset {
+                        id: "bad-backend".into(),
+                        name: "bad".into(),
+                        kind: MediaKind::Video,
+                        role_hint: "a_roll".into(),
+                        path: "agent_credentials.json".into(),
+                        added_at: Utc::now(),
+                        intelligence: MediaIntelligenceManifest::default(),
+                    },
+                },
+                CommandMeta::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().to_ascii_lowercase().contains("denied"));
+
+        local_state
+            .apply_op(
+                &local_proj.id,
+                TimelineCommand::AddMedia {
+                    asset: MediaAsset {
+                        id: "ok-backend".into(),
+                        name: "ok.mp4".into(),
+                        kind: MediaKind::Video,
+                        role_hint: "a_roll".into(),
+                        path: "uploads/ok.mp4".into(),
+                        added_at: Utc::now(),
+                        intelligence: MediaIntelligenceManifest::default(),
+                    },
+                },
+                CommandMeta::default(),
+            )
+            .await
+            .expect("valid local AddMedia via SolarisBackend::apply_op");
+
+        // 2) S3 workspace regression tests with local mock TCP S3 server
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let head_count = Arc::new(AtomicUsize::new(0));
+        let get_bg = get_count.clone();
+        let head_bg = head_count.clone();
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let get_c = get_bg.clone();
+                let head_c = head_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf);
+                    let req_line = head.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    if method == "HEAD" {
+                        head_c.fetch_add(1, Ordering::SeqCst);
+                        if path.contains("forbidden") {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else if path.contains("missing") {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    } else if method == "GET" {
+                        get_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody")
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let s3_ws = base.join("s3_ws");
+        std::fs::create_dir_all(s3_ws.join("uploads")).unwrap();
+        std::fs::write(s3_ws.join("agent_credentials.json"), b"{}").unwrap();
+
+        let s3_state = AppState::initialize(&ServerConfig {
+            workspace_dir: s3_ws.clone(),
+            allow_external_media_reads: false,
+            s3_config: Some(S3StorageConfig {
+                bucket: "solaris-media".to_string(),
+                region: "us-east-1".to_string(),
+                endpoint: Some(format!("http://{addr}")),
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                session_token: None,
+                key_prefix: "studio".to_string(),
+                force_path_style: true,
+                timeout_secs: 30,
+                multipart_concurrency: 4,
+            }),
+            ..ServerConfig::default()
+        })
+        .expect("init s3 state");
+        let s3_app = build_router(s3_state.clone());
+
+        let create_s3_proj = s3_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"s3_val_test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_s3_proj.status(), StatusCode::CREATED);
+        let s3_proj: Project = serde_json::from_slice(
+            &axum::body::to_bytes(create_s3_proj.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // Valid brand POST and PUT with uncached S3 media, proxy, and LUT (deduplicated)
+        let valid_brand = make_brand(
+            "s3-brand",
+            "s3://solaris-media/studio/brands/ref.mp4",
+            Some("s3://solaris-media/studio/brands/ref_proxy.mp4"),
+            Some("s3://solaris-media/studio/brands/default.cube"),
+        );
+        let brand_json = serde_json::to_string(&valid_brand).unwrap();
+        let post_ok = s3_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brand_json.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_ok.status(), StatusCode::OK);
+        assert_eq!(get_count.load(Ordering::SeqCst), 0);
+        assert_eq!(head_count.swap(0, Ordering::SeqCst), 3);
+        assert!(!s3_ws.join(".s3-cache").exists());
+
+        let put_ok = s3_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PUT")
+                    .uri("/api/v1/brands/s3-brand")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brand_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_ok.status(), StatusCode::OK);
+        assert_eq!(get_count.load(Ordering::SeqCst), 0);
+        assert_eq!(head_count.swap(0, Ordering::SeqCst), 3);
+        assert!(!s3_ws.join(".s3-cache").exists());
+
+        // Valid multi-command batch with duplicates on S3 workspace
+        let intel_with_proxy = MediaIntelligenceManifest {
+            proxy_path: Some("s3://solaris-media/studio/uploads/clip_proxy.mp4".into()),
+            ..MediaIntelligenceManifest::default()
+        };
+        let grade_track_id = s3_proj
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Grade)
+            .unwrap_or(&s3_proj.tracks[0])
+            .id
+            .clone();
+        let batch_op = TimelineCommand::Batch {
+            commands: vec![
+                TimelineCommand::AddMedia {
+                    asset: MediaAsset {
+                        id: "s3-m1".into(),
+                        name: "clip.mp4".into(),
+                        kind: MediaKind::Video,
+                        role_hint: "a_roll".into(),
+                        path: "s3://solaris-media/studio/uploads/clip.mp4".into(),
+                        added_at: Utc::now(),
+                        intelligence: intel_with_proxy.clone(),
+                    },
+                },
+                TimelineCommand::PlaceClip {
+                    track_id: grade_track_id.clone(),
+                    clip: Clip {
+                        id: "grade-1".into(),
+                        label: "Grade".into(),
+                        start_sec: 0.0,
+                        duration_sec: 2.0,
+                        source_in_sec: 0.0,
+                        transform: Transform2D::default(),
+                        audio: AudioSettings::default(),
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
+                        payload: ClipKind::Grade {
+                            grade: ColorGrade {
+                                lut_path: Some("s3://solaris-media/studio/luts/film.cube".into()),
+                                ..ColorGrade::default()
+                            },
+                        },
+                    },
+                },
+                TimelineCommand::SetColorGrade {
+                    track_id: Some(grade_track_id),
+                    clip_id: Some("grade-1".into()),
+                    grade: ColorGrade {
+                        lut_path: Some("s3://solaris-media/studio/luts/film.cube".into()),
+                        ..ColorGrade::default()
+                    },
+                },
+            ],
+            summary: Some("s3 batch".into()),
+        };
+        let batch_body = serde_json::to_string(&serde_json::json!({
+            "command": batch_op,
+            "meta": { "agent_id": "agent", "role": "user" }
+        }))
+        .unwrap();
+        let batch_res = s3_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/ops", s3_proj.id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(batch_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let batch_status = batch_res.status();
+        let batch_text = String::from_utf8_lossy(
+            &axum::body::to_bytes(batch_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .to_string();
+        assert_eq!(batch_status, StatusCode::OK, "batch response: {batch_text}");
+        assert_eq!(get_count.load(Ordering::SeqCst), 0);
+        // 4 total path refs deduplicated to 3 unique S3 keys: clip.mp4, clip_proxy.mp4, film.cube
+        assert_eq!(head_count.swap(0, Ordering::SeqCst), 3);
+        assert!(!s3_ws.join(".s3-cache").exists());
+
+        // UpdateMediaIntelligence validates proxy_path via HEAD with 0 GETs
+        let intel_body = serde_json::to_string(&serde_json::json!({
+            "command": TimelineCommand::UpdateMediaIntelligence {
+                media_id: "s3-m1".into(),
+                intelligence: intel_with_proxy,
+            },
+            "meta": { "agent_id": "agent", "role": "user" }
+        }))
+        .unwrap();
+        let intel_res = s3_app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{}/ops", s3_proj.id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(intel_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(intel_res.status(), StatusCode::OK);
+        assert_eq!(get_count.load(Ordering::SeqCst), 0);
+        assert_eq!(head_count.swap(0, Ordering::SeqCst), 1);
+        assert!(!s3_ws.join(".s3-cache").exists());
+
+        // SolarisBackend::apply_op on S3 workspace uses HEAD with 0 GETs
+        s3_state
+            .apply_op(
+                &s3_proj.id,
+                TimelineCommand::AddMedia {
+                    asset: MediaAsset {
+                        id: "s3-m2".into(),
+                        name: "clip2.mp4".into(),
+                        kind: MediaKind::Video,
+                        role_hint: "b_roll".into(),
+                        path: "s3://solaris-media/studio/uploads/clip2.mp4".into(),
+                        added_at: Utc::now(),
+                        intelligence: MediaIntelligenceManifest::default(),
+                    },
+                },
+                CommandMeta::default(),
+            )
+            .await
+            .expect("S3 SolarisBackend::apply_op succeeds via HEAD");
+        assert_eq!(get_count.load(Ordering::SeqCst), 0);
+        assert_eq!(head_count.swap(0, Ordering::SeqCst), 1);
+        assert!(!s3_ws.join(".s3-cache").exists());
+
+        // S3 error status code preservation (403, 404, 400)
+        let s3_error_cases = [
+            (
+                "s3://wrong-bucket/studio/uploads/clip.mp4",
+                StatusCode::FORBIDDEN,
+                0,
+            ),
+            ("../outside_secret.txt", StatusCode::FORBIDDEN, 0),
+            ("agent_credentials.json", StatusCode::FORBIDDEN, 0),
+            ("uploads", StatusCode::BAD_REQUEST, 0),
+            (
+                "s3://solaris-media/studio/uploads/missing.mp4",
+                StatusCode::NOT_FOUND,
+                1,
+            ),
+            (
+                "s3://solaris-media/studio/uploads/forbidden.mp4",
+                StatusCode::FORBIDDEN,
+                1,
+            ),
+        ];
+        for (path, expected_status, expected_heads) in s3_error_cases {
+            head_count.store(0, Ordering::SeqCst);
+            let brand_res = s3_app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/v1/brands")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_string(&make_brand("s3-err", path, None, None)).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                brand_res.status(),
+                expected_status,
+                "POST /api/v1/brands on S3 for '{path}'"
+            );
+            assert_eq!(head_count.swap(0, Ordering::SeqCst), expected_heads);
+
+            let op_res = s3_app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/projects/{}/ops", s3_proj.id))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(make_add_media_op(path)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                op_res.status(),
+                expected_status,
+                "POST /ops on S3 for '{path}'"
+            );
+            assert_eq!(head_count.swap(0, Ordering::SeqCst), expected_heads);
+        }
+        assert_eq!(get_count.load(Ordering::SeqCst), 0);
+        assert!(!s3_ws.join(".s3-cache").exists());
+
+        mock_server.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
