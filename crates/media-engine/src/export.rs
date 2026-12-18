@@ -48,26 +48,6 @@ fn sanitize_f64(val: f64, default: f64, min: f64, max: f64) -> f64 {
     }
 }
 
-pub fn build_export_plan(
-    project: &Project,
-    req: &ExportRequest,
-    output_path: &Path,
-    overlay_sequence_dir: Option<&Path>,
-    hw_encoders: &[String],
-) -> Result<ExportFfmpegPlan, MediaError> {
-    build_export_plan_with_options(
-        project,
-        req,
-        output_path,
-        ExportPlanOptions {
-            overlay_sequence_dir,
-            overlay_images: &[],
-            resolved_lut_path: project.active_grade.lut_path.as_deref().map(Path::new),
-        },
-        hw_encoders,
-    )
-}
-
 fn compute_export_duration_sec(project: &Project) -> f64 {
     let unmuted_max = project
         .tracks
@@ -945,15 +925,6 @@ pub(crate) fn build_color_grade_core_filters_from_effective(
     (cb, eq)
 }
 
-/// Shared normalized colorbalance + eq filter pair used by both export and preview/QA frames.
-pub fn build_color_grade_core_filters(
-    g: &ColorGrade,
-    enable_expr: Option<&str>,
-) -> (String, String) {
-    let eff = resolve_effective_color_grade(g);
-    build_color_grade_core_filters_from_effective(&eff, enable_expr)
-}
-
 /// Shared color-grade + LUT intensity blend + vignette/grain filter builder used by both export and frame capture.
 #[allow(clippy::too_many_arguments)]
 pub fn append_color_grade_filters(
@@ -1615,29 +1586,6 @@ fn codec_args_for(
     }
 }
 
-pub fn execute_export(
-    toolchain: &MediaToolchain,
-    project: &Project,
-    req: &ExportRequest,
-    output_path: &Path,
-    overlay_sequence_dir: Option<&Path>,
-) -> Result<PathBuf, MediaError> {
-    let caps = toolchain.detect_capabilities();
-    execute_export_with_progress(
-        toolchain,
-        project,
-        req,
-        output_path,
-        ExportPlanOptions {
-            overlay_sequence_dir,
-            overlay_images: &[],
-            resolved_lut_path: project.active_grade.lut_path.as_deref().map(Path::new),
-        },
-        &caps.hw_encoders,
-        |_| {},
-    )
-}
-
 fn run_ffmpeg_plan<F>(
     ffmpeg: &Path,
     plan: &ExportFfmpegPlan,
@@ -1915,7 +1863,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(plan.filter_complex.contains("[0:v]"));
         assert!(plan.filter_complex.contains("[1:a]"));
         assert!(plan.filter_complex.contains("[2:a]"));
@@ -2093,7 +2048,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         // Music clip [a2] is ducked via sidechaincompress, while SFX [a3] joins final mix unducked
         assert!(plan.filter_complex.contains("[a2][vkey]sidechaincompress="));
         assert!(
@@ -2105,13 +2067,25 @@ mod tests {
 
         // Muting A1 preserves V1 embedded audio ([0:a]); muting both A1 and V1 removes voice & ducking
         track_mut(&mut p, "a1").muted = true;
-        let a1_muted_plan =
-            build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let a1_muted_plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(a1_muted_plan.filter_complex.contains("[0:a]"));
 
         track_mut(&mut p, "v1").muted = true;
-        let both_muted_plan =
-            build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let both_muted_plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(!both_muted_plan.filter_complex.contains("[vmain]"));
         assert!(
             !both_muted_plan
@@ -2135,7 +2109,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(plan.filter_complex.contains(
             "crop=1080:1920:clamp((iw-1080)/2-(108),0,iw-1080):clamp((ih-1920)/2-(-96),0,ih-1920)"
         ));
@@ -2174,7 +2155,14 @@ mod tests {
             target_lufs: f64::NAN,
             output_name: None,
         };
-        let webm = build_export_plan(&p, &webm_req, Path::new("/tmp/out.webm"), None, &[]).unwrap();
+        let webm = build_export_plan_with_options(
+            &p,
+            &webm_req,
+            Path::new("/tmp/out.webm"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(webm.codec_args.contains(&"-crf".to_string()));
         assert!(webm.codec_args.contains(&"20".to_string()));
         assert!(webm.codec_args.windows(2).any(|w| w == ["-ar", "48000"]));
@@ -2186,18 +2174,27 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let nv = build_export_plan(
+        let nv = build_export_plan_with_options(
             &p,
             &nv_req,
             Path::new("/tmp/out.mp4"),
-            None,
+            ExportPlanOptions::default(),
             &["h264_nvenc".to_string()],
         )
         .unwrap();
         assert!(nv.codec_args.contains(&"h264_nvenc".to_string()));
 
         p.media_pool[0].path = "http://169.254.169.254/latest/meta-data".into();
-        assert!(build_export_plan(&p, &nv_req, Path::new("/tmp/out.mp4"), None, &[]).is_err());
+        assert!(
+            build_export_plan_with_options(
+                &p,
+                &nv_req,
+                Path::new("/tmp/out.mp4"),
+                ExportPlanOptions::default(),
+                &[],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2211,7 +2208,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         // Voice track was not soloed, so only music should be mixed (no sidechaincompress)
         assert!(!plan.filter_complex.contains("sidechaincompress="));
         assert!(plan.filter_complex.contains("afade=t=out:st=0.000:d=4.000"));
@@ -2296,7 +2300,16 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let rendered = execute_export(&toolchain, &p, &req, &out_vid, None).unwrap();
+        let rendered = execute_export_with_progress(
+            &toolchain,
+            &p,
+            &req,
+            &out_vid,
+            ExportPlanOptions::default(),
+            &toolchain.detect_capabilities().hw_encoders,
+            |_| {},
+        )
+        .unwrap();
         assert!(rendered.is_file());
         assert!(std::fs::metadata(&rendered).unwrap().len() > 1000);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2447,7 +2460,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         // Input 0 (v1_1) kept, input 1 (v1_2) skipped due to A1 overlap, input 2 (v2_1) kept, input 3 (v2_2) muted, input 4 (a1_1) kept
         assert!(plan.filter_complex.contains("[0:a]"));
         assert!(!plan.filter_complex.contains("[1:a]"));
@@ -2533,7 +2553,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(
             plan.filter_complex.contains("highpass=f=95"),
             "missing highpass filter in: {}",
@@ -2624,7 +2651,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.webm"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.webm"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(
             plan.filter_complex
                 .contains("xfade=transition=wipeleft:duration=0.500:offset=3.500"),
@@ -2695,7 +2729,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(
             plan.filter_complex.contains(
                 "setpts='(6.000/(3.0000*TB))*log(1+1.076923*clip((PTS-STARTPTS)*TB/6.000,0,1))/0.730888'"
@@ -2803,7 +2844,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(
             plan.filter_complex
                 .contains("xfade=transition=fade:duration=0.039:offset=3.961"),
@@ -2819,7 +2867,14 @@ mod tests {
 
         // Clips < ~0.0102s fall back cleanly to hard cut (no xfade / acrossfade)
         track_mut(&mut p, "v1").clips[1].duration_sec = 0.009;
-        let hard_plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let hard_plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(!hard_plan.filter_complex.contains("xfade="));
         assert!(!hard_plan.filter_complex.contains("acrossfade="));
     }
@@ -2923,7 +2978,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(
             plan.filter_complex
                 .contains("xfade=transition=fade:duration=0.500:offset=3.500"),
@@ -2982,8 +3044,14 @@ mod tests {
             playback_rate: None,
             speed_ramp: None,
         });
-        let split_audio_plan =
-            build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let split_audio_plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(
             split_audio_plan
                 .filter_complex
@@ -3089,7 +3157,16 @@ mod tests {
                 target_lufs: -14.0,
                 output_name: None,
             };
-            execute_export(&toolchain, &lp, &live_req, &out_mp4, None).unwrap();
+            execute_export_with_progress(
+                &toolchain,
+                &lp,
+                &live_req,
+                &out_mp4,
+                ExportPlanOptions::default(),
+                &toolchain.detect_capabilities().hw_encoders,
+                |_| {},
+            )
+            .unwrap();
             let probe = Command::new(ffprobe)
                 .args([
                     "-v",
@@ -3220,7 +3297,16 @@ mod tests {
                 target_lufs: -14.0,
                 output_name: None,
             };
-            execute_export(&toolchain, &lp, &req, &out_mp4, None).unwrap();
+            execute_export_with_progress(
+                &toolchain,
+                &lp,
+                &req,
+                &out_mp4,
+                ExportPlanOptions::default(),
+                &toolchain.detect_capabilities().hw_encoders,
+                |_| {},
+            )
+            .unwrap();
             let probe = Command::new(ffprobe)
                 .args([
                     "-v",
@@ -3269,7 +3355,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(
             plan.inputs
                 .windows(4)
@@ -3334,7 +3427,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         // Input 0 is A-Roll (muted in visual+audio), input 0 after skip is B-Roll (soloed)
         assert!(plan.filter_complex.contains("[0:a]"));
         assert!(!plan.inputs.iter().any(|a| a.contains("voice.wav")));
@@ -3348,7 +3448,10 @@ mod tests {
             look_preset: Some("noir-contrast".into()),
             ..ColorGrade::default()
         };
-        let (cb, eq) = build_color_grade_core_filters(&base_grade, None);
+        let (cb, eq) = build_color_grade_core_filters_from_effective(
+            &resolve_effective_color_grade(&base_grade),
+            None,
+        );
         let mut filters = Vec::new();
         append_color_grade_filters(
             &mut filters,
@@ -3506,7 +3609,9 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, &out_path, None, &[]).unwrap();
+        let plan =
+            build_export_plan_with_options(&p, &req, &out_path, ExportPlanOptions::default(), &[])
+                .unwrap();
         assert!(
             plan.filter_complex
                 .contains("anullsrc=r=48000:cl=stereo,atrim=duration=2.000"),
@@ -3578,7 +3683,16 @@ mod tests {
         }
 
         let started = std::time::Instant::now();
-        execute_export(&tc, &p, &req, &out_path, None).expect("live export must not deadlock");
+        execute_export_with_progress(
+            &tc,
+            &p,
+            &req,
+            &out_path,
+            ExportPlanOptions::default(),
+            &tc.detect_capabilities().hw_encoders,
+            |_| {},
+        )
+        .expect("live export must not deadlock");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
             "export took too long: {:?}",
@@ -3650,7 +3764,14 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        let plan = build_export_plan(&p, &req, Path::new("/tmp/out.mp4"), None, &[]).unwrap();
+        let plan = build_export_plan_with_options(
+            &p,
+            &req,
+            Path::new("/tmp/out.mp4"),
+            ExportPlanOptions::default(),
+            &[],
+        )
+        .unwrap();
         assert!(
             plan.filter_complex.contains("d=3.000[base0]"),
             "muted tracks should not extend base0 duration: {}",
@@ -3751,7 +3872,16 @@ mod tests {
             target_lufs: -14.0,
             output_name: None,
         };
-        execute_export(&toolchain, &p, &req, &out_vid, None).unwrap();
+        execute_export_with_progress(
+            &toolchain,
+            &p,
+            &req,
+            &out_vid,
+            ExportPlanOptions::default(),
+            &toolchain.detect_capabilities().hw_encoders,
+            |_| {},
+        )
+        .unwrap();
 
         let raw_out = Command::new(ffmpeg)
             .args([
