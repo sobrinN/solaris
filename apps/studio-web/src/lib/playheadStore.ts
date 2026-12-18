@@ -50,13 +50,6 @@ export function createPlayheadStore(initialSec = 0): PlayheadStore {
 }
 
 /**
- * Leaf React hook subscribing to the raw playhead timestamp in seconds.
- */
-export function usePlayheadTime(store: PlayheadStore): number {
-  return useSyncExternalStore(store.subscribe, store.getTime, store.getTime);
-}
-
-/**
  * Leaf React hook subscribing to a derived primitive value from the playhead store.
  * Re-renders the calling component only when Object.is(prev, next) is false.
  */

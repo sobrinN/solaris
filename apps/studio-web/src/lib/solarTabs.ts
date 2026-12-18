@@ -1,5 +1,3 @@
-export type TabNavigationKey = "ArrowLeft" | "ArrowRight" | "Home" | "End";
-
 /**
  * Resolves the next tab index for horizontal WAI-ARIA tablist keyboard navigation.
  * Returns null if the key is not a tab navigation key or if there are no tabs.
