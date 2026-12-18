@@ -6,7 +6,6 @@ import {
   applyColorLook,
   COLOR_LOOK_PRESETS,
   composeEffectiveGrade,
-  findColorLookPreset,
   matchingColorLookId,
   normalizeLookPresetId,
   resolveEffectiveColorGrade,
@@ -106,15 +105,10 @@ describe("colorLooks", () => {
     assert.equal(normalizeLookPresetId("natural"), null);
     assert.equal(normalizeLookPresetId(null), null);
     assert.equal(normalizeLookPresetId("unknown-look"), null);
-
-    assert.equal(findColorLookPreset("natural")?.id, "natural");
-    assert.equal(findColorLookPreset("solar_warm")?.id, "solar-warm");
-    assert.equal(findColorLookPreset("vintage-film")?.id, "vintage-film");
-    assert.equal(findColorLookPreset("unknown"), undefined);
   });
 
   it("applies preset without double-applying deltas while preserving lut_path and lut_intensity", () => {
-    const solar = findColorLookPreset("solar-warm");
+    const solar = COLOR_LOOK_PRESETS.find((preset) => preset.id === "solar-warm");
     assert.ok(solar);
     const next = applyColorLook(BASE_GRADE, solar);
     assert.equal(next.lut_path, "brands/demo/luts/film.cube");
@@ -134,7 +128,7 @@ describe("colorLooks", () => {
       null,
     );
 
-    const natural = findColorLookPreset("natural");
+    const natural = COLOR_LOOK_PRESETS.find((preset) => preset.id === "natural");
     assert.ok(natural);
     const reset = applyColorLook(next, natural);
     assert.equal(reset.look_preset, null);

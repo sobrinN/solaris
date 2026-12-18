@@ -111,17 +111,6 @@ export function normalizeLookPresetId(id?: string | null): string | null {
   return CANONICAL_LOOK_IDS.has(trimmed) ? trimmed : null;
 }
 
-export function findColorLookPreset(id?: string | null): ColorLookPreset | undefined {
-  if (!id) return undefined;
-  const trimmed = id.trim().toLowerCase();
-  if (trimmed === "natural") {
-    return COLOR_LOOK_PRESETS.find((preset) => preset.id === "natural");
-  }
-  const normalized = normalizeLookPresetId(trimmed);
-  if (!normalized) return undefined;
-  return COLOR_LOOK_PRESETS.find((preset) => preset.id === normalized);
-}
-
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
