@@ -35,29 +35,24 @@ async fn validate_brand_asset_paths(
     state: &AppState,
     brand: &BrandPlaybook,
 ) -> Result<(), (StatusCode, String)> {
+    let mut paths = Vec::new();
     for item in &brand.reference_media {
-        state
-            .resolve_readable_path_async(item.path.clone())
-            .await
-            .map_err(map_storage_error)?;
+        paths.push(item.path.clone());
         if let Some(proxy) = &item.intelligence.proxy_path
             && !proxy.trim().is_empty()
         {
-            state
-                .resolve_readable_path_async(proxy.clone())
-                .await
-                .map_err(map_storage_error)?;
+            paths.push(proxy.clone());
         }
     }
     if let Some(lut) = &brand.default_lut
         && !lut.trim().is_empty()
     {
-        state
-            .resolve_readable_path_async(lut.clone())
-            .await
-            .map_err(map_storage_error)?;
+        paths.push(lut.clone());
     }
-    Ok(())
+    state
+        .validate_readable_paths_async(paths)
+        .await
+        .map_err(map_storage_error)
 }
 
 pub async fn upsert_brand(
