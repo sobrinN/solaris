@@ -446,13 +446,75 @@ fn render_look_comparison_sheet_in_temp_root(
     config.tile_width = tw;
     config.tile_height = 0;
     let (sheet_bytes, _, _) = compose_review_sheet_png(&tiles, &config)?;
+    ensure_output_parent_dir(output_png)?;
+    std::fs::write(output_png, sheet_bytes)?;
+    Ok(output_png.to_path_buf())
+}
+
+fn ensure_output_parent_dir(output_png: &Path) -> Result<(), MediaError> {
     if let Some(parent) = output_png.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(output_png, sheet_bytes)?;
-    Ok(output_png.to_path_buf())
+    Ok(())
+}
+
+fn resolve_scaled_canvas_dimensions(
+    canvas_width: u32,
+    canvas_height: u32,
+    max_width: Option<u32>,
+) -> (u32, u32) {
+    let cw = ensure_even(if canvas_width >= 2 {
+        canvas_width
+    } else {
+        1080
+    });
+    let ch = ensure_even(if canvas_height >= 2 {
+        canvas_height
+    } else {
+        1920
+    });
+    if let Some(mw) = max_width.filter(|&w| w >= 2 && w < cw) {
+        let target_w = ensure_even(mw);
+        let scaled_h = ((ch as f64) * (target_w as f64 / cw as f64)).round() as u32;
+        (target_w, ensure_even(scaled_h.max(2)))
+    } else {
+        (cw, ch)
+    }
+}
+
+fn run_ffmpeg_png_capture(
+    cmd: &mut Command,
+    output_png: &Path,
+    time_sec: Option<f64>,
+) -> Result<(), MediaError> {
+    let _ = std::fs::remove_file(output_png);
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(MediaError::ProcessFailed(
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ));
+    }
+
+    let valid_png = output_png
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0);
+    if !valid_png {
+        let msg = match time_sec {
+            Some(ts) => format!(
+                "ffmpeg exited 0 but failed to write non-empty PNG at '{}' (timestamp {ts:.3}s may exceed media duration)",
+                output_png.display()
+            ),
+            None => format!(
+                "ffmpeg exited 0 but failed to write non-empty PNG at '{}'",
+                output_png.display()
+            ),
+        };
+        return Err(MediaError::ProcessFailed(msg));
+    }
+
+    Ok(())
 }
 
 pub fn capture_graded_frame_png(
@@ -477,11 +539,7 @@ pub fn capture_graded_frame_png(
     if let Some(lp) = resolved_lut {
         validate_local_media_path(&lp.to_string_lossy())?;
     }
-    if let Some(parent) = output_png.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
+    ensure_output_parent_dir(output_png)?;
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-y", "-hide_banner", "-v", "error", "-ss"])
@@ -515,23 +573,7 @@ pub fn capture_graded_frame_png(
 
     cmd.args(["-frames:v", "1"]).arg(output_png);
 
-    let _ = std::fs::remove_file(output_png);
-    let out = cmd.output()?;
-    if !out.status.success() {
-        return Err(MediaError::ProcessFailed(
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        ));
-    }
-
-    let valid_png = output_png
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 0);
-    if !valid_png {
-        return Err(MediaError::ProcessFailed(format!(
-            "ffmpeg exited 0 but failed to write non-empty PNG at '{}' (timestamp {time_sec:.3}s may exceed media duration)",
-            output_png.display()
-        )));
-    }
+    run_ffmpeg_png_capture(&mut cmd, output_png, Some(time_sec))?;
 
     Ok(output_png.to_path_buf())
 }
@@ -556,29 +598,10 @@ pub fn capture_composited_frame_png(
     if let Some(lp) = opts.resolved_lut {
         validate_local_media_path(&lp.to_string_lossy())?;
     }
-    if let Some(parent) = output_png.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
+    ensure_output_parent_dir(output_png)?;
 
-    let canvas_w = ensure_even(if opts.canvas_width >= 2 {
-        opts.canvas_width
-    } else {
-        1080
-    });
-    let canvas_h = ensure_even(if opts.canvas_height >= 2 {
-        opts.canvas_height
-    } else {
-        1920
-    });
-    let (out_w, out_h) = if let Some(mw) = opts.max_width.filter(|&w| w >= 2 && w < canvas_w) {
-        let target_w = ensure_even(mw);
-        let scaled_h = ((canvas_h as f64) * (target_w as f64 / canvas_w as f64)).round() as u32;
-        (target_w, ensure_even(scaled_h.max(2)))
-    } else {
-        (canvas_w, canvas_h)
-    };
+    let (out_w, out_h) =
+        resolve_scaled_canvas_dimensions(opts.canvas_width, opts.canvas_height, opts.max_width);
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-y", "-hide_banner", "-v", "error"]);
@@ -611,23 +634,7 @@ pub fn capture_composited_frame_png(
     ])
     .arg(output_png);
 
-    let _ = std::fs::remove_file(output_png);
-    let out = cmd.output()?;
-    if !out.status.success() {
-        return Err(MediaError::ProcessFailed(
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        ));
-    }
-
-    let valid_png = output_png
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 0);
-    if !valid_png {
-        return Err(MediaError::ProcessFailed(format!(
-            "ffmpeg exited 0 but failed to write non-empty PNG at '{}' (timestamp {time_sec:.3}s may exceed media duration)",
-            output_png.display()
-        )));
-    }
+    run_ffmpeg_png_capture(&mut cmd, output_png, Some(time_sec))?;
 
     let (png_w, png_h) = read_png_dimensions(output_png)?;
     Ok((output_png.to_path_buf(), png_w, png_h))
@@ -684,11 +691,7 @@ pub fn capture_overlay_only_frame_png(
             "no rendered overlay PNGs available to composite".to_string(),
         ));
     }
-    if let Some(parent) = output_png.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
+    ensure_output_parent_dir(output_png)?;
 
     let Some(ffmpeg) = toolchain.ffmpeg_path.as_ref() else {
         // Graceful fallback if FFmpeg is unavailable: copy top-most overlay PNG directly (e.g. T1 over G1)
@@ -700,23 +703,7 @@ pub fn capture_overlay_only_frame_png(
         return Ok((output_png.to_path_buf(), png_w, png_h));
     };
 
-    let cw = ensure_even(if canvas_width >= 2 {
-        canvas_width
-    } else {
-        1080
-    });
-    let ch = ensure_even(if canvas_height >= 2 {
-        canvas_height
-    } else {
-        1920
-    });
-    let (out_w, out_h) = if let Some(mw) = max_width.filter(|&w| w >= 2 && w < cw) {
-        let target_w = ensure_even(mw);
-        let scaled_h = ((ch as f64) * (target_w as f64 / cw as f64)).round() as u32;
-        (target_w, ensure_even(scaled_h.max(2)))
-    } else {
-        (cw, ch)
-    };
+    let (out_w, out_h) = resolve_scaled_canvas_dimensions(canvas_width, canvas_height, max_width);
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-y", "-hide_banner", "-v", "error"]);
@@ -729,23 +716,7 @@ pub fn capture_overlay_only_frame_png(
     cmd.args(["-filter_complex", &fc, "-map", "[vfinal]", "-frames:v", "1"])
         .arg(output_png);
 
-    let _ = std::fs::remove_file(output_png);
-    let out = cmd.output()?;
-    if !out.status.success() {
-        return Err(MediaError::ProcessFailed(
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        ));
-    }
-
-    let valid_png = output_png
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 0);
-    if !valid_png {
-        return Err(MediaError::ProcessFailed(format!(
-            "ffmpeg exited 0 but failed to write non-empty PNG at '{}'",
-            output_png.display()
-        )));
-    }
+    run_ffmpeg_png_capture(&mut cmd, output_png, None)?;
 
     let (png_w, png_h) = read_png_dimensions(output_png)?;
     Ok((output_png.to_path_buf(), png_w, png_h))
@@ -3391,5 +3362,32 @@ esac
             leaked_count, 0,
             "failed look comparison render leaked solaris_looks_* temp directory"
         );
+    }
+
+    #[test]
+    fn resolve_scaled_canvas_dimensions_handles_fallbacks_and_scaling() {
+        for (cw, ch, max_w, expected) in [
+            (0, 1, None, (1080, 1920)),
+            (1081, 1921, None, (1080, 1920)),
+            (1080, 1920, Some(540), (540, 960)),
+            (1080, 1920, Some(541), (540, 960)),
+            (1080, 1920, Some(1), (1080, 1920)),
+            (1080, 1920, Some(1080), (1080, 1920)),
+            (1080, 1920, Some(2000), (1080, 1920)),
+            (10000, 4, Some(2), (2, 2)),
+        ] {
+            assert_eq!(resolve_scaled_canvas_dimensions(cw, ch, max_w), expected);
+        }
+    }
+
+    #[test]
+    fn ensure_output_parent_dir_creates_nested_dirs_and_allows_bare_filename() {
+        ensure_output_parent_dir(Path::new("frame.png")).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("solaris_parent_dir_{}", uuid::Uuid::new_v4()));
+        let _guard = TempDirGuard(root.clone());
+        let nested_png = root.join("a/b/c/frame.png");
+        ensure_output_parent_dir(&nested_png).unwrap();
+        assert!(nested_png.parent().unwrap().is_dir());
     }
 }
