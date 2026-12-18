@@ -15,6 +15,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use solaris_agent_runtime::{ModelAdvisor, OpenRouterClient, OpenRouterConfig, lint_gfx_html};
 use solaris_mcp_server::McpSessionStore;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, watch};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -42,6 +43,7 @@ pub const MAX_BRAND_FONT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 2;
 const DEFAULT_MAX_CONCURRENT_ANALYSIS: usize = 4;
 const DEFAULT_MAX_CONCURRENT_PROXIES: usize = 2;
+pub const DEFAULT_BATCH_RESOLVE_CONCURRENCY: usize = 6;
 const MAX_CONCURRENT_EXPORTS_LIMIT: usize = 16;
 const MAX_CONCURRENT_ANALYSIS_LIMIT: usize = 16;
 const MAX_CONCURRENT_PROXIES_LIMIT: usize = 8;
@@ -693,6 +695,97 @@ impl AppState {
         tokio::task::spawn_blocking(move || storage.resolve_readable_path(&raw_path))
             .await
             .map_err(|e| MediaError::StorageError(format!("storage task error: {e}")))?
+    }
+
+    pub async fn resolve_readable_paths_concurrent<I, S>(
+        &self,
+        raw_paths: I,
+        max_concurrency: usize,
+    ) -> HashMap<String, Result<PathBuf, MediaError>>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut seen = HashSet::new();
+        let mut unique_paths = Vec::new();
+        for raw in raw_paths {
+            let path = raw.into();
+            if seen.insert(path.clone()) {
+                unique_paths.push(path);
+            }
+        }
+
+        if unique_paths.is_empty() {
+            return HashMap::new();
+        }
+
+        if self.inner.storage.backend_kind() == "local_fs" || unique_paths.len() <= 1 {
+            let storage = self.inner.storage.clone();
+            let paths = Arc::new(unique_paths);
+            let paths_bg = Arc::clone(&paths);
+            return match tokio::task::spawn_blocking(move || {
+                let mut results = HashMap::with_capacity(paths_bg.len());
+                for path in paths_bg.iter() {
+                    let res = storage.resolve_readable_path(path);
+                    results.insert(path.clone(), res);
+                }
+                results
+            })
+            .await
+            {
+                Ok(results) => results,
+                Err(err) => {
+                    let msg = format!("storage task error: {err}");
+                    paths
+                        .iter()
+                        .map(|p| (p.clone(), Err(MediaError::StorageError(msg.clone()))))
+                        .collect()
+                }
+            };
+        }
+
+        let concurrency = if max_concurrency == 0 {
+            DEFAULT_BATCH_RESOLVE_CONCURRENCY
+        } else {
+            max_concurrency
+        }
+        .min(unique_paths.len());
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut join_set: JoinSet<(String, Result<PathBuf, MediaError>)> = JoinSet::new();
+
+        for path in unique_paths {
+            let storage = self.inner.storage.clone();
+            let sem = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _permit = match sem.acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return (
+                            path,
+                            Err(MediaError::StorageError(
+                                "storage resolution semaphore closed".to_string(),
+                            )),
+                        );
+                    }
+                };
+                let path_for_blocking = path.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    storage.resolve_readable_path(&path_for_blocking)
+                })
+                .await
+                .map_err(|e| MediaError::StorageError(format!("storage task error: {e}")))
+                .and_then(|inner| inner);
+                (path, res)
+            });
+        }
+
+        let mut results = HashMap::with_capacity(join_set.len());
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((path, res)) = joined {
+                results.insert(path, res);
+            }
+        }
+        results
     }
 
     pub async fn resolve_existing_readable_path_async(
