@@ -1,4 +1,10 @@
 import { brandTokensToCss, type GfxBrandTokens } from "./tokens.js";
+import {
+  GFX_HARNESS_CSP,
+  GFX_HARNESS_PRE_BODY_JS,
+  GFX_HARNESS_RESET_CSS,
+  GFX_HARNESS_SEEK_RUNTIME_JS,
+} from "./generatedHarnessAssets.js";
 
 export function escapeHtml(value: string): string {
   return value
@@ -131,6 +137,18 @@ function stripClosingStyleTags(css: string): string {
   return safe;
 }
 
+function escapeClosingScriptTags(raw: string): string {
+  return raw.replace(/<\/script/gi, "<\\/script");
+}
+
+interface GfxHarnessConfig {
+  duration: number;
+  initialTime: number;
+  enablePostMessageBridge: boolean;
+  preserveLastSeekOnReload: boolean;
+  fallbackToInitialOnNonFinite: boolean;
+}
+
 export interface BuildGfxDocOptions {
   htmlSource: string;
   props: Record<string, unknown>;
@@ -163,115 +181,40 @@ export function buildSandboxedGfxDocCore({
   const safeInitial = Math.max(0, Math.min(safeDuration, finiteInitial));
   const safeBundledFontsCss = stripClosingStyleTags(bundledFontsCss);
   const safeFontCss = stripClosingStyleTags(fontCss);
-  const safeGsapSource = gsapSource.replace(/<\/script/gi, "<\\/script");
+  const safeGsapSource = escapeClosingScriptTags(gsapSource);
+  const safePreBodyScript = escapeClosingScriptTags(GFX_HARNESS_PRE_BODY_JS);
+  const safeSeekRuntimeScript = escapeClosingScriptTags(GFX_HARNESS_SEEK_RUNTIME_JS);
+  const harnessConfig: GfxHarnessConfig = {
+    duration: safeDuration,
+    initialTime: safeInitial,
+    enablePostMessageBridge: true,
+    preserveLastSeekOnReload: true,
+    fallbackToInitialOnNonFinite: false,
+  };
+  const safeHarnessConfigJson = escapeClosingScriptTags(JSON.stringify(harnessConfig));
 
   return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
 <meta name="color-scheme" content="dark" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:;" />
+<meta http-equiv="Content-Security-Policy" content="${GFX_HARNESS_CSP}" />
 <style>
 ${safeBundledFontsCss}
 ${safeFontCss}
 ${cssTokens}
-* { box-sizing: border-box; margin: 0; padding: 0; }
-html, body {
-  color-scheme: dark;
-  width: 100%;
-  height: 100%;
-  background: transparent !important;
-  overflow: hidden;
-  display: grid;
-  place-items: center;
-  font-family: var(--brand-font-body);
-  color: var(--brand-ink);
-}
+${GFX_HARNESS_RESET_CSS}
 </style>
 <script>${safeGsapSource}</script>
 <script>
-(function() {
-  window.__solarisAutoTimelines = [];
-  window.__solarisScriptErrors = [];
-  window.addEventListener("error", function(ev) {
-    if (ev && ev.message) window.__solarisScriptErrors.push(String(ev.message));
-  });
-  if (window.gsap && typeof window.gsap.timeline === "function") {
-    const origTl = window.gsap.timeline.bind(window.gsap);
-    window.gsap.timeline = function() {
-      const tl = origTl.apply(this, arguments);
-      window.__solarisAutoTimelines.push(tl);
-      return tl;
-    };
-  }
-})();
+${safePreBodyScript}
 </script>
 </head>
 <body>
 ${bodyContent}
 <script>
-(function() {
-  const DURATION = ${safeDuration};
-  window.__solarisDuration = DURATION;
-  const authoredEl = document.querySelector("[data-duration]");
-  const authoredRaw = authoredEl ? parseFloat(authoredEl.getAttribute("data-duration") || "") : NaN;
-  const AUTHORED_DURATION = Number.isFinite(authoredRaw) && authoredRaw > 0.05 ? authoredRaw : DURATION;
-  const TIME_SCALE = DURATION > 0.05 ? AUTHORED_DURATION / DURATION : 1;
-  let lastSeekTime = ${safeInitial};
-  function seekAnimations(t) {
-    const raw = Number(t);
-    const clamped = Math.max(0, Math.min(DURATION, Number.isFinite(raw) ? raw : 0));
-    lastSeekTime = clamped;
-    const mappedT = Math.max(0, Math.min(AUTHORED_DURATION, clamped * TIME_SCALE));
-    const ms = mappedT * 1000;
-    if (typeof document.getAnimations === "function") {
-      for (const anim of document.getAnimations()) {
-        try {
-          anim.pause();
-          anim.currentTime = ms;
-        } catch (_) {}
-      }
-    }
-    if (window.gsap && window.gsap.globalTimeline && typeof window.gsap.globalTimeline.pause === "function") {
-      try {
-        window.gsap.globalTimeline.pause(mappedT, false);
-      } catch (_) {}
-    }
-    const seenTls = new Set();
-    const scrubTl = function(tl) {
-      if (!tl || seenTls.has(tl) || typeof tl.pause !== "function" || typeof tl.seek !== "function") return;
-      seenTls.add(tl);
-      tl.pause();
-      tl.seek(mappedT, false);
-    };
-    if (window.__timelines && typeof window.__timelines === "object") {
-      for (const tl of Object.values(window.__timelines)) scrubTl(tl);
-    }
-    if (Array.isArray(window.__solarisAutoTimelines)) {
-      for (const tl of window.__solarisAutoTimelines) scrubTl(tl);
-    }
-    if (typeof window.__solarisOnSeek === "function") {
-      window.__solarisOnSeek(mappedT, AUTHORED_DURATION);
-    }
-  }
-  window.__solarisSeek = seekAnimations;
-  window.addEventListener("message", function(ev) {
-    if (!ev || ev.source !== window.parent) return;
-    if (ev.data && ev.data.type === "solaris:seek") {
-      seekAnimations(ev.data.time);
-    }
-  });
-  seekAnimations(lastSeekTime);
-  document.addEventListener("DOMContentLoaded", function() {
-    seekAnimations(lastSeekTime);
-  });
-  window.addEventListener("load", function() {
-    seekAnimations(lastSeekTime);
-  });
-  if (window.parent && window.parent !== window) {
-    window.parent.postMessage({ type: "solaris:gfx-ready" }, "*");
-  }
-})();
+window.__solarisHarnessConfig = ${safeHarnessConfigJson};
+${safeSeekRuntimeScript}
 </script>
 </body>
 </html>`;

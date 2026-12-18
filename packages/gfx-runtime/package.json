@@ -24,9 +24,10 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test test/runtime.test.mjs"
+    "generate:harness": "node scripts/generate-harness-assets.mjs",
+    "build": "npm run generate:harness && tsc -p tsconfig.json",
+    "typecheck": "npm run generate:harness && tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/runtime.test.mjs"
   },
   "devDependencies": {
     "typescript": "^5.8.2"
