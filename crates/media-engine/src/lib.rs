@@ -11,9 +11,9 @@ pub mod storage;
 pub mod transcribe;
 
 pub use analyze::{
-    compute_peaks_from_f32_samples, detect_beats_from_f32_samples, detect_scene_cuts,
-    estimate_default_reframe, generate_llm_video_proxy, generate_proxy_with_encoders,
-    parse_ebur128_integrated_lufs, parse_scdet_stderr, probe_and_analyze_fast,
+    compute_peaks_from_f32_samples, detect_scene_cuts, estimate_default_reframe,
+    generate_llm_video_proxy, generate_proxy_with_encoders, parse_ebur128_integrated_lufs,
+    parse_scdet_stderr, probe_and_analyze_fast,
 };
 pub use error::MediaError;
 pub use export::{

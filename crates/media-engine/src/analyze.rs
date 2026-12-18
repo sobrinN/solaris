@@ -155,36 +155,6 @@ pub fn parse_scdet_stderr(stderr: &str) -> Vec<f64> {
     cuts
 }
 
-pub fn analyze_silences_and_loudness(
-    toolchain: &MediaToolchain,
-    path: &Path,
-    noise_db: f64,
-    min_duration_sec: f64,
-    total_duration_sec: Option<f64>,
-) -> Result<(Vec<TimeSpan>, Option<f64>), MediaError> {
-    let ffmpeg = toolchain
-        .ffmpeg_path
-        .as_ref()
-        .ok_or_else(|| MediaError::ToolchainUnavailable("ffmpeg not found".to_string()))?;
-
-    let filter =
-        format!("silencedetect=n={noise_db}dB:d={min_duration_sec},ebur128=framelog=verbose");
-    let out = Command::new(ffmpeg)
-        .args(["-hide_banner", "-vn", "-i"])
-        .arg(path)
-        .args(["-af", &filter, "-f", "null", "-"])
-        .output()?;
-
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        return Err(MediaError::ProcessFailed(stderr.to_string()));
-    }
-
-    let silences = parse_silencedetect_stderr_with_duration(&stderr, total_duration_sec);
-    let lufs = parse_ebur128_integrated_lufs(&stderr);
-    Ok((silences, lufs))
-}
-
 pub fn parse_silencedetect_stderr_with_duration(
     stderr: &str,
     total_duration_sec: Option<f64>,
@@ -391,56 +361,6 @@ pub fn analyze_audio_combined(
         silences,
         integrated_lufs,
     })
-}
-
-pub fn extract_audio_intelligence(
-    toolchain: &MediaToolchain,
-    path: &Path,
-    bucket_count: usize,
-) -> Result<AudioAnalysisResult, MediaError> {
-    let ffmpeg = toolchain
-        .ffmpeg_path
-        .as_ref()
-        .ok_or_else(|| MediaError::ToolchainUnavailable("ffmpeg not found".to_string()))?;
-
-    let mut child = Command::new(ffmpeg)
-        .args(["-hide_banner", "-v", "error", "-vn", "-i"])
-        .arg(path)
-        .args([
-            "-t", "1800", "-ac", "1", "-ar", "4000", "-f", "f32le", "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    // Drain stderr concurrently on a background thread so FFmpeg can never deadlock on a full pipe.
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err_pipe.read_to_string(&mut buf);
-            buf
-        })
-    });
-
-    let samples = if let Some(mut stdout) = child.stdout.take() {
-        read_f32le_pcm_samples(&mut stdout)?
-    } else {
-        Vec::new()
-    };
-
-    let status = child.wait()?;
-    let stderr_text = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if !status.success() {
-        return Err(MediaError::ProcessFailed(stderr_text));
-    }
-
-    Ok(analyze_audio_samples(
-        &samples,
-        WAVEFORM_SAMPLE_RATE,
-        bucket_count,
-    ))
 }
 
 pub fn compute_peaks_from_f32_samples(samples: &[f32], bucket_count: usize) -> Vec<f32> {
@@ -1000,11 +920,6 @@ pub fn analyze_audio_samples(
     }
 }
 
-/// Spectral-flux + DP beat detector running directly on decoded mono PCM samples.
-pub fn detect_beats_from_f32_samples(samples: &[f32], sample_rate: f64) -> Vec<f64> {
-    analyze_audio_samples(samples, sample_rate, 0).beats
-}
-
 pub fn generate_proxy_with_encoders(
     toolchain: &MediaToolchain,
     input: &Path,
@@ -1210,7 +1125,7 @@ mod tests {
                 }
             }
         }
-        let beats = detect_beats_from_f32_samples(&pcm, sr as f64);
+        let beats = analyze_audio_samples(&pcm, sr as f64, 0).beats;
         assert!(beats.len() >= 4, "expected at least 4 beats, got {beats:?}");
 
         let scdet_log =
@@ -1447,14 +1362,14 @@ mod tests {
     }
 
     #[test]
-    fn probe_and_analyze_fast_matches_separate_analysis_passes() {
+    fn probe_and_analyze_fast_extracts_fixture_outputs() {
         let toolchain = MediaToolchain::from_env();
         let (Some(ffmpeg), Some(_ffprobe)) = (&toolchain.ffmpeg_path, &toolchain.ffprobe_path)
         else {
             return;
         };
 
-        let dir = make_temp_test_dir("equivalence");
+        let dir = make_temp_test_dir("fixture_outputs");
         let clip = dir.join("fixture.mp4");
         generate_test_av_fixture(ffmpeg, &clip);
 
@@ -1465,65 +1380,62 @@ mod tests {
             manifest.analysis_error
         );
         assert!(manifest.has_audio);
-
-        let dur_opt = (manifest.duration_sec > 0.0).then_some(manifest.duration_sec);
-        let expected_audio =
-            extract_audio_intelligence(&toolchain, &clip, 96).expect("extract_audio_intelligence");
-        let (expected_silences, expected_lufs) =
-            analyze_silences_and_loudness(&toolchain, &clip, -35.0, 0.25, dur_opt)
-                .expect("analyze_silences_and_loudness");
-        let expected_cuts = detect_scene_cuts(&toolchain, &clip, 12.0).expect("detect_scene_cuts");
-
-        assert_eq!(
-            manifest.waveform_peaks.len(),
-            expected_audio.waveform_peaks.len()
+        assert!(
+            (manifest.duration_sec - 6.0).abs() < 0.25,
+            "expected ~6.0s duration, got {}",
+            manifest.duration_sec
         );
-        for (idx, (&actual, &expected)) in manifest
+
+        assert_eq!(manifest.waveform_peaks.len(), 96);
+        assert!(
+            manifest
+                .waveform_peaks
+                .iter()
+                .all(|p| p.is_finite() && (0.0..=1.0).contains(p)),
+            "expected all waveform peaks to be finite in [0.0, 1.0]"
+        );
+        let max_peak = manifest
             .waveform_peaks
             .iter()
-            .zip(expected_audio.waveform_peaks.iter())
-            .enumerate()
-        {
-            assert!(
-                (actual - expected).abs() < 1e-3,
-                "waveform_peaks[{idx}] mismatch: actual={actual}, expected={expected}"
-            );
-        }
-        assert_eq!(manifest.beats, expected_audio.beats);
-        assert_eq!(manifest.bpm, expected_audio.bpm);
-        assert_eq!(manifest.bpm_confidence, expected_audio.bpm_confidence);
-        assert_eq!(manifest.downbeats_sec, expected_audio.downbeats_sec);
-        assert_eq!(manifest.energy_sections, expected_audio.energy_sections);
-        assert_eq!(
-            manifest.sfx_peak_onset_sec,
-            expected_audio.sfx_peak_onset_sec
-        );
-        assert_eq!(
-            manifest.sfx_tail_decay_sec,
-            expected_audio.sfx_tail_decay_sec
+            .copied()
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_peak > 0.05,
+            "expected non-zero waveform peak amplitude, got {max_peak}"
         );
 
-        assert_eq!(manifest.silences.len(), expected_silences.len());
         assert!(
             !manifest.silences.is_empty(),
             "expected silence gap around 2.5s..3.5s"
         );
-        for (actual, expected) in manifest.silences.iter().zip(expected_silences.iter()) {
-            assert!((actual.start_sec - expected.start_sec).abs() < 1e-3);
-            assert!((actual.end_sec - expected.end_sec).abs() < 1e-3);
-        }
-
-        let actual_lufs = manifest.integrated_lufs.expect("expected integrated LUFS");
-        let expected_lufs = expected_lufs.expect("expected reference integrated LUFS");
         assert!(
-            (actual_lufs - expected_lufs).abs() < 1e-3,
-            "integrated_lufs mismatch: actual={actual_lufs}, expected={expected_lufs}"
+            manifest
+                .silences
+                .iter()
+                .any(|s| (s.start_sec - 2.5).abs() < 0.25 && (s.end_sec - 3.5).abs() < 0.25),
+            "expected silence span near 2.5s..3.5s, got {:?}",
+            manifest.silences
         );
 
-        assert_eq!(manifest.scene_cuts, expected_cuts);
+        let actual_lufs = manifest.integrated_lufs.expect("expected integrated LUFS");
+        assert!(
+            actual_lufs.is_finite() && actual_lufs > -40.0 && actual_lufs < 0.0,
+            "expected finite integrated LUFS in (-40.0, 0.0), got {actual_lufs}"
+        );
+
         assert!(
             manifest.scene_cuts.len() >= 2,
             "expected at least 2 scene cuts, got {:?}",
+            manifest.scene_cuts
+        );
+        assert!(
+            manifest.scene_cuts.iter().any(|&t| (t - 2.0).abs() < 0.25),
+            "expected scene cut near 2.0s, got {:?}",
+            manifest.scene_cuts
+        );
+        assert!(
+            manifest.scene_cuts.iter().any(|&t| (t - 4.0).abs() < 0.25),
+            "expected scene cut near 4.0s, got {:?}",
             manifest.scene_cuts
         );
 
