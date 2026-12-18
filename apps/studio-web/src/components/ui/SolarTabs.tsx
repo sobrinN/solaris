@@ -65,9 +65,9 @@ export function SolarTabs<T extends string = string>({
   );
 
   return (
-    <SolarTabsContext.Provider value={contextValue}>
+    <SolarTabsContext value={contextValue}>
       {children}
-    </SolarTabsContext.Provider>
+    </SolarTabsContext>
   );
 }
 

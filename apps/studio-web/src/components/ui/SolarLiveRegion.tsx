@@ -247,16 +247,16 @@ export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
   );
 
   return (
-    <LiveSinkRegistryContext.Provider value={registryValue}>
-      <LiveAnnouncerContext.Provider value={value}>
+    <LiveSinkRegistryContext value={registryValue}>
+      <LiveAnnouncerContext value={value}>
         {children}
         <LiveAnnouncerRegions
           scope="root"
           politeText={politeText}
           assertiveText={assertiveText}
         />
-      </LiveAnnouncerContext.Provider>
-    </LiveSinkRegistryContext.Provider>
+      </LiveAnnouncerContext>
+    </LiveSinkRegistryContext>
   );
 }
 
