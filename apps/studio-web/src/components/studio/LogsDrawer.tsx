@@ -195,10 +195,11 @@ function LogsDrawerContent({ logStore, onClear, onClose }: LogsDrawerContentProp
               <SolarToggleButton
                 key={key}
                 active={filter === key}
+                accentTone="orange"
                 onClick={() => setFilter(key)}
                 className={`rounded-full px-2.5 py-1 text-2xs font-medium transition-colors motion-reduce:transition-none ${
                   filter === key
-                    ? "bg-laranja-criacao/25 text-areia border border-laranja-criacao/50"
+                    ? "bg-laranja-criacao/25 text-areia"
                     : "border border-transparent text-areia/65 hover:text-areia"
                 }`}
               >

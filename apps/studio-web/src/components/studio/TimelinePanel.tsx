@@ -34,6 +34,7 @@ import {
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
+import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 import {
   DEFAULT_TARGET_TRACKS,
@@ -114,13 +115,13 @@ const TRACK_STRIP_COLORS: Record<TrackKind, string> = {
 };
 
 const TRACK_CLIP_TINTS: Record<TrackKind, string> = {
-  text: "bg-track-t1/[0.16] border-track-t1/40 hover:border-track-t1/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  gfx: "bg-track-g1/[0.16] border-track-g1/40 hover:border-track-g1/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  b_roll: "bg-track-v2/[0.16] border-track-v2/40 hover:border-track-v2/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  a_roll: "bg-track-v1/[0.16] border-track-v1/40 hover:border-track-v1/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  grade: "bg-track-fx/[0.18] border-track-fx/45 hover:border-track-fx/75 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  voice: "bg-track-a1/[0.16] border-track-a1/40 hover:border-track-a1/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  music: "bg-track-a2/[0.16] border-track-a2/40 hover:border-track-a2/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  text: "bg-track-t1/[0.16] border-border-track-t1 hover:border-track-t1 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  gfx: "bg-track-g1/[0.16] border-border-track-g1 hover:border-track-g1 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  b_roll: "bg-track-v2/[0.16] border-border-track-v2 hover:border-track-v2 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  a_roll: "bg-track-v1/[0.16] border-border-track-v1 hover:border-track-v1 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  grade: "bg-track-fx/[0.18] border-border-track-fx hover:border-track-fx shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  voice: "bg-track-a1/[0.16] border-border-track-a1 hover:border-track-a1 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  music: "bg-track-a2/[0.16] border-border-track-a2 hover:border-track-a2 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
 };
 
 const TRACK_WAVEFORM_COLORS: Record<TrackKind, string> = {
@@ -145,7 +146,7 @@ function getTrackWaveformColor(track: Track): string {
 
 function getTrackClipTint(track: Track): string {
   if (track.id === "t2") {
-    return "bg-track-t2/[0.16] border-track-t2/40 hover:border-track-t2/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]";
+    return "bg-track-t2/[0.16] border-border-track-t2 hover:border-track-t2 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]";
   }
   return TRACK_CLIP_TINTS[track.kind];
 }
@@ -761,20 +762,20 @@ export const TimelinePanel = memo(function TimelinePanel({
         </FluidBarGroup>
 
         <FluidBarGroup className="gap-x-2 gap-y-1.5 text-caption text-areia/60">
-          <button
-            type="button"
+          <SolarToggleButton
+            active={snapEnabled}
+            accentTone="gold"
             onClick={() => setSnapEnabled((v) => !v)}
-            aria-pressed={snapEnabled}
             title={snapEnabled ? "Snapping enabled (0.1s grid)" : "Snapping disabled"}
             className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
               snapEnabled
-                ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
+                ? "bg-amarelo-ideias/12 text-amarelo-ideias"
                 : "border-border-control bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
             }`}
           >
             <Magnet className="h-3 w-3 shrink-0" />
             <span className="hidden sm:inline">Snap</span>
-          </button>
+          </SolarToggleButton>
 
           <div className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/65 px-0.5 py-0">
             <CompactIconButton
@@ -848,10 +849,10 @@ export const TimelinePanel = memo(function TimelinePanel({
           )}
 
           {onToggleSingleKeyShortcuts && (
-            <button
-              type="button"
+            <SolarToggleButton
+              active={singleKeyShortcuts}
+              accentTone="gold"
               onClick={onToggleSingleKeyShortcuts}
-              aria-pressed={singleKeyShortcuts}
               aria-label={
                 singleKeyShortcuts
                   ? "Single-key S split shortcut enabled (off by default); Ctrl/Cmd+Shift+S also splits"
@@ -864,13 +865,13 @@ export const TimelinePanel = memo(function TimelinePanel({
               }
               className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
                 singleKeyShortcuts
-                  ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
+                  ? "bg-amarelo-ideias/12 text-amarelo-ideias"
                   : "border-areia/12 bg-void/65 text-areia/70 hover:bg-accent hover:text-areia"
               }`}
             >
               <Keyboard className="h-3 w-3 shrink-0" />
               <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "⌘⇧S"}</span>
-            </button>
+            </SolarToggleButton>
           )}
         </FluidBarGroup>
       </FluidBar>
