@@ -19,7 +19,7 @@ export interface SolarNumericInputProps
 const DENSITY_CLASSES: Record<SolarNumericInputDensity, string> = {
   default: "rounded-lg bg-carbono py-1 text-caption",
   compact:
-    "solaris-target-24 h-6 rounded bg-carbono/90 text-right text-3xs [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none",
+    "solaris-target-24 min-h-6 rounded bg-carbono/90 py-0.5 text-right text-3xs leading-tight [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none",
 };
 
 /**

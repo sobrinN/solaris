@@ -8,6 +8,7 @@ import {
   formatVectorscopeAriaLabel,
   formatWaveformAriaLabel,
 } from "../../lib/studioAccessibility";
+import { FluidBar } from "../ui/FluidBar";
 import {
   WAVEFORM_PAD_L,
   WAVEFORM_PAD_R,
@@ -300,18 +301,18 @@ export const BroadcastScopes = memo(function BroadcastScopes({
     <SolarPane
       as="aside"
       data-cursor-anchor="scopes.panel"
-      className="solaris-panel flex h-full min-h-0 flex-col overflow-hidden rounded-xl"
+      className="@container solaris-panel flex h-full min-h-0 flex-col overflow-hidden rounded-xl"
     >
       {({ headingId }) => (
         <>
-      {/* Unified h-9 Header */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-areia/[0.08] px-2.5">
-        <div className="flex items-center gap-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/75">
-          <Activity className="h-3 w-3 text-amarelo-ideias" aria-hidden="true" />
+      {/* Fluid Panel Header */}
+      <FluidBar size="panel" className="border-b border-areia/[0.08]">
+        <div className="flex min-w-0 items-center gap-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/75">
+          <Activity className="h-3 w-3 shrink-0 text-amarelo-ideias" aria-hidden="true" />
           <h2 id={headingId}>Scopes</h2>
         </div>
         <span
-          className={`tabular-nums rounded-full border px-2 py-0.5 text-3xs font-semibold uppercase tracking-wider ${
+          className={`tabular-nums rounded-full border px-2 py-0.5 text-3xs leading-tight font-semibold uppercase tracking-wider ${
             hasLiveFrame
               ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
               : "border-areia/12 bg-void/70 text-areia/55"
@@ -320,17 +321,17 @@ export const BroadcastScopes = memo(function BroadcastScopes({
         >
           {hasLiveFrame ? "LIVE" : "REC.709"}
         </span>
-      </div>
+      </FluidBar>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
+      <div className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
         <SolarSection
           title="Waveform · Luma"
-          titleClassName="truncate"
-          headerClassName="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55"
+          titleClassName="break-words"
+          headerClassName="flex shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5 px-0.5 text-3xs leading-tight font-semibold uppercase tracking-[0.1em] text-areia/55"
           actions={<span className="tabular-nums text-text-muted">IRE</span>}
-          className="flex min-h-0 flex-1 flex-col gap-1"
+          className="flex min-h-[6rem] flex-1 flex-col gap-1"
         >
-          <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95">
+          <div className="min-h-[3.5rem] flex-1 overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95">
             <canvas
               ref={waveRef}
               width={320}
@@ -344,19 +345,19 @@ export const BroadcastScopes = memo(function BroadcastScopes({
 
         <SolarSection
           title="Vectorscope"
-          titleClassName="truncate"
-          headerClassName="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55"
+          titleClassName="break-words"
+          headerClassName="flex shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5 px-0.5 text-3xs leading-tight font-semibold uppercase tracking-[0.08em] text-areia/55"
           actions={
             <span
-              className="shrink-0 text-amarelo-ideias/80"
+              className="text-amarelo-ideias/80"
               title="Rec.709 Cb/Cr with 123° Skin-Tone I-Line"
             >
               123° Skin
             </span>
           }
-          className="flex min-h-0 flex-1 flex-col gap-1"
+          className="flex min-h-[6.5rem] flex-1 flex-col gap-1"
         >
-          <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95 p-1">
+          <div className="flex min-h-[4rem] flex-1 items-center justify-center overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95 p-1">
             <canvas
               ref={vecRef}
               width={200}
@@ -371,17 +372,19 @@ export const BroadcastScopes = memo(function BroadcastScopes({
         <SolarSection
           data-cursor-anchor="audio.mixer"
           title="Loudness"
-          headerClassName="flex items-center justify-between text-3xs font-semibold uppercase tracking-[0.14em] text-areia/60"
+          headerClassName="flex flex-wrap items-center justify-between gap-1 text-3xs leading-tight font-semibold uppercase tracking-[0.14em] text-areia/60"
           actions={
-            <span className="tabular-nums rounded-full border border-amarelo-ideias/30 bg-amarelo-ideias/10 px-1.5 py-0.5 text-3xs font-semibold text-amarelo-ideias">
+            <span className="tabular-nums rounded-full border border-amarelo-ideias/30 bg-amarelo-ideias/10 px-1.5 py-0.5 text-3xs leading-tight font-semibold text-amarelo-ideias">
               {lufsText}
             </span>
           }
           className="shrink-0 space-y-1.5 rounded-lg border border-areia/[0.08] bg-void/85 p-2"
         >
           <div className="space-y-1.5 text-3xs text-areia/70">
-            <div className="flex items-center gap-2">
-              <span className="w-9 font-medium tracking-wider text-areia/55">VOICE</span>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="shrink-0 font-medium tracking-wider text-areia/55 @[11rem]:w-9">
+                VOICE
+              </span>
               <div
                 role="meter"
                 aria-label="Voice loudness level"
@@ -389,7 +392,7 @@ export const BroadcastScopes = memo(function BroadcastScopes({
                 aria-valuemax={100}
                 aria-valuenow={clampedVoice}
                 aria-valuetext={formatLoudnessMeterText(clampedVoice, lufsText)}
-                className="relative h-2 flex-1 overflow-hidden rounded-full bg-grafite"
+                className="relative h-2 min-w-[4rem] flex-1 overflow-hidden rounded-full bg-grafite"
               >
                 <div
                   className="h-full origin-left rounded-full bg-track-a1 transition-transform duration-150 motion-reduce:transition-none"
@@ -402,8 +405,10 @@ export const BroadcastScopes = memo(function BroadcastScopes({
                 />
               </div>
             </div>
-            <div className="flex items-center gap-2">
-              <span className="w-9 font-medium tracking-wider text-areia/55">MUSIC</span>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="shrink-0 font-medium tracking-wider text-areia/55 @[11rem]:w-9">
+                MUSIC
+              </span>
               <div
                 role="meter"
                 aria-label="Music loudness level"
@@ -411,7 +416,7 @@ export const BroadcastScopes = memo(function BroadcastScopes({
                 aria-valuemax={100}
                 aria-valuenow={clampedMusic}
                 aria-valuetext={formatLoudnessMeterText(clampedMusic, lufsText)}
-                className="relative h-2 flex-1 overflow-hidden rounded-full bg-grafite"
+                className="relative h-2 min-w-[4rem] flex-1 overflow-hidden rounded-full bg-grafite"
               >
                 <div
                   className="h-full origin-left rounded-full bg-track-a2 transition-transform duration-150 motion-reduce:transition-none"
@@ -425,12 +430,12 @@ export const BroadcastScopes = memo(function BroadcastScopes({
               </div>
             </div>
           </div>
-          <div className="relative ml-11 h-2.5 tabular-nums text-4xs text-text-muted">
-            <span className="absolute left-0">-36</span>
-            <span className="absolute left-[33.3%] -translate-x-1/2">-24</span>
-            <span className="absolute left-[61.1%] -translate-x-1/2 font-semibold text-amarelo-ideias/85">-14</span>
-            <span className="absolute left-[83.3%] -translate-x-1/2">-6</span>
-            <span className="absolute right-0">0dB</span>
+          <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5 tabular-nums text-4xs leading-tight text-text-muted @[11rem]:pl-11">
+            <span>-36</span>
+            <span>-24</span>
+            <span className="font-semibold text-amarelo-ideias/85">-14</span>
+            <span>-6</span>
+            <span>0dB</span>
           </div>
         </SolarSection>
       </div>

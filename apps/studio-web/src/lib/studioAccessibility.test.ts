@@ -322,9 +322,9 @@ describe("SolarPane, SolarSection, and clip Mute toggle contracts (WCAG 1.3.1, 2
     assert.match(source, /<SolarPane\b[\s\S]*?as="section"/);
     assert.match(
       source,
-      /<h2\b[\s\S]*?id=\{headingId\}[\s\S]*?sr-only @\[345px\]:not-sr-only @\[345px\]:inline/,
+      /<h2\b[\s\S]*?id=\{headingId\}[\s\S]*?sr-only @\[21\.5rem\]:not-sr-only @\[21\.5rem\]:inline/,
     );
-    assert.doesNotMatch(source, /hidden\s+truncate\s+@\[345px\]:inline/);
+    assert.doesNotMatch(source, /hidden\s+(?:truncate\s+)?@\[(?:345px|21\.5rem)\]:inline/);
   });
 
   it("adopts SolarPane on center monitor, BroadcastScopes, BatchInspector, and h3 on MediaBinPanel", () => {
@@ -334,7 +334,7 @@ describe("SolarPane, SolarSection, and clip Mute toggle contracts (WCAG 1.3.1, 2
       /<SolarPane\b[\s\S]*?data-cursor-anchor="program\.stage"/,
     );
     assert.match(workspace, /<h2 id=\{headingId\} className="sr-only">\s*Source Monitor/);
-    assert.match(workspace, /<h2 id=\{headingId\} className="truncate">Preview<\/h2>/);
+    assert.match(workspace, /<h2 id=\{headingId\}>Preview<\/h2>/);
 
     const scopes = readSrc("components", "studio", "BroadcastScopes.tsx");
     assert.match(scopes, /<SolarPane\b[\s\S]*?data-cursor-anchor="scopes\.panel"/);
