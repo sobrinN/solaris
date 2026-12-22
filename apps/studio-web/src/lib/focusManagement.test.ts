@@ -294,4 +294,97 @@ describe("focusManagement", () => {
       [],
     );
   });
+
+  it("restoreFocusAfterRemoval follows post-delete project row neighbor fallback order (next -> prev -> rename -> panel)", () => {
+    const nextRow = new MockElement();
+    const prevRow = new MockElement();
+    const renameTrigger = new MockElement();
+    const panel = new MockElement({ attrs: { tabindex: "-1" }, tabIndex: -1 });
+
+    // Deleting a middle row prefers the next row select button.
+    const fromMiddle = restoreFocusAfterRemoval([
+      () => nextRow as unknown as HTMLElement,
+      () => prevRow as unknown as HTMLElement,
+      () => renameTrigger as unknown as HTMLElement,
+      () => panel as unknown as HTMLElement,
+    ]);
+    assert.equal(fromMiddle, nextRow as unknown as HTMLElement);
+    assert.equal(nextRow.focused, true);
+    assert.equal(prevRow.focused, false);
+
+    // Deleting the last row (no next row) falls back to the previous row select button.
+    const fromLast = restoreFocusAfterRemoval([
+      null,
+      () => prevRow as unknown as HTMLElement,
+      () => renameTrigger as unknown as HTMLElement,
+      () => panel as unknown as HTMLElement,
+    ]);
+    assert.equal(fromLast, prevRow as unknown as HTMLElement);
+    assert.equal(prevRow.focused, true);
+    assert.equal(renameTrigger.focused, false);
+
+    // When neither neighbor row is connected, falls back to renameTrigger.
+    const detachedRow = new MockElement({ connected: false });
+    const fromSingle = restoreFocusAfterRemoval([
+      () => detachedRow as unknown as HTMLElement,
+      null,
+      () => renameTrigger as unknown as HTMLElement,
+      () => panel as unknown as HTMLElement,
+    ]);
+    assert.equal(fromSingle, renameTrigger as unknown as HTMLElement);
+    assert.equal(renameTrigger.focused, true);
+    assert.equal(panel.focused, false);
+
+    // When renameTrigger is also unavailable/disabled, falls back to the panel container.
+    const disabledRename = new MockElement({ attrs: { disabled: "" } });
+    const fromEmpty = restoreFocusAfterRemoval([
+      null,
+      null,
+      () => disabledRename as unknown as HTMLElement,
+      () => panel as unknown as HTMLElement,
+    ]);
+    assert.equal(fromEmpty, panel as unknown as HTMLElement);
+    assert.equal(panel.focused, true);
+  });
+
+  it("shouldTransferFocusAfterRemoval allows focus handoff when an async control disables or unmounts, but blocks stealing focus if the user tabbed elsewhere", () => {
+    const body = new MockElement();
+    const docEl = new MockElement();
+    const renameInput = new MockElement({ connected: true });
+    const newProjectBtn = new MockElement({ connected: true });
+
+    const makeDoc = (activeElement: MockElement | null): RemovalFocusDocument => ({
+      activeElement: activeElement as unknown as Element | null,
+      body: body as unknown as Element,
+      documentElement: docEl as unknown as Element,
+    });
+
+    // Control remained focused through a fast/no-op transition -> allow transfer.
+    assert.equal(
+      shouldTransferFocusAfterRemoval(
+        renameInput as unknown as HTMLElement,
+        makeDoc(renameInput),
+      ),
+      true,
+    );
+
+    // Control became disabled/unmounted during async request and browser reset focus to body -> allow transfer.
+    renameInput.isConnected = false;
+    assert.equal(
+      shouldTransferFocusAfterRemoval(
+        renameInput as unknown as HTMLElement,
+        makeDoc(body),
+      ),
+      true,
+    );
+
+    // User tabbed away to another connected control while async request was in flight -> do NOT steal focus.
+    assert.equal(
+      shouldTransferFocusAfterRemoval(
+        renameInput as unknown as HTMLElement,
+        makeDoc(newProjectBtn),
+      ),
+      false,
+    );
+  });
 });
