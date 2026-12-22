@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
@@ -25,8 +25,10 @@ use solaris_core_ir::{
     TimelineCommand, load_project, save_project_atomic, starter_code_assets,
 };
 use solaris_media_engine::{
-    AssetStorage, BrandFontData, LocalFsStorage, MediaError, MediaToolchain, S3Storage,
-    S3StorageConfig, ToolchainCapabilities,
+    AssetStorage, BrandFontData, CdpAuditSessionPool, CdpAuditSessionPoolConfig,
+    DEFAULT_CDP_AUDIT_IDLE_TTL_SECS, DEFAULT_CDP_AUDIT_POOL_MAX_SESSIONS_CAP, LocalFsStorage,
+    MAX_CDP_AUDIT_POOL_SESSIONS, MediaError, MediaToolchain, S3Storage, S3StorageConfig,
+    ToolchainCapabilities,
 };
 
 const MAX_EPHEMERAL_TOKENS: usize = 256;
@@ -47,6 +49,7 @@ pub const DEFAULT_BATCH_RESOLVE_CONCURRENCY: usize = 6;
 const MAX_CONCURRENT_EXPORTS_LIMIT: usize = 16;
 const MAX_CONCURRENT_ANALYSIS_LIMIT: usize = 16;
 const MAX_CONCURRENT_PROXIES_LIMIT: usize = 8;
+const MAX_GFX_AUDIT_IDLE_TTL_SECS: usize = 3600;
 const AGENT_CREDENTIALS_FILE: &str = "agent_credentials.json";
 const DISMISSED_STARTERS_FILE: &str = ".dismissed_starters.json";
 const MAX_BATCH_COMMANDS: usize = 256;
@@ -58,6 +61,13 @@ fn parse_concurrency_limit(raw: Option<&str>, default: usize, max: usize) -> usi
         .filter(|&n| n > 0)
         .map(|n| n.min(max))
         .unwrap_or(default)
+}
+
+fn default_max_concurrent_gfx_audits() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, DEFAULT_CDP_AUDIT_POOL_MAX_SESSIONS_CAP)
 }
 
 fn load_dismissed_starters(assets_dir: &Path) -> (HashSet<String>, Option<String>) {
@@ -403,6 +413,8 @@ pub struct AppStateInner {
     pub export_semaphore: Arc<Semaphore>,
     pub analysis_semaphore: Arc<Semaphore>,
     pub proxy_semaphore: Arc<Semaphore>,
+    pub cdp_audit_pool: Arc<CdpAuditSessionPool>,
+    cdp_audit_reaper_started: AtomicBool,
     pub shutdown: CancellationToken,
     pub storage: Arc<dyn AssetStorage>,
     pub toolchain: MediaToolchain,
@@ -435,11 +447,31 @@ impl AppState {
             DEFAULT_MAX_CONCURRENT_PROXIES,
             MAX_CONCURRENT_PROXIES_LIMIT,
         );
+        let max_concurrent_gfx_audits = parse_concurrency_limit(
+            std::env::var("SOLARIS_MAX_CONCURRENT_GFX_AUDITS")
+                .ok()
+                .as_deref(),
+            default_max_concurrent_gfx_audits(),
+            MAX_CDP_AUDIT_POOL_SESSIONS,
+        );
+        let gfx_audit_idle_ttl_secs = parse_concurrency_limit(
+            std::env::var("SOLARIS_GFX_AUDIT_IDLE_TTL_SECS")
+                .ok()
+                .as_deref(),
+            DEFAULT_CDP_AUDIT_IDLE_TTL_SECS as usize,
+            MAX_GFX_AUDIT_IDLE_TTL_SECS,
+        ) as u64;
+        let cdp_audit_pool_config = CdpAuditSessionPoolConfig {
+            max_sessions: max_concurrent_gfx_audits,
+            idle_ttl: std::time::Duration::from_secs(gfx_audit_idle_ttl_secs),
+            ..CdpAuditSessionPoolConfig::default()
+        };
         Self::initialize_inner(
             config,
             toolchain,
             max_concurrent_analysis,
             max_concurrent_proxies,
+            cdp_audit_pool_config,
         )
     }
 
@@ -455,6 +487,22 @@ impl AppState {
             toolchain,
             max_concurrent_analysis.clamp(1, MAX_CONCURRENT_ANALYSIS_LIMIT),
             max_concurrent_proxies.clamp(1, MAX_CONCURRENT_PROXIES_LIMIT),
+            CdpAuditSessionPoolConfig::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_with_cdp_audit_pool_config(
+        config: &ServerConfig,
+        toolchain: MediaToolchain,
+        cdp_audit_pool_config: CdpAuditSessionPoolConfig,
+    ) -> std::io::Result<Self> {
+        Self::initialize_inner(
+            config,
+            toolchain,
+            DEFAULT_MAX_CONCURRENT_ANALYSIS,
+            DEFAULT_MAX_CONCURRENT_PROXIES,
+            cdp_audit_pool_config,
         )
     }
 
@@ -463,6 +511,7 @@ impl AppState {
         toolchain: MediaToolchain,
         max_concurrent_analysis: usize,
         max_concurrent_proxies: usize,
+        cdp_audit_pool_config: CdpAuditSessionPoolConfig,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(&config.workspace_dir)?;
         let workspace_dir = fs::canonicalize(&config.workspace_dir)
@@ -620,6 +669,12 @@ impl AppState {
             MAX_CONCURRENT_EXPORTS_LIMIT,
         );
 
+        let shutdown = CancellationToken::new();
+        let cdp_audit_pool = Arc::new(CdpAuditSessionPool::new(
+            cdp_audit_pool_config,
+            shutdown.clone(),
+        ));
+
         let state = Self {
             inner: Arc::new(AppStateInner {
                 workspace_dir,
@@ -653,7 +708,9 @@ impl AppState {
                 export_semaphore: Arc::new(Semaphore::new(max_concurrent_exports)),
                 analysis_semaphore: Arc::new(Semaphore::new(max_concurrent_analysis)),
                 proxy_semaphore: Arc::new(Semaphore::new(max_concurrent_proxies)),
-                shutdown: CancellationToken::new(),
+                cdp_audit_pool,
+                cdp_audit_reaper_started: AtomicBool::new(false),
+                shutdown,
                 storage,
                 toolchain,
                 capabilities,
@@ -684,7 +741,22 @@ impl AppState {
                 details: None,
             });
         }
+        state.ensure_cdp_audit_reaper_started();
         Ok(state)
+    }
+
+    pub(crate) fn ensure_cdp_audit_reaper_started(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self
+            .inner
+            .cdp_audit_reaper_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            drop(self.inner.cdp_audit_pool.spawn_reaper());
+        }
     }
 
     pub async fn resolve_readable_path_async(
@@ -867,6 +939,7 @@ impl AppState {
                 tok.cancel();
             }
         }
+        let _ = self.inner.cdp_audit_pool.drain_async().await;
     }
 
     pub async fn wait_for_background_tasks(&self, timeout: std::time::Duration) {
