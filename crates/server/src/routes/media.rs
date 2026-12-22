@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +20,10 @@ use solaris_core_ir::{
 };
 use solaris_media_engine::{generate_proxy_with_encoders, probe_and_analyze_fast};
 
-use crate::state::{AppState, map_core_error, map_storage_error, validate_safe_id};
+use crate::state::{
+    AppState, DEFAULT_BATCH_RESOLVE_CONCURRENCY, DEFAULT_BATCH_SYNC_CONCURRENCY, map_core_error,
+    map_storage_error, validate_safe_id,
+};
 
 pub(crate) const MAX_JSON_IMPORT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap for non-multipart JSON body
 
@@ -177,6 +181,14 @@ pub(crate) async fn ingest_media_request(
                 .await
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
+        struct StagedMultipartFile {
+            id: String,
+            name: String,
+            rel_key: String,
+            local_path: PathBuf,
+        }
+
+        let mut staged_files: Vec<StagedMultipartFile> = Vec::new();
         while let Some(field) = multipart
             .next_field()
             .await
@@ -202,21 +214,29 @@ pub(crate) async fn ingest_media_request(
                 stream_multipart_field_to_workspace(&state.inner.workspace_dir, &rel_key, field)
                     .await?;
             upload_guard.push(saved_path.clone());
-
-            let storage = state.inner.storage.clone();
-            let rel_clone = rel_key.clone();
-            let local_clone = saved_path.clone();
-            let synced_path =
-                tokio::task::spawn_blocking(move || storage.sync_file(&rel_clone, &local_clone))
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            items.push(IngestedMediaItem {
+            staged_files.push(StagedMultipartFile {
                 id: item_id,
                 name: safe_name,
-                stored_path: synced_path,
+                rel_key,
                 local_path: saved_path,
+            });
+        }
+
+        let sync_inputs: Vec<(String, PathBuf)> = staged_files
+            .iter()
+            .map(|f| (f.rel_key.clone(), f.local_path.clone()))
+            .collect();
+        let synced_paths = state
+            .sync_files_concurrent(sync_inputs, DEFAULT_BATCH_SYNC_CONCURRENCY)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        for (staged, synced_path) in staged_files.into_iter().zip(synced_paths) {
+            items.push(IngestedMediaItem {
+                id: staged.id,
+                name: staged.name,
+                stored_path: synced_path,
+                local_path: staged.local_path,
                 role_hint: None,
             });
         }
@@ -240,11 +260,27 @@ pub(crate) async fn ingest_media_request(
             metadata = body.notes;
         }
 
+        let resolved_paths: HashMap<String, Result<PathBuf, (StatusCode, String)>> = state
+            .resolve_readable_paths_concurrent(
+                body.paths.iter().map(|item| item.path.as_str()),
+                DEFAULT_BATCH_RESOLVE_CONCURRENCY,
+            )
+            .await
+            .into_iter()
+            .map(|(k, v)| (k, v.map_err(map_storage_error)))
+            .collect();
+
         for item in body.paths {
-            let resolved = state
-                .resolve_readable_path_async(item.path)
-                .await
-                .map_err(map_storage_error)?;
+            let resolved = match resolved_paths.get(&item.path) {
+                Some(Ok(path)) => path.clone(),
+                Some(Err(err)) => return Err(err.clone()),
+                None => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("missing resolved path for '{}'", item.path),
+                    ));
+                }
+            };
             let name = resolved
                 .file_name()
                 .and_then(|n| n.to_str())
