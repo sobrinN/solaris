@@ -27,6 +27,11 @@ import {
   compileAudioTrackIndex,
   SolarisAudioEngine,
 } from "../../lib/audioEngine";
+import {
+  brandFontLoader,
+  computeBrandFontSignature,
+  selectBrandFontAssets,
+} from "../../lib/brandFontLoader";
 import { composeEffectiveGrade } from "../../lib/colorLooks";
 import { computePostDeleteClipOrder } from "../../lib/focusManagement";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
@@ -145,16 +150,6 @@ interface StudioWorkspaceProps {
   onBackToChat: () => void;
   onOpenBrandDrawer: () => void;
   onOpenAiSettings: () => void;
-}
-
-function arrayBufferToBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
 }
 
 export function StudioWorkspace({
@@ -508,61 +503,38 @@ export function StudioWorkspace({
   }, [viewerMode, project.media_pool.length]);
 
   // Load Brand Playbook uploaded custom fonts (.woff2/.ttf/.otf) as data URI @font-face CSS for sandboxed GFX iframes
+  const brandFontSignature = useMemo(
+    () => computeBrandFontSignature(activeBrand),
+    [activeBrand],
+  );
+  const activeBrandRef = useRef(activeBrand);
+  activeBrandRef.current = activeBrand;
+
   useEffect(() => {
-    const fontAssets = (activeBrand?.reference_media ?? []).filter(
-      (r) => r.kind === "font",
-    );
-    if (!activeBrand || fontAssets.length === 0) {
-      setBrandFontCss("");
+    const brand = activeBrandRef.current;
+    const fontAssets = selectBrandFontAssets(brand);
+    if (!brandFontSignature || !brand || fontAssets.length === 0) {
+      setBrandFontCss((prev) => (prev === "" ? prev : ""));
       return;
     }
-    let cancelled = false;
-    const loadFonts = async () => {
-      const rules: string[] = [];
-      for (const f of fontAssets.slice(0, 4)) {
-        try {
-          const url = client.getBrandMediaStreamUrl(activeBrand.id, f.id);
-          const resp = await fetch(url, { credentials: "include" });
-          if (!resp.ok) continue;
-          const buf = await resp.arrayBuffer();
-          if (buf.byteLength === 0 || buf.byteLength > 6 * 1024 * 1024) continue;
-          const ext = f.name.split(".").pop()?.toLowerCase() ?? "woff2";
-          const mime =
-            ext === "woff2"
-              ? "font/woff2"
-              : ext === "woff"
-                ? "font/woff"
-                : ext === "otf"
-                  ? "font/otf"
-                  : "font/ttf";
-          const fmt =
-            ext === "woff2"
-              ? "woff2"
-              : ext === "woff"
-                ? "woff"
-                : ext === "otf"
-                  ? "opentype"
-                  : "truetype";
-          const family = f.name
-            .replace(/\.[^.]+$/, "")
-            .replace(/[^a-zA-Z0-9 _-]/g, "")
-            .trim();
-          if (!family) continue;
-          const b64 = arrayBufferToBase64(buf);
-          rules.push(
-            `@font-face { font-family: "${family}"; src: url("data:${mime};base64,${b64}") format("${fmt}"); font-display: block; }`,
-          );
-        } catch {
-          // Skip unavailable font asset
+    const controller = new AbortController();
+    void brandFontLoader
+      .loadBrandFontsCss({
+        brandId: brand.id,
+        fontAssets,
+        getStreamUrl: (brandId, assetId) =>
+          client.getBrandMediaStreamUrl(brandId, assetId),
+        signal: controller.signal,
+      })
+      .then((css) => {
+        if (!controller.signal.aborted) {
+          setBrandFontCss((prev) => (prev === css ? prev : css));
         }
-      }
-      if (!cancelled) setBrandFontCss(rules.join("\n"));
-    };
-    void loadFonts();
+      });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [client, activeBrand]);
+  }, [client, brandFontSignature]);
 
   const totalDurationSec = useMemo(() => {
     let max = 0;
