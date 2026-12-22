@@ -1,6 +1,7 @@
 import {
   useEffect,
   useRef,
+  type HTMLAttributes,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -165,5 +166,63 @@ export function SolarDialog({
       <DialogLiveRegions active={open} />
       {open ? children : null}
     </dialog>
+  );
+}
+
+export interface SolarDialogSlotProps extends HTMLAttributes<HTMLDivElement> {
+  children: ReactNode;
+}
+
+/**
+ * Shrink-safe wrapping header slot for `SolarDialog` modals and drawers.
+ */
+export function SolarDialogHeader({
+  className = "",
+  children,
+  ...rest
+}: SolarDialogSlotProps) {
+  return (
+    <div
+      {...rest}
+      className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-areia/10 px-5 py-3.5 ${className}`.trim()}
+    >
+      {children}
+    </div>
+  );
+}
+
+/**
+ * Scrollable body slot for `SolarDialog` modals and drawers (`min-h-0 flex-1 overflow-y-auto`).
+ */
+export function SolarDialogBody({
+  className = "",
+  children,
+  ...rest
+}: SolarDialogSlotProps) {
+  return (
+    <div
+      {...rest}
+      className={`solaris-scroll min-h-0 flex-1 overflow-y-auto p-5 ${className}`.trim()}
+    >
+      {children}
+    </div>
+  );
+}
+
+/**
+ * Shrink-safe wrapping footer slot for `SolarDialog` modals and drawers.
+ */
+export function SolarDialogFooter({
+  className = "",
+  children,
+  ...rest
+}: SolarDialogSlotProps) {
+  return (
+    <div
+      {...rest}
+      className={`flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-areia/10 px-5 py-3 ${className}`.trim()}
+    >
+      {children}
+    </div>
   );
 }
