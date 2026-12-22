@@ -365,8 +365,10 @@ impl SolarisBackend for AppState {
                 .map_err(|e| AgentError::ToolError(e.to_string()))?;
 
             let work_dir = self.inner.workspace_dir.join("tmp_stt").join(&pid);
-            let whisper_model =
-                solaris_media_engine::discover_whisper_model(Some(&self.inner.workspace_dir));
+            let whisper_model = match self.discover_whisper_model_cached(false).await {
+                Some(path) => Some(path),
+                None => self.discover_whisper_model_cached(true).await,
+            };
 
             let mut words: Option<Vec<TranscriptWord>> = None;
             let mut last_stt_err: Option<String> = None;
