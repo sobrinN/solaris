@@ -231,13 +231,13 @@ export function ProjectManagerPopover({
 
   return (
     <div ref={containerRef} onKeyDown={handleContainerKeyDown} className="relative">
-      <button
+      <SolarToggleButton
         ref={triggerRef}
-        type="button"
+        mode="expanded"
+        active={open}
+        controlsId={PROJECT_MANAGER_PANEL_ID}
         onClick={() => onOpenChange(!open)}
-        aria-expanded={open}
         aria-haspopup="dialog"
-        aria-controls={PROJECT_MANAGER_PANEL_ID}
         title={`Switch or manage projects (${currentProject.name})`}
         className={`flex h-7 max-w-[280px] items-center gap-1.5 rounded-full border px-2.5 text-caption transition-colors motion-reduce:transition-none ${
           open
@@ -258,7 +258,7 @@ export function ProjectManagerPopover({
             open ? "rotate-180 text-areia" : ""
           }`}
         />
-      </button>
+      </SolarToggleButton>
 
       {open && (
         <div

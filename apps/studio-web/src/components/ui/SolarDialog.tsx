@@ -155,7 +155,7 @@ export function SolarDialog({
     <dialog
       ref={dialogRef}
       tabIndex={-1}
-      aria-labelledby={ariaLabelledBy}
+      aria-labelledby={open ? ariaLabelledBy : undefined}
       aria-label={ariaLabel}
       onKeyDown={handleKeyDown}
       onPointerDown={handlePointerDown}
