@@ -393,6 +393,135 @@ async fn delete_project_while_debounced_save_pending_or_in_flight_never_recreate
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn foreground_update_brand_never_overwritten_by_stale_background_snapshot() {
+    let dir = std::env::temp_dir().join(format!("solaris_brand_stale_guard_{}", Uuid::new_v4()));
+    let state = AppState::initialize(&ServerConfig {
+        workspace_dir: dir.clone(),
+        ..ServerConfig::default()
+    })
+    .expect("init state");
+
+    let app = build_router(state.clone());
+
+    // Case 1: Stale background snapshot is pending in the debounce queue when foreground update_brand runs.
+    let mut stale_pending = state
+        .inner
+        .brands
+        .read()
+        .await
+        .get("solaris-default")
+        .expect("default brand")
+        .clone();
+    stale_pending.name = "Stale Pending Snapshot".to_string();
+    let rev1 = state.next_brand_revision("solaris-default");
+    let lock = state.brand_persist_lock("solaris-default");
+    state
+        .enqueue_brand_persist(lock.clone(), Arc::new(stale_pending.clone()), rev1)
+        .await;
+
+    let mut fg_brand = stale_pending.clone();
+    fg_brand.name = "Foreground Edit Wins".to_string();
+    let put_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/brands/solaris-default")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&fg_brand).unwrap()))
+        .unwrap();
+    let resp = app.clone().oneshot(put_req).await.expect("put brand");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Case 2: An even older/stale background snapshot arrives AFTER foreground update_brand persisted.
+    state
+        .enqueue_brand_persist(lock.clone(), Arc::new(stale_pending), rev1)
+        .await;
+    state.flush_brand("solaris-default").await;
+    tokio::time::sleep(Duration::from_millis(320)).await;
+
+    let raw =
+        std::fs::read_to_string(state.brand_file_path("solaris-default")).expect("read brand file");
+    let reloaded: solaris_core_ir::BrandPlaybook =
+        serde_json::from_str(&raw).expect("parse brand file");
+    assert_eq!(
+        reloaded.name, "Foreground Edit Wins",
+        "stale background snapshot must never overwrite foreground update_brand"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn graceful_shutdown_flushes_pending_project_and_brand_snapshots() {
+    let dir = std::env::temp_dir().join(format!(
+        "solaris_shutdown_project_and_brand_{}",
+        Uuid::new_v4()
+    ));
+    let state = AppState::initialize(&ServerConfig {
+        workspace_dir: dir.clone(),
+        ..ServerConfig::default()
+    })
+    .expect("init state");
+
+    let proj = state
+        .create_project("shutdown-proj".to_string(), None, None, None, None)
+        .await
+        .expect("create project");
+    state
+        .apply_op(
+            &proj.id,
+            TimelineCommand::PlaceClip {
+                track_id: "v1".to_string(),
+                clip: sample_media_clip(0, "media-none"),
+            },
+            CommandMeta::default(),
+        )
+        .await
+        .expect("apply op");
+
+    // Enqueue pending debounced updates for two independent brands.
+    for (brand_id, brand_name) in [
+        ("solaris-default", "Shutdown Default Brand"),
+        ("brand-secondary", "Shutdown Secondary Brand"),
+    ] {
+        let mut brand = solaris_core_ir::BrandPlaybook::solaris_default();
+        brand.id = brand_id.to_string();
+        brand.name = brand_name.to_string();
+        let (snap, lock, rev) = {
+            let mut guard = state.inner.brands.write().await;
+            guard.insert(brand_id.to_string(), brand.clone());
+            let rev = state.next_brand_revision(brand_id);
+            let lock = state.brand_persist_lock(brand_id);
+            (Arc::new(brand), lock, rev)
+        };
+        state.enqueue_brand_persist(lock, snap, rev).await;
+    }
+
+    // Mirror crates/server/src/main.rs shutdown sequence before the 250 ms debounce expires.
+    state.cancel_all_active_jobs().await;
+    state.flush_all_pending_projects().await;
+    state.flush_all_pending_brands().await;
+    state
+        .wait_for_background_tasks(Duration::from_secs(3))
+        .await;
+
+    let reloaded_proj =
+        load_project(&state.project_file_path(&proj.id)).expect("reload project after shutdown");
+    assert_eq!(reloaded_proj.revision, 1);
+
+    for (brand_id, expected_name) in [
+        ("solaris-default", "Shutdown Default Brand"),
+        ("brand-secondary", "Shutdown Secondary Brand"),
+    ] {
+        let raw = std::fs::read_to_string(state.brand_file_path(brand_id))
+            .expect("read brand after shutdown");
+        let reloaded_brand: solaris_core_ir::BrandPlaybook =
+            serde_json::from_str(&raw).expect("parse brand after shutdown");
+        assert_eq!(reloaded_brand.name, expected_name);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 async fn send_http_request(
     addr: std::net::SocketAddr,
     method: &str,
