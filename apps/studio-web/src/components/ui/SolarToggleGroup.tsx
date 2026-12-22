@@ -44,6 +44,8 @@ export interface SolarToggleButtonProps
   currentValue?: SolarAriaCurrent;
   /** Optional semantic accent border tone applied when `active` is true (WCAG 2.2 SC 1.4.11). */
   accentTone?: SolarAccentTone;
+  /** Controlled panel/dialog ID; emits `aria-controls` only when `mode="expanded"` and `active` is true. */
+  controlsId?: string;
   children: ReactNode;
 }
 
@@ -56,6 +58,7 @@ export function SolarToggleButton({
   active,
   currentValue = "true",
   accentTone,
+  controlsId,
   type = "button",
   className = "",
   children,
@@ -64,7 +67,12 @@ export function SolarToggleButton({
 }: SolarToggleButtonProps) {
   const ariaStateProps =
     mode === "expanded"
-      ? { "aria-expanded": active }
+      ? {
+          "aria-expanded": active,
+          ...(controlsId !== undefined
+            ? { "aria-controls": active ? controlsId : undefined }
+            : {}),
+        }
       : mode === "current"
         ? { "aria-current": active ? currentValue : undefined }
         : { "aria-pressed": active ?? false };

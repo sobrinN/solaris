@@ -1,12 +1,31 @@
-use std::sync::{Arc, RwLock};
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solaris_agent_runtime::{
-    SolarisBackend, all_tools, execute_tool, get_skill, get_skill_resource, list_skill_resources,
-    list_skills, tools::normalize_tool_name,
+    SolarisBackend, all_tools_static, execute_tool, get_skill, get_skill_resource,
+    list_skill_resources, list_skills, tools::normalize_tool_name,
 };
 use solaris_core_ir::{AgentRole, CommandMeta};
+
+static TOOL_NAMES: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| all_tools_static().iter().map(|t| t.mcp_name).collect());
+
+static TOOLS_LIST_RESPONSE: LazyLock<Value> = LazyLock::new(|| {
+    let tools: Vec<Value> = all_tools_static()
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.mcp_name,
+                "description": t.description,
+                "inputSchema": &t.input_schema,
+                "annotations": t.annotations,
+            })
+        })
+        .collect();
+    json!({ "tools": tools })
+});
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -264,18 +283,7 @@ impl McpServer {
     }
 
     fn list_tools(&self) -> Value {
-        let tools: Vec<Value> = all_tools()
-            .into_iter()
-            .map(|t| {
-                json!({
-                    "name": t.mcp_name,
-                    "description": t.description,
-                    "inputSchema": t.input_schema,
-                    "annotations": t.annotations,
-                })
-            })
-            .collect();
-        json!({ "tools": tools })
+        TOOLS_LIST_RESPONSE.clone()
     }
 
     async fn call_tool(
@@ -288,7 +296,7 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .ok_or((-32602, "Missing tool 'name'".to_string()))?;
         let norm_name = normalize_tool_name(name.trim());
-        if !all_tools().iter().any(|t| t.mcp_name == norm_name) {
+        if !TOOL_NAMES.contains(norm_name) {
             return Err((-32602, format!("Unknown tool: {name}")));
         }
         let args = params
@@ -749,7 +757,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             tools.result.unwrap()["tools"].as_array().unwrap().len(),
-            all_tools().len()
+            solaris_agent_runtime::all_tools().len()
         );
 
         let skill = server
@@ -887,5 +895,115 @@ mod tests {
         assert_eq!(content[2]["data"], "IMG_1");
         // Shared version remained 2024-11-05 from earlier initialize call
         assert_eq!(server.protocol_version(), "2024-11-05");
+    }
+
+    #[tokio::test]
+    async fn cached_tools_list_and_lookup_match_all_tools_across_instances() {
+        use solaris_agent_runtime::all_tools;
+        use solaris_agent_runtime::test_support::StubBackend;
+
+        let expected_tools: Vec<Value> = all_tools()
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "name": t.mcp_name,
+                    "description": t.description,
+                    "inputSchema": t.input_schema,
+                    "annotations": t.annotations,
+                })
+            })
+            .collect();
+        let expected = json!({ "tools": expected_tools });
+
+        let server_a = McpServer::new(Arc::new(StubBackend));
+        let server_b = McpServer::new(Arc::new(StubBackend));
+        let list_a = server_a.list_tools();
+        let list_b = server_b.list_tools();
+
+        assert_eq!(list_a, expected);
+        assert_eq!(
+            serde_json::to_string(&list_a).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+        assert_eq!(list_a, list_b);
+        assert_eq!(TOOL_NAMES.len(), all_tools_static().len());
+        for spec in all_tools_static() {
+            assert!(TOOL_NAMES.contains(spec.mcp_name));
+        }
+
+        // Canonical MCP name and underscore LLM alias both validate via static lookup set.
+        let ok_mcp = server_a
+            .call_tool(
+                json!({ "name": "project.list", "arguments": {} }),
+                DEFAULT_PROTOCOL_VERSION,
+            )
+            .await;
+        assert!(ok_mcp.is_ok());
+
+        let ok_alias = server_b
+            .call_tool(
+                json!({ "name": "project_list", "arguments": {} }),
+                DEFAULT_PROTOCOL_VERSION,
+            )
+            .await;
+        assert!(ok_alias.is_ok());
+
+        let err_unknown = server_b
+            .call_tool(
+                json!({ "name": "nonexistent.tool", "arguments": {} }),
+                DEFAULT_PROTOCOL_VERSION,
+            )
+            .await;
+        assert_eq!(err_unknown.unwrap_err().0, -32602);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_protocol_tool_schemas() {
+        use solaris_agent_runtime::is_mutating_tool;
+        use solaris_agent_runtime::test_support::StubBackend;
+        use std::time::Instant;
+
+        let server = McpServer::new(Arc::new(StubBackend));
+        // Warm up
+        let _ = std::hint::black_box(server.list_tools());
+        let _ = std::hint::black_box(
+            server
+                .call_tool(
+                    json!({"name": "project.list", "arguments": {}}),
+                    DEFAULT_PROTOCOL_VERSION,
+                )
+                .await,
+        );
+        let _ = std::hint::black_box(is_mutating_tool("timeline.place_clip"));
+
+        let t0 = Instant::now();
+        for _ in 0..1_000 {
+            let _ = std::hint::black_box(server.list_tools());
+        }
+        let list_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        for _ in 0..1_000 {
+            let _ = std::hint::black_box(
+                server
+                    .call_tool(
+                        json!({"name": "project.list", "arguments": {}}),
+                        DEFAULT_PROTOCOL_VERSION,
+                    )
+                    .await,
+            );
+        }
+        let call_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        for _ in 0..1_000 {
+            let _ = std::hint::black_box(is_mutating_tool("timeline.place_clip"));
+        }
+        let mut_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH_PROTOCOL: 1000x list_tools={list_ms:.3}ms, 1000x call_tool={call_ms:.3}ms, 1000x is_mutating_tool={mut_ms:.3}ms"
+        );
     }
 }

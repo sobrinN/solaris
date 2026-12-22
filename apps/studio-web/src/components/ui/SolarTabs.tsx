@@ -2,21 +2,26 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useId,
   useMemo,
   useRef,
+  useState,
   type ButtonHTMLAttributes,
   type HTMLAttributes,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { resolveNextTabIndex } from "../../lib/solarTabs";
+import { resolveNextTabIndex, resolveTabAriaControls } from "../../lib/solarTabs";
 
 interface SolarTabsContextValue {
   activeValue: string;
   onValueChange: (value: string) => void;
   getTabId: (value: string) => string;
   getPanelId: (value: string) => string;
+  isPanelMounted: (value: string) => boolean;
+  registerPanel: (value: string) => void;
+  unregisterPanel: (value: string) => void;
 }
 
 const SolarTabsContext = createContext<SolarTabsContextValue | null>(null);
@@ -46,6 +51,7 @@ export function SolarTabs<T extends string = string>({
   children,
 }: SolarTabsProps<T>) {
   const baseId = useId();
+  const [mountedPanels, setMountedPanels] = useState<ReadonlySet<string>>(() => new Set());
 
   const handleValueChange = useCallback(
     (nextValue: string) => {
@@ -54,14 +60,35 @@ export function SolarTabs<T extends string = string>({
     [onValueChange],
   );
 
+  const registerPanel = useCallback((panelValue: string) => {
+    setMountedPanels((prev) => {
+      if (prev.has(panelValue)) return prev;
+      const next = new Set(prev);
+      next.add(panelValue);
+      return next;
+    });
+  }, []);
+
+  const unregisterPanel = useCallback((panelValue: string) => {
+    setMountedPanels((prev) => {
+      if (!prev.has(panelValue)) return prev;
+      const next = new Set(prev);
+      next.delete(panelValue);
+      return next;
+    });
+  }, []);
+
   const contextValue = useMemo<SolarTabsContextValue>(
     () => ({
       activeValue: value,
       onValueChange: handleValueChange,
       getTabId: (tabValue: string) => `${baseId}-tab-${tabValue}`,
       getPanelId: (tabValue: string) => `${baseId}-panel-${tabValue}`,
+      isPanelMounted: (tabValue: string) => mountedPanels.has(tabValue),
+      registerPanel,
+      unregisterPanel,
     }),
-    [baseId, handleValueChange, value],
+    [baseId, handleValueChange, mountedPanels, registerPanel, unregisterPanel, value],
   );
 
   return (
@@ -140,9 +167,14 @@ export function SolarTab({
   children,
   ...rest
 }: SolarTabProps) {
-  const { activeValue, onValueChange, getTabId, getPanelId } =
+  const { activeValue, onValueChange, getTabId, getPanelId, isPanelMounted } =
     useSolarTabsContext("SolarTab");
   const isSelected = activeValue === value;
+  const ariaControls = resolveTabAriaControls(
+    isSelected,
+    isPanelMounted(value),
+    getPanelId(value),
+  );
 
   return (
     <button
@@ -151,7 +183,7 @@ export function SolarTab({
       role="tab"
       id={getTabId(value)}
       aria-selected={isSelected}
-      aria-controls={getPanelId(value)}
+      aria-controls={ariaControls}
       tabIndex={isSelected ? 0 : -1}
       data-tab-value={value}
       onClick={(event) => {
@@ -178,10 +210,27 @@ export function SolarTabPanel({
   children,
   ...rest
 }: SolarTabPanelProps) {
-  const { activeValue, getTabId, getPanelId } = useSolarTabsContext("SolarTabPanel");
+  const {
+    activeValue,
+    getTabId,
+    getPanelId,
+    registerPanel,
+    unregisterPanel,
+  } = useSolarTabsContext("SolarTabPanel");
   const isSelected = activeValue === value;
+  const shouldRender = keepMounted || isSelected;
 
-  if (!keepMounted && !isSelected) {
+  useEffect(() => {
+    if (!shouldRender) {
+      return;
+    }
+    registerPanel(value);
+    return () => {
+      unregisterPanel(value);
+    };
+  }, [registerPanel, shouldRender, unregisterPanel, value]);
+
+  if (!shouldRender) {
     return null;
   }
 
