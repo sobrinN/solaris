@@ -33,6 +33,7 @@ import {
 } from "../../lib/timelineFormat";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 import {
   DEFAULT_TARGET_TRACKS,
@@ -77,7 +78,7 @@ interface TimelinePanelProps {
   onSeek: (sec: number) => void;
   onSplitSelected?: () => void;
   onDeleteSelected?: () => void;
-  onGroupMove?: (deltaSec: number) => void;
+  onGroupMove?: (deltaSec: number, options?: { suppressAnnouncement?: boolean }) => void;
   onTrimOrMoveClip?: (
     trackId: string,
     clipId: string,
@@ -86,6 +87,7 @@ interface TimelinePanelProps {
       new_duration_sec?: number;
       new_source_in_sec?: number;
     },
+    options?: { suppressAnnouncement?: boolean },
   ) => void;
   onDropMediaOnTrack?: (trackId: string, mediaId: string, startSec: number) => void;
   onToggleTrackFlag: (
@@ -99,7 +101,6 @@ interface TimelinePanelProps {
     group: TargetMediaGroup,
     value: VideoTargetTrack | AudioTargetTrack,
   ) => void;
-  externalAnnouncement?: { id: number; message: string } | null;
 }
 
 const TRACK_STRIP_COLORS: Record<TrackKind, string> = {
@@ -251,8 +252,8 @@ export const TimelinePanel = memo(function TimelinePanel({
   targetTracks = DEFAULT_TARGET_TRACKS,
   activeTargetGroup = "video",
   onTargetTrackChange,
-  externalAnnouncement,
 }: TimelinePanelProps) {
+  const { announceDebounced } = useLiveAnnouncer();
   const [zoom, setZoom] = useState(1);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [dragPreview, setDragPreview] = useState<ClipDragPreview | null>(null);
@@ -266,26 +267,6 @@ export const TimelinePanel = memo(function TimelinePanel({
   const [emptyDropHover, setEmptyDropHover] = useState(false);
   const [showAllTracks, setShowAllTracks] = useState(true);
   const [draggingPayload, setDraggingPayload] = useState<"media" | null>(null);
-  const [liveAnnouncement, setLiveAnnouncement] = useState("");
-  const liveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
-    };
-  }, []);
-
-  const announcePolite = (message: string) => {
-    if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
-    liveTimerRef.current = setTimeout(() => {
-      setLiveAnnouncement(message);
-    }, 150);
-  };
-
-  useEffect(() => {
-    if (!externalAnnouncement?.message) return;
-    announcePolite(externalAnnouncement.message);
-  }, [externalAnnouncement]);
 
   const panTimeline = (direction: -1 | 1) => {
     const el = tracksContainerRef.current;
@@ -874,11 +855,6 @@ export const TimelinePanel = memo(function TimelinePanel({
         </div>
       </div>
 
-      {/* Polite live region for keyboard timeline edits */}
-      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
-        {liveAnnouncement}
-      </div>
-
       {/* Tracks */}
       <div
         ref={tracksContainerRef}
@@ -1320,13 +1296,20 @@ export const TimelinePanel = memo(function TimelinePanel({
                         if (!edit.handled) return;
                         e.preventDefault();
                         e.stopPropagation();
+                        const suppressWorkspaceAnnouncement = Boolean(edit.announcement);
                         if (edit.isGroupMove && edit.groupDeltaSec !== undefined && onGroupMove) {
-                          onGroupMove(edit.groupDeltaSec);
+                          onGroupMove(edit.groupDeltaSec, {
+                            suppressAnnouncement: suppressWorkspaceAnnouncement,
+                          });
                         } else if (edit.patch && onTrimOrMoveClip) {
-                          onTrimOrMoveClip(track.id, clip.id, edit.patch);
+                          onTrimOrMoveClip(track.id, clip.id, edit.patch, {
+                            suppressAnnouncement: suppressWorkspaceAnnouncement,
+                          });
                         }
                         if (edit.announcement) {
-                          announcePolite(edit.announcement);
+                          announceDebounced("timeline-edit", edit.announcement, {
+                            politeness: "polite",
+                          });
                         }
                       }}
                       title={`${clip.label} (${effectiveStart.toFixed(2)}s · ${effectiveDur.toFixed(2)}s)`}
