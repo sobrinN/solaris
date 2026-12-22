@@ -14,6 +14,7 @@ import {
   lockedClipCount,
   marqueeHits,
   rangeSelection,
+  resolveClipClickSelection,
   resolveSelection,
   snapshotMarqueeClipRects,
   toggleSelection,
@@ -78,6 +79,99 @@ test("rangeSelection falls back to the target when the anchor is missing", () =>
   const order = ["a", "b", "c"];
   deepStrictEqual(rangeSelection(order, "gone", "b"), ["b"]);
   deepStrictEqual(rangeSelection(order, "a", "gone"), []);
+});
+
+test("resolveClipClickSelection replaces selection on plain click when multiSelectMode is off", () => {
+  const order = ["a", "b", "c"];
+  deepStrictEqual(
+    resolveClipClickSelection({
+      selectedIds: ["a", "b"],
+      clipId: "c",
+      order,
+      anchorId: "a",
+      multiSelectMode: false,
+    }),
+    { ids: ["c"], anchorId: "c" },
+  );
+});
+
+test("resolveClipClickSelection toggles clips with single pointer when multiSelectMode is on", () => {
+  const order = ["a", "b", "c"];
+  // Adds a clip to existing selection
+  deepStrictEqual(
+    resolveClipClickSelection({
+      selectedIds: ["a"],
+      clipId: "c",
+      order,
+      anchorId: "a",
+      multiSelectMode: true,
+    }),
+    { ids: ["a", "c"], anchorId: "c" },
+  );
+  // Removes an already selected clip while keeping remaining clips
+  deepStrictEqual(
+    resolveClipClickSelection({
+      selectedIds: ["a", "c"],
+      clipId: "c",
+      order,
+      anchorId: "c",
+      multiSelectMode: true,
+    }),
+    { ids: ["a"], anchorId: "a" },
+  );
+  // Deselecting the last selected clip clears both ids and anchorId
+  deepStrictEqual(
+    resolveClipClickSelection({
+      selectedIds: ["a"],
+      clipId: "a",
+      order,
+      anchorId: "a",
+      multiSelectMode: true,
+    }),
+    { ids: [], anchorId: null },
+  );
+});
+
+test("resolveClipClickSelection supports toggleKey when multiSelectMode is off", () => {
+  const order = ["a", "b", "c"];
+  deepStrictEqual(
+    resolveClipClickSelection({
+      selectedIds: ["a"],
+      clipId: "b",
+      order,
+      anchorId: "a",
+      toggleKey: true,
+      multiSelectMode: false,
+    }),
+    { ids: ["a", "b"], anchorId: "b" },
+  );
+});
+
+test("resolveClipClickSelection prioritizes shiftKey range selection even when multiSelectMode is on", () => {
+  const order = ["a", "b", "c", "d"];
+  deepStrictEqual(
+    resolveClipClickSelection({
+      selectedIds: ["a"],
+      clipId: "c",
+      order,
+      anchorId: "a",
+      shiftKey: true,
+      multiSelectMode: true,
+    }),
+    { ids: ["a", "b", "c"], anchorId: "a" },
+  );
+  // Falls back to first selected clip when anchorId is null
+  deepStrictEqual(
+    resolveClipClickSelection({
+      selectedIds: ["b"],
+      clipId: "d",
+      order,
+      anchorId: null,
+      shiftKey: true,
+      multiSelectMode: false,
+    }),
+    { ids: ["b", "c", "d"], anchorId: "b" },
+  );
 });
 
 test("marqueeHits counts partial overlaps and ignores edges that only touch", () => {
