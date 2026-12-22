@@ -23,6 +23,13 @@ export function SolarToggleGroup({
 
 export type SolarToggleMode = "pressed" | "expanded" | "current";
 export type SolarAriaCurrent = "page" | "step" | "location" | "date" | "time" | "true";
+export type SolarAccentTone = "orange" | "gold" | "fx";
+
+const ACTIVE_ACCENT_BORDER_CLASSES: Record<SolarAccentTone, string> = {
+  orange: "border border-border-accent-orange hover:border-laranja-criacao",
+  gold: "border border-border-accent-gold hover:border-amarelo-ideias",
+  fx: "border border-border-track-fx hover:border-track-fx",
+};
 
 export interface SolarToggleButtonProps
   extends Omit<
@@ -35,6 +42,8 @@ export interface SolarToggleButtonProps
   active?: boolean;
   /** Value for `aria-current` when `mode="current"` and `active` is true (defaults to `"true"`). */
   currentValue?: SolarAriaCurrent;
+  /** Optional semantic accent border tone applied when `active` is true (WCAG 2.2 SC 1.4.11). */
+  accentTone?: SolarAccentTone;
   children: ReactNode;
 }
 
@@ -46,7 +55,9 @@ export function SolarToggleButton({
   mode = "pressed",
   active,
   currentValue = "true",
+  accentTone,
   type = "button",
+  className = "",
   children,
   ref,
   ...rest
@@ -58,8 +69,11 @@ export function SolarToggleButton({
         ? { "aria-current": active ? currentValue : undefined }
         : { "aria-pressed": active ?? false };
 
+  const accentClass = active && accentTone ? ACTIVE_ACCENT_BORDER_CLASSES[accentTone] : "";
+  const mergedClassName = [accentClass, className].filter(Boolean).join(" ") || undefined;
+
   return (
-    <button {...rest} {...ariaStateProps} ref={ref} type={type}>
+    <button {...rest} {...ariaStateProps} ref={ref} type={type} className={mergedClassName}>
       {children}
     </button>
   );
