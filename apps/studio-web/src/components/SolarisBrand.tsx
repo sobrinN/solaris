@@ -34,7 +34,7 @@ function SolarisEmblem({ size = 26 }: { size?: number }) {
 
 export function SolarisWordmark() {
   return (
-    <div className="flex items-center gap-2.5 select-none">
+    <div className="flex shrink-0 items-center gap-2.5 select-none">
       <SolarisEmblem size={24} />
       <span className="text-xs font-medium uppercase tracking-[0.3em] bg-gradient-to-r from-areia via-areia/95 to-amarelo-ideias bg-clip-text text-transparent">
         SOLARIS
