@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use serde::Serialize;
 use serde_json::{Value, json};
 use solaris_core_ir::AgentRole;
@@ -69,7 +71,17 @@ const DESTRUCTIVE: ToolAnnotations = ToolAnnotations {
     open_world_hint: false,
 };
 
+static ALL_TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(build_all_tools);
+
+pub fn all_tools_static() -> &'static [ToolSpec] {
+    ALL_TOOLS.as_slice()
+}
+
 pub fn all_tools() -> Vec<ToolSpec> {
+    all_tools_static().to_vec()
+}
+
+fn build_all_tools() -> Vec<ToolSpec> {
     let rgb_schema = json!({
         "type": "object",
         "properties": {
@@ -1020,12 +1032,12 @@ pub fn tools_for_role(role: AgentRole) -> Vec<ToolDefinition> {
             "preview.compare_reference",
         ],
         AgentRole::User | AgentRole::McpExternal => {
-            return all_tools().into_iter().map(to_llm_def).collect();
+            return all_tools_static().iter().map(to_llm_def).collect();
         }
     };
 
-    all_tools()
-        .into_iter()
+    all_tools_static()
+        .iter()
         .filter(|t| allowed.contains(&t.mcp_name))
         .map(to_llm_def)
         .collect()
@@ -1037,19 +1049,19 @@ pub fn tools_for_refinement(role: AgentRole) -> Vec<ToolDefinition> {
 
 pub fn is_mutating_tool(raw_name: &str) -> bool {
     let norm = normalize_tool_name(raw_name.trim());
-    all_tools()
-        .into_iter()
+    all_tools_static()
+        .iter()
         .find(|t| t.mcp_name == norm)
         .is_some_and(|t| !t.annotations.read_only_hint)
 }
 
-fn to_llm_def(spec: ToolSpec) -> ToolDefinition {
+fn to_llm_def(spec: &ToolSpec) -> ToolDefinition {
     ToolDefinition {
         kind: "function".to_string(),
         function: ToolFunctionDef {
             name: spec.llm_name.to_string(),
             description: spec.description.to_string(),
-            parameters: spec.input_schema,
+            parameters: spec.input_schema.clone(),
         },
     }
 }
@@ -1172,5 +1184,23 @@ mod tests {
             images_png_base64: Vec::new(),
         };
         assert!(empty.all_images_base64().is_empty());
+    }
+
+    #[test]
+    fn all_tools_static_caches_catalog_and_matches_all_tools() {
+        let first = all_tools_static();
+        let second = all_tools_static();
+        assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
+        assert_eq!(first.len(), second.len());
+
+        let owned = all_tools();
+        assert_eq!(first.len(), owned.len());
+        for (a, b) in first.iter().zip(owned.iter()) {
+            assert_eq!(a.mcp_name, b.mcp_name);
+            assert_eq!(a.llm_name, b.llm_name);
+            assert_eq!(a.description, b.description);
+            assert_eq!(a.input_schema, b.input_schema);
+            assert_eq!(a.annotations.read_only_hint, b.annotations.read_only_hint);
+        }
     }
 }

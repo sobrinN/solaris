@@ -23,3 +23,17 @@ export function resolveNextTabIndex(
       return null;
   }
 }
+
+/**
+ * Resolves the `aria-controls` attribute value for a tab button.
+ * Only emits a panel ID reference when the tab is selected or its panel is
+ * currently mounted (e.g. `keepMounted`), avoiding dangling ID references
+ * (WCAG 2.2 SC 4.1.2 / ARIA16).
+ */
+export function resolveTabAriaControls(
+  isSelected: boolean,
+  isPanelMounted: boolean,
+  panelId: string,
+): string | undefined {
+  return isSelected || isPanelMounted ? panelId : undefined;
+}

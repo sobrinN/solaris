@@ -149,6 +149,13 @@ export function compileAudioTrackIndex(tracks: readonly Track[]): AudioTrackInde
   };
 }
 
+export const DEFAULT_MAX_AUDIO_SLOTS = 16;
+const SILENCE_GRACE_WINDOW_MS = 100;
+
+export interface SolarisAudioEngineOptions {
+  maxSlots?: number;
+}
+
 interface ClipAudioSlot {
   clipId: string;
   bus: "voice" | "music";
@@ -159,6 +166,7 @@ interface ClipAudioSlot {
   pendingSeekSec: number | null;
   onLoadedMetadata: () => void;
   isSilenced: boolean;
+  silencedAtMs: number | null;
   lastLinearGain: number;
 }
 
@@ -205,7 +213,35 @@ export class SolarisAudioEngine {
   private cachedAudioIndex: AudioTrackIndex | null = null;
   private lastMediaPoolRef: readonly MediaAsset[] | null = null;
   private cachedMediaById: ReadonlyMap<string, MediaAsset> = new Map();
+  private readonly maxSlots: number;
   private disposed = false;
+
+  constructor(options: SolarisAudioEngineOptions = {}) {
+    const raw = options.maxSlots;
+    if (raw === undefined || Number.isNaN(raw)) {
+      this.maxSlots = DEFAULT_MAX_AUDIO_SLOTS;
+    } else if (raw === Number.POSITIVE_INFINITY) {
+      this.maxSlots = Number.POSITIVE_INFINITY;
+    } else {
+      this.maxSlots = Math.max(1, Math.floor(raw));
+    }
+  }
+
+  public getSlotCount(): number {
+    return this.slots.size;
+  }
+
+  private getClockMs(currentAudioTime: number): number {
+    if (this.ctx && Number.isFinite(currentAudioTime)) {
+      return currentAudioTime * 1000;
+    }
+    return Date.now();
+  }
+
+  private touchSlot(clipId: string, slot: ClipAudioSlot): void {
+    this.slots.delete(clipId);
+    this.slots.set(clipId, slot);
+  }
 
   private ensureContext(): boolean {
     if (this.disposed || typeof window === "undefined") return false;
@@ -263,6 +299,10 @@ export class SolarisAudioEngine {
       this.destroySlot(item.clip.id);
     }
 
+    if (this.slots.size >= this.maxSlots) {
+      this.evictInactiveSlots(this.ctx.currentTime, this.maxSlots - 1);
+    }
+
     const el = document.createElement("audio");
     el.crossOrigin = "anonymous";
     el.preload = "auto";
@@ -283,6 +323,7 @@ export class SolarisAudioEngine {
         gainNode,
         pendingSeekSec: null,
         isSilenced: true,
+        silencedAtMs: null,
         lastLinearGain: 0,
         onLoadedMetadata: () => {
           if (slot.pendingSeekSec === null || el.seeking) return;
@@ -315,10 +356,45 @@ export class SolarisAudioEngine {
         slot.gainNode.gain.setTargetAtTime(0, currentAudioTime, 0.015);
       }
       slot.isSilenced = true;
+      slot.silencedAtMs = this.getClockMs(currentAudioTime);
       slot.lastLinearGain = 0;
     }
     if (!slot.el.paused) {
       slot.el.pause();
+    }
+  }
+
+  private evictInactiveSlots(
+    currentAudioTime: number,
+    maxAllowed: number = this.maxSlots,
+  ): void {
+    if (this.slots.size <= maxAllowed) return;
+
+    const nowMs = this.getClockMs(currentAudioTime);
+
+    // Pass 1: evict LRU inactive slots whose 100ms silence grace window has elapsed
+    for (const [clipId, slot] of this.slots) {
+      if (this.slots.size <= maxAllowed) return;
+      if (this.activeSlotIds.has(clipId) || this.nextActiveSlotIds.has(clipId)) {
+        continue;
+      }
+      if (
+        slot.silencedAtMs !== null &&
+        nowMs - slot.silencedAtMs < SILENCE_GRACE_WINDOW_MS
+      ) {
+        continue;
+      }
+      this.destroySlot(clipId);
+    }
+
+    // Pass 2: hard cap pressure fallback — reclaim recently-silenced inactive slots if still over budget
+    if (this.slots.size <= maxAllowed) return;
+    for (const [clipId] of this.slots) {
+      if (this.slots.size <= maxAllowed) return;
+      if (this.activeSlotIds.has(clipId) || this.nextActiveSlotIds.has(clipId)) {
+        continue;
+      }
+      this.destroySlot(clipId);
     }
   }
 
@@ -393,6 +469,10 @@ export class SolarisAudioEngine {
           }
         }
         this.activeSlotIds.clear();
+      }
+      this.nextActiveSlotIds.clear();
+      if (this.slots.size > this.maxSlots) {
+        this.evictInactiveSlots(this.ctx?.currentTime ?? 0);
       }
       return;
     }
@@ -496,7 +576,12 @@ export class SolarisAudioEngine {
       }
     }
 
-    if (activeSources.length === 0) return;
+    if (activeSources.length === 0) {
+      if (this.slots.size > this.maxSlots) {
+        this.evictInactiveSlots(this.ctx?.currentTime ?? 0);
+      }
+      return;
+    }
     if (!this.ensureContext() || !this.ctx) return;
 
     const now = this.ctx.currentTime;
@@ -557,11 +642,17 @@ export class SolarisAudioEngine {
         slot.isSilenced = false;
         slot.lastLinearGain = linearGain;
       }
+      slot.silencedAtMs = null;
+      this.touchSlot(item.clip.id, slot);
       this.activeSlotIds.add(item.clip.id);
 
       if (slot.el.paused) {
         void slot.el.play().catch(() => {});
       }
+    }
+
+    if (this.slots.size > this.maxSlots) {
+      this.evictInactiveSlots(now);
     }
   }
 

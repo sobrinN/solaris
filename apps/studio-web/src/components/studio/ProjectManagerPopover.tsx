@@ -18,8 +18,8 @@ import {
   X,
 } from "lucide-react";
 import type { AspectPreset, Project, ProjectSummary } from "@solaris/engine-client";
-import { focusFirstInContainer } from "../../lib/focusManagement";
 import { usePopoverFocus } from "../../lib/usePopoverFocus";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
@@ -88,6 +88,14 @@ export function ProjectManagerPopover({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const renameTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const headerDeleteTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const headerCancelDeleteRef = useRef<HTMLButtonElement | null>(null);
+  const blankTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const rowCancelDeleteRef = useRef<HTMLButtonElement | null>(null);
+  const rowDeleteTriggerRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const rowSelectButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const { scheduleFocusHandoff, cancelFocusHandoff } = useRemovalFocusHandoff();
   const [search, setSearch] = useState("");
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(currentProject.name);
@@ -113,35 +121,49 @@ export function ProjectManagerPopover({
 
   useEffect(() => {
     if (!open) {
+      cancelFocusHandoff();
       setSearch("");
       setRenaming(false);
       setCreatingBlank(false);
       setConfirmDeleteId(null);
       setErrorMsg(null);
     }
-  }, [open]);
+  }, [open, cancelFocusHandoff]);
 
   const handleContainerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (!open || e.key !== "Escape") return;
     e.preventDefault();
     e.stopPropagation();
-    const restorePanelFocus = () => {
-      queueMicrotask(() => {
-        if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
-          focusFirstInContainer(panelRef.current);
-        }
-      });
-    };
     if (confirmDeleteId) {
+      const isHeaderConfirm = confirmDeleteId.startsWith("header:");
+      const rowId = isHeaderConfirm ? null : confirmDeleteId;
+      scheduleFocusHandoff(
+        isHeaderConfirm
+          ? [
+              () => headerDeleteTriggerRef.current,
+              () => renameTriggerRef.current,
+              () => panelRef.current,
+            ]
+          : [
+              () => (rowId ? rowDeleteTriggerRefs.current.get(rowId) : null),
+              () => (rowId ? rowSelectButtonRefs.current.get(rowId) : null),
+              () => panelRef.current,
+            ],
+      );
       setConfirmDeleteId(null);
-      restorePanelFocus();
     } else if (renaming) {
+      scheduleFocusHandoff([
+        () => renameTriggerRef.current,
+        () => panelRef.current,
+      ]);
       setRenaming(false);
       setRenameDraft(currentProject.name);
-      restorePanelFocus();
     } else if (creatingBlank) {
+      scheduleFocusHandoff([
+        () => blankTriggerRef.current,
+        () => panelRef.current,
+      ]);
       setCreatingBlank(false);
-      restorePanelFocus();
     } else {
       onOpenChange(false);
     }
@@ -160,8 +182,14 @@ export function ProjectManagerPopover({
 
   const handleRenameSubmit = async (e: SyntheticEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const trimmed = renameDraft.trim();
     if (!trimmed || trimmed === currentProject.name) {
+      scheduleFocusHandoff(
+        [() => renameTriggerRef.current, () => panelRef.current],
+        { removedControl },
+      );
       setRenaming(false);
       return;
     }
@@ -169,6 +197,10 @@ export function ProjectManagerPopover({
     setErrorMsg(null);
     try {
       await onRenameProject(trimmed);
+      scheduleFocusHandoff(
+        [() => renameTriggerRef.current, () => panelRef.current],
+        { removedControl },
+      );
       setRenaming(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to rename project");
@@ -212,13 +244,33 @@ export function ProjectManagerPopover({
   };
 
   const handleDeleteProject = async (projectId: string) => {
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const isCurrentDelete = projectId === currentProject.id;
+    const deleteIndex = sortedProjects.findIndex((p) => p.id === projectId);
+    const nextProjectId =
+      deleteIndex >= 0 ? (sortedProjects[deleteIndex + 1]?.id ?? null) : null;
+    const prevProjectId =
+      deleteIndex > 0 ? (sortedProjects[deleteIndex - 1]?.id ?? null) : null;
+
     setBusyId(`delete:${projectId}`);
     setErrorMsg(null);
     try {
       await onDeleteProject(projectId);
       setConfirmDeleteId(null);
-      if (projectId === currentProject.id) {
+      if (isCurrentDelete) {
+        cancelFocusHandoff();
         onOpenChange(false);
+      } else {
+        scheduleFocusHandoff(
+          [
+            nextProjectId ? () => rowSelectButtonRefs.current.get(nextProjectId) : null,
+            prevProjectId ? () => rowSelectButtonRefs.current.get(prevProjectId) : null,
+            () => renameTriggerRef.current,
+            () => panelRef.current,
+          ],
+          { removedControl },
+        );
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to delete project");
@@ -231,13 +283,13 @@ export function ProjectManagerPopover({
 
   return (
     <div ref={containerRef} onKeyDown={handleContainerKeyDown} className="relative">
-      <button
+      <SolarToggleButton
         ref={triggerRef}
-        type="button"
+        mode="expanded"
+        active={open}
+        controlsId={PROJECT_MANAGER_PANEL_ID}
         onClick={() => onOpenChange(!open)}
-        aria-expanded={open}
         aria-haspopup="dialog"
-        aria-controls={PROJECT_MANAGER_PANEL_ID}
         title={`Switch or manage projects (${currentProject.name})`}
         className={`solaris-target-24 flex min-h-7 max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-caption leading-tight transition-colors sm:max-w-[18rem] motion-reduce:transition-none ${
           open
@@ -258,7 +310,7 @@ export function ProjectManagerPopover({
             open ? "rotate-180 text-areia" : ""
           }`}
         />
-      </button>
+      </SolarToggleButton>
 
       {open && (
         <div
@@ -267,7 +319,7 @@ export function ProjectManagerPopover({
           role="dialog"
           aria-label="Project Manager"
           tabIndex={-1}
-          className="absolute left-0 z-50 mt-2 w-[340px] rounded-2xl border border-areia/14 bg-carbono/96 p-3 shadow-[0_24px_64px_-16px_rgba(0,0,0,0.92)] backdrop-blur-xl sm:w-[376px]"
+          className="fixed inset-x-3 z-50 mt-2 max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-4rem)] overflow-y-auto rounded-2xl border border-areia/14 bg-carbono/96 p-3 shadow-[0_24px_64px_-16px_rgba(0,0,0,0.92)] backdrop-blur-xl sm:absolute sm:inset-x-auto sm:left-0 sm:w-[340px] md:w-[376px]"
         >
           {/* Active Project Header & Inline Rename */}
           <div className="rounded-xl border border-areia/10 bg-void/75 p-2.5">
@@ -309,6 +361,10 @@ export function ProjectManagerPopover({
                 <button
                   type="button"
                   onClick={() => {
+                    scheduleFocusHandoff([
+                      () => renameTriggerRef.current,
+                      () => panelRef.current,
+                    ]);
                     setRenaming(false);
                     setRenameDraft(currentProject.name);
                   }}
@@ -325,6 +381,7 @@ export function ProjectManagerPopover({
                 </span>
                 <div className="flex shrink-0 items-center gap-1">
                   <CompactTabButton
+                    ref={renameTriggerRef}
                     onClick={() => {
                       setConfirmDeleteId(null);
                       setRenameDraft(currentProject.name);
@@ -345,9 +402,17 @@ export function ProjectManagerPopover({
                         {busyId === `delete:${currentProject.id}` ? "..." : "Delete"}
                       </CompactTabButton>
                       <CompactIconButton
+                        ref={headerCancelDeleteRef}
                         shape="pill"
                         disabled={busyId !== null}
-                        onClick={() => setConfirmDeleteId(null)}
+                        onClick={() => {
+                          scheduleFocusHandoff([
+                            () => headerDeleteTriggerRef.current,
+                            () => renameTriggerRef.current,
+                            () => panelRef.current,
+                          ]);
+                          setConfirmDeleteId(null);
+                        }}
                         aria-label="Cancel delete"
                         className="border border-border-control text-areia/65 hover:text-areia"
                       >
@@ -356,9 +421,16 @@ export function ProjectManagerPopover({
                     </div>
                   ) : (
                     <CompactIconButton
+                      ref={headerDeleteTriggerRef}
                       shape="pill"
                       disabled={busyId !== null}
-                      onClick={() => setConfirmDeleteId(`header:${currentProject.id}`)}
+                      onClick={() => {
+                        scheduleFocusHandoff([
+                          () => headerCancelDeleteRef.current,
+                          () => panelRef.current,
+                        ]);
+                        setConfirmDeleteId(`header:${currentProject.id}`);
+                      }}
                       title="Delete current project"
                       aria-label="Delete current project"
                       className="border border-border-control text-icon-muted hover:border-vermelho-foco/60 hover:bg-vermelho-foco/15 hover:text-vermelho-foco"
@@ -385,6 +457,7 @@ export function ProjectManagerPopover({
               <span>New Project</span>
             </button>
             <SolarToggleButton
+              ref={blankTriggerRef}
               mode="expanded"
               active={creatingBlank}
               onClick={() => setCreatingBlank((v) => !v)}
@@ -508,6 +581,13 @@ export function ProjectManagerPopover({
                       }`}
                     >
                       <SolarToggleButton
+                        ref={(el) => {
+                          if (el) {
+                            rowSelectButtonRefs.current.set(proj.id, el);
+                          } else {
+                            rowSelectButtonRefs.current.delete(proj.id);
+                          }
+                        }}
                         mode="current"
                         active={isCurrent}
                         disabled={busyId !== null}
@@ -551,9 +631,18 @@ export function ProjectManagerPopover({
                               {busyId === `delete:${proj.id}` ? "..." : "Delete"}
                             </CompactTabButton>
                             <button
+                              key="cancel-delete"
+                              ref={rowCancelDeleteRef}
                               type="button"
                               disabled={busyId !== null}
-                              onClick={() => setConfirmDeleteId(null)}
+                              onClick={() => {
+                                scheduleFocusHandoff([
+                                  () => rowDeleteTriggerRefs.current.get(proj.id),
+                                  () => rowSelectButtonRefs.current.get(proj.id),
+                                  () => panelRef.current,
+                                ]);
+                                setConfirmDeleteId(null);
+                              }}
                               aria-label="Cancel delete"
                               className="grid h-6 w-6 place-items-center rounded-lg border border-border-control text-areia/65 hover:text-areia"
                             >
@@ -568,10 +657,22 @@ export function ProjectManagerPopover({
                               <Check className="h-3.5 w-3.5 text-amarelo-ideias" />
                             ) : null}
                             <button
+                              key="delete-trigger"
+                              ref={(el) => {
+                                if (el) {
+                                  rowDeleteTriggerRefs.current.set(proj.id, el);
+                                } else {
+                                  rowDeleteTriggerRefs.current.delete(proj.id);
+                                }
+                              }}
                               type="button"
                               disabled={busyId !== null}
                               onClick={(e) => {
                                 e.stopPropagation();
+                                scheduleFocusHandoff([
+                                  () => rowCancelDeleteRef.current,
+                                  () => panelRef.current,
+                                ]);
                                 setConfirmDeleteId(proj.id);
                               }}
                               title={`Delete ${proj.name}`}

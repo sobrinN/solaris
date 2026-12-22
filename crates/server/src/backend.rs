@@ -258,13 +258,28 @@ impl SolarisBackend for AppState {
     ) -> BoxFuture<'_, Result<Vec<MediaAsset>, AgentError>> {
         let pid = project_id.to_string();
         Box::pin(async move {
+            let resolved_paths: HashMap<String, Result<PathBuf, String>> = self
+                .resolve_readable_paths_concurrent(
+                    paths.iter().map(|(raw_path, _)| raw_path.as_str()),
+                    crate::state::DEFAULT_BATCH_RESOLVE_CONCURRENCY,
+                )
+                .await
+                .into_iter()
+                .map(|(k, v)| (k, v.map_err(|e| e.to_string())))
+                .collect();
+
             let mut assets = Vec::with_capacity(paths.len());
             let mut resolved_pairs = Vec::with_capacity(paths.len());
             for (raw_path, role_hint) in paths {
-                let resolved = self
-                    .resolve_readable_path_async(raw_path)
-                    .await
-                    .map_err(|e| AgentError::ToolError(e.to_string()))?;
+                let resolved = match resolved_paths.get(&raw_path) {
+                    Some(Ok(path)) => path.clone(),
+                    Some(Err(err)) => return Err(AgentError::ToolError(err.clone())),
+                    None => {
+                        return Err(AgentError::ToolError(format!(
+                            "missing resolved path for '{raw_path}'"
+                        )));
+                    }
+                };
                 let name = resolved
                     .file_name()
                     .and_then(|n| n.to_str())

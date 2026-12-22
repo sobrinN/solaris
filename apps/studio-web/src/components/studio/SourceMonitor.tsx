@@ -254,7 +254,7 @@ export function SourceMonitor({
               type="button"
               onClick={handleInsert}
               title="Insert the IN/OUT range at the timeline playhead"
-              className="flex h-6 items-center gap-1 rounded-full border border-laranja-criacao/50 bg-laranja-criacao/15 px-2.5 font-medium text-areia hover:bg-laranja-criacao/25"
+              className="flex h-6 items-center gap-1 rounded-full border border-border-accent-orange bg-laranja-criacao/15 px-2.5 font-medium text-areia transition-colors hover:border-laranja-criacao hover:bg-laranja-criacao/25 motion-reduce:transition-none"
             >
               <Plus className="h-2.5 w-2.5 text-amarelo-ideias" />
               <span>Insert Range</span>

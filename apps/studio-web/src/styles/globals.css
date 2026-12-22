@@ -27,6 +27,17 @@
   --color-track-a1: #34d399;
   --color-track-a2: #a78bfa;
 
+  --color-border-track-t2: #8c6441;
+  --color-border-track-t1: #8b6421;
+  --color-border-track-g1: #aa4d5a;
+  --color-border-track-v2: #2b7293;
+  --color-border-track-v1: #456ca0;
+  --color-border-track-fx: #b84604;
+  --color-border-track-a1: #287859;
+  --color-border-track-a2: #765fa7;
+  --color-border-accent-orange: #b84604;
+  --color-border-accent-gold: #8b6421;
+
   --font-sans: "Sora Variable", "Sora", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-heading: "Sora Variable", "Sora", -apple-system, BlinkMacSystemFont, sans-serif;
 
