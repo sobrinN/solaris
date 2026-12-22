@@ -291,3 +291,52 @@ describe("rem typography tokens and static resize-text guard (WCAG 1.4.4)", () =
     );
   });
 });
+
+describe("responsive wrapping studio toolbars (WCAG 1.4.10 Reflow)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+  it("defines StudioToolbar and StudioToolbarGroup with flex-wrap and shrink-safe min-w-0", () => {
+    const toolbarSrc = fs.readFileSync(
+      path.join(srcRoot, "components", "ui", "StudioToolbar.tsx"),
+      "utf8",
+    );
+    assert.match(toolbarSrc, /export function StudioToolbar\b/);
+    assert.match(toolbarSrc, /export function StudioToolbarGroup\b/);
+    assert.match(toolbarSrc, /\bflex-wrap\b/);
+    assert.match(toolbarSrc, /\bmin-w-0\b/);
+    assert.match(toolbarSrc, /\bmax-w-full\b/);
+  });
+
+  it("uses StudioToolbar in StudioHeader and TimelinePanel without fixed-height non-wrapping rows", () => {
+    const headerSrc = fs.readFileSync(
+      path.join(srcRoot, "components", "studio", "StudioHeader.tsx"),
+      "utf8",
+    );
+    assert.match(headerSrc, /<StudioToolbar\b[\s\S]*?as="header"/);
+    assert.match(headerSrc, /\bmin-h-11\b/);
+    assert.doesNotMatch(headerSrc, /<header\b[^>]*\bh-11\b/);
+
+    const timelineSrc = fs.readFileSync(
+      path.join(srcRoot, "components", "studio", "TimelinePanel.tsx"),
+      "utf8",
+    );
+    assert.match(timelineSrc, /<StudioToolbar\b[^>]*\bmin-h-9\b/);
+    assert.doesNotMatch(timelineSrc, /h-9\b[^>]*overflow-x-auto/);
+  });
+
+  it("keeps min-w-0 max-w-full constraints on ProjectManagerPopover, TargetTrackSelect, and SolarSelect", () => {
+    for (const relPath of [
+      ["components", "studio", "ProjectManagerPopover.tsx"],
+      ["components", "studio", "TargetTrackSelect.tsx"],
+      ["components", "ui", "SolarSelect.tsx"],
+    ]) {
+      const content = fs.readFileSync(path.join(srcRoot, ...relPath), "utf8");
+      assert.match(
+        content,
+        /\bmin-w-0\b[\s\S]*?\bmax-w-full\b/,
+        `Expected min-w-0 and max-w-full in ${relPath.join("/")}`,
+      );
+    }
+  });
+});
+

@@ -49,8 +49,8 @@ export function TargetTrackSelect({
           e.target.value as VideoTargetTrack | AudioTargetTrack,
         )
       }
-      wrapperClassName={wrapperClassName}
-      className={`!h-6 !pl-2.5 !pr-6 !text-2xs font-medium ${
+      wrapperClassName={`min-w-0 max-w-full ${wrapperClassName}`.trim()}
+      className={`!h-6 min-w-0 max-w-full !pl-2.5 !pr-6 !text-2xs font-medium ${
         isExplicit
           ? "!border-amarelo-ideias/55 !bg-amarelo-ideias/12 !text-amarelo-ideias hover:!border-amarelo-ideias/80"
           : "!bg-void/70 !text-areia/80"

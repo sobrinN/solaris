@@ -1,4 +1,14 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type Ref,
+} from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -33,6 +43,7 @@ import {
 } from "../../lib/timelineFormat";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { StudioToolbar, StudioToolbarGroup } from "../ui/StudioToolbar";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 import {
   DEFAULT_TARGET_TRACKS,
@@ -661,54 +672,64 @@ export const TimelinePanel = memo(function TimelinePanel({
       tabIndex={-1}
       aria-label="Timeline"
       data-cursor-anchor="timeline"
-      style={heightPx ? { height: `${heightPx}px` } : undefined}
-      className="solaris-panel flex min-h-0 flex-col overflow-hidden rounded-xl focus:outline-none"
+      style={
+        heightPx
+          ? ({ "--timeline-height": `${heightPx}px` } as CSSProperties)
+          : undefined
+      }
+      className={`solaris-panel flex flex-col overflow-hidden rounded-xl focus:outline-none ${
+        heightPx
+          ? "min-h-[var(--timeline-height)] lg:h-[var(--timeline-height)] lg:min-h-0"
+          : "min-h-0"
+      }`}
     >
       {/* Transport Bar */}
-      <div className="solaris-scroll flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-areia/[0.08] px-3">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => onSeek(0)}
-            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
-            aria-label="Jump to start"
-            title="Jump to start"
-          >
-            <SkipBack className="h-3 w-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onSeek(Math.max(0, playheadStore.getTime() - 1))}
-            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
-            aria-label="Step back 1 second"
-            title="Step back 1s"
-          >
-            <ChevronLeft className="h-3 w-3" />
-          </button>
-          <button
-            type="button"
-            onClick={onTogglePlay}
-            className="grid h-7 w-7 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_0_14px_-2px_rgba(240,90,0,0.7)] transition-transform hover:scale-105 active:scale-95 motion-reduce:transition-none"
-            aria-label={isPlaying ? "Pause" : "Play"}
-            title={isPlaying ? "Pause (Space)" : "Play (Space)"}
-          >
-            {isPlaying ? (
-              <Pause className="h-3.5 w-3.5 fill-current" />
-            ) : (
-              <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => onSeek(Math.min(timelineSpan, playheadStore.getTime() + 1))}
-            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
-            aria-label="Step forward 1 second"
-            title="Step forward 1s"
-          >
-            <ChevronRight className="h-3 w-3" />
-          </button>
+      <StudioToolbar className="min-h-9 shrink-0 gap-x-2 gap-y-1.5 border-b border-areia/[0.08] px-3 py-1.5 sm:py-1">
+        <StudioToolbarGroup className="gap-x-2 gap-y-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onSeek(0)}
+              className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              aria-label="Jump to start"
+              title="Jump to start"
+            >
+              <SkipBack className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onSeek(Math.max(0, playheadStore.getTime() - 1))}
+              className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              aria-label="Step back 1 second"
+              title="Step back 1s"
+            >
+              <ChevronLeft className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={onTogglePlay}
+              className="grid h-7 w-7 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_0_14px_-2px_rgba(240,90,0,0.7)] transition-transform hover:scale-105 active:scale-95 motion-reduce:transition-none"
+              aria-label={isPlaying ? "Pause" : "Play"}
+              title={isPlaying ? "Pause (Space)" : "Play (Space)"}
+            >
+              {isPlaying ? (
+                <Pause className="h-3.5 w-3.5 fill-current" />
+              ) : (
+                <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => onSeek(Math.min(timelineSpan, playheadStore.getTime() + 1))}
+              className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              aria-label="Step forward 1 second"
+              title="Step forward 1s"
+            >
+              <ChevronRight className="h-3 w-3" />
+            </button>
+          </div>
 
-          <div className="ml-2 flex items-baseline gap-1.5">
+          <div className="flex shrink-0 items-baseline gap-1.5 sm:ml-1">
             <PlayheadTimecode playheadStore={playheadStore} fps={safeFps} />
             <span className="tabular-nums text-caption text-text-muted">
               / {formatTimecode(timelineSpan, safeFps)}
@@ -716,7 +737,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           </div>
 
           {onTargetTrackChange && (
-            <div className="ml-2 flex items-center border-l border-areia/12 pl-2">
+            <div className="flex min-w-0 max-w-full items-center sm:border-l sm:border-areia/12 sm:pl-2">
               <TargetTrackSelect
                 tracks={tracks}
                 group={activeTargetGroup}
@@ -727,7 +748,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           )}
 
           {selectedClipIds.length > 0 && (
-            <div className="ml-2.5 flex items-center gap-1 border-l border-areia/12 pl-2.5">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 sm:border-l sm:border-areia/12 sm:pl-2">
               {selectedClipIds.length > 1 && (
                 <span className="tabular-nums mr-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/15 px-2 py-0.5 text-2xs font-medium text-amarelo-ideias">
                   {selectedClipIds.length} selected
@@ -757,9 +778,9 @@ export const TimelinePanel = memo(function TimelinePanel({
               )}
             </div>
           )}
-        </div>
+        </StudioToolbarGroup>
 
-        <div className="flex shrink-0 items-center gap-2 text-caption text-areia/60">
+        <StudioToolbarGroup className="gap-x-2 gap-y-1.5 text-caption text-areia/60">
           <button
             type="button"
             onClick={() => setSnapEnabled((v) => !v)}
@@ -871,8 +892,8 @@ export const TimelinePanel = memo(function TimelinePanel({
               <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "⌘⇧S"}</span>
             </button>
           )}
-        </div>
-      </div>
+        </StudioToolbarGroup>
+      </StudioToolbar>
 
       {/* Polite live region for keyboard timeline edits */}
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
@@ -910,7 +931,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           }
         }}
         onDrop={() => setDraggingPayload(null)}
-        className={`relative flex min-h-0 flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-44 scroll-pt-6 ${
+        className={`relative flex min-h-[160px] flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-44 scroll-pt-6 lg:min-h-0 ${
           zoom > 1 ? "overflow-x-auto" : "overflow-x-hidden"
         }`}
       >

@@ -21,6 +21,7 @@ import { useLogErrorCount, type LogStore } from "../../lib/logStore";
 import { formatDiagnosticLogsAriaLabel } from "../../lib/studioAccessibility";
 import { SolarisWordmark } from "../SolarisBrand";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
+import { StudioToolbar, StudioToolbarGroup } from "../ui/StudioToolbar";
 import { ProjectManagerPopover } from "./ProjectManagerPopover";
 
 interface StudioHeaderProps {
@@ -120,9 +121,15 @@ export const StudioHeader = memo(function StudioHeader({
       exportJob.state === "compositing");
 
   return (
-    <header className="relative z-30 flex h-11 shrink-0 items-center justify-between gap-2.5 border-b border-areia/[0.09] bg-carbono/85 px-3 shadow-[inset_0_1px_0_rgba(247,245,239,0.04)] backdrop-blur-md">
+    <StudioToolbar
+      as="header"
+      className="relative z-30 min-h-11 shrink-0 gap-x-2.5 gap-y-1.5 border-b border-areia/[0.09] bg-carbono/85 px-3 py-1.5 shadow-[inset_0_1px_0_rgba(247,245,239,0.04)] backdrop-blur-md"
+    >
       {/* Left Zone: Brand + Project Manager */}
-      <div className="flex min-w-0 items-center gap-2">
+      <StudioToolbarGroup
+        wrap={false}
+        className="w-full justify-between gap-2 sm:w-auto sm:justify-start"
+      >
         <SolarisWordmark />
         <div className="hidden h-3.5 w-px bg-areia/15 sm:block" />
         <ProjectManagerPopover
@@ -140,12 +147,12 @@ export const StudioHeader = memo(function StudioHeader({
           type="button"
           onClick={onBackToChat}
           title="Start a new project with fresh media or prompt"
-          className="hidden h-7 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-caption text-areia/80 transition-colors hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia md:flex motion-reduce:transition-none"
+          className="hidden h-7 shrink-0 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-caption text-areia/80 transition-colors hover:border-laranja-criacao/50 hover:bg-accent hover:text-areia md:flex motion-reduce:transition-none"
         >
           <Plus className="h-3 w-3 text-laranja-criacao" />
           <span>New</span>
         </button>
-      </div>
+      </StudioToolbarGroup>
 
       {/* Center Zone: History & Multi-Agent Swarm Presence */}
       <div className="hidden items-center gap-2 lg:flex">
@@ -214,8 +221,8 @@ export const StudioHeader = memo(function StudioHeader({
       </div>
 
       {/* Right Zone: Studio Utilities + Primary Export CTA */}
-      <div className="flex items-center gap-1.5">
-        <div className="flex items-center gap-1">
+      <StudioToolbarGroup className="w-full justify-between gap-1.5 sm:w-auto sm:justify-end">
+        <StudioToolbarGroup className="gap-1">
           <LogsDrawerButton
             logStore={logStore}
             onOpenLogsDrawer={onOpenLogsDrawer}
@@ -248,14 +255,14 @@ export const StudioHeader = memo(function StudioHeader({
             <Palette className="h-3 w-3 text-laranja-criacao" />
             <span className="hidden md:inline">Brand</span>
           </button>
-        </div>
+        </StudioToolbarGroup>
 
         <div className="mx-0.5 hidden h-3.5 w-px bg-areia/14 sm:block" />
 
         <button
           type="button"
           onClick={onOpenExportModal}
-          className="btn-solar-primary flex h-7 items-center gap-1.5 px-3.5 text-caption font-semibold text-primary-ink"
+          className="btn-solar-primary flex h-7 shrink-0 items-center gap-1.5 px-3.5 text-caption font-semibold text-primary-ink"
         >
           <Download className="h-3 w-3 text-primary-ink" />
           <span className="tabular-nums">
@@ -264,7 +271,7 @@ export const StudioHeader = memo(function StudioHeader({
               : "Export"}
           </span>
         </button>
-      </div>
-    </header>
+      </StudioToolbarGroup>
+    </StudioToolbar>
   );
 });
