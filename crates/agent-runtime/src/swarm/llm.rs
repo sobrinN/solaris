@@ -31,6 +31,11 @@ pub(crate) const DIRECTOR_MAX_TOKENS_INITIAL: u32 = 4096;
 pub(crate) const DIRECTOR_MAX_TOKENS_RETRY: u32 = 8192;
 const WORKER_MAX_TOKENS: u32 = 16384;
 const SCENE_WORKER_MAX_TOKENS: u32 = 10240;
+const MAX_RETAINED_IMAGE_TURNS: usize = 2;
+const MAX_RETAINED_IMAGES_TOTAL: usize = 6;
+const CAPTURED_FRAMES_PROMPT: &str =
+    "Captured frame(s) from your tool call above for visual inspection:";
+const EVICTED_IMAGE_PLACEHOLDER: &str = "[Earlier captured frame omitted to keep context compact]";
 const ALLOWED_SCENE_TOOLS: &[&str] = &[
     "gfx.place",
     "gfx.update_clip",
@@ -177,6 +182,81 @@ fn strip_reasoning_details(messages: &mut [ChatMessage]) {
     for msg in messages {
         if msg.role == "assistant" {
             msg.reasoning_details = None;
+        }
+    }
+}
+
+fn captured_images_user_message(captured_images: Vec<String>) -> ChatMessage {
+    let mut img_parts = vec![ContentPart::text(CAPTURED_FRAMES_PROMPT)];
+    img_parts.extend(
+        captured_images
+            .into_iter()
+            .take(MAX_RETAINED_IMAGES_TOTAL)
+            .map(|b64| ContentPart::ImageUrl {
+                image_url: MediaUrlRef {
+                    url: format!("data:image/png;base64,{b64}"),
+                },
+            }),
+    );
+    ChatMessage::user_parts(img_parts)
+}
+
+fn is_captured_frame_message(parts: &[ContentPart]) -> bool {
+    matches!(
+        parts.first(),
+        Some(ContentPart::Text { text, .. }) if text == CAPTURED_FRAMES_PROMPT
+    ) && parts
+        .iter()
+        .any(|part| matches!(part, ContentPart::ImageUrl { .. }))
+}
+
+fn prune_captured_images(messages: &mut [ChatMessage]) {
+    prune_captured_images_with_limits(
+        messages,
+        MAX_RETAINED_IMAGE_TURNS,
+        MAX_RETAINED_IMAGES_TOTAL,
+    );
+}
+
+fn prune_captured_images_with_limits(
+    messages: &mut [ChatMessage],
+    max_retained_turns: usize,
+    max_retained_images: usize,
+) {
+    let Some(turn_messages) = messages.get_mut(2..) else {
+        return;
+    };
+    let mut retained_turns = 0usize;
+    let mut remaining_images = max_retained_images;
+
+    for msg in turn_messages.iter_mut().rev() {
+        if msg.role != "user" {
+            continue;
+        }
+        let Some(MessageContent::Parts(parts)) = msg.content.as_mut() else {
+            continue;
+        };
+        if !is_captured_frame_message(parts) {
+            continue;
+        }
+
+        let keep_in_turn = if retained_turns < max_retained_turns && remaining_images > 0 {
+            retained_turns += 1;
+            remaining_images
+        } else {
+            0
+        };
+
+        let mut kept_here = 0usize;
+        for part in parts.iter_mut() {
+            if matches!(part, ContentPart::ImageUrl { .. }) {
+                if kept_here < keep_in_turn {
+                    kept_here += 1;
+                    remaining_images -= 1;
+                } else {
+                    *part = ContentPart::text(EVICTED_IMAGE_PLACEHOLDER);
+                }
+            }
         }
     }
 }
@@ -1033,6 +1113,9 @@ async fn run_worker_turn_loop(
         } else {
             route_models(primary, remaining)
         };
+        if is_specialist {
+            prune_captured_images(messages);
+        }
         let req = ChatRequest {
             model: req_model,
             models: req_models,
@@ -1266,17 +1349,8 @@ async fn run_worker_turn_loop(
         }
 
         if !captured_images.is_empty() {
-            let mut img_parts = vec![ContentPart::text(
-                "Captured frame(s) from your tool call above for visual inspection:",
-            )];
-            img_parts.extend(captured_images.into_iter().take(6).map(|b64| {
-                ContentPart::ImageUrl {
-                    image_url: MediaUrlRef {
-                        url: format!("data:image/png;base64,{b64}"),
-                    },
-                }
-            }));
-            messages.push(ChatMessage::user_parts(img_parts));
+            messages.push(captured_images_user_message(captured_images));
+            prune_captured_images(messages);
         }
 
         if matches!(
@@ -2239,5 +2313,258 @@ mod tests {
             Some("timeline.track.g1@0.00")
         );
         assert_eq!(select_pulse_anchor(&([] as [&str; 0]), 0), None);
+    }
+
+    fn count_image_urls(msg: &ChatMessage) -> usize {
+        match &msg.content {
+            Some(MessageContent::Parts(parts)) => parts
+                .iter()
+                .filter(|p| matches!(p, ContentPart::ImageUrl { .. }))
+                .count(),
+            _ => 0,
+        }
+    }
+
+    fn count_evicted_placeholders(msg: &ChatMessage) -> usize {
+        match &msg.content {
+            Some(MessageContent::Parts(parts)) => parts
+                .iter()
+                .filter(|p| {
+                    matches!(p, ContentPart::Text { text, .. } if text == EVICTED_IMAGE_PLACEHOLDER)
+                })
+                .count(),
+            _ => 0,
+        }
+    }
+
+    fn push_simulated_visual_turn(
+        messages: &mut Vec<ChatMessage>,
+        turn: usize,
+        images: Vec<String>,
+    ) {
+        let call_id = format!("call_{turn}");
+        messages.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            tool_calls: Some(vec![crate::openrouter::ToolCall {
+                id: call_id.clone(),
+                kind: "function".to_string(),
+                function: crate::openrouter::ToolCallFunction {
+                    name: "preview_capture_frame".to_string(),
+                    arguments: json!({"time_sec": turn as f64}).to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            reasoning_details: Some(json!([{"type": "reasoning.text", "text": "inspecting"}])),
+        });
+        messages.push(ChatMessage::tool_result(
+            call_id,
+            json!({"ok": true, "summary": format!("captured frame for turn {turn}")}).to_string(),
+        ));
+        messages.push(captured_images_user_message(images));
+    }
+
+    #[test]
+    fn prune_captured_images_retains_latest_two_turns_and_replaces_older_with_placeholders() {
+        let mut messages = vec![
+            ChatMessage::system_cached("system prompt"),
+            ChatMessage::user_text_cached("initial user prompt"),
+        ];
+        for turn in 1..=12 {
+            push_simulated_visual_turn(
+                &mut messages,
+                turn,
+                vec![format!("png_t{turn}_a"), format!("png_t{turn}_b")],
+            );
+        }
+
+        prune_captured_images(&mut messages);
+
+        // Each turn adds 3 messages (assistant, tool, user) after messages[0..2].
+        for turn in 1..=12 {
+            let user_capture_idx = 2 + (turn - 1) * 3 + 2;
+            let msg = &messages[user_capture_idx];
+            if turn >= 11 {
+                assert_eq!(
+                    count_image_urls(msg),
+                    2,
+                    "turn {turn} should retain both captured images"
+                );
+                assert_eq!(
+                    count_evicted_placeholders(msg),
+                    0,
+                    "turn {turn} should not have evicted placeholders"
+                );
+            } else {
+                assert_eq!(
+                    count_image_urls(msg),
+                    0,
+                    "turn {turn} should have older images evicted"
+                );
+                assert_eq!(
+                    count_evicted_placeholders(msg),
+                    2,
+                    "turn {turn} should replace both evicted images with text placeholders"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prune_captured_images_enforces_total_image_cap_across_retained_turns() {
+        let mut messages = vec![
+            ChatMessage::system_cached("system prompt"),
+            ChatMessage::user_text_cached("initial user prompt"),
+        ];
+        // Turn 1: 2 images, Turn 2: 4 images, Turn 3: 4 images -> cap is 6 total (4 in T3, 2 in T2, 0 in T1).
+        push_simulated_visual_turn(&mut messages, 1, vec!["a".into(), "b".into()]);
+        push_simulated_visual_turn(
+            &mut messages,
+            2,
+            vec!["c".into(), "d".into(), "e".into(), "f".into()],
+        );
+        push_simulated_visual_turn(
+            &mut messages,
+            3,
+            vec!["g".into(), "h".into(), "i".into(), "j".into()],
+        );
+
+        prune_captured_images(&mut messages);
+
+        let t1 = &messages[2 + 2];
+        let t2 = &messages[2 + 3 + 2];
+        let t3 = &messages[2 + 6 + 2];
+        assert_eq!(count_image_urls(t1), 0);
+        assert_eq!(count_evicted_placeholders(t1), 2);
+        assert_eq!(count_image_urls(t2), 2);
+        assert_eq!(count_evicted_placeholders(t2), 2);
+        assert_eq!(count_image_urls(t3), 4);
+        assert_eq!(count_evicted_placeholders(t3), 0);
+
+        let total_retained: usize = messages.iter().map(count_image_urls).sum();
+        assert_eq!(total_retained, MAX_RETAINED_IMAGES_TOTAL);
+
+        // Turn 4 with 6 images exhausts the total cap on its own, evicting all earlier turns.
+        push_simulated_visual_turn(&mut messages, 4, (0..6).map(|i| format!("k{i}")).collect());
+        prune_captured_images(&mut messages);
+        let t4 = &messages[2 + 9 + 2];
+        assert_eq!(count_image_urls(t4), 6);
+        assert_eq!(count_image_urls(&messages[2 + 6 + 2]), 0);
+        assert_eq!(count_evicted_placeholders(&messages[2 + 6 + 2]), 4);
+    }
+
+    #[test]
+    fn prune_captured_images_bounds_serialized_chat_request_bytes_and_reduces_total_by_at_least_65_percent()
+     {
+        let png_100kb = "A".repeat(100 * 1024);
+        let mut unpruned_messages = vec![
+            ChatMessage::system_cached("system prompt"),
+            ChatMessage::user_text_cached("initial user prompt"),
+        ];
+        let mut pruned_messages = unpruned_messages.clone();
+
+        let mut unpruned_cumulative_bytes = 0usize;
+        let mut pruned_cumulative_bytes = 0usize;
+        let mut pruned_per_turn_bytes = Vec::with_capacity(12);
+
+        for turn in 1..=12 {
+            push_simulated_visual_turn(&mut unpruned_messages, turn, vec![png_100kb.clone()]);
+            push_simulated_visual_turn(&mut pruned_messages, turn, vec![png_100kb.clone()]);
+            prune_captured_images(&mut pruned_messages);
+
+            let unpruned_req = ChatRequest {
+                model: Some("test/model".to_string()),
+                messages: unpruned_messages.clone(),
+                ..ChatRequest::default()
+            };
+            let pruned_req = ChatRequest {
+                model: Some("test/model".to_string()),
+                messages: pruned_messages.clone(),
+                ..ChatRequest::default()
+            };
+
+            let unpruned_bytes = serde_json::to_vec(&unpruned_req).unwrap().len();
+            let pruned_bytes = serde_json::to_vec(&pruned_req).unwrap().len();
+            unpruned_cumulative_bytes += unpruned_bytes;
+            pruned_cumulative_bytes += pruned_bytes;
+            pruned_per_turn_bytes.push(pruned_bytes);
+        }
+
+        // Per-turn serialized size must remain bounded at <= 2 retained 100 KB PNGs plus small text overhead.
+        let max_pruned_turn_bytes = *pruned_per_turn_bytes.iter().max().unwrap();
+        assert!(
+            max_pruned_turn_bytes < 250 * 1024,
+            "expected per-turn pruned request to stay bounded (< 250 KB), got {max_pruned_turn_bytes} bytes"
+        );
+
+        let reduction_pct =
+            (1.0 - (pruned_cumulative_bytes as f64 / unpruned_cumulative_bytes as f64)) * 100.0;
+        eprintln!(
+            "12-turn 100KB visual run cumulative ChatRequest bytes: before={unpruned_cumulative_bytes}, after={pruned_cumulative_bytes}, reduction={reduction_pct:.1}%"
+        );
+        assert!(
+            reduction_pct >= 65.0,
+            "expected >= 65% reduction in cumulative bytes sent, got {reduction_pct:.1}%"
+        );
+    }
+
+    #[test]
+    fn prune_captured_images_preserves_prompt_cache_metadata_and_valid_role_order() {
+        let mut messages = vec![
+            ChatMessage::system_cached("cached system prompt"),
+            ChatMessage::user_text_cached("cached initial user prompt"),
+        ];
+        for turn in 1..=5 {
+            push_simulated_visual_turn(
+                &mut messages,
+                turn,
+                vec![format!("img_{turn}_1"), format!("img_{turn}_2")],
+            );
+            prune_captured_images(&mut messages);
+        }
+
+        // Simulate fallback truncation recovery after pruning.
+        strip_reasoning_details(&mut messages);
+        push_coaching_user_message(&mut messages, "continue with a smaller payload");
+        prune_captured_images(&mut messages);
+
+        // Verify messages[0..2] still carry CacheControl::ephemeral().
+        for (idx, msg) in messages.iter().enumerate().take(2) {
+            match &msg.content {
+                Some(MessageContent::Parts(parts)) => {
+                    assert_eq!(parts.len(), 1);
+                    match &parts[0] {
+                        ContentPart::Text { cache_control, .. } => {
+                            assert_eq!(
+                                cache_control.as_ref(),
+                                Some(&crate::openrouter::CacheControl::ephemeral()),
+                                "messages[{idx}] must preserve CacheControl::ephemeral()"
+                            );
+                        }
+                        other => panic!("unexpected part in messages[{idx}]: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected content in messages[{idx}]: {other:?}"),
+            }
+        }
+
+        // Verify strict role ordering and no consecutive user messages.
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[1].role, "user");
+        for pair in messages.windows(2) {
+            assert!(
+                !(pair[0].role == "user" && pair[1].role == "user"),
+                "found consecutive user messages after pruning/recovery"
+            );
+        }
+        // Verify tool_call_id and tool results remain intact on all tool messages.
+        for turn in 1..=5 {
+            let tool_msg = &messages[2 + (turn - 1) * 3 + 1];
+            assert_eq!(tool_msg.role, "tool");
+            assert_eq!(
+                tool_msg.tool_call_id.as_deref(),
+                Some(format!("call_{turn}").as_str())
+            );
+        }
     }
 }

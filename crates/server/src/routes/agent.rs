@@ -33,8 +33,7 @@ pub struct AgentStatusResponse {
 }
 
 pub async fn get_agent_status(State(state): State<AppState>) -> Json<AgentStatusResponse> {
-    let model_ready =
-        solaris_media_engine::discover_whisper_model(Some(&state.inner.workspace_dir)).is_some();
+    let model_ready = state.discover_whisper_model_cached(false).await.is_some();
     let cli_ready = state.inner.capabilities.whisper_cli_available;
     let filter_ready = state.inner.capabilities.has_whisper_filter;
     let or_ready = state.inner.openrouter.is_configured();

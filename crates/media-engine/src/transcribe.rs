@@ -372,18 +372,19 @@ pub fn discover_whisper_model(workspace_dir: Option<&Path>) -> Option<PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
                 continue;
             };
             let lower = name.to_ascii_lowercase();
             if !lower.starts_with("ggml-")
                 || !lower.ends_with(".bin")
-                || lower.starts_with("for-tests-")
+                || lower.contains("for-tests-")
             {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_file() {
                 continue;
             }
             let rank = priority
@@ -725,5 +726,43 @@ mod tests {
             "expected second word end_sec 0.7, got {}",
             words[1].end_sec
         );
+    }
+
+    #[test]
+    fn discover_whisper_model_filters_filenames_and_respects_priority() {
+        let ws = std::env::temp_dir().join(format!(
+            "solaris_whisper_discover_{}_{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let models_dir = ws.join("models");
+        std::fs::create_dir_all(&models_dir).expect("create models dir");
+
+        // Non-matching files, test models, and directories named like models must be ignored.
+        std::fs::write(models_dir.join("notes.txt"), b"ignore").unwrap();
+        std::fs::write(
+            models_dir.join("ggml-for-tests-large-v3-turbo.bin"),
+            b"test",
+        )
+        .unwrap();
+        std::fs::write(models_dir.join("for-tests-ggml-large-v3.bin"), b"test").unwrap();
+        std::fs::create_dir_all(models_dir.join("ggml-large-v3-turbo.bin")).unwrap();
+
+        let tiny = models_dir.join("ggml-tiny.bin");
+        let base = models_dir.join("ggml-base.bin");
+        std::fs::write(&tiny, b"tiny").unwrap();
+        std::fs::write(&base, b"base").unwrap();
+
+        let found = discover_whisper_model(Some(&ws));
+        assert_eq!(found.as_deref(), Some(base.as_path()));
+
+        // Higher-priority model wins over base.
+        let turbo = models_dir.join("ggml-large-v3-turbo.bin");
+        std::fs::remove_dir_all(&turbo).unwrap();
+        std::fs::write(&turbo, b"turbo").unwrap();
+        let found_turbo = discover_whisper_model(Some(&ws));
+        assert_eq!(found_turbo.as_deref(), Some(turbo.as_path()));
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

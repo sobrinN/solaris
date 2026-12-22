@@ -37,6 +37,8 @@ export interface SolarToggleButtonProps
   currentValue?: SolarAriaCurrent;
   /** Apply the shared `--color-border-control` outline on inactive states for WCAG 2.2 SC 1.4.11 >= 3:1 contrast. */
   outlined?: boolean;
+  /** Controlled panel/dialog ID; emits `aria-controls` only when `mode="expanded"` and `active` is true. */
+  controlsId?: string;
   children: ReactNode;
 }
 
@@ -49,6 +51,7 @@ export function SolarToggleButton({
   active,
   currentValue = "true",
   outlined = false,
+  controlsId,
   type = "button",
   className = "",
   children,
@@ -57,7 +60,12 @@ export function SolarToggleButton({
 }: SolarToggleButtonProps) {
   const ariaStateProps =
     mode === "expanded"
-      ? { "aria-expanded": active }
+      ? {
+          "aria-expanded": active,
+          ...(controlsId !== undefined
+            ? { "aria-controls": active ? controlsId : undefined }
+            : {}),
+        }
       : mode === "current"
         ? { "aria-current": active ? currentValue : undefined }
         : { "aria-pressed": active ?? false };
