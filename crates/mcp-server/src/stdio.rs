@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -233,13 +234,16 @@ async fn forward_one_message<W: AsyncWrite + Unpin + Send>(
 }
 
 /// Ensures every emitted MCP stdio message is strictly a single line (no embedded CR/LF).
-fn compact_single_line_json(raw: &str) -> String {
+fn compact_single_line_json(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\n') && !raw.contains('\r') {
+        return Cow::Borrowed(raw);
+    }
     if let Ok(val) = serde_json::from_str::<Value>(raw)
         && let Ok(compact) = serde_json::to_string(&val)
     {
-        return compact;
+        return Cow::Owned(compact);
     }
-    raw.replace(['\r', '\n'], " ")
+    Cow::Owned(raw.replace(['\r', '\n'], " "))
 }
 
 async fn write_single_json_line<W: AsyncWrite + Unpin + Send>(
@@ -261,10 +265,38 @@ mod tests {
     fn compacts_multiline_json_to_single_stdio_line() {
         let pretty = "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"result\": {}\n}";
         let line = compact_single_line_json(pretty);
+        assert!(matches!(line, Cow::Owned(_)));
         assert!(!line.contains('\n'));
         assert!(!line.contains('\r'));
         let parsed: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(parsed["id"], 1);
+    }
+
+    #[test]
+    fn compact_single_line_json_borrows_compact_payload_and_owns_multiline() {
+        let compact = r#"{"jsonrpc":"2.0","id":42,"result":{"ok":true,"note":"escaped\nnewline"}}"#;
+        let borrowed = compact_single_line_json(compact);
+        assert!(
+            matches!(borrowed, Cow::Borrowed(s) if std::ptr::eq(s.as_ptr(), compact.as_ptr())),
+            "single-line payload without CR/LF must take zero-allocation Cow::Borrowed fast path"
+        );
+        assert_eq!(borrowed.as_ref(), compact);
+
+        let crlf_pretty = "{\r\n  \"jsonrpc\": \"2.0\",\r\n  \"id\": 7,\r\n  \"result\": {}\r\n}";
+        let owned_crlf = compact_single_line_json(crlf_pretty);
+        assert!(
+            matches!(owned_crlf, Cow::Owned(_)),
+            "multiline CRLF JSON must take Cow::Owned compaction fallback"
+        );
+        assert!(!owned_crlf.contains('\n'));
+        assert!(!owned_crlf.contains('\r'));
+        let parsed: Value = serde_json::from_str(&owned_crlf).unwrap();
+        assert_eq!(parsed["id"], 7);
+
+        let non_json_multiline = "raw line 1\r\nraw line 2";
+        let owned_non_json = compact_single_line_json(non_json_multiline);
+        assert!(matches!(owned_non_json, Cow::Owned(_)));
+        assert_eq!(owned_non_json.as_ref(), "raw line 1  raw line 2");
     }
 
     #[tokio::test]
@@ -366,5 +398,27 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_stdio_multi_mb_writes() {
+        use std::time::Instant;
+
+        let payload = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"image","mimeType":"image/png","data":"{}"}}],"isError":false}}}}"#,
+            "A".repeat(2 * 1024 * 1024)
+        );
+        let sink = Arc::new(Mutex::new(tokio::io::sink()));
+
+        // Warm up
+        write_single_json_line(&sink, &payload).await.unwrap();
+
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            write_single_json_line(&sink, &payload).await.unwrap();
+        }
+        let write_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH_STDIO: 100x 2MB write_single_json_line={write_ms:.3}ms");
     }
 }
