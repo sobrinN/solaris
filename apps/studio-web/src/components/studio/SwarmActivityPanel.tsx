@@ -31,6 +31,7 @@ import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
+import { SolarPane } from "../ui/SolarPane";
 import { SolarProgressBar } from "../ui/SolarProgressBar";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 
@@ -315,12 +316,22 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
 
   return (
     <SolarTabs value={activeTab} onValueChange={setActiveTab}>
-    <div className="@container solaris-panel flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl">
+    <SolarPane
+      as="section"
+      className="@container solaris-panel flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl"
+    >
+      {({ headingId }) => (
+        <>
       {/* Unified Single-Row NLE Panel Header (h-9) */}
       <div className="solaris-scroll flex h-9 shrink-0 items-center justify-between gap-1.5 overflow-x-auto border-b border-areia/[0.08] px-2.5">
         <div className="flex min-w-0 items-center gap-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/75">
           <Sparkles className="h-3 w-3 shrink-0 text-amarelo-ideias" aria-hidden="true" />
-          <span className="hidden truncate @[345px]:inline">Director</span>
+          <h2
+            id={headingId}
+            className="sr-only @[345px]:not-sr-only @[345px]:inline @[345px]:truncate"
+          >
+            Director
+          </h2>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
@@ -794,7 +805,9 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
         </SolarTabPanel>
       )}
       </div>
-    </div>
+        </>
+      )}
+    </SolarPane>
     </SolarTabs>
   );
 });

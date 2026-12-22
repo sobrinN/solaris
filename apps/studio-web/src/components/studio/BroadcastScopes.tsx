@@ -18,6 +18,7 @@ import {
   rasterizeWaveformFrame,
   type SampledPixelFrame,
 } from "../../lib/scopeRasterizer";
+import { SolarPane, SolarSection } from "../ui/SolarPane";
 
 export type { SampledPixelFrame };
 
@@ -296,15 +297,18 @@ export const BroadcastScopes = memo(function BroadcastScopes({
   const clampedMusic = Math.max(0, Math.min(100, Math.round(displayMusic)));
 
   return (
-    <div
+    <SolarPane
+      as="aside"
       data-cursor-anchor="scopes.panel"
       className="solaris-panel flex h-full min-h-0 flex-col overflow-hidden rounded-xl"
     >
+      {({ headingId }) => (
+        <>
       {/* Unified h-9 Header */}
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-areia/[0.08] px-2.5">
         <div className="flex items-center gap-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/75">
-          <Activity className="h-3 w-3 text-amarelo-ideias" />
-          <span>Scopes</span>
+          <Activity className="h-3 w-3 text-amarelo-ideias" aria-hidden="true" />
+          <h2 id={headingId}>Scopes</h2>
         </div>
         <span
           className={`tabular-nums rounded-full border px-2 py-0.5 text-3xs font-semibold uppercase tracking-wider ${
@@ -319,11 +323,13 @@ export const BroadcastScopes = memo(function BroadcastScopes({
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
-        <div className="flex min-h-0 flex-1 flex-col gap-1">
-          <div className="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55">
-            <span className="truncate">Waveform · Luma</span>
-            <span className="tabular-nums text-text-muted">IRE</span>
-          </div>
+        <SolarSection
+          title="Waveform · Luma"
+          titleClassName="truncate"
+          headerClassName="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55"
+          actions={<span className="tabular-nums text-text-muted">IRE</span>}
+          className="flex min-h-0 flex-1 flex-col gap-1"
+        >
           <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95">
             <canvas
               ref={waveRef}
@@ -334,18 +340,22 @@ export const BroadcastScopes = memo(function BroadcastScopes({
               className="h-full w-full"
             />
           </div>
-        </div>
+        </SolarSection>
 
-        <div className="flex min-h-0 flex-1 flex-col gap-1">
-          <div className="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55">
-            <span className="truncate">Vectorscope</span>
+        <SolarSection
+          title="Vectorscope"
+          titleClassName="truncate"
+          headerClassName="flex shrink-0 items-center justify-between gap-1 whitespace-nowrap px-0.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55"
+          actions={
             <span
               className="shrink-0 text-amarelo-ideias/80"
               title="Rec.709 Cb/Cr with 123° Skin-Tone I-Line"
             >
               123° Skin
             </span>
-          </div>
+          }
+          className="flex min-h-0 flex-1 flex-col gap-1"
+        >
           <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95 p-1">
             <canvas
               ref={vecRef}
@@ -356,18 +366,19 @@ export const BroadcastScopes = memo(function BroadcastScopes({
               className="aspect-square h-full max-h-[152px] w-auto max-w-full"
             />
           </div>
-        </div>
+        </SolarSection>
 
-        <div
+        <SolarSection
           data-cursor-anchor="audio.mixer"
-          className="shrink-0 space-y-1.5 rounded-lg border border-areia/[0.08] bg-void/85 p-2"
-        >
-          <div className="flex items-center justify-between text-3xs font-semibold uppercase tracking-[0.14em] text-areia/60">
-            <span>Loudness</span>
+          title="Loudness"
+          headerClassName="flex items-center justify-between text-3xs font-semibold uppercase tracking-[0.14em] text-areia/60"
+          actions={
             <span className="tabular-nums rounded-full border border-amarelo-ideias/30 bg-amarelo-ideias/10 px-1.5 py-0.5 text-3xs font-semibold text-amarelo-ideias">
               {lufsText}
             </span>
-          </div>
+          }
+          className="shrink-0 space-y-1.5 rounded-lg border border-areia/[0.08] bg-void/85 p-2"
+        >
           <div className="space-y-1.5 text-3xs text-areia/70">
             <div className="flex items-center gap-2">
               <span className="w-9 font-medium tracking-wider text-areia/55">VOICE</span>
@@ -421,8 +432,10 @@ export const BroadcastScopes = memo(function BroadcastScopes({
             <span className="absolute left-[83.3%] -translate-x-1/2">-6</span>
             <span className="absolute right-0">0dB</span>
           </div>
-        </div>
+        </SolarSection>
       </div>
-    </div>
+        </>
+      )}
+    </SolarPane>
   );
 });
