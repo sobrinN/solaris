@@ -6,7 +6,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use chrono::Utc;
-use solaris_core_ir::{AgentRole, CommandMeta, QaCheckItem, QaReport, QaSeverity, TimelineCommand};
+use solaris_core_ir::{
+    AgentRole, CommandMeta, MAX_BATCH_COMMANDS, Project, QaCheckItem, QaReport, QaSeverity,
+    TimelineCommand,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::SolarisBackend;
@@ -176,25 +179,22 @@ pub async fn run_qa_pass_with_options(
     }
 
     // 2. Audio -14 LUFS & music ducking
-    if !cancel.is_cancelled()
-        && check_and_fix_audio(
+    if !cancel.is_cancelled() {
+        check_and_fix_audio(
             backend,
-            &project,
+            &mut project,
             auto_fix,
             cancel,
             ops_counter,
             &mut auto_fixes_applied,
             &mut checks,
         )
-        .await
-        && let Ok(updated) = backend.get_project(project_id).await
-    {
-        project = updated;
+        .await;
     }
 
     // 3. Social 9:16 safe-zone & caption/GFX overlap
-    if !cancel.is_cancelled()
-        && check_and_fix_safe_zones(
+    if !cancel.is_cancelled() {
+        check_and_fix_safe_zones(
             backend,
             &mut project,
             &assets,
@@ -204,10 +204,7 @@ pub async fn run_qa_pass_with_options(
             &mut auto_fixes_applied,
             &mut checks,
         )
-        .await
-        && let Ok(updated) = backend.get_project(project_id).await
-    {
-        project = updated;
+        .await;
     }
 
     // 4. Deterministic GFX HTML lint, cut-overhang check + Chromium CDP DOM/motion/WCAG-contrast audit
@@ -504,14 +501,24 @@ pub async fn run_qa_pass_with_options(
     )
 }
 
-pub(super) async fn apply_locked_op_tracks(
+pub(super) struct BatchTrackCommand {
+    pub track_id: String,
+    pub command: TimelineCommand,
+}
+
+pub(super) struct BatchCommitResult {
+    pub committed: Vec<bool>,
+    pub updated_project: Option<Project>,
+}
+
+pub(super) async fn apply_locked_op_tracks_with_project(
     backend: &dyn SolarisBackend,
     project_id: &str,
     track_ids: &[&str],
     command: TimelineCommand,
     reason: &str,
     ops_counter: Option<&AtomicU32>,
-) -> bool {
+) -> Option<Project> {
     let Ok(guard) = TrackLockGuard::acquire_ref(
         backend,
         project_id,
@@ -521,17 +528,155 @@ pub(super) async fn apply_locked_op_tracks(
     )
     .await
     else {
-        return false;
+        return None;
     };
-    let ok = backend
+    let updated = backend
         .apply_op(project_id, command, qa_meta(reason))
         .await
-        .is_ok();
-    if ok && let Some(counter) = ops_counter {
+        .ok()
+        .map(|(_, project)| project);
+    if updated.is_some()
+        && let Some(counter) = ops_counter
+    {
         counter.fetch_add(1, Ordering::Relaxed);
     }
     guard.release().await;
-    ok
+    updated
+}
+
+pub(super) async fn apply_locked_op_tracks(
+    backend: &dyn SolarisBackend,
+    project_id: &str,
+    track_ids: &[&str],
+    command: TimelineCommand,
+    reason: &str,
+    ops_counter: Option<&AtomicU32>,
+) -> bool {
+    apply_locked_op_tracks_with_project(
+        backend,
+        project_id,
+        track_ids,
+        command,
+        reason,
+        ops_counter,
+    )
+    .await
+    .is_some()
+}
+
+pub(super) async fn apply_locked_batch_commands(
+    backend: &dyn SolarisBackend,
+    project_id: &str,
+    items: &[BatchTrackCommand],
+    summary: &str,
+    reason: &str,
+    cancel: &CancellationToken,
+    ops_counter: Option<&AtomicU32>,
+) -> BatchCommitResult {
+    let mut committed = vec![false; items.len()];
+    let mut updated_project: Option<Project> = None;
+
+    if items.is_empty() {
+        return BatchCommitResult {
+            committed,
+            updated_project,
+        };
+    }
+
+    for (chunk_idx, chunk) in items.chunks(MAX_BATCH_COMMANDS).enumerate() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let chunk_start = chunk_idx * MAX_BATCH_COMMANDS;
+        let mut track_ids: Vec<&str> = Vec::new();
+        let mut commands: Vec<TimelineCommand> = Vec::with_capacity(chunk.len());
+        let mut chunk_indices: Vec<usize> = Vec::with_capacity(chunk.len());
+
+        for (offset, item) in chunk.iter().enumerate() {
+            if matches!(item.command, TimelineCommand::Batch { .. }) {
+                continue;
+            }
+            if !track_ids.contains(&item.track_id.as_str()) {
+                track_ids.push(item.track_id.as_str());
+            }
+            commands.push(item.command.clone());
+            chunk_indices.push(chunk_start + offset);
+        }
+
+        if commands.is_empty() {
+            continue;
+        }
+
+        let batch = TimelineCommand::Batch {
+            commands,
+            summary: Some(summary.to_string()),
+        };
+
+        if let Some(project) = apply_locked_op_tracks_with_project(
+            backend,
+            project_id,
+            &track_ids,
+            batch,
+            reason,
+            ops_counter,
+        )
+        .await
+        {
+            for idx in chunk_indices {
+                committed[idx] = true;
+            }
+            updated_project = Some(project);
+            continue;
+        }
+
+        // If a multi-track batch failed (e.g. lock acquisition failure on one track),
+        // fall back to one batched commit per track ID so unlocked tracks still receive fixes.
+        if track_ids.len() <= 1 {
+            continue;
+        }
+
+        for tid in track_ids {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let mut per_track_cmds: Vec<TimelineCommand> = Vec::new();
+            let mut per_track_indices: Vec<usize> = Vec::new();
+            for (offset, item) in chunk.iter().enumerate() {
+                if item.track_id != tid || matches!(item.command, TimelineCommand::Batch { .. }) {
+                    continue;
+                }
+                per_track_cmds.push(item.command.clone());
+                per_track_indices.push(chunk_start + offset);
+            }
+            if per_track_cmds.is_empty() {
+                continue;
+            }
+            let per_track_batch = TimelineCommand::Batch {
+                commands: per_track_cmds,
+                summary: Some(format!("{summary} ({tid})")),
+            };
+            if let Some(project) = apply_locked_op_tracks_with_project(
+                backend,
+                project_id,
+                &[tid],
+                per_track_batch,
+                reason,
+                ops_counter,
+            )
+            .await
+            {
+                for idx in per_track_indices {
+                    committed[idx] = true;
+                }
+                updated_project = Some(project);
+            }
+        }
+    }
+
+    BatchCommitResult {
+        committed,
+        updated_project,
+    }
 }
 
 pub(super) async fn apply_locked_op(
@@ -2457,5 +2602,476 @@ mod tests {
             pulses - 1,
             "one simulated Err slot must be filtered out while remaining Ok frames succeed"
         );
+    }
+
+    struct CountingQaBackend {
+        inner: TestBackendAdapter<QaMockBackend>,
+        apply_op_calls: std::sync::atomic::AtomicUsize,
+        lock_acquires: std::sync::atomic::AtomicUsize,
+        lock_releases: std::sync::atomic::AtomicUsize,
+        get_project_calls: std::sync::atomic::AtomicUsize,
+        max_batch_len: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingQaBackend {
+        fn new(engine: ProjectEngine) -> Self {
+            Self {
+                inner: TestBackendAdapter(QaMockBackend {
+                    engine: RwLock::new(engine),
+                }),
+                apply_op_calls: std::sync::atomic::AtomicUsize::new(0),
+                lock_acquires: std::sync::atomic::AtomicUsize::new(0),
+                lock_releases: std::sync::atomic::AtomicUsize::new(0),
+                get_project_calls: std::sync::atomic::AtomicUsize::new(0),
+                max_batch_len: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl TestBackendDelegate for CountingQaBackend {
+        fn inner(&self) -> &dyn SolarisBackend {
+            &self.inner
+        }
+
+        fn get_project(&self, id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+            self.get_project_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_project(id)
+        }
+
+        fn apply_op(
+            &self,
+            id: &str,
+            cmd: TimelineCommand,
+            meta: CommandMeta,
+        ) -> BoxFuture<'_, Result<(OpResult, Project), AgentError>> {
+            self.apply_op_calls.fetch_add(1, Ordering::SeqCst);
+            if let TimelineCommand::Batch { ref commands, .. } = cmd {
+                self.max_batch_len
+                    .fetch_max(commands.len(), Ordering::SeqCst);
+            }
+            self.inner.apply_op(id, cmd, meta)
+        }
+
+        fn acquire_track_lock(
+            &self,
+            pid: &str,
+            tid: &str,
+            aid: &str,
+            role: AgentRole,
+        ) -> BoxFuture<'_, Result<(), AgentError>> {
+            self.lock_acquires.fetch_add(1, Ordering::SeqCst);
+            self.inner.acquire_track_lock(pid, tid, aid, role)
+        }
+
+        fn release_track_lock(
+            &self,
+            pid: &str,
+            tid: &str,
+            aid: &str,
+        ) -> BoxFuture<'_, Result<(), AgentError>> {
+            self.lock_releases.fetch_add(1, Ordering::SeqCst);
+            self.inner.release_track_lock(pid, tid, aid)
+        }
+    }
+
+    fn build_qa_autofix_fixture(
+        caption_count: usize,
+        gfx_count: usize,
+        dialogue_count: usize,
+        music_count: usize,
+    ) -> (ProjectEngine, String) {
+        let mut proj = Project::new_default("qa_batch_fixture", AspectPreset::Vertical9x16);
+        let pid = proj.id.clone();
+        proj.media_pool.push(MediaAsset {
+            id: "m_voice".to_string(),
+            name: "voice.wav".to_string(),
+            kind: MediaKind::Audio,
+            role_hint: "voiceover".to_string(),
+            path: "/tmp/voice.wav".to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 120.0,
+                has_audio: true,
+                integrated_lufs: Some(-21.0),
+                ..MediaIntelligenceManifest::default()
+            },
+        });
+        proj.media_pool.push(MediaAsset {
+            id: "m_music".to_string(),
+            name: "music.wav".to_string(),
+            kind: MediaKind::Audio,
+            role_hint: "music".to_string(),
+            path: "/tmp/music.wav".to_string(),
+            added_at: Utc::now(),
+            intelligence: MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 120.0,
+                has_audio: true,
+                ..MediaIntelligenceManifest::default()
+            },
+        });
+
+        let mut engine = ProjectEngine::new(proj);
+        let meta = CommandMeta::default();
+
+        for i in 0..dialogue_count {
+            engine
+                .apply(
+                    TimelineCommand::PlaceClip {
+                        track_id: "a1".into(),
+                        clip: Clip {
+                            id: format!("c_a1_{i}"),
+                            label: format!("Voice {i}"),
+                            start_sec: (i as f64) * 2.0,
+                            duration_sec: 2.0,
+                            source_in_sec: 0.0,
+                            transform: Transform2D::default(),
+                            audio: AudioSettings::default(),
+                            payload: ClipKind::Media {
+                                media_id: "m_voice".into(),
+                                ken_burns: false,
+                            },
+                            transition_in: None,
+                            playback_rate: None,
+                            speed_ramp: None,
+                        },
+                    },
+                    meta.clone(),
+                )
+                .unwrap();
+        }
+
+        for i in 0..music_count {
+            engine
+                .apply(
+                    TimelineCommand::PlaceClip {
+                        track_id: "a2".into(),
+                        clip: Clip {
+                            id: format!("c_a2_{i}"),
+                            label: format!("Music {i}"),
+                            start_sec: (i as f64) * 5.0,
+                            duration_sec: 5.0,
+                            source_in_sec: 0.0,
+                            transform: Transform2D::default(),
+                            audio: AudioSettings::default(),
+                            payload: ClipKind::Media {
+                                media_id: "m_music".into(),
+                                ken_burns: false,
+                            },
+                            transition_in: None,
+                            playback_rate: None,
+                            speed_ramp: None,
+                        },
+                    },
+                    meta.clone(),
+                )
+                .unwrap();
+        }
+
+        for i in 0..caption_count {
+            let start = (i as f64) * 1.0;
+            engine
+                .apply(
+                    TimelineCommand::PlaceClip {
+                        track_id: "t1".into(),
+                        clip: Clip {
+                            id: format!("c_cap_{i}"),
+                            label: format!("Cap {i}"),
+                            start_sec: start,
+                            duration_sec: 1.0,
+                            source_in_sec: 0.0,
+                            transform: Transform2D {
+                                y: 0.45,
+                                ..Transform2D::default()
+                            },
+                            audio: AudioSettings::default(),
+                            payload: ClipKind::Caption {
+                                caption: CaptionBlock {
+                                    words: vec![CaptionWord {
+                                        text: "HI".into(),
+                                        start_sec: start,
+                                        end_sec: start + 0.8,
+                                    }],
+                                    preset: CaptionPreset::Minimal,
+                                    font_family: "Sora".into(),
+                                    highlight_color: "#F05A00".into(),
+                                },
+                            },
+                            transition_in: None,
+                            playback_rate: None,
+                            speed_ramp: None,
+                        },
+                    },
+                    meta.clone(),
+                )
+                .unwrap();
+        }
+
+        for i in 0..gfx_count {
+            let start = (i as f64) * 1.0;
+            let clip_id = format!("c_gfx_{i}");
+            engine
+                .apply(
+                    TimelineCommand::PlaceGfx {
+                        track_id: "g1".into(),
+                        clip_id: clip_id.clone(),
+                        label: format!("GFX {i}"),
+                        start_sec: start,
+                        duration_sec: 1.0,
+                        gfx: GfxInstance {
+                            asset_id: None,
+                            props: json!({}),
+                            inline_html: Some(
+                                r#"<div class="clip" data-start="0" data-duration="1" style="color:var(--brand-ink);">Badge</div>"#
+                                    .into(),
+                            ),
+                            motion_assertions: Vec::new(),
+                        },
+                    },
+                    meta.clone(),
+                )
+                .unwrap();
+            engine
+                .apply(
+                    TimelineCommand::UpdateClipTransform {
+                        track_id: "g1".into(),
+                        clip_id,
+                        transform: Transform2D {
+                            y: 0.45,
+                            ..Transform2D::default()
+                        },
+                    },
+                    meta.clone(),
+                )
+                .unwrap();
+        }
+
+        // Reset undo history so we measure only undo entries created by run_qa_pass.
+        let clean_engine = ProjectEngine::new(engine.project().clone());
+        (clean_engine, pid)
+    }
+
+    fn count_undo_depth(engine: &mut ProjectEngine) -> usize {
+        let mut depth = 0;
+        while engine.can_undo() {
+            engine.undo().unwrap();
+            depth += 1;
+        }
+        depth
+    }
+
+    #[tokio::test]
+    async fn qa_batches_audio_and_safe_zone_auto_fixes_into_at_most_three_ops() {
+        // 30 out-of-bounds captions + 10 out-of-bounds/overlapping GFX + 10 unnormalized audio/music
+        let (engine, pid) = build_qa_autofix_fixture(30, 10, 5, 5);
+        let backend = TestBackendAdapter(CountingQaBackend::new(engine));
+        let ops_counter = AtomicU32::new(0);
+
+        let report = run_qa_pass(
+            &backend,
+            None,
+            None,
+            &pid,
+            true,
+            &CancellationToken::new(),
+            Some(&ops_counter),
+        )
+        .await;
+
+        let apply_calls = backend.apply_op_calls.load(Ordering::SeqCst);
+        let get_calls = backend.get_project_calls.load(Ordering::SeqCst);
+        assert!(
+            apply_calls <= 3,
+            "expected at most 3 batched apply_op calls (audio, safe-zone pass 1, overlap pass 2), got {apply_calls}"
+        );
+        assert_eq!(apply_calls, 3);
+        assert_eq!(ops_counter.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            get_calls, 1,
+            "expected only the initial get_project call without redundant refreshes"
+        );
+        // 30 caption clamps + 10 GFX clamps + 10 GFX overlap offsets + 5 LUFS + 5 ducking = 60
+        assert_eq!(report.auto_fixes_applied, 60);
+
+        let mut guard = backend.inner.engine.write().await;
+        assert_eq!(guard.track_locks(), &HashMap::new());
+        {
+            let p = guard.project();
+            let a1 = p.tracks.iter().find(|t| t.id == "a1").unwrap();
+            assert!(a1.clips.iter().all(|c| (c.audio.gain_db - 7.0).abs() < 0.1));
+            let a2 = p.tracks.iter().find(|t| t.id == "a2").unwrap();
+            assert!(a2.clips.iter().all(|c| c.audio.ducking_enabled));
+            let t1 = p.tracks.iter().find(|t| t.id == "t1").unwrap();
+            assert!(t1.clips.iter().all(|c| (c.transform.y - 0.32).abs() < 1e-6));
+            let g1 = p.tracks.iter().find(|t| t.id == "g1").unwrap();
+            assert!(
+                g1.clips
+                    .iter()
+                    .all(|c| (c.transform.y - (-0.22)).abs() < 1e-6)
+            );
+        }
+
+        let undo_depth = count_undo_depth(&mut guard);
+        assert!(
+            undo_depth <= 3,
+            "expected undo stack depth <= 3, got {undo_depth}"
+        );
+        assert_eq!(undo_depth, 3);
+    }
+
+    #[tokio::test]
+    async fn qa_batch_helper_chunks_over_max_batch_commands_and_fixes_all_clips() {
+        let clip_count = MAX_BATCH_COMMANDS + 44; // 300 > 256
+        let (engine, pid) = build_qa_autofix_fixture(clip_count, 0, 0, 0);
+        let backend = TestBackendAdapter(CountingQaBackend::new(engine));
+
+        let report = run_qa_pass(
+            &backend,
+            None,
+            None,
+            &pid,
+            true,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+
+        assert_eq!(report.auto_fixes_applied as usize, clip_count);
+        assert_eq!(backend.apply_op_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            backend.max_batch_len.load(Ordering::SeqCst),
+            MAX_BATCH_COMMANDS
+        );
+
+        let guard = backend.inner.engine.read().await;
+        let t1 = guard
+            .project()
+            .tracks
+            .iter()
+            .find(|t| t.id == "t1")
+            .unwrap();
+        assert_eq!(t1.clips.len(), clip_count);
+        assert!(t1.clips.iter().all(|c| (c.transform.y - 0.32).abs() < 1e-6));
+    }
+
+    #[tokio::test]
+    async fn qa_batch_falls_back_per_track_when_one_track_is_locked() {
+        let (mut engine, pid) = build_qa_autofix_fixture(0, 0, 5, 5);
+        engine
+            .acquire_track_lock("a2", "other-agent", AgentRole::Director)
+            .unwrap();
+        let backend = TestBackendAdapter(CountingQaBackend::new(engine));
+
+        let report = run_qa_pass(
+            &backend,
+            None,
+            None,
+            &pid,
+            true,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+
+        assert_eq!(report.auto_fixes_applied, 5);
+        // Only the fallback batch for unlocked a1 should reach apply_op
+        assert_eq!(backend.apply_op_calls.load(Ordering::SeqCst), 1);
+
+        let a1_checks: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|c| c.id.starts_with("lufs-c_a1_"))
+            .collect();
+        assert_eq!(a1_checks.len(), 5);
+        assert!(
+            a1_checks
+                .iter()
+                .all(|c| c.severity == QaSeverity::Fixed && c.auto_fixed)
+        );
+
+        let a2_checks: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|c| c.id.starts_with("ducking-c_a2_"))
+            .collect();
+        assert_eq!(a2_checks.len(), 5);
+        assert!(
+            a2_checks
+                .iter()
+                .all(|c| c.severity == QaSeverity::Warning && !c.auto_fixed)
+        );
+
+        let guard = backend.inner.engine.read().await;
+        let p = guard.project();
+        let a1 = p.tracks.iter().find(|t| t.id == "a1").unwrap();
+        assert!(a1.clips.iter().all(|c| (c.audio.gain_db - 7.0).abs() < 0.1));
+        let a2 = p.tracks.iter().find(|t| t.id == "a2").unwrap();
+        assert!(a2.clips.iter().all(|c| !c.audio.ducking_enabled));
+        // a2 lock must remain with other-agent, while a1 lock is released
+        assert_eq!(guard.track_locks().len(), 1);
+        assert_eq!(
+            guard.track_locks().get("a2").unwrap().holder_agent_id,
+            "other-agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa_batch_helper_skips_empty_cancelled_and_auto_fix_false() {
+        let (engine, pid) = build_qa_autofix_fixture(5, 2, 2, 2);
+        let backend = TestBackendAdapter(CountingQaBackend::new(engine));
+
+        // 1. auto_fix = false must not call apply_op
+        let report = run_qa_pass(
+            &backend,
+            None,
+            None,
+            &pid,
+            false,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert_eq!(report.auto_fixes_applied, 0);
+        assert_eq!(backend.apply_op_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Empty batch must not call apply_op
+        let empty_res = apply_locked_batch_commands(
+            &backend,
+            &pid,
+            &[],
+            "empty",
+            "empty",
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(empty_res.committed.is_empty());
+        assert!(empty_res.updated_project.is_none());
+        assert_eq!(backend.apply_op_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Cancelled token must not call apply_op
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancelled_res = apply_locked_batch_commands(
+            &backend,
+            &pid,
+            &[BatchTrackCommand {
+                track_id: "t1".into(),
+                command: TimelineCommand::UpdateClipTransform {
+                    track_id: "t1".into(),
+                    clip_id: "c_cap_0".into(),
+                    transform: Transform2D::default(),
+                },
+            }],
+            "cancelled",
+            "cancelled",
+            &cancel,
+            None,
+        )
+        .await;
+        assert_eq!(cancelled_res.committed, vec![false]);
+        assert!(cancelled_res.updated_project.is_none());
+        assert_eq!(backend.apply_op_calls.load(Ordering::SeqCst), 0);
     }
 }

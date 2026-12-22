@@ -110,6 +110,7 @@ async fn main() {
         .expect("solaris-server exited unexpectedly");
     state.cancel_all_active_jobs().await;
     state.flush_all_pending_projects().await;
+    state.flush_all_pending_brands().await;
     state
         .wait_for_background_tasks(std::time::Duration::from_secs(3))
         .await;
