@@ -3,6 +3,7 @@ import { afterEach, describe, it } from "node:test";
 import type { Clip, MediaAsset, Track } from "@solaris/engine-client";
 import {
   compileAudioTrackIndex,
+  DEFAULT_MAX_AUDIO_SLOTS,
   SolarisAudioEngine,
   computeAudioTrackSoloState,
 } from "./audioEngine.ts";
@@ -246,6 +247,7 @@ describe("SolarisAudioEngine.sync slot state and pruning", () => {
       pauseCalls: number;
       playCalls: number;
       disconnected: boolean;
+      gainDisconnected: boolean;
       gainCalls: MockGainCalls;
       addEventListener: (ev: string, fn: () => void) => void;
       removeEventListener: (ev: string, fn: () => void) => void;
@@ -258,10 +260,18 @@ describe("SolarisAudioEngine.sync slot state and pruning", () => {
     const elements: MockAudioEl[] = [];
     const elBySrc = new Map<string, MockAudioEl>();
     let currentTime = 1.0;
+    let liveElements = 0;
+    let peakLiveElements = 0;
+    let liveSlotNodes = 0;
+    let peakLiveSlotNodes = 0;
 
     g.document = {
       createElement: (tag: string) => {
         assert.equal(tag, "audio");
+        liveElements += 1;
+        if (liveElements > peakLiveElements) {
+          peakLiveElements = liveElements;
+        }
         const el: MockAudioEl = {
           src: "",
           crossOrigin: "",
@@ -277,6 +287,7 @@ describe("SolarisAudioEngine.sync slot state and pruning", () => {
           pauseCalls: 0,
           playCalls: 0,
           disconnected: false,
+          gainDisconnected: false,
           gainCalls: { cancelCalls: 0, setTargetCalls: [] },
           addEventListener: () => {},
           removeEventListener: () => {},
@@ -291,6 +302,9 @@ describe("SolarisAudioEngine.sync slot state and pruning", () => {
           },
           removeAttribute: (name: string) => {
             if (name === "src") {
+              if (!el.removedSrc) {
+                liveElements -= 1;
+              }
               el.removedSrc = true;
               el.src = "";
             }
@@ -313,6 +327,8 @@ describe("SolarisAudioEngine.sync slot state and pruning", () => {
 
       createGain() {
         const gainCalls: MockGainCalls = { cancelCalls: 0, setTargetCalls: [] };
+        let attachedEl: MockAudioEl | null = null;
+        let disconnected = false;
         const node = {
           gain: {
             value: 1,
@@ -324,22 +340,50 @@ describe("SolarisAudioEngine.sync slot state and pruning", () => {
             },
           },
           _gainCalls: gainCalls,
+          _attachSlotEl: (el: MockAudioEl) => {
+            attachedEl = el;
+            liveSlotNodes += 1;
+            if (liveSlotNodes > peakLiveSlotNodes) {
+              peakLiveSlotNodes = liveSlotNodes;
+            }
+          },
           connect: () => {},
-          disconnect: () => {},
+          disconnect: () => {
+            if (attachedEl && !disconnected) {
+              disconnected = true;
+              attachedEl.gainDisconnected = true;
+              liveSlotNodes -= 1;
+            }
+          },
         };
         return node;
       }
 
       createMediaElementSource(el: MockAudioEl) {
         elBySrc.set(el.src, el);
+        liveSlotNodes += 1;
+        if (liveSlotNodes > peakLiveSlotNodes) {
+          peakLiveSlotNodes = liveSlotNodes;
+        }
+        let disconnected = false;
         return {
-          connect: (dest: { _gainCalls?: MockGainCalls }) => {
+          connect: (dest: {
+            _gainCalls?: MockGainCalls;
+            _attachSlotEl?: (target: MockAudioEl) => void;
+          }) => {
             if (dest._gainCalls) {
               el.gainCalls = dest._gainCalls;
             }
+            if (dest._attachSlotEl) {
+              dest._attachSlotEl(el);
+            }
           },
           disconnect: () => {
-            el.disconnected = true;
+            if (!disconnected) {
+              disconnected = true;
+              el.disconnected = true;
+              liveSlotNodes -= 1;
+            }
           },
         };
       }
@@ -366,6 +410,10 @@ describe("SolarisAudioEngine.sync slot state and pruning", () => {
     return {
       elements,
       getByUrl: (url: string) => elBySrc.get(url),
+      getLiveElements: () => liveElements,
+      getPeakLiveElements: () => peakLiveElements,
+      getLiveSlotNodes: () => liveSlotNodes,
+      getPeakLiveSlotNodes: () => peakLiveSlotNodes,
       advanceClock: (dt: number) => {
         currentTime += dt;
       },
@@ -526,5 +574,304 @@ describe("SolarisAudioEngine.sync slot state and pruning", () => {
     assert.ok(Math.abs(musicEl.gainCalls.setTargetCalls[2].value - 1.0) < 1e-6);
 
     engine.dispose();
+  });
+
+  it("bounds slots at maxSlots (default 16) across 80 sequential jump-cut clips and tears down evicted slots", () => {
+    const mock = installMockWebAudioDom();
+    const clipCount = 80;
+    const mediaById = new Map<string, MediaAsset>();
+    const a1Track = makeTrack("a1", "voice");
+
+    for (let i = 0; i < clipCount; i += 1) {
+      const m = makeMedia(`m${i}`);
+      mediaById.set(m.id, m);
+      a1Track.clips.push(makeAudioClip(`c${i}`, m.id, i, 1));
+    }
+
+    const tracks = [a1Track];
+    const audioIndex = compileAudioTrackIndex(tracks);
+    const engine = new SolarisAudioEngine();
+    const getStreamUrl = (id: string) => `/stream/${id}`;
+
+    for (let i = 0; i < clipCount; i += 1) {
+      mock.advanceClock(1.0);
+      engine.sync({
+        tracks,
+        mediaById,
+        audioIndex,
+        playheadSec: i + 0.5,
+        isPlaying: true,
+        getStreamUrl,
+      });
+      assert.ok(
+        engine.getSlotCount() <= DEFAULT_MAX_AUDIO_SLOTS,
+        `expected slot count <= ${DEFAULT_MAX_AUDIO_SLOTS} at clip ${i}, got ${engine.getSlotCount()}`,
+      );
+    }
+
+    assert.equal(engine.getSlotCount(), DEFAULT_MAX_AUDIO_SLOTS);
+    assert.equal(mock.elements.length, clipCount);
+
+    // First 64 slots were evicted in LRU order and torn down completely
+    const evictedCount = clipCount - DEFAULT_MAX_AUDIO_SLOTS;
+    for (let i = 0; i < evictedCount; i += 1) {
+      const el = mock.elements[i];
+      assert.equal(el.removedSrc, true, `evicted clip ${i} should strip src`);
+      assert.equal(el.loadCalls, 1, `evicted clip ${i} should call load()`);
+      assert.equal(el.disconnected, true, `evicted clip ${i} should disconnect sourceNode`);
+      assert.equal(el.gainDisconnected, true, `evicted clip ${i} should disconnect gainNode`);
+    }
+
+    // Most recent 16 slots remain live in cache
+    for (let i = evictedCount; i < clipCount; i += 1) {
+      const el = mock.elements[i];
+      assert.equal(el.removedSrc, false, `retained clip ${i} should keep src`);
+      assert.equal(el.disconnected, false, `retained clip ${i} should remain connected`);
+      assert.equal(el.gainDisconnected, false, `retained clip ${i} gainNode should remain connected`);
+    }
+
+    engine.dispose();
+    assert.equal(engine.getSlotCount(), 0);
+  });
+
+  it("never evicts simultaneously active clips exceeding maxSlots and reclaims inactive slots once playback moves past them", () => {
+    const mock = installMockWebAudioDom();
+    const simultaneousCount = 20;
+    const mediaById = new Map<string, MediaAsset>();
+    const a1Track = makeTrack("a1", "voice");
+
+    for (let i = 0; i < simultaneousCount; i += 1) {
+      const m = makeMedia(`sim-${i}`);
+      mediaById.set(m.id, m);
+      a1Track.clips.push(makeAudioClip(`sim-c-${i}`, m.id, 0, 2));
+    }
+
+    const tracks = [a1Track];
+    const audioIndex = compileAudioTrackIndex(tracks);
+    const engine = new SolarisAudioEngine({ maxSlots: 16 });
+    const getStreamUrl = (id: string) => `/stream/${id}`;
+
+    // All 20 clips are active at t=0.5 -> zero active slots may be evicted
+    engine.sync({
+      tracks,
+      mediaById,
+      audioIndex,
+      playheadSec: 0.5,
+      isPlaying: true,
+      getStreamUrl,
+    });
+
+    assert.equal(engine.getSlotCount(), simultaneousCount);
+    for (let i = 0; i < simultaneousCount; i += 1) {
+      const el = mock.elements[i];
+      assert.equal(el.removedSrc, false);
+      assert.equal(el.disconnected, false);
+      assert.equal(el.gainDisconnected, false);
+    }
+
+    // Move playback past all 20 clips -> inactive slots are reclaimed down to 16
+    mock.advanceClock(2.5);
+    engine.sync({
+      tracks,
+      mediaById,
+      audioIndex,
+      playheadSec: 3.0,
+      isPlaying: true,
+      getStreamUrl,
+    });
+
+    assert.equal(engine.getSlotCount(), 16);
+    const evicted = mock.elements.filter((el) => el.removedSrc);
+    assert.equal(evicted.length, 4);
+    for (const el of evicted) {
+      assert.equal(el.loadCalls, 1);
+      assert.equal(el.disconnected, true);
+      assert.equal(el.gainDisconnected, true);
+    }
+
+    engine.dispose();
+  });
+
+  it("keeps recently played clips warm when scrubbing between 4 adjacent clips and refreshes LRU recency", () => {
+    const mock = installMockWebAudioDom();
+    const mediaById = new Map<string, MediaAsset>();
+    const a1Track = makeTrack("a1", "voice");
+
+    for (let i = 0; i < 4; i += 1) {
+      const m = makeMedia(`scrub-${i}`);
+      mediaById.set(m.id, m);
+      a1Track.clips.push(makeAudioClip(`scrub-c-${i}`, m.id, i, 1));
+    }
+
+    const tracks = [a1Track];
+    const audioIndex = compileAudioTrackIndex(tracks);
+    const engine = new SolarisAudioEngine({ maxSlots: 16 });
+    const getStreamUrl = (id: string) => `/stream/${id}`;
+
+    const scrubOrder = [0, 1, 2, 3, 2, 1, 0, 1, 3, 2, 0, 3];
+    for (const idx of scrubOrder) {
+      mock.advanceClock(0.25);
+      engine.sync({
+        tracks,
+        mediaById,
+        audioIndex,
+        playheadSec: idx + 0.5,
+        isPlaying: true,
+        getStreamUrl,
+      });
+    }
+
+    // Exactly 4 <audio> elements created; none recreated or evicted
+    assert.equal(mock.elements.length, 4);
+    assert.equal(engine.getSlotCount(), 4);
+    for (const el of mock.elements) {
+      assert.equal(el.removedSrc, false);
+      assert.equal(el.disconnected, false);
+    }
+    engine.dispose();
+
+    // Verify LRU recency refresh: with maxSlots=3, revisiting c0 makes c1 the LRU victim when c3 enters
+    const lruMock = installMockWebAudioDom();
+    const lruEngine = new SolarisAudioEngine({ maxSlots: 3 });
+    for (const idx of [0, 1, 2, 0, 3]) {
+      lruMock.advanceClock(0.5);
+      lruEngine.sync({
+        tracks,
+        mediaById,
+        audioIndex,
+        playheadSec: idx + 0.5,
+        isPlaying: true,
+        getStreamUrl,
+      });
+    }
+    assert.equal(lruEngine.getSlotCount(), 3);
+    assert.equal(lruMock.getByUrl("/stream/scrub-0")!.removedSrc, false);
+    assert.equal(lruMock.getByUrl("/stream/scrub-1")!.removedSrc, true);
+    assert.equal(lruMock.getByUrl("/stream/scrub-2")!.removedSrc, false);
+    assert.equal(lruMock.getByUrl("/stream/scrub-3")!.removedSrc, false);
+
+    lruEngine.dispose();
+  });
+
+  it("defers destroying slots silenced within 100ms when older inactive slots exist, and reclaims under hard cap pressure", () => {
+    const mock = installMockWebAudioDom();
+    const mediaById = new Map<string, MediaAsset>();
+    const a1Track = makeTrack("a1", "voice");
+    for (let i = 0; i < 4; i += 1) {
+      const m = makeMedia(`grace-${i}`);
+      mediaById.set(m.id, m);
+    }
+    // c0: [0, 2], c1: [0, 1], c2: [0, 2], c3: [2, 3]
+    a1Track.clips = [
+      makeAudioClip("g0", "grace-0", 0, 2),
+      makeAudioClip("g1", "grace-1", 0, 1),
+      makeAudioClip("g2", "grace-2", 0, 2),
+      makeAudioClip("g3", "grace-3", 2, 1),
+    ];
+    const tracks = [a1Track];
+    const audioIndex = compileAudioTrackIndex(tracks);
+    const engine = new SolarisAudioEngine({ maxSlots: 3 });
+    const getStreamUrl = (id: string) => `/stream/${id}`;
+
+    // t=0.5 (clock 1.0s): g0, g1, g2 active
+    engine.sync({ tracks, mediaById, audioIndex, playheadSec: 0.5, isPlaying: true, getStreamUrl });
+    assert.equal(engine.getSlotCount(), 3);
+
+    // t=1.5 (clock 1.2s): g1 ends and is silenced at 1200ms; g0 and g2 remain active
+    mock.advanceClock(0.2);
+    engine.sync({ tracks, mediaById, audioIndex, playheadSec: 1.5, isPlaying: true, getStreamUrl });
+    assert.equal(engine.getSlotCount(), 3);
+
+    // t=2.1 (clock 1.4s): g0 and g2 are silenced at 1400ms (0ms ago); g1 was silenced 200ms ago (>=100ms).
+    // g3 enters -> g1 must be evicted while recently-silenced g0 and g2 are preserved.
+    mock.advanceClock(0.2);
+    engine.sync({ tracks, mediaById, audioIndex, playheadSec: 2.1, isPlaying: true, getStreamUrl });
+    assert.equal(engine.getSlotCount(), 3);
+    assert.equal(mock.getByUrl("/stream/grace-1")!.removedSrc, true);
+    assert.equal(mock.getByUrl("/stream/grace-0")!.removedSrc, false);
+    assert.equal(mock.getByUrl("/stream/grace-2")!.removedSrc, false);
+    assert.equal(mock.getByUrl("/stream/grace-3")!.removedSrc, false);
+    engine.dispose();
+
+    // Hard cap pressure: all inactive slots silenced < 100ms ago still reclaim to stay within maxSlots
+    const pressureMock = installMockWebAudioDom();
+    const pressureTrack = makeTrack("a1", "voice");
+    const pressureMedia = new Map<string, MediaAsset>();
+    for (let i = 0; i < 4; i += 1) {
+      const m = makeMedia(`press-${i}`);
+      pressureMedia.set(m.id, m);
+      pressureTrack.clips.push(makeAudioClip(`p${i}`, m.id, i, 1));
+    }
+    const pressureTracks = [pressureTrack];
+    const pressureIndex = compileAudioTrackIndex(pressureTracks);
+    const pressureEngine = new SolarisAudioEngine({ maxSlots: 2 });
+
+    // Rapid cuts only 10ms apart (< 100ms grace window)
+    for (let i = 0; i < 4; i += 1) {
+      pressureMock.advanceClock(0.01);
+      pressureEngine.sync({
+        tracks: pressureTracks,
+        mediaById: pressureMedia,
+        audioIndex: pressureIndex,
+        playheadSec: i + 0.5,
+        isPlaying: true,
+        getStreamUrl,
+      });
+      assert.ok(pressureEngine.getSlotCount() <= 2);
+    }
+    assert.equal(pressureEngine.getSlotCount(), 2);
+    pressureEngine.dispose();
+  });
+
+  it("benchmark: drops peak live <audio> elements from 80 to <=16 and Web Audio nodes from 160 to <=32 across an 80-clip pass", () => {
+    const clipCount = 80;
+    const mediaById = new Map<string, MediaAsset>();
+    const a1Track = makeTrack("a1", "voice");
+    for (let i = 0; i < clipCount; i += 1) {
+      const m = makeMedia(`bench-${i}`);
+      mediaById.set(m.id, m);
+      a1Track.clips.push(makeAudioClip(`bench-c-${i}`, m.id, i, 1));
+    }
+    const tracks = [a1Track];
+    const audioIndex = compileAudioTrackIndex(tracks);
+    const getStreamUrl = (id: string) => `/stream/${id}`;
+
+    const runPass = (engine: SolarisAudioEngine) => {
+      const mock = installMockWebAudioDom();
+      for (let i = 0; i < clipCount; i += 1) {
+        mock.advanceClock(1.0);
+        engine.sync({
+          tracks,
+          mediaById,
+          audioIndex,
+          playheadSec: i + 0.5,
+          isPlaying: true,
+          getStreamUrl,
+        });
+      }
+      const peakElements = mock.getPeakLiveElements();
+      const peakNodes = mock.getPeakLiveSlotNodes();
+      const endSlotCount = engine.getSlotCount();
+      engine.dispose();
+      return { peakElements, peakNodes, endSlotCount };
+    };
+
+    // Before: unbounded slot retention
+    const before = runPass(new SolarisAudioEngine({ maxSlots: Number.POSITIVE_INFINITY }));
+    assert.equal(before.peakElements, 80);
+    assert.equal(before.peakNodes, 160);
+    assert.equal(before.endSlotCount, 80);
+
+    // After: bounded LRU eviction (default maxSlots = 16)
+    const after = runPass(new SolarisAudioEngine());
+    assert.ok(
+      after.peakElements <= DEFAULT_MAX_AUDIO_SLOTS,
+      `expected peak live elements <= ${DEFAULT_MAX_AUDIO_SLOTS}, got ${after.peakElements}`,
+    );
+    assert.ok(
+      after.peakNodes <= DEFAULT_MAX_AUDIO_SLOTS * 2,
+      `expected peak live Web Audio nodes <= ${DEFAULT_MAX_AUDIO_SLOTS * 2}, got ${after.peakNodes}`,
+    );
+    assert.equal(after.endSlotCount, DEFAULT_MAX_AUDIO_SLOTS);
   });
 });

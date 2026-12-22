@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::error::MediaError;
 use crate::ffmpeg::MediaToolchain;
-use crate::frames::decode_png_rgba;
+use crate::frames::{decode_png_rgba, encode_png_rgba};
 
 const CHROMIUM_CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHROMIUM_CDP_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,6 +66,7 @@ pub struct OverlayImageSpec {
     pub start_sec: f64,
     pub end_sec: f64,
     pub is_sequence: bool,
+    pub is_concat: bool,
     pub fps: Option<f64>,
 }
 
@@ -76,6 +77,7 @@ impl OverlayImageSpec {
             start_sec,
             end_sec,
             is_sequence: false,
+            is_concat: false,
             fps: None,
         }
     }
@@ -86,7 +88,19 @@ impl OverlayImageSpec {
             start_sec,
             end_sec,
             is_sequence: true,
+            is_concat: false,
             fps: Some(fps),
+        }
+    }
+
+    pub fn concat(playlist_path: PathBuf, start_sec: f64, end_sec: f64) -> Self {
+        Self {
+            path: playlist_path,
+            start_sec,
+            end_sec,
+            is_sequence: false,
+            is_concat: true,
+            fps: None,
         }
     }
 }
@@ -1918,12 +1932,13 @@ fn find_active_caption_word_at(caption: &CaptionBlock, time_sec: f64) -> Option<
     Some(0)
 }
 
-fn collect_overlay_clips(project: &Project) -> Vec<&Clip> {
+fn collect_overlay_clips_with_layer(project: &Project) -> Vec<(usize, &Clip)> {
     let any_overlay_solo = project
         .tracks
         .iter()
         .any(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text) && t.solo);
     let mut out = Vec::new();
+    let mut layer_idx = 0usize;
     // Enforce explicit bottom-to-top Z-order: G1 (GFX) underneath, then T1, then T2 on top.
     // `project.tracks` stores overlay tracks top-to-bottom (`t2`, `t1`, `g1`), so iterate in reverse.
     for target_kind in [TrackKind::Gfx, TrackKind::Text] {
@@ -1939,12 +1954,328 @@ fn collect_overlay_clips(project: &Project) -> Vec<&Clip> {
                     clip.payload,
                     ClipKind::Gfx { .. } | ClipKind::Caption { .. }
                 ) {
-                    out.push(clip);
+                    out.push((layer_idx, clip));
                 }
             }
+            layer_idx += 1;
         }
     }
     out
+}
+
+fn collect_overlay_clips(project: &Project) -> Vec<&Clip> {
+    collect_overlay_clips_with_layer(project)
+        .into_iter()
+        .map(|(_, clip)| clip)
+        .collect()
+}
+
+const CAPTION_OVERLAP_EPSILON_SEC: f64 = 1e-4;
+const CAPTION_GAP_EPSILON_US: u64 = 100;
+
+/// Escapes a local file path for use in an FFmpeg `ffconcat` `file` directive.
+/// Wraps the path in single quotes and replaces embedded single quotes with `'\''`,
+/// which is safe across macOS, Linux, and Windows paths including spaces and quotes.
+pub fn escape_ffconcat_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn resolve_ffconcat_entry_path<'a>(playlist_path: &Path, entry_path: &'a Path) -> &'a Path {
+    if entry_path.is_absolute() {
+        return entry_path;
+    }
+    if let Some(playlist_dir) = playlist_path.parent()
+        && !playlist_dir.as_os_str().is_empty()
+        && let Ok(rel) = entry_path.strip_prefix(playlist_dir)
+    {
+        return rel;
+    }
+    entry_path
+}
+
+fn intervals_overlap(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> bool {
+    a_start < b_end - CAPTION_OVERLAP_EPSILON_SEC && b_start < a_end - CAPTION_OVERLAP_EPSILON_SEC
+}
+
+fn ensure_transparent_gap_png(
+    temp_dir: &Path,
+    canvas_w: u32,
+    canvas_h: u32,
+    cache: &mut Option<PathBuf>,
+) -> Result<PathBuf, MediaError> {
+    if let Some(existing) = cache.as_ref() {
+        return Ok(existing.clone());
+    }
+    if !temp_dir.as_os_str().is_empty() {
+        fs::create_dir_all(temp_dir)?;
+    }
+    let w = canvas_w.max(2);
+    let h = canvas_h.max(2);
+    let rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let png_bytes = encode_png_rgba(w, h, &rgba)?;
+    let gap_path = temp_dir.join("caption_gap_transparent.png");
+    fs::write(&gap_path, png_bytes)?;
+    *cache = Some(gap_path.clone());
+    Ok(gap_path)
+}
+
+fn write_ffconcat_playlist(
+    playlist_path: &Path,
+    sorted_slices: &[OverlayImageSpec],
+    gap_png_path: Option<&Path>,
+) -> Result<Option<(f64, f64)>, MediaError> {
+    if sorted_slices.is_empty() {
+        return Ok(None);
+    }
+    let lane_start = sorted_slices[0].start_sec;
+    let lane_end = sorted_slices
+        .iter()
+        .map(|s| s.end_sec)
+        .fold(lane_start, f64::max);
+    if !lane_start.is_finite() || !lane_end.is_finite() || lane_end <= lane_start + 1e-6 {
+        return Ok(None);
+    }
+
+    let mut content = String::from("ffconcat version 1.0\n");
+    let mut emitted_us: u64 = 0;
+    let mut last_file_path: Option<&Path> = None;
+
+    for slice in sorted_slices {
+        if !slice.start_sec.is_finite() || !slice.end_sec.is_finite() {
+            continue;
+        }
+        let slice_start_us = ((slice.start_sec - lane_start).max(0.0) * 1_000_000.0).round() as u64;
+        let slice_end_us = ((slice.end_sec - lane_start).max(0.0) * 1_000_000.0).round() as u64;
+
+        if slice_start_us > emitted_us.saturating_add(CAPTION_GAP_EPSILON_US)
+            && let Some(gap_path) = gap_png_path
+        {
+            let gap_us = slice_start_us - emitted_us;
+            let resolved_gap = resolve_ffconcat_entry_path(playlist_path, gap_path);
+            content.push_str(&format!(
+                "file {}\nduration {:.6}\n",
+                escape_ffconcat_path(resolved_gap),
+                gap_us as f64 / 1_000_000.0
+            ));
+            emitted_us += gap_us;
+        }
+
+        if slice_end_us <= emitted_us {
+            continue;
+        }
+        let dur_us = slice_end_us - emitted_us;
+        let resolved_slice = resolve_ffconcat_entry_path(playlist_path, &slice.path);
+        content.push_str(&format!(
+            "file {}\nduration {:.6}\n",
+            escape_ffconcat_path(resolved_slice),
+            dur_us as f64 / 1_000_000.0
+        ));
+        emitted_us += dur_us;
+        last_file_path = Some(&slice.path);
+    }
+
+    let Some(final_path) = last_file_path else {
+        return Ok(None);
+    };
+    // Per FFmpeg concat demuxer rules, repeat the final `file` directive without a duration
+    // so the last caption frame displays through its full `end_sec`.
+    let resolved_final = resolve_ffconcat_entry_path(playlist_path, final_path);
+    content.push_str(&format!("file {}\n", escape_ffconcat_path(resolved_final)));
+
+    if let Some(parent) = playlist_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(playlist_path, content)?;
+    Ok(Some((lane_start, lane_end)))
+}
+
+fn lane_has_inter_slice_gap(sorted_slices: &[OverlayImageSpec]) -> bool {
+    if sorted_slices.len() < 2 {
+        return false;
+    }
+    let lane_start = sorted_slices[0].start_sec;
+    let mut emitted_us: u64 = 0;
+    for slice in sorted_slices {
+        if !slice.start_sec.is_finite() || !slice.end_sec.is_finite() {
+            continue;
+        }
+        let slice_start_us = ((slice.start_sec - lane_start).max(0.0) * 1_000_000.0).round() as u64;
+        let slice_end_us = ((slice.end_sec - lane_start).max(0.0) * 1_000_000.0).round() as u64;
+        if slice_start_us > emitted_us.saturating_add(CAPTION_GAP_EPSILON_US) {
+            return true;
+        }
+        if slice_end_us > emitted_us {
+            emitted_us = slice_end_us;
+        }
+    }
+    false
+}
+
+fn pack_caption_run_into_lanes(
+    clips: Vec<Vec<OverlayImageSpec>>,
+    temp_dir: &Path,
+    canvas_w: u32,
+    canvas_h: u32,
+    lane_counter: &mut usize,
+    gap_png_cache: &mut Option<PathBuf>,
+) -> Result<Vec<OverlayImageSpec>, MediaError> {
+    if clips.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Partition caption clips into the minimum number of non-overlapping lanes while preserving
+    // intra-track Z-order: a later clip can only be placed into lane `k` if its span does not
+    // overlap any clip in lane `k` or any higher lane `j > k`. Keeping each clip's word slices
+    // together avoids splitting a single clip across lanes.
+    let mut lanes: Vec<Vec<OverlayImageSpec>> = Vec::new();
+    let mut lane_spans: Vec<Vec<(f64, f64)>> = Vec::new();
+    for clip_slices in clips {
+        let valid: Vec<OverlayImageSpec> = clip_slices
+            .into_iter()
+            .filter(|s| {
+                s.start_sec.is_finite() && s.end_sec.is_finite() && s.end_sec > s.start_sec + 1e-6
+            })
+            .collect();
+        if valid.is_empty() {
+            continue;
+        }
+        let clip_start = valid
+            .iter()
+            .map(|s| s.start_sec)
+            .fold(f64::INFINITY, f64::min);
+        let clip_end = valid
+            .iter()
+            .map(|s| s.end_sec)
+            .fold(f64::NEG_INFINITY, f64::max);
+
+        let mut target_lane: Option<usize> = None;
+        for candidate in (0..lane_spans.len()).rev() {
+            let overlaps_candidate = lane_spans[candidate]
+                .iter()
+                .any(|&(s, e)| intervals_overlap(s, e, clip_start, clip_end));
+            if overlaps_candidate {
+                break;
+            }
+            target_lane = Some(candidate);
+        }
+        if let Some(idx) = target_lane {
+            lanes[idx].extend(valid);
+            lane_spans[idx].push((clip_start, clip_end));
+        } else {
+            lanes.push(valid);
+            lane_spans.push(vec![(clip_start, clip_end)]);
+        }
+    }
+
+    let mut out = Vec::with_capacity(lanes.len());
+    for mut lane in lanes {
+        lane.sort_by(|a, b| {
+            a.start_sec
+                .total_cmp(&b.start_sec)
+                .then_with(|| a.end_sec.total_cmp(&b.end_sec))
+        });
+        if lane.len() == 1 {
+            out.push(lane.remove(0));
+            continue;
+        }
+        let gap_png = if lane_has_inter_slice_gap(&lane) {
+            Some(ensure_transparent_gap_png(
+                temp_dir,
+                canvas_w,
+                canvas_h,
+                gap_png_cache,
+            )?)
+        } else {
+            None
+        };
+        *lane_counter += 1;
+        let playlist_path = temp_dir.join(format!("caption_lane_{}.ffconcat", *lane_counter));
+        if let Some((lane_start, lane_end)) =
+            write_ffconcat_playlist(&playlist_path, &lane, gap_png.as_deref())?
+        {
+            out.push(OverlayImageSpec::concat(
+                playlist_path,
+                lane_start,
+                lane_end,
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn pack_rendered_overlay_runs(
+    rendered_clips: Vec<(usize, bool, Vec<OverlayImageSpec>)>,
+    temp_dir: &Path,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Result<Vec<OverlayImageSpec>, MediaError> {
+    let mut final_specs = Vec::new();
+    let mut pending_layer: Option<usize> = None;
+    let mut pending_captions: Vec<Vec<OverlayImageSpec>> = Vec::new();
+    let mut lane_counter = 0usize;
+    let mut gap_png_cache: Option<PathBuf> = None;
+
+    for (layer_idx, is_caption, clip_specs) in rendered_clips {
+        if clip_specs.is_empty() {
+            continue;
+        }
+        if is_caption {
+            if pending_layer.is_some_and(|prev| prev != layer_idx) {
+                let flushed = pack_caption_run_into_lanes(
+                    std::mem::take(&mut pending_captions),
+                    temp_dir,
+                    canvas_w,
+                    canvas_h,
+                    &mut lane_counter,
+                    &mut gap_png_cache,
+                )?;
+                final_specs.extend(flushed);
+            }
+            pending_layer = Some(layer_idx);
+            pending_captions.push(clip_specs);
+        } else {
+            if !pending_captions.is_empty() {
+                let flushed = pack_caption_run_into_lanes(
+                    std::mem::take(&mut pending_captions),
+                    temp_dir,
+                    canvas_w,
+                    canvas_h,
+                    &mut lane_counter,
+                    &mut gap_png_cache,
+                )?;
+                final_specs.extend(flushed);
+                pending_layer = None;
+            }
+            final_specs.extend(clip_specs);
+        }
+    }
+
+    if !pending_captions.is_empty() {
+        let flushed = pack_caption_run_into_lanes(
+            pending_captions,
+            temp_dir,
+            canvas_w,
+            canvas_h,
+            &mut lane_counter,
+            &mut gap_png_cache,
+        )?;
+        final_specs.extend(flushed);
+    }
+
+    Ok(final_specs)
 }
 
 const DEFAULT_MAX_OVERLAY_WORKERS: usize = 4;
@@ -2325,7 +2656,7 @@ pub fn render_project_overlays_via_chromium_with_progress<F>(
 where
     F: FnMut(OverlayRenderProgress),
 {
-    let overlay_clips = collect_overlay_clips(project);
+    let overlay_clips = collect_overlay_clips_with_layer(project);
     if overlay_clips.is_empty() {
         return Ok(Vec::new());
     }
@@ -2354,8 +2685,10 @@ where
     let overlay_fps = project_fps.min(30.0);
     let total_frames: usize = overlay_clips
         .iter()
-        .filter(|c| c.start_sec.is_finite() && c.duration_sec.is_finite() && c.duration_sec > 0.0)
-        .map(|clip| match &clip.payload {
+        .filter(|(_, c)| {
+            c.start_sec.is_finite() && c.duration_sec.is_finite() && c.duration_sec > 0.0
+        })
+        .map(|(_, clip)| match &clip.payload {
             ClipKind::Gfx { .. } => {
                 let Some(body_html) = resolve_gfx_body_html(clip, assets) else {
                     return 0;
@@ -2421,8 +2754,9 @@ where
             }
         };
         let mut completed_frames = 0usize;
-        let mut specs = Vec::new();
-        for (clip_slot, clip) in overlay_clips.into_iter().enumerate() {
+        let mut rendered_clips = Vec::with_capacity(overlay_clips.len());
+        for (clip_slot, (layer_idx, clip)) in overlay_clips.into_iter().enumerate() {
+            let is_caption = matches!(clip.payload, ClipKind::Caption { .. });
             let clip_specs =
                 render_single_overlay_clip(&ctx, &mut cdp, clip_slot + 1, clip, || {
                     completed_frames += 1;
@@ -2434,21 +2768,27 @@ where
                         ),
                     });
                 })?;
-            specs.extend(clip_specs);
+            rendered_clips.push((layer_idx, is_caption, clip_specs));
         }
-        return Ok(specs);
+        return pack_rendered_overlay_runs(rendered_clips, temp_dir, w, h);
     }
 
     // Multi-worker parallel Chromium pool: each worker owns an isolated CDP session and pulls
     // clips from a shared queue; results are sorted by original clip index to preserve Z-order.
-    let queue: Mutex<VecDeque<(usize, &Clip)>> = Mutex::new(
+    let queue: Mutex<VecDeque<(usize, usize, &Clip)>> = Mutex::new(
         overlay_clips
             .into_iter()
             .enumerate()
-            .map(|(i, c)| (i + 1, c))
+            .map(|(i, (layer_idx, c))| (i + 1, layer_idx, c))
             .collect(),
     );
-    let results: Mutex<Vec<(usize, Vec<OverlayImageSpec>)>> = Mutex::new(Vec::new());
+    struct RenderedOverlayClip {
+        clip_slot: usize,
+        layer_idx: usize,
+        is_caption: bool,
+        specs: Vec<OverlayImageSpec>,
+    }
+    let results: Mutex<Vec<RenderedOverlayClip>> = Mutex::new(Vec::new());
     let first_error: Mutex<Option<MediaError>> = Mutex::new(None);
     let abort_flag = AtomicBool::new(false);
     let completed_counter = AtomicUsize::new(0);
@@ -2484,9 +2824,10 @@ where
                         break;
                     }
                     let next_item = queue_ref.lock().ok().and_then(|mut q| q.pop_front());
-                    let Some((clip_slot, clip)) = next_item else {
+                    let Some((clip_slot, layer_idx, clip)) = next_item else {
                         break;
                     };
+                    let is_caption = matches!(clip.payload, ClipKind::Caption { .. });
                     match render_single_overlay_clip(ctx_ref, &mut cdp, clip_slot, clip, || {
                         let done = counter_ref.fetch_add(1, Ordering::Relaxed) + 1;
                         let _ = tx.send(OverlayRenderProgress {
@@ -2499,7 +2840,12 @@ where
                     }) {
                         Ok(clip_specs) => {
                             if let Ok(mut guard) = results_ref.lock() {
-                                guard.push((clip_slot, clip_specs));
+                                guard.push(RenderedOverlayClip {
+                                    clip_slot,
+                                    layer_idx,
+                                    is_caption,
+                                    specs: clip_specs,
+                                });
                             }
                         }
                         Err(err) => {
@@ -2527,9 +2873,12 @@ where
         return Err(err);
     }
     let mut ordered = results.into_inner().unwrap_or_default();
-    ordered.sort_by_key(|(slot, _)| *slot);
-    let specs = ordered.into_iter().flat_map(|(_, v)| v).collect();
-    Ok(specs)
+    ordered.sort_by_key(|item| item.clip_slot);
+    let rendered_clips = ordered
+        .into_iter()
+        .map(|item| (item.layer_idx, item.is_caption, item.specs))
+        .collect();
+    pack_rendered_overlay_runs(rendered_clips, temp_dir, w, h)
 }
 
 struct BatchOverlayClipJob<'a> {
@@ -8317,6 +8666,293 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                 assert_eq!(pf.timestamp_sec, sf.timestamp_sec);
             }
         }
+    }
+
+    #[test]
+    fn escape_ffconcat_path_handles_spaces_quotes_and_windows_backslashes() {
+        assert_eq!(
+            escape_ffconcat_path(Path::new("/tmp/my export/o'reilly/cap '1'.png")),
+            "'/tmp/my export/o'\\''reilly/cap '\\''1'\\''.png'"
+        );
+        assert_eq!(
+            escape_ffconcat_path(Path::new(r"C:\Users\Jane Doe\o'connor\caption_1.png")),
+            r"'C:\Users\Jane Doe\o'\''connor\caption_1.png'"
+        );
+    }
+
+    #[test]
+    fn ffconcat_playlist_preserves_exact_duration_sums_gaps_trailing_repeat_and_escaping() {
+        let tmp =
+            std::env::temp_dir().join(format!("solaris_ffconcat_unit_{}", Uuid::new_v4().simple()));
+        let spaced_dir = tmp.join("o'reilly dir");
+        fs::create_dir_all(&spaced_dir).unwrap();
+
+        let slices = vec![
+            OverlayImageSpec::single(spaced_dir.join("word '0'.png"), 1.0, 1.333333),
+            OverlayImageSpec::single(spaced_dir.join("word '1'.png"), 1.333333, 2.0),
+            // 0.75s inter-clip gap between 2.0 and 2.75
+            OverlayImageSpec::single(spaced_dir.join("word '2'.png"), 2.75, 3.5),
+        ];
+
+        let mut lane_counter = 0;
+        let mut gap_cache = None;
+        let packed = pack_caption_run_into_lanes(
+            vec![slices],
+            &spaced_dir,
+            64,
+            36,
+            &mut lane_counter,
+            &mut gap_cache,
+        )
+        .unwrap();
+
+        assert_eq!(packed.len(), 1);
+        assert!(packed[0].is_concat);
+        assert!(!packed[0].is_sequence);
+        assert!((packed[0].start_sec - 1.0).abs() < 1e-9);
+        assert!((packed[0].end_sec - 3.5).abs() < 1e-9);
+
+        let gap_png = gap_cache.expect("gap PNG must be created for non-adjacent clips");
+        assert!(gap_png.exists());
+        let (gw, gh, gap_rgba) = decode_png_rgba(&fs::read(&gap_png).unwrap()).unwrap();
+        assert_eq!((gw, gh), (64, 36));
+        assert!(gap_rgba.iter().all(|&b| b == 0));
+
+        let text = fs::read_to_string(&packed[0].path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "ffconcat version 1.0");
+
+        let mut dur_sum = 0.0_f64;
+        let mut file_lines = Vec::new();
+        for line in &lines[1..] {
+            if let Some(rest) = line.strip_prefix("duration ") {
+                dur_sum += rest.parse::<f64>().unwrap();
+            } else if line.starts_with("file ") {
+                file_lines.push(*line);
+            }
+        }
+
+        // Exact duration sum must match (lane_end - lane_start) = 2.5s
+        assert!(
+            (dur_sum - 2.5).abs() < 1e-6,
+            "expected duration sum 2.5, got {dur_sum:.9} in:\n{text}"
+        );
+        // 3 words + 1 gap + 1 trailing repeat of final word = 5 `file` directives
+        assert_eq!(file_lines.len(), 5, "unexpected playlist:\n{text}");
+        // Second-to-last and last `file` directives must match (trailing repeat)
+        assert_eq!(file_lines[3], file_lines[4]);
+        // Final line in file must be the repeated `file` directive (no trailing duration)
+        assert_eq!(*lines.last().unwrap(), file_lines[4]);
+        // Escaped single quotes & spaces must appear in playlist
+        assert!(text.contains("o'\\''reilly dir/word '\\''2'\\''.png"));
+        // Gap PNG must be referenced between word 1 and word 2
+        assert!(file_lines[2].contains("caption_gap_transparent.png"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ffconcat_300_word_duration_sum_has_zero_cumulative_drift() {
+        let tmp =
+            std::env::temp_dir().join(format!("solaris_ffconcat_300w_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let word_count = 300usize;
+        let word_dur = 180.0 / (word_count as f64); // 0.6s per word -> 180.0s total
+        let mut slices = Vec::with_capacity(word_count);
+        for i in 0..word_count {
+            let start = (i as f64) * word_dur;
+            let end = ((i + 1) as f64) * word_dur;
+            slices.push(OverlayImageSpec::single(
+                tmp.join(format!("caption_1_{i}.png")),
+                start,
+                end,
+            ));
+        }
+
+        let mut lane_counter = 0;
+        let mut gap_cache = None;
+        let packed = pack_caption_run_into_lanes(
+            vec![slices],
+            &tmp,
+            1920,
+            1080,
+            &mut lane_counter,
+            &mut gap_cache,
+        )
+        .unwrap();
+
+        assert_eq!(packed.len(), 1);
+        assert!(packed[0].is_concat);
+        assert!(
+            gap_cache.is_none(),
+            "contiguous 300-word lane should not create an unused gap PNG"
+        );
+
+        let text = fs::read_to_string(&packed[0].path).unwrap();
+        let dur_sum: f64 = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("duration "))
+            .map(|v| v.parse::<f64>().unwrap())
+            .sum();
+        assert!(
+            (dur_sum - 180.0).abs() < 1e-6,
+            "expected exact 180.0s duration sum, got {dur_sum:.9}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn overlapping_captions_split_into_separate_lanes_and_preserve_g1_t1_t2_z_order() {
+        let tmp = std::env::temp_dir().join(format!(
+            "solaris_ffconcat_zorder_{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Layer 0 = G1 (GFX), Layer 1 = T1 (two overlapping multi-word captions),
+        // Layer 2 = T2 (non-overlapping multi-word caption)
+        let rendered_clips = vec![
+            (
+                0usize,
+                false,
+                vec![OverlayImageSpec::single(tmp.join("g1_card.png"), 0.0, 6.0)],
+            ),
+            (
+                1usize,
+                true,
+                vec![
+                    OverlayImageSpec::single(tmp.join("t1_a_w0.png"), 0.0, 1.5),
+                    OverlayImageSpec::single(tmp.join("t1_a_w1.png"), 1.5, 3.0),
+                ],
+            ),
+            (
+                1usize,
+                true,
+                vec![
+                    OverlayImageSpec::single(tmp.join("t1_b_w0.png"), 2.0, 3.5),
+                    OverlayImageSpec::single(tmp.join("t1_b_w1.png"), 3.5, 5.0),
+                ],
+            ),
+            (
+                2usize,
+                true,
+                vec![
+                    OverlayImageSpec::single(tmp.join("t2_w0.png"), 0.0, 1.0),
+                    OverlayImageSpec::single(tmp.join("t2_w1.png"), 1.0, 2.0),
+                ],
+            ),
+        ];
+
+        let specs = pack_rendered_overlay_runs(rendered_clips, &tmp, 64, 36).unwrap();
+
+        // Expected Z-order:
+        // [0] G1 static PNG
+        // [1] T1 lane 1 (t1_a: 0..3)
+        // [2] T1 lane 2 (t1_b: 2..5, spilled because it overlaps t1_a)
+        // [3] T2 lane 1 (t2: 0..2, never merged with T1)
+        assert_eq!(specs.len(), 4);
+        assert!(!specs[0].is_concat);
+        assert!(specs[0].path.ends_with("g1_card.png"));
+
+        assert!(specs[1].is_concat);
+        assert!((specs[1].start_sec - 0.0).abs() < 1e-6);
+        assert!((specs[1].end_sec - 3.0).abs() < 1e-6);
+        let t1_lane1 = fs::read_to_string(&specs[1].path).unwrap();
+        assert!(t1_lane1.contains("t1_a_w0.png"));
+        assert!(t1_lane1.contains("t1_a_w1.png"));
+        assert!(!t1_lane1.contains("t1_b_w0.png"));
+
+        assert!(specs[2].is_concat);
+        assert!((specs[2].start_sec - 2.0).abs() < 1e-6);
+        assert!((specs[2].end_sec - 5.0).abs() < 1e-6);
+        let t1_lane2 = fs::read_to_string(&specs[2].path).unwrap();
+        assert!(t1_lane2.contains("t1_b_w0.png"));
+        assert!(t1_lane2.contains("t1_b_w1.png"));
+
+        assert!(specs[3].is_concat);
+        assert!((specs[3].start_sec - 0.0).abs() < 1e-6);
+        assert!((specs[3].end_sec - 2.0).abs() < 1e-6);
+        let t2_lane = fs::read_to_string(&specs[3].path).unwrap();
+        assert!(t2_lane.contains("t2_w0.png"));
+        assert!(t2_lane.contains("t2_w1.png"));
+        assert!(!t2_lane.contains("t1_"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn render_project_overlays_packs_multi_word_captions_into_concat_not_o_w_singles() {
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "solaris_caption_concat_reg_{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut proj = Project::new_default("caption_concat_reg", AspectPreset::Landscape16x9);
+        proj.canvas.width = 640;
+        proj.canvas.height = 360;
+
+        // Add 2 non-overlapping multi-word caption clips (8 words total) on T1 with a gap
+        let mk_words = |base: f64, words: &[&str]| -> Vec<solaris_core_ir::CaptionWord> {
+            words
+                .iter()
+                .enumerate()
+                .map(|(i, text)| solaris_core_ir::CaptionWord {
+                    text: (*text).to_string(),
+                    start_sec: base + (i as f64) * 0.4,
+                    end_sec: base + ((i + 1) as f64) * 0.4,
+                })
+                .collect()
+        };
+        let mut cap1 = make_caption_clip("t1-cap-1", 0.5, 1.6, 0.8);
+        if let ClipKind::Caption { caption } = &mut cap1.payload {
+            caption.words = mk_words(0.5, &["Solaris", "packs", "word", "captions"]);
+        }
+        let mut cap2 = make_caption_clip("t1-cap-2", 2.6, 1.6, 0.8);
+        if let ClipKind::Caption { caption } = &mut cap2.payload {
+            caption.words = mk_words(2.6, &["into", "one", "concat", "stream"]);
+        }
+        track_mut(&mut proj, "t1").clips.push(cap1);
+        track_mut(&mut proj, "t1").clips.push(cap2);
+
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let mut progress_events = 0usize;
+        let specs = render_project_overlays_via_chromium_with_progress(
+            &toolchain,
+            &proj,
+            &tokens,
+            &[],
+            &[],
+            &tmp,
+            |_| {
+                progress_events += 1;
+            },
+        )
+        .expect("Chromium overlay render must succeed");
+
+        // Regression assertion: must emit 1 packed concat spec, NOT 8 single-image specs
+        assert_eq!(
+            specs.len(),
+            1,
+            "expected 1 packed concat spec for 8 non-overlapping caption words, got {}",
+            specs.len()
+        );
+        assert!(specs[0].is_concat);
+        assert!(!specs[0].is_sequence);
+        assert!(progress_events >= 8);
+        assert!(specs[0].path.exists());
+
+        let playlist = fs::read_to_string(&specs[0].path).unwrap();
+        assert!(playlist.starts_with("ffconcat version 1.0\n"));
+        assert!(playlist.contains("caption_gap_transparent.png"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     struct FakeAuditSession {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from "react";
-import { Activity, X } from "lucide-react";
+import { Activity } from "lucide-react";
 import type {
   AgentRole,
   AgentStatusResponse,
@@ -27,12 +27,22 @@ import {
   compileAudioTrackIndex,
   SolarisAudioEngine,
 } from "../../lib/audioEngine";
+import {
+  brandFontLoader,
+  computeBrandFontSignature,
+  selectBrandFontAssets,
+} from "../../lib/brandFontLoader";
 import { composeEffectiveGrade } from "../../lib/colorLooks";
 import { computePostDeleteClipOrder } from "../../lib/focusManagement";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { resolveCaptionFontForPreset } from "../../lib/inspectorConstants";
 import type { LogStore } from "../../lib/logStore";
-import type { LightweightStudioEvent } from "../../lib/projectDelta";
+import {
+  deriveActivityLog,
+  deriveSwarmRoleCounts,
+  useCommittedStudioOps,
+  type StudioEventStore,
+} from "../../lib/studioEventStore";
 import {
   collectActiveCaptionOverlays,
   collectActiveGfxOverlays,
@@ -114,6 +124,7 @@ import { InspectorPanel } from "./InspectorPanel";
 import { LogsDrawer } from "./LogsDrawer";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
+import { SolarToast } from "../ui/SolarToast";
 import { MediaBinPanel } from "./MediaBinPanel";
 import { SourceMonitor } from "./SourceMonitor";
 import { StudioHeader } from "./StudioHeader";
@@ -135,7 +146,7 @@ interface StudioWorkspaceProps {
   project: Project;
   projects: ProjectSummary[];
   activeBrand: BrandPlaybook | null;
-  events: LightweightStudioEvent[];
+  studioEventStore: StudioEventStore;
   logStore: LogStore;
   onClearLogs: () => Promise<void>;
   wsConnected: boolean;
@@ -162,23 +173,13 @@ interface StudioWorkspaceProps {
   onOpenAiSettings: () => void;
 }
 
-function arrayBufferToBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-}
-
 export function StudioWorkspace({
   client,
   ticketVersion = 0,
   project,
   projects,
   activeBrand,
-  events,
+  studioEventStore,
   logStore,
   onClearLogs,
   wsConnected,
@@ -320,8 +321,8 @@ export function StudioWorkspace({
   const [logsDrawerOpen, setLogsDrawerOpen] = useState(false);
   const [brandLut, setBrandLut] = useState<ParsedCubeLut | null>(null);
   const [brandFontCss, setBrandFontCss] = useState<string>("");
-  const [opErrorToast, setOpErrorToast] = useState<string | null>(null);
-  const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [opErrorToast, setOpErrorToast] = useState<{ id: number; message: string } | null>(null);
+  const [statusToast, setStatusToast] = useState<{ id: number; message: string } | null>(null);
   const [qaRunning, setQaRunning] = useState(false);
   const [qaError, setQaError] = useState<string | null>(null);
   const [viewerMode, setViewerMode] = useState<"program" | "source">("program");
@@ -339,8 +340,7 @@ export function StudioWorkspace({
   const scopesVisible = areScopesVisible(scopesOpen, studioGridSize.viewportW);
   const scopesRef = useRef<BroadcastScopesHandle | null>(null);
   const audioEngineRef = useRef<SolarisAudioEngine | null>(null);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const statusToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastSequenceRef = useRef(0);
   const exportModalOpenRef = useRef(false);
   exportModalOpenRef.current = exportModalOpen;
   const activeVisualLayersCacheRef = useRef<{
@@ -386,10 +386,6 @@ export function StudioWorkspace({
   }, []);
 
   const dismissErrorToast = useCallback(() => {
-    if (toastTimerRef.current) {
-      clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
     const removedControl =
       errorToastRef.current ??
       (document.activeElement instanceof HTMLElement ? document.activeElement : null);
@@ -402,10 +398,6 @@ export function StudioWorkspace({
   }, [scheduleToastDismissFocus]);
 
   const dismissStatusToast = useCallback(() => {
-    if (statusToastTimerRef.current) {
-      clearTimeout(statusToastTimerRef.current);
-      statusToastTimerRef.current = null;
-    }
     const removedControl =
       statusToastRef.current ??
       (document.activeElement instanceof HTMLElement ? document.activeElement : null);
@@ -420,24 +412,22 @@ export function StudioWorkspace({
   const showErrorToast = useCallback(
     (err: unknown, fallback: string) => {
       const msg = typeof err === "string" ? err : err instanceof Error ? err.message : fallback;
-      setOpErrorToast(msg);
+      toastSequenceRef.current += 1;
+      setOpErrorToast({ id: toastSequenceRef.current, message: msg });
       announce(msg, "assertive");
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = setTimeout(() => dismissErrorToast(), 5000);
     },
-    [announce, dismissErrorToast],
+    [announce],
   );
 
   const showStatusToast = useCallback(
     (message: string, options?: { announce?: boolean }) => {
-      setStatusToast(message);
+      toastSequenceRef.current += 1;
+      setStatusToast({ id: toastSequenceRef.current, message });
       if (options?.announce !== false) {
         announce(message, "polite");
       }
-      if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
-      statusToastTimerRef.current = setTimeout(() => dismissStatusToast(), 6000);
     },
-    [announce, dismissStatusToast],
+    [announce],
   );
 
   const handleExportDelivered = useCallback(
@@ -453,7 +443,6 @@ export function StudioWorkspace({
 
   useEffect(() => {
     return () => {
-      if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
       timelineResizeCoalescerRef.current?.cancel();
     };
   }, []);
@@ -491,7 +480,6 @@ export function StudioWorkspace({
     return () => {
       engine.dispose();
       audioEngineRef.current = null;
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
 
@@ -516,61 +504,38 @@ export function StudioWorkspace({
   }, [viewerMode, project.media_pool.length]);
 
   // Load Brand Playbook uploaded custom fonts (.woff2/.ttf/.otf) as data URI @font-face CSS for sandboxed GFX iframes
+  const brandFontSignature = useMemo(
+    () => computeBrandFontSignature(activeBrand),
+    [activeBrand],
+  );
+  const activeBrandRef = useRef(activeBrand);
+  activeBrandRef.current = activeBrand;
+
   useEffect(() => {
-    const fontAssets = (activeBrand?.reference_media ?? []).filter(
-      (r) => r.kind === "font",
-    );
-    if (!activeBrand || fontAssets.length === 0) {
-      setBrandFontCss("");
+    const brand = activeBrandRef.current;
+    const fontAssets = selectBrandFontAssets(brand);
+    if (!brandFontSignature || !brand || fontAssets.length === 0) {
+      setBrandFontCss((prev) => (prev === "" ? prev : ""));
       return;
     }
-    let cancelled = false;
-    const loadFonts = async () => {
-      const rules: string[] = [];
-      for (const f of fontAssets.slice(0, 4)) {
-        try {
-          const url = client.getBrandMediaStreamUrl(activeBrand.id, f.id);
-          const resp = await fetch(url, { credentials: "include" });
-          if (!resp.ok) continue;
-          const buf = await resp.arrayBuffer();
-          if (buf.byteLength === 0 || buf.byteLength > 6 * 1024 * 1024) continue;
-          const ext = f.name.split(".").pop()?.toLowerCase() ?? "woff2";
-          const mime =
-            ext === "woff2"
-              ? "font/woff2"
-              : ext === "woff"
-                ? "font/woff"
-                : ext === "otf"
-                  ? "font/otf"
-                  : "font/ttf";
-          const fmt =
-            ext === "woff2"
-              ? "woff2"
-              : ext === "woff"
-                ? "woff"
-                : ext === "otf"
-                  ? "opentype"
-                  : "truetype";
-          const family = f.name
-            .replace(/\.[^.]+$/, "")
-            .replace(/[^a-zA-Z0-9 _-]/g, "")
-            .trim();
-          if (!family) continue;
-          const b64 = arrayBufferToBase64(buf);
-          rules.push(
-            `@font-face { font-family: "${family}"; src: url("data:${mime};base64,${b64}") format("${fmt}"); font-display: block; }`,
-          );
-        } catch {
-          // Skip unavailable font asset
+    const controller = new AbortController();
+    void brandFontLoader
+      .loadBrandFontsCss({
+        brandId: brand.id,
+        fontAssets,
+        getStreamUrl: (brandId, assetId) =>
+          client.getBrandMediaStreamUrl(brandId, assetId),
+        signal: controller.signal,
+      })
+      .then((css) => {
+        if (!controller.signal.aborted) {
+          setBrandFontCss((prev) => (prev === css ? prev : css));
         }
-      }
-      if (!cancelled) setBrandFontCss(rules.join("\n"));
-    };
-    void loadFonts();
+      });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [client, activeBrand]);
+  }, [client, brandFontSignature]);
 
   const totalDurationSec = useMemo(() => {
     let max = 0;
@@ -694,44 +659,17 @@ export function StudioWorkspace({
     return () => clearInterval(timer);
   }, [isPlaying, scopesVisible]);
 
-  const activityLog = useMemo<ActivityEntry[]>(() => {
-    const fromProject: ActivityEntry[] = (project.activity_log ?? []).map(
-      (entry) => ({
-        id: `rev-${entry.revision}`,
-        agentId: entry.agent_id,
-        role: entry.role,
-        summary: entry.summary,
-        timecode: entry.timestamp.slice(11, 19),
-      }),
-    );
+  const committedOps = useCommittedStudioOps(studioEventStore);
 
-    const fromEvents: ActivityEntry[] = [];
-    for (let i = 0; i < events.length; i++) {
-      const ev = events[i];
-      if (ev.event === "op_committed") {
-        const id = `rev-${ev.revision}`;
-        if (!fromProject.some((p) => p.id === id)) {
-          fromEvents.push({
-            id,
-            agentId: ev.agent_id,
-            role: ev.role,
-            summary: ev.summary,
-            timecode: ev.timestamp.slice(11, 19),
-          });
-        }
-      }
-    }
+  const activityLog = useMemo<ActivityEntry[]>(
+    () => deriveActivityLog(project.activity_log, committedOps),
+    [project.activity_log, committedOps],
+  );
 
-    return [...fromProject, ...fromEvents].reverse().slice(0, 40);
-  }, [project.activity_log, events]);
-
-  const swarmRoleCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const item of activityLog) {
-      counts[item.role] = (counts[item.role] ?? 0) + 1;
-    }
-    return counts;
-  }, [activityLog]);
+  const swarmRoleCounts = useMemo(
+    () => deriveSwarmRoleCounts(activityLog),
+    [activityLog],
+  );
 
   const selectedMedia = useMemo(
     () =>
@@ -2394,7 +2332,7 @@ export function StudioWorkspace({
         enabled={swarmCursorsEnabled}
         swarmActive={isSwarmActive}
         activeRoles={activeSwarmRun?.active_roles ?? EMPTY_ROLES}
-        events={events}
+        studioEventStore={studioEventStore}
         totalDurationSec={totalDurationSec}
       />
 
@@ -2421,41 +2359,25 @@ export function StudioWorkspace({
       />
 
       {statusToast && !opErrorToast && (
-        <div
+        <SolarToast
           ref={statusToastRef}
+          variant="status"
+          toastKey={statusToast.id}
+          message={statusToast.message}
           onFocus={handleToastFocusIn}
-          className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-amarelo-ideias/45 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
-        >
-          <span className="flex-1 truncate" title={statusToast}>
-            {statusToast}
-          </span>
-          <button
-            type="button"
-            onClick={dismissStatusToast}
-            className="rounded-full p-0.5 text-areia/65 hover:text-areia"
-            aria-label="Dismiss notification"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
+          onDismiss={dismissStatusToast}
+        />
       )}
 
       {opErrorToast && (
-        <div
+        <SolarToast
           ref={errorToastRef}
+          variant="error"
+          toastKey={opErrorToast.id}
+          message={opErrorToast.message}
           onFocus={handleToastFocusIn}
-          className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-vermelho-foco/55 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
-        >
-          <span className="flex-1">{opErrorToast}</span>
-          <button
-            type="button"
-            onClick={dismissErrorToast}
-            className="rounded-full p-0.5 text-areia/65 hover:text-areia"
-            aria-label="Dismiss error"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
+          onDismiss={dismissErrorToast}
+        />
       )}
 
       <StudioHeader

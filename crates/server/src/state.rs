@@ -46,6 +46,7 @@ const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 2;
 const DEFAULT_MAX_CONCURRENT_ANALYSIS: usize = 4;
 const DEFAULT_MAX_CONCURRENT_PROXIES: usize = 2;
 pub const DEFAULT_BATCH_RESOLVE_CONCURRENCY: usize = 6;
+pub const DEFAULT_BATCH_SYNC_CONCURRENCY: usize = 6;
 const MAX_CONCURRENT_EXPORTS_LIMIT: usize = 16;
 const MAX_CONCURRENT_ANALYSIS_LIMIT: usize = 16;
 const MAX_CONCURRENT_PROXIES_LIMIT: usize = 8;
@@ -55,6 +56,7 @@ const DISMISSED_STARTERS_FILE: &str = ".dismissed_starters.json";
 const MAX_BATCH_COMMANDS: usize = 256;
 const DEFAULT_PROJECT_PERSIST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
 const DEFAULT_PROJECT_PERSIST_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const DEFAULT_WHISPER_MODEL_CACHE_TTL_MS: u64 = 5_000;
 
 fn parse_concurrency_limit(raw: Option<&str>, default: usize, max: usize) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
@@ -426,12 +428,22 @@ fn default_brand_tokens() -> BrandTokens {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct CachedWhisperModel {
+    pub path: Option<PathBuf>,
+    pub checked_at: std::time::Instant,
+}
+
 pub struct AppStateInner {
     pub workspace_dir: PathBuf,
     pub projects: RwLock<HashMap<String, ProjectEngine>>,
     pub brands: RwLock<HashMap<String, BrandPlaybook>>,
     pub brand_font_cache: RwLock<BrandFontCache>,
     pub brand_font_disk_loads: AtomicU64,
+    pub whisper_model_cache: RwLock<Option<CachedWhisperModel>>,
+    pub whisper_model_refresh_lock: Mutex<()>,
+    pub whisper_model_discovery_scans: AtomicU64,
+    pub whisper_model_cache_ttl_ms: AtomicU64,
     pub assets: RwLock<HashMap<String, SavedCodeAsset>>,
     /// Built-in starter GFX IDs the user deleted; persisted so restarts never resurrect them.
     pub dismissed_starters: RwLock<HashSet<String>>,
@@ -516,6 +528,7 @@ impl AppState {
             toolchain,
             max_concurrent_analysis,
             max_concurrent_proxies,
+            None,
             cdp_audit_pool_config,
         )
     }
@@ -532,6 +545,23 @@ impl AppState {
             toolchain,
             max_concurrent_analysis.clamp(1, MAX_CONCURRENT_ANALYSIS_LIMIT),
             max_concurrent_proxies.clamp(1, MAX_CONCURRENT_PROXIES_LIMIT),
+            None,
+            CdpAuditSessionPoolConfig::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_with_test_storage(
+        config: &ServerConfig,
+        storage: Arc<dyn AssetStorage>,
+    ) -> std::io::Result<Self> {
+        let toolchain = MediaToolchain::from_env();
+        Self::initialize_inner(
+            config,
+            toolchain,
+            DEFAULT_MAX_CONCURRENT_ANALYSIS,
+            DEFAULT_MAX_CONCURRENT_PROXIES,
+            Some(storage),
             CdpAuditSessionPoolConfig::default(),
         )
     }
@@ -547,6 +577,7 @@ impl AppState {
             toolchain,
             DEFAULT_MAX_CONCURRENT_ANALYSIS,
             DEFAULT_MAX_CONCURRENT_PROXIES,
+            None,
             cdp_audit_pool_config,
         )
     }
@@ -556,6 +587,7 @@ impl AppState {
         toolchain: MediaToolchain,
         max_concurrent_analysis: usize,
         max_concurrent_proxies: usize,
+        storage_override: Option<Arc<dyn AssetStorage>>,
         cdp_audit_pool_config: CdpAuditSessionPoolConfig,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(&config.workspace_dir)?;
@@ -664,16 +696,19 @@ impl AppState {
 
         let capabilities = toolchain.detect_capabilities();
         let (events_tx, _) = broadcast::channel(2048);
-        let storage: Arc<dyn AssetStorage> = match config.s3_config.clone() {
-            Some(s3_cfg) => Arc::new(S3Storage::new(
-                s3_cfg,
-                &workspace_dir,
-                config.allow_external_media_reads,
-            )),
-            None => Arc::new(LocalFsStorage::new(
-                &workspace_dir,
-                config.allow_external_media_reads,
-            )),
+        let storage: Arc<dyn AssetStorage> = match storage_override {
+            Some(custom) => custom,
+            None => match config.s3_config.clone() {
+                Some(s3_cfg) => Arc::new(S3Storage::new(
+                    s3_cfg,
+                    &workspace_dir,
+                    config.allow_external_media_reads,
+                )),
+                None => Arc::new(LocalFsStorage::new(
+                    &workspace_dir,
+                    config.allow_external_media_reads,
+                )),
+            },
         };
         let mut openrouter_cfg = OpenRouterConfig::from_env();
         let persisted_creds = load_persisted_credentials(&workspace_dir);
@@ -730,6 +765,10 @@ impl AppState {
                     MAX_BRAND_FONT_CACHE_BYTES,
                 )),
                 brand_font_disk_loads: AtomicU64::new(0),
+                whisper_model_cache: RwLock::new(None),
+                whisper_model_refresh_lock: Mutex::new(()),
+                whisper_model_discovery_scans: AtomicU64::new(0),
+                whisper_model_cache_ttl_ms: AtomicU64::new(DEFAULT_WHISPER_MODEL_CACHE_TTL_MS),
                 assets: RwLock::new(assets),
                 dismissed_starters: RwLock::new(dismissed_starters),
                 export_jobs: RwLock::new(HashMap::new()),
@@ -905,6 +944,103 @@ impl AppState {
             }
         }
         results
+    }
+
+    pub async fn sync_files_concurrent(
+        &self,
+        files: Vec<(String, PathBuf)>,
+        max_concurrency: usize,
+    ) -> Result<Vec<String>, MediaError> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if self.inner.storage.backend_kind() == "local_fs" || files.len() <= 1 {
+            let storage = self.inner.storage.clone();
+            return tokio::task::spawn_blocking(move || {
+                let mut synced = Vec::with_capacity(files.len());
+                for (rel_key, local_path) in files {
+                    synced.push(storage.sync_file(&rel_key, &local_path)?);
+                }
+                Ok(synced)
+            })
+            .await
+            .map_err(|e| MediaError::StorageError(format!("storage task error: {e}")))?;
+        }
+
+        let total = files.len();
+        let concurrency = if max_concurrency == 0 {
+            DEFAULT_BATCH_SYNC_CONCURRENCY
+        } else {
+            max_concurrency
+        }
+        .min(total);
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut join_set: JoinSet<(usize, Result<String, MediaError>)> = JoinSet::new();
+
+        for (idx, (rel_key, local_path)) in files.into_iter().enumerate() {
+            let storage = self.inner.storage.clone();
+            let sem = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let permit = match sem.acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return (
+                            idx,
+                            Err(MediaError::StorageError(
+                                "storage sync semaphore closed".to_string(),
+                            )),
+                        );
+                    }
+                };
+                // Keep `permit` inside the blocking closure so awaiting `acquire_many(concurrency)`
+                // on abort guarantees every in-flight `sync_file` call has exited before local
+                // staged files are cleaned up.
+                let res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    storage.sync_file(&rel_key, &local_path)
+                })
+                .await
+                .map_err(|e| MediaError::StorageError(format!("storage task error: {e}")))
+                .and_then(|inner| inner);
+                (idx, res)
+            });
+        }
+
+        let mut synced: Vec<Option<String>> = vec![None; total];
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((idx, Ok(synced_path))) => {
+                    synced[idx] = Some(synced_path);
+                }
+                Ok((_idx, Err(err))) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    let permits = u32::try_from(concurrency).unwrap_or(u32::MAX);
+                    let _ = semaphore.acquire_many(permits).await;
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    let permits = u32::try_from(concurrency).unwrap_or(u32::MAX);
+                    let _ = semaphore.acquire_many(permits).await;
+                    return Err(MediaError::StorageError(format!(
+                        "storage sync task error: {join_err}"
+                    )));
+                }
+            }
+        }
+
+        synced
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                item.ok_or_else(|| {
+                    MediaError::StorageError(format!("missing synced path for file index {idx}"))
+                })
+            })
+            .collect()
     }
 
     pub async fn resolve_existing_readable_path_async(
@@ -2089,6 +2225,71 @@ impl AppState {
         self.inner.brand_font_disk_loads.load(Ordering::Relaxed)
     }
 
+    pub fn whisper_model_discovery_scans(&self) -> u64 {
+        self.inner
+            .whisper_model_discovery_scans
+            .load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_whisper_model_cache_ttl_for_test(&self, ttl: std::time::Duration) {
+        self.inner.whisper_model_cache_ttl_ms.store(
+            ttl.as_millis().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub async fn discover_whisper_model_cached(&self, force_refresh: bool) -> Option<PathBuf> {
+        let ttl = std::time::Duration::from_millis(
+            self.inner
+                .whisper_model_cache_ttl_ms
+                .load(Ordering::Relaxed),
+        );
+
+        if !force_refresh {
+            let guard = self.inner.whisper_model_cache.read().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.checked_at.elapsed() < ttl
+            {
+                return cached.path.clone();
+            }
+        }
+
+        let _refresh_guard = self.inner.whisper_model_refresh_lock.lock().await;
+
+        if !force_refresh {
+            let guard = self.inner.whisper_model_cache.read().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.checked_at.elapsed() < ttl
+            {
+                return cached.path.clone();
+            }
+        }
+
+        let workspace_dir = self.inner.workspace_dir.clone();
+        match tokio::task::spawn_blocking(move || {
+            solaris_media_engine::discover_whisper_model(Some(&workspace_dir))
+        })
+        .await
+        {
+            Ok(path) => {
+                self.inner
+                    .whisper_model_discovery_scans
+                    .fetch_add(1, Ordering::Relaxed);
+                let mut guard = self.inner.whisper_model_cache.write().await;
+                *guard = Some(CachedWhisperModel {
+                    path: path.clone(),
+                    checked_at: std::time::Instant::now(),
+                });
+                path
+            }
+            Err(err) => {
+                tracing::warn!("whisper model discovery task failed: {err}");
+                None
+            }
+        }
+    }
+
     pub async fn load_brand_fonts_cached(&self, brand_playbook_id: &str) -> Vec<BrandFontData> {
         let brand_font_refs: Vec<(String, String)> = {
             let guard = self.inner.brands.read().await;
@@ -2151,13 +2352,18 @@ impl AppState {
         }
 
         // Cache miss: enforce workspace confinement on every path, then read & base64-encode off the async runtime.
+        let resolved_paths = self
+            .resolve_readable_paths_concurrent(
+                brand_font_refs
+                    .iter()
+                    .map(|(_, raw_font_path)| raw_font_path.as_str()),
+                DEFAULT_BATCH_RESOLVE_CONCURRENCY,
+            )
+            .await;
         let mut resolved_refs: Vec<(String, PathBuf)> = Vec::with_capacity(brand_font_refs.len());
         for (font_name, raw_font_path) in &brand_font_refs {
-            if let Ok(resolved_font) = self
-                .resolve_readable_path_async(raw_font_path.clone())
-                .await
-            {
-                resolved_refs.push((font_name.clone(), resolved_font));
+            if let Some(Ok(resolved_font)) = resolved_paths.get(raw_font_path) {
+                resolved_refs.push((font_name.clone(), resolved_font.clone()));
             }
         }
 
