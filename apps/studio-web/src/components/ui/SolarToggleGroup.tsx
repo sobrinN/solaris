@@ -42,6 +42,8 @@ export interface SolarToggleButtonProps
   active?: boolean;
   /** Value for `aria-current` when `mode="current"` and `active` is true (defaults to `"true"`). */
   currentValue?: SolarAriaCurrent;
+  /** Apply the shared `--color-border-control` outline on inactive states for WCAG 2.2 SC 1.4.11 >= 3:1 contrast. */
+  outlined?: boolean;
   /** Optional semantic accent border tone applied when `active` is true (WCAG 2.2 SC 1.4.11). */
   accentTone?: SolarAccentTone;
   /** Controlled panel/dialog ID; emits `aria-controls` only when `mode="expanded"` and `active` is true. */
@@ -57,6 +59,7 @@ export function SolarToggleButton({
   mode = "pressed",
   active,
   currentValue = "true",
+  outlined = false,
   accentTone,
   controlsId,
   type = "button",
@@ -77,8 +80,15 @@ export function SolarToggleButton({
         ? { "aria-current": active ? currentValue : undefined }
         : { "aria-pressed": active ?? false };
 
+  const outlineClass = outlined
+    ? active
+      ? accentTone
+        ? "disabled:opacity-40"
+        : "border disabled:opacity-40"
+      : "border border-border-control disabled:opacity-40"
+    : "";
   const accentClass = active && accentTone ? ACTIVE_ACCENT_BORDER_CLASSES[accentTone] : "";
-  const mergedClassName = [accentClass, className].filter(Boolean).join(" ") || undefined;
+  const mergedClassName = [outlineClass, accentClass, className].filter(Boolean).join(" ") || undefined;
 
   return (
     <button {...rest} {...ariaStateProps} ref={ref} type={type} className={mergedClassName}>
