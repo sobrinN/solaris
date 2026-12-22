@@ -23,6 +23,13 @@ export function SolarToggleGroup({
 
 export type SolarToggleMode = "pressed" | "expanded" | "current";
 export type SolarAriaCurrent = "page" | "step" | "location" | "date" | "time" | "true";
+export type SolarAccentTone = "orange" | "gold" | "fx";
+
+const ACTIVE_ACCENT_BORDER_CLASSES: Record<SolarAccentTone, string> = {
+  orange: "border border-border-accent-orange hover:border-laranja-criacao",
+  gold: "border border-border-accent-gold hover:border-amarelo-ideias",
+  fx: "border border-border-track-fx hover:border-track-fx",
+};
 
 export interface SolarToggleButtonProps
   extends Omit<
@@ -37,6 +44,8 @@ export interface SolarToggleButtonProps
   currentValue?: SolarAriaCurrent;
   /** Apply the shared `--color-border-control` outline on inactive states for WCAG 2.2 SC 1.4.11 >= 3:1 contrast. */
   outlined?: boolean;
+  /** Optional semantic accent border tone applied when `active` is true (WCAG 2.2 SC 1.4.11). */
+  accentTone?: SolarAccentTone;
   /** Controlled panel/dialog ID; emits `aria-controls` only when `mode="expanded"` and `active` is true. */
   controlsId?: string;
   children: ReactNode;
@@ -51,6 +60,7 @@ export function SolarToggleButton({
   active,
   currentValue = "true",
   outlined = false,
+  accentTone,
   controlsId,
   type = "button",
   className = "",
@@ -72,13 +82,16 @@ export function SolarToggleButton({
 
   const outlineClass = outlined
     ? active
-      ? "border disabled:opacity-40"
+      ? accentTone
+        ? "disabled:opacity-40"
+        : "border disabled:opacity-40"
       : "border border-border-control disabled:opacity-40"
     : "";
-  const classes = [outlineClass, className].filter(Boolean).join(" ") || undefined;
+  const accentClass = active && accentTone ? ACTIVE_ACCENT_BORDER_CLASSES[accentTone] : "";
+  const mergedClassName = [outlineClass, accentClass, className].filter(Boolean).join(" ") || undefined;
 
   return (
-    <button {...rest} {...ariaStateProps} ref={ref} type={type} className={classes}>
+    <button {...rest} {...ariaStateProps} ref={ref} type={type} className={mergedClassName}>
       {children}
     </button>
   );

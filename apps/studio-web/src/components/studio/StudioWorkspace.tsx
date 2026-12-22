@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from "react";
-import { Activity, X } from "lucide-react";
+import { Activity } from "lucide-react";
 import type {
   AgentRole,
   AgentStatusResponse,
@@ -112,6 +112,7 @@ import { LogsDrawer } from "./LogsDrawer";
 import { SolarButton } from "../ui/SolarButton";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
+import { SolarToast } from "../ui/SolarToast";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { MediaBinPanel } from "./MediaBinPanel";
 import { SourceMonitor } from "./SourceMonitor";
@@ -318,8 +319,8 @@ export function StudioWorkspace({
   const [logsDrawerOpen, setLogsDrawerOpen] = useState(false);
   const [brandLut, setBrandLut] = useState<ParsedCubeLut | null>(null);
   const [brandFontCss, setBrandFontCss] = useState<string>("");
-  const [opErrorToast, setOpErrorToast] = useState<string | null>(null);
-  const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [opErrorToast, setOpErrorToast] = useState<{ id: number; message: string } | null>(null);
+  const [statusToast, setStatusToast] = useState<{ id: number; message: string } | null>(null);
   const [qaRunning, setQaRunning] = useState(false);
   const [qaError, setQaError] = useState<string | null>(null);
   const [viewerMode, setViewerMode] = useState<"program" | "source">("program");
@@ -337,8 +338,7 @@ export function StudioWorkspace({
   const scopesVisible = areScopesVisible(scopesOpen, studioGridSize.viewportW);
   const scopesRef = useRef<BroadcastScopesHandle | null>(null);
   const audioEngineRef = useRef<SolarisAudioEngine | null>(null);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const statusToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastSequenceRef = useRef(0);
   const exportModalOpenRef = useRef(false);
   exportModalOpenRef.current = exportModalOpen;
   const activeVisualLayersCacheRef = useRef<{
@@ -384,10 +384,6 @@ export function StudioWorkspace({
   }, []);
 
   const dismissErrorToast = useCallback(() => {
-    if (toastTimerRef.current) {
-      clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
     const removedControl =
       errorToastRef.current ??
       (document.activeElement instanceof HTMLElement ? document.activeElement : null);
@@ -400,10 +396,6 @@ export function StudioWorkspace({
   }, [scheduleToastDismissFocus]);
 
   const dismissStatusToast = useCallback(() => {
-    if (statusToastTimerRef.current) {
-      clearTimeout(statusToastTimerRef.current);
-      statusToastTimerRef.current = null;
-    }
     const removedControl =
       statusToastRef.current ??
       (document.activeElement instanceof HTMLElement ? document.activeElement : null);
@@ -418,22 +410,20 @@ export function StudioWorkspace({
   const showErrorToast = useCallback(
     (err: unknown, fallback: string) => {
       const msg = typeof err === "string" ? err : err instanceof Error ? err.message : fallback;
-      setOpErrorToast(msg);
+      toastSequenceRef.current += 1;
+      setOpErrorToast({ id: toastSequenceRef.current, message: msg });
       announce(msg, "assertive");
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = setTimeout(() => dismissErrorToast(), 5000);
     },
-    [announce, dismissErrorToast],
+    [announce],
   );
 
   const showStatusToast = useCallback(
     (message: string) => {
-      setStatusToast(message);
+      toastSequenceRef.current += 1;
+      setStatusToast({ id: toastSequenceRef.current, message });
       announce(message, "polite");
-      if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
-      statusToastTimerRef.current = setTimeout(() => dismissStatusToast(), 6000);
     },
-    [announce, dismissStatusToast],
+    [announce],
   );
 
   const handleExportDelivered = useCallback(
@@ -449,7 +439,6 @@ export function StudioWorkspace({
 
   useEffect(() => {
     return () => {
-      if (statusToastTimerRef.current) clearTimeout(statusToastTimerRef.current);
       timelineResizeCoalescerRef.current?.cancel();
     };
   }, []);
@@ -487,7 +476,6 @@ export function StudioWorkspace({
     return () => {
       engine.dispose();
       audioEngineRef.current = null;
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
 
@@ -2304,41 +2292,25 @@ export function StudioWorkspace({
       />
 
       {statusToast && !opErrorToast && (
-        <div
+        <SolarToast
           ref={statusToastRef}
+          variant="status"
+          toastKey={statusToast.id}
+          message={statusToast.message}
           onFocus={handleToastFocusIn}
-          className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-amarelo-ideias/45 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
-        >
-          <span className="flex-1 truncate" title={statusToast}>
-            {statusToast}
-          </span>
-          <button
-            type="button"
-            onClick={dismissStatusToast}
-            className="rounded-full p-0.5 text-areia/65 hover:text-areia"
-            aria-label="Dismiss notification"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
+          onDismiss={dismissStatusToast}
+        />
       )}
 
       {opErrorToast && (
-        <div
+        <SolarToast
           ref={errorToastRef}
+          variant="error"
+          toastKey={opErrorToast.id}
+          message={opErrorToast.message}
           onFocus={handleToastFocusIn}
-          className="fixed right-4 bottom-8 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-vermelho-foco/55 bg-carbono/95 px-3.5 py-2.5 text-xs text-areia shadow-2xl backdrop-blur-md"
-        >
-          <span className="flex-1">{opErrorToast}</span>
-          <button
-            type="button"
-            onClick={dismissErrorToast}
-            className="rounded-full p-0.5 text-areia/65 hover:text-areia"
-            aria-label="Dismiss error"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
+          onDismiss={dismissErrorToast}
+        />
       )}
 
       <StudioHeader
