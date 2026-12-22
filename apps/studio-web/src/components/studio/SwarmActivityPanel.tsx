@@ -29,6 +29,7 @@ import type { PlayheadStore } from "../../lib/playheadStore";
 import type { SelectedClip } from "../../lib/timelineSelection";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarProgressBar } from "../ui/SolarProgressBar";
@@ -316,23 +317,23 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
   return (
     <SolarTabs value={activeTab} onValueChange={setActiveTab}>
     <div className="@container solaris-panel flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl">
-      {/* Unified Single-Row NLE Panel Header (h-9) */}
-      <div className="solaris-scroll flex h-9 shrink-0 items-center justify-between gap-1.5 overflow-x-auto border-b border-areia/[0.08] px-2.5">
+      {/* Fluid NLE Panel Header */}
+      <FluidBar size="panel" className="gap-x-1.5 border-b border-areia/[0.08]">
         <div className="flex min-w-0 items-center gap-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/75">
           <Sparkles className="h-3 w-3 shrink-0 text-amarelo-ideias" aria-hidden="true" />
-          <span className="hidden truncate @[345px]:inline">Director</span>
+          <span className="hidden @[21.5rem]:inline">Director</span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <FluidBarGroup className="gap-1.5">
           <SolarTabList
             label="Director panel tabs"
-            className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/75 p-0.5 text-2xs"
+            className="flex max-w-full flex-wrap items-center gap-0.5 rounded-2xl border border-border-control bg-void/75 p-0.5 text-2xs"
           >
             {tabs.map((tab) => (
               <SolarTab
                 key={tab.id}
                 value={tab.id}
-                className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center gap-1 rounded-full px-2 font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
+                className={`solaris-target-24 inline-flex min-h-6 min-w-6 max-w-full items-center justify-center gap-1 rounded-full px-2 py-0.5 leading-tight font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
                   activeTab === tab.id
                     ? "bg-laranja-criacao/25 text-areia"
                     : "text-areia/55 hover:text-areia"
@@ -352,11 +353,11 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
             title="Run quality control and repair issues (frames, -14 LUFS & safe zones)"
             className="gap-1 border border-border-control bg-void/75 px-2 text-2xs font-medium text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
           >
-            <ShieldCheck className="h-2.5 w-2.5 text-amarelo-ideias" />
+            <ShieldCheck className="h-2.5 w-2.5 shrink-0 text-amarelo-ideias" />
             <span>{qaRunning ? "Repairing..." : "Repair"}</span>
           </CompactTabButton>
-        </div>
-      </div>
+        </FluidBarGroup>
+      </FluidBar>
 
       <div className="flex min-h-0 flex-1 flex-col p-2.5">
       {/* Live Swarm Status Banner */}
@@ -440,7 +441,10 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
       </SolarLiveRegion>
 
       {/* TAB 1: PROMPT & REFINEMENT CO-PILOT */}
-      <SolarTabPanel value="prompt" className="flex min-h-0 flex-1 flex-col gap-2">
+      <SolarTabPanel
+        value="prompt"
+        className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-0.5"
+      >
           {/* Compact QA Health Strip (click to inspect full breakdown in Activity) */}
           {latestQaReport && qaCounts && (
             <button
@@ -608,8 +612,8 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                   />
                 )}
               </SolarField>
-              <div className="mt-1.5 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   {onAttachFiles && (
                     <>
                       <input
@@ -628,9 +632,9 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
-                        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border-control bg-carbono/80 px-2 text-2xs text-areia/80 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao motion-reduce:transition-none"
+                        className="solaris-target-24 inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-md border border-border-control bg-carbono/80 px-2 py-0.5 text-2xs leading-tight text-areia/80 transition-colors hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao motion-reduce:transition-none"
                       >
-                        <Paperclip className="h-3 w-3 text-laranja-criacao" aria-hidden="true" />
+                        <Paperclip className="h-3 w-3 shrink-0 text-laranja-criacao" aria-hidden="true" />
                         <span>Attach</span>
                       </button>
                     </>
@@ -641,9 +645,9 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                   <button
                     type="button"
                     onClick={() => void onCancelSwarm()}
-                    className="flex h-6 items-center gap-1 rounded-md border border-vermelho-foco/60 bg-vermelho-foco/25 px-2.5 text-2xs font-semibold text-areia hover:bg-vermelho-foco/40"
+                    className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-md border border-vermelho-foco/60 bg-vermelho-foco/25 px-2.5 py-0.5 text-2xs leading-tight font-semibold text-areia hover:bg-vermelho-foco/40"
                   >
-                    <Square className="h-2.5 w-2.5 fill-current" />
+                    <Square className="h-2.5 w-2.5 shrink-0 fill-current" />
                     <span>Cancel</span>
                   </button>
                 ) : (
@@ -651,9 +655,9 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                     type="button"
                     disabled={busy || !prompt.trim()}
                     onClick={() => void handleRun()}
-                    className="flex h-6 items-center gap-1 rounded-md bg-primary px-2.5 text-2xs font-semibold text-primary-ink transition-opacity disabled:opacity-40 motion-reduce:transition-none"
+                    className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-md bg-primary px-2.5 py-0.5 text-2xs leading-tight font-semibold text-primary-ink transition-opacity disabled:opacity-40 motion-reduce:transition-none"
                   >
-                    <Play className="h-2.5 w-2.5 fill-current" />
+                    <Play className="h-2.5 w-2.5 shrink-0 fill-current" />
                     <span>{effectiveMode === "refine" ? "Refine" : "Direct"}</span>
                   </button>
                 )}

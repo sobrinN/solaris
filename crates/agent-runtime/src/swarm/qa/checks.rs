@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 use crate::backend::SolarisBackend;
 use crate::lint::lint_gfx_html;
 
-use super::apply_locked_op;
 use super::vision::VisionClipFix;
+use super::{BatchTrackCommand, apply_locked_batch_commands, apply_locked_op};
 
 fn is_interval_covered_by_track(project: &Project, track_id: &str, start: f64, end: f64) -> bool {
     let Some(track) = project.tracks.iter().find(|t| t.id == track_id && !t.muted) else {
@@ -295,22 +295,78 @@ pub(super) async fn check_and_fix_log_grade(
     fixed
 }
 
+struct PendingQaFix {
+    check_idx: usize,
+    fixed_message: String,
+    op: BatchTrackCommand,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_pending_qa_fixes(
+    backend: &dyn SolarisBackend,
+    project: &mut Project,
+    pending: Vec<PendingQaFix>,
+    summary: &str,
+    reason: &str,
+    cancel: &CancellationToken,
+    ops_counter: Option<&AtomicU32>,
+    auto_fixes_applied: &mut u32,
+    checks: &mut [QaCheckItem],
+) -> bool {
+    if pending.is_empty() || cancel.is_cancelled() {
+        return false;
+    }
+    let mut ops = Vec::with_capacity(pending.len());
+    let mut updates = Vec::with_capacity(pending.len());
+    for fix in pending {
+        ops.push(fix.op);
+        updates.push((fix.check_idx, fix.fixed_message));
+    }
+
+    let result = apply_locked_batch_commands(
+        backend,
+        &project.id,
+        &ops,
+        summary,
+        reason,
+        cancel,
+        ops_counter,
+    )
+    .await;
+
+    let mut any_mutated = false;
+    for ((check_idx, fixed_message), is_committed) in updates.into_iter().zip(result.committed) {
+        if is_committed {
+            any_mutated = true;
+            *auto_fixes_applied += 1;
+            let item = &mut checks[check_idx];
+            item.severity = QaSeverity::Fixed;
+            item.message = fixed_message;
+            item.auto_fixed = true;
+        }
+    }
+    if let Some(updated) = result.updated_project {
+        *project = updated;
+    }
+    any_mutated
+}
+
 pub(super) async fn check_and_fix_audio(
     backend: &dyn SolarisBackend,
-    project: &Project,
+    project: &mut Project,
     auto_fix: bool,
     cancel: &CancellationToken,
     ops_counter: Option<&AtomicU32>,
     auto_fixes_applied: &mut u32,
     checks: &mut Vec<QaCheckItem>,
 ) -> bool {
-    let mut any_mutated = false;
     let mut speech_present = false;
     let mut lufs_checked = false;
+    let mut pending_fixes: Vec<PendingQaFix> = Vec::new();
 
     for track_id in ["a1", "v1"] {
         if cancel.is_cancelled() {
-            return any_mutated;
+            return false;
         }
         let Some(track) = project.tracks.iter().find(|t| t.id == track_id) else {
             continue;
@@ -320,7 +376,7 @@ pub(super) async fn check_and_fix_audio(
         }
         for clip in &track.clips {
             if cancel.is_cancelled() {
-                return any_mutated;
+                return false;
             }
             // Skip intentionally muted/silent clips (e.g., B-roll / silent A-roll at -99 dB)
             if clip.audio.gain_db <= -90.0 {
@@ -344,45 +400,33 @@ pub(super) async fn check_and_fix_audio(
                     if auto_fix && (clip.audio.gain_db - target_gain).abs() >= 0.05 {
                         let mut next_audio = clip.audio.clone();
                         next_audio.gain_db = target_gain;
-                        let fixed = apply_locked_op(
-                            backend,
-                            &project.id,
-                            track_id,
-                            TimelineCommand::SetAudioSettings {
-                                track_id: track_id.to_string(),
-                                clip_id: clip.id.clone(),
-                                audio: next_audio.clone(),
-                            },
-                            &format!("Normalize clip '{}' to -14 LUFS", clip.id),
-                            ops_counter,
-                        )
-                        .await;
-                        if fixed {
-                            any_mutated = true;
-                            *auto_fixes_applied += 1;
-                        }
+                        let check_idx = checks.len();
                         checks.push(QaCheckItem {
                             id: format!("lufs-{}", clip.id),
                             category: "audio".to_string(),
-                            severity: if fixed {
-                                QaSeverity::Fixed
-                            } else {
-                                QaSeverity::Warning
-                            },
-                            message: if fixed {
-                                format!(
-                                    "Adjusted '{}' gain to {:.1} dB toward -14 LUFS (source {lufs:.1} LUFS).",
-                                    clip.label, next_audio.gain_db
-                                )
-                            } else {
-                                format!(
-                                    "Clip '{}' effective loudness {effective:.1} LUFS deviates from -14 LUFS.",
-                                    clip.label
-                                )
-                            },
+                            severity: QaSeverity::Warning,
+                            message: format!(
+                                "Clip '{}' effective loudness {effective:.1} LUFS deviates from -14 LUFS.",
+                                clip.label
+                            ),
                             time_sec: Some(clip.start_sec),
-                            auto_fixed: fixed,
+                            auto_fixed: false,
                             ..Default::default()
+                        });
+                        pending_fixes.push(PendingQaFix {
+                            check_idx,
+                            fixed_message: format!(
+                                "Adjusted '{}' gain to {:.1} dB toward -14 LUFS (source {lufs:.1} LUFS).",
+                                clip.label, next_audio.gain_db
+                            ),
+                            op: BatchTrackCommand {
+                                track_id: track_id.to_string(),
+                                command: TimelineCommand::SetAudioSettings {
+                                    track_id: track_id.to_string(),
+                                    clip_id: clip.id.clone(),
+                                    audio: next_audio,
+                                },
+                            },
                         });
                     } else {
                         checks.push(QaCheckItem {
@@ -418,7 +462,7 @@ pub(super) async fn check_and_fix_audio(
     if speech_present && let Some(a2) = project.tracks.iter().find(|t| t.id == "a2" && !t.muted) {
         for music in &a2.clips {
             if cancel.is_cancelled() {
-                return any_mutated;
+                return false;
             }
             if music.audio.gain_db <= -90.0 {
                 continue;
@@ -438,42 +482,33 @@ pub(super) async fn check_and_fix_audio(
                     next_audio.ducking_enabled = true;
                     next_audio.duck_target_db = -18.0;
                     next_audio.gain_db = next_audio.gain_db.min(-12.0);
-                    let fixed = apply_locked_op(
-                        backend,
-                        &project.id,
-                        "a2",
-                        TimelineCommand::SetAudioSettings {
-                            track_id: "a2".to_string(),
-                            clip_id: music.id.clone(),
-                            audio: next_audio,
-                        },
-                        "Enable -18 dB music ducking under speech",
-                        ops_counter,
-                    )
-                    .await;
-                    if fixed {
-                        any_mutated = true;
-                        *auto_fixes_applied += 1;
-                    }
+                    let check_idx = checks.len();
                     checks.push(QaCheckItem {
                         id: format!("ducking-{}", music.id),
                         category: "audio".to_string(),
-                        severity: if fixed {
-                            QaSeverity::Fixed
-                        } else {
-                            QaSeverity::Warning
-                        },
-                        message: if fixed {
-                            format!(
-                                "Enabled -18 dB sidechain ducking on music '{}'.",
-                                music.label
-                            )
-                        } else {
-                            format!("Music '{}' lacks -18 dB ducking under speech.", music.label)
-                        },
+                        severity: QaSeverity::Warning,
+                        message: format!(
+                            "Music '{}' lacks -18 dB ducking under speech.",
+                            music.label
+                        ),
                         time_sec: Some(music.start_sec),
-                        auto_fixed: fixed,
+                        auto_fixed: false,
                         ..Default::default()
+                    });
+                    pending_fixes.push(PendingQaFix {
+                        check_idx,
+                        fixed_message: format!(
+                            "Enabled -18 dB sidechain ducking on music '{}'.",
+                            music.label
+                        ),
+                        op: BatchTrackCommand {
+                            track_id: "a2".to_string(),
+                            command: TimelineCommand::SetAudioSettings {
+                                track_id: "a2".to_string(),
+                                clip_id: music.id.clone(),
+                                audio: next_audio,
+                            },
+                        },
                     });
                 } else {
                     checks.push(QaCheckItem {
@@ -493,7 +528,18 @@ pub(super) async fn check_and_fix_audio(
         }
     }
 
-    any_mutated
+    commit_pending_qa_fixes(
+        backend,
+        project,
+        pending_fixes,
+        "QA audio loudness & music ducking auto-fix",
+        "Normalize dialogue to -14 LUFS and enable -18 dB music ducking",
+        cancel,
+        ops_counter,
+        auto_fixes_applied,
+        checks,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,6 +559,9 @@ pub(super) async fn check_and_fix_safe_zones(
     } else {
         0.35
     };
+
+    // Pass 1: collect all caption & GFX safe-zone clamping fixes into a single batch
+    let mut pass1_pending: Vec<PendingQaFix> = Vec::new();
 
     for text_track in project
         .tracks
@@ -556,39 +605,33 @@ pub(super) async fn check_and_fix_safe_zones(
                     next.x = next.x.clamp(-x_limit, x_limit);
                     next.scale = next.scale.clamp(0.85, 1.25);
                     next.opacity = next.opacity.max(0.95);
-                    let fixed = apply_locked_op(
-                        backend,
-                        &project.id,
-                        &text_track.id,
-                        TimelineCommand::UpdateClipTransform {
-                            track_id: text_track.id.clone(),
-                            clip_id: cap.id.clone(),
-                            transform: next,
-                        },
-                        "Clamp caption into social safe-zone",
-                        ops_counter,
-                    )
-                    .await;
-                    if fixed {
-                        any_mutated = true;
-                        *auto_fixes_applied += 1;
-                    }
+                    let check_idx = checks.len();
                     checks.push(QaCheckItem {
                         id: format!("safezone-{}", cap.id),
                         category: "safe_zone".to_string(),
-                        severity: if fixed {
-                            QaSeverity::Fixed
-                        } else {
-                            QaSeverity::Warning
-                        },
-                        message: if fixed {
-                            format!("Moved caption '{}' inside 80% social safe zone.", cap.label)
-                        } else {
-                            format!("Caption '{}' sits outside 80% social safe zone.", cap.label)
-                        },
+                        severity: QaSeverity::Warning,
+                        message: format!(
+                            "Caption '{}' sits outside 80% social safe zone.",
+                            cap.label
+                        ),
                         time_sec: Some(cap.start_sec),
-                        auto_fixed: fixed,
+                        auto_fixed: false,
                         ..Default::default()
+                    });
+                    pass1_pending.push(PendingQaFix {
+                        check_idx,
+                        fixed_message: format!(
+                            "Moved caption '{}' inside 80% social safe zone.",
+                            cap.label
+                        ),
+                        op: BatchTrackCommand {
+                            track_id: text_track.id.clone(),
+                            command: TimelineCommand::UpdateClipTransform {
+                                track_id: text_track.id.clone(),
+                                clip_id: cap.id.clone(),
+                                transform: next,
+                            },
+                        },
                     });
                 } else {
                     checks.push(QaCheckItem {
@@ -632,39 +675,30 @@ pub(super) async fn check_and_fix_safe_zones(
                     next.y = next.y.clamp(-0.32, 0.32);
                     next.x = next.x.clamp(-x_limit, x_limit);
                     next.scale = next.scale.clamp(0.6, 1.35);
-                    let fixed = apply_locked_op(
-                        backend,
-                        &project.id,
-                        &overlay_track.id,
-                        TimelineCommand::UpdateClipTransform {
-                            track_id: overlay_track.id.clone(),
-                            clip_id: gfx.id.clone(),
-                            transform: next,
-                        },
-                        "Clamp GFX overlay into social safe-zone",
-                        ops_counter,
-                    )
-                    .await;
-                    if fixed {
-                        any_mutated = true;
-                        *auto_fixes_applied += 1;
-                    }
+                    let check_idx = checks.len();
                     checks.push(QaCheckItem {
                         id: format!("safezone-gfx-{}", gfx.id),
                         category: "safe_zone".to_string(),
-                        severity: if fixed {
-                            QaSeverity::Fixed
-                        } else {
-                            QaSeverity::Warning
-                        },
-                        message: if fixed {
-                            format!("Moved GFX '{}' inside 80% social safe zone.", gfx.label)
-                        } else {
-                            format!("GFX '{}' sits outside 80% social safe zone.", gfx.label)
-                        },
+                        severity: QaSeverity::Warning,
+                        message: format!("GFX '{}' sits outside 80% social safe zone.", gfx.label),
                         time_sec: Some(gfx.start_sec),
-                        auto_fixed: fixed,
+                        auto_fixed: false,
                         ..Default::default()
+                    });
+                    pass1_pending.push(PendingQaFix {
+                        check_idx,
+                        fixed_message: format!(
+                            "Moved GFX '{}' inside 80% social safe zone.",
+                            gfx.label
+                        ),
+                        op: BatchTrackCommand {
+                            track_id: overlay_track.id.clone(),
+                            command: TimelineCommand::UpdateClipTransform {
+                                track_id: overlay_track.id.clone(),
+                                clip_id: gfx.id.clone(),
+                                transform: next,
+                            },
+                        },
                     });
                 } else {
                     checks.push(QaCheckItem {
@@ -681,11 +715,24 @@ pub(super) async fn check_and_fix_safe_zones(
         }
     }
 
-    // Refresh project snapshot before overlap detection so we check against updated coordinates.
-    if any_mutated && let Ok(refreshed) = backend.get_project(&project.id).await {
-        *project = refreshed;
+    if commit_pending_qa_fixes(
+        backend,
+        project,
+        pass1_pending,
+        "QA safe-zone clamping auto-fix",
+        "Clamp captions and GFX overlays into social safe-zone",
+        cancel,
+        ops_counter,
+        auto_fixes_applied,
+        checks,
+    )
+    .await
+    {
+        any_mutated = true;
     }
 
+    // Pass 2: run overlap detection against the updated project snapshot and batch offset fixes
+    let mut pass2_pending: Vec<PendingQaFix> = Vec::new();
     let caption_clips: Vec<&Clip> = project
         .tracks
         .iter()
@@ -740,45 +787,33 @@ pub(super) async fn check_and_fix_safe_zones(
                     {
                         let mut next = gfx.transform.clone();
                         next.y = target_y;
-                        let fixed = apply_locked_op(
-                            backend,
-                            &project.id,
-                            &overlay_track.id,
-                            TimelineCommand::UpdateClipTransform {
-                                track_id: overlay_track.id.clone(),
-                                clip_id: gfx.id.clone(),
-                                transform: next,
-                            },
-                            "Offset GFX to non-colliding vertical band from captions",
-                            ops_counter,
-                        )
-                        .await;
-                        if fixed {
-                            any_mutated = true;
-                            *auto_fixes_applied += 1;
-                        }
+                        let check_idx = checks.len();
                         checks.push(QaCheckItem {
                             id: format!("overlap-{}", gfx.id),
                             category: "safe_zone".to_string(),
-                            severity: if fixed {
-                                QaSeverity::Fixed
-                            } else {
-                                QaSeverity::Warning
-                            },
-                            message: if fixed {
-                                format!(
-                                    "Repositioned GFX '{}' to band ({target_y:.2}) to avoid caption collision.",
-                                    gfx.label
-                                )
-                            } else {
-                                format!(
-                                    "GFX '{}' overlaps caption band at {:.2}s.",
-                                    gfx.label, gfx.start_sec
-                                )
-                            },
+                            severity: QaSeverity::Warning,
+                            message: format!(
+                                "GFX '{}' overlaps caption band at {:.2}s.",
+                                gfx.label, gfx.start_sec
+                            ),
                             time_sec: Some(gfx.start_sec),
-                            auto_fixed: fixed,
+                            auto_fixed: false,
                             ..Default::default()
+                        });
+                        pass2_pending.push(PendingQaFix {
+                            check_idx,
+                            fixed_message: format!(
+                                "Repositioned GFX '{}' to band ({target_y:.2}) to avoid caption collision.",
+                                gfx.label
+                            ),
+                            op: BatchTrackCommand {
+                                track_id: overlay_track.id.clone(),
+                                command: TimelineCommand::UpdateClipTransform {
+                                    track_id: overlay_track.id.clone(),
+                                    clip_id: gfx.id.clone(),
+                                    transform: next,
+                                },
+                            },
                         });
                     } else {
                         checks.push(QaCheckItem {
@@ -804,6 +839,22 @@ pub(super) async fn check_and_fix_safe_zones(
                 }
             }
         }
+    }
+
+    if commit_pending_qa_fixes(
+        backend,
+        project,
+        pass2_pending,
+        "QA GFX/caption overlap offset auto-fix",
+        "Offset GFX to non-colliding vertical band from captions",
+        cancel,
+        ops_counter,
+        auto_fixes_applied,
+        checks,
+    )
+    .await
+    {
+        any_mutated = true;
     }
 
     if !checks.iter().any(|c| c.category == "safe_zone") {

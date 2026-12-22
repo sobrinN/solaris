@@ -239,7 +239,7 @@ export function ProjectManagerPopover({
         aria-haspopup="dialog"
         aria-controls={PROJECT_MANAGER_PANEL_ID}
         title={`Switch or manage projects (${currentProject.name})`}
-        className={`flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-full border px-2.5 text-caption transition-colors sm:max-w-[280px] motion-reduce:transition-none ${
+        className={`solaris-target-24 flex min-h-7 min-w-0 max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-caption leading-tight transition-colors sm:max-w-[18rem] motion-reduce:transition-none ${
           open
             ? "border-laranja-criacao/65 bg-accent text-areia"
             : "border-border-control bg-void/70 text-areia/90 hover:border-areia/50 hover:bg-accent"
