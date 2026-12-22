@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Request, State};
@@ -6,7 +7,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::Utc;
 use serde::Deserialize;
-use tokio::sync::MutexGuard;
 
 use solaris_core_ir::{
     BrandPlaybook, BrandReferenceAsset, BrandReferenceKind, MediaIntelligenceManifest, MediaKind,
@@ -16,7 +16,7 @@ use solaris_media_engine::{ParsedCubeLut, parse_cube_file, probe_and_analyze_fas
 use crate::routes::media::{
     IngestedMediaBatch, MediaIngestionConfig, ingest_media_request, stream_file_with_range,
 };
-use crate::state::{AppState, map_storage_error, save_json_atomic_async, validate_safe_id};
+use crate::state::{AppState, map_storage_error, validate_safe_id};
 
 pub async fn list_brands(State(state): State<AppState>) -> Json<Vec<BrandPlaybook>> {
     let guard = state.inner.brands.read().await;
@@ -56,19 +56,6 @@ async fn validate_brand_asset_paths(
         .map_err(map_storage_error)
 }
 
-async fn clone_brand_or_not_found(
-    state: &AppState,
-    brand_id: &str,
-) -> Result<BrandPlaybook, (StatusCode, String)> {
-    let guard = state.inner.brands.read().await;
-    guard.get(brand_id).cloned().ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            format!("brand '{brand_id}' not found"),
-        )
-    })
-}
-
 fn recompute_default_lut_if_matches(brand: &mut BrandPlaybook, path: &str) {
     if brand.default_lut.as_deref() == Some(path) {
         brand.default_lut = brand
@@ -79,32 +66,6 @@ fn recompute_default_lut_if_matches(brand: &mut BrandPlaybook, path: &str) {
     }
 }
 
-async fn persist_brand_locked(
-    state: &AppState,
-    _persist_guard: &MutexGuard<'_, ()>,
-    brand: &BrandPlaybook,
-    invalidate_font_cache: bool,
-) -> Result<(), (StatusCode, String)> {
-    let path = state
-        .inner
-        .workspace_dir
-        .join("brands")
-        .join(format!("{}.json", brand.id));
-    save_json_atomic_async(brand.clone(), path)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    state
-        .inner
-        .brands
-        .write()
-        .await
-        .insert(brand.id.clone(), brand.clone());
-    if invalidate_font_cache {
-        state.invalidate_brand_font_cache(&brand.id).await;
-    }
-    Ok(())
-}
-
 pub async fn upsert_brand(
     State(state): State<AppState>,
     Json(mut brand): Json<BrandPlaybook>,
@@ -112,8 +73,18 @@ pub async fn upsert_brand(
     validate_safe_id(&brand.id)?;
     validate_brand_asset_paths(&state, &brand).await?;
     brand.updated_at = Utc::now();
-    let persist_guard = state.inner.brand_persist_lock.lock().await;
-    persist_brand_locked(&state, &persist_guard, &brand, true).await?;
+    let (snapshot, persist_lock, revision) = {
+        let mut guard = state.inner.brands.write().await;
+        guard.insert(brand.id.clone(), brand.clone());
+        let revision = state.next_brand_revision(&brand.id);
+        let persist_lock = state.brand_persist_lock(&brand.id);
+        (Arc::new(brand.clone()), persist_lock, revision)
+    };
+    state
+        .persist_brand_with_lock(persist_lock, snapshot, revision)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.invalidate_brand_font_cache(&brand.id).await;
     Ok(Json(brand))
 }
 
@@ -127,9 +98,8 @@ pub async fn update_brand(
     brand.id = id.clone();
     brand.updated_at = Utc::now();
 
-    let persist_guard = state.inner.brand_persist_lock.lock().await;
-    {
-        let guard = state.inner.brands.read().await;
+    let (snapshot, persist_lock, revision) = {
+        let mut guard = state.inner.brands.write().await;
         if let Some(existing) = guard.get(&id) {
             // Preserve server-side background analysis on reference_media items
             for item in &mut brand.reference_media {
@@ -141,9 +111,17 @@ pub async fn update_brand(
                 }
             }
         }
-    }
+        guard.insert(id.clone(), brand.clone());
+        let revision = state.next_brand_revision(&id);
+        let persist_lock = state.brand_persist_lock(&id);
+        (Arc::new(brand.clone()), persist_lock, revision)
+    };
 
-    persist_brand_locked(&state, &persist_guard, &brand, true).await?;
+    state
+        .persist_brand_with_lock(persist_lock, snapshot, revision)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.invalidate_brand_font_cache(&id).await;
     Ok(Json(brand))
 }
 
@@ -196,20 +174,33 @@ pub async fn upload_brand_media(
         })
         .collect();
 
-    let updated_brand = {
-        let persist_guard = state.inner.brand_persist_lock.lock().await;
-        let mut next = clone_brand_or_not_found(&state, &brand_id).await?;
+    let (updated_brand, snapshot, persist_lock, revision) = {
+        let mut guard = state.inner.brands.write().await;
+        let brand = guard.get_mut(&brand_id).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("brand '{brand_id}' not found"),
+            )
+        })?;
         for (asset, _) in &added {
             if asset.kind == BrandReferenceKind::LutCube {
-                next.default_lut = Some(asset.path.clone());
+                brand.default_lut = Some(asset.path.clone());
             }
-            next.reference_media.push(asset.clone());
+            brand.reference_media.push(asset.clone());
         }
-        next.updated_at = Utc::now();
-        persist_brand_locked(&state, &persist_guard, &next, true).await?;
-        upload_guard.commit();
-        next
+        brand.updated_at = Utc::now();
+        let revision = state.next_brand_revision(&brand_id);
+        let persist_lock = state.brand_persist_lock(&brand_id);
+        let next = brand.clone();
+        let snapshot = Arc::new(next.clone());
+        (next, snapshot, persist_lock, revision)
     };
+    state
+        .persist_brand_with_lock(persist_lock, snapshot, revision)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.invalidate_brand_font_cache(&brand_id).await;
+    upload_guard.commit();
 
     for (asset, path) in added {
         let media_kind = match asset.kind {
@@ -250,21 +241,21 @@ pub async fn upload_brand_media(
                 if shutdown.is_cancelled() {
                     return;
                 }
-                let persist_guard = state_bg.inner.brand_persist_lock.lock().await;
-                if shutdown.is_cancelled() {
-                    return;
-                }
                 let next_snapshot = {
-                    let guard = state_bg.inner.brands.read().await;
-                    guard.get(&b_id).cloned().and_then(|mut brand| {
+                    let mut guard = state_bg.inner.brands.write().await;
+                    guard.get_mut(&b_id).and_then(|brand| {
                         let item = brand.reference_media.iter_mut().find(|r| r.id == a_id)?;
                         item.intelligence = intel;
                         brand.updated_at = Utc::now();
-                        Some(brand)
+                        let revision = state_bg.next_brand_revision(&b_id);
+                        let persist_lock = state_bg.brand_persist_lock(&b_id);
+                        Some((Arc::new(brand.clone()), persist_lock, revision))
                     })
                 };
-                if let Some(snapshot) = next_snapshot {
-                    let _ = persist_brand_locked(&state_bg, &persist_guard, &snapshot, false).await;
+                if let Some((snapshot, persist_lock, revision)) = next_snapshot {
+                    state_bg
+                        .enqueue_brand_persist(persist_lock, snapshot, revision)
+                        .await;
                 }
             });
         }
@@ -287,42 +278,58 @@ pub async fn update_brand_media(
     Json(req): Json<UpdateBrandMediaRequest>,
 ) -> Result<Json<BrandPlaybook>, (StatusCode, String)> {
     validate_safe_id(&brand_id)?;
-    let persist_guard = state.inner.brand_persist_lock.lock().await;
-    let mut next = clone_brand_or_not_found(&state, &brand_id).await?;
-    let mut changed_path: Option<String> = None;
-    let mut new_kind: Option<BrandReferenceKind> = None;
-    {
-        let item = next
-            .reference_media
-            .iter_mut()
-            .find(|r| r.id == asset_id)
-            .ok_or_else(|| {
-                (
-                    StatusCode::NOT_FOUND,
-                    format!("brand reference '{asset_id}' not found"),
-                )
-            })?;
-        if let Some(notes) = req.notes {
-            item.notes = notes;
+    let (next, snapshot, persist_lock, revision) = {
+        let mut guard = state.inner.brands.write().await;
+        let brand = guard.get_mut(&brand_id).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("brand '{brand_id}' not found"),
+            )
+        })?;
+        let mut changed_path: Option<String> = None;
+        let mut new_kind: Option<BrandReferenceKind> = None;
+        {
+            let item = brand
+                .reference_media
+                .iter_mut()
+                .find(|r| r.id == asset_id)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        format!("brand reference '{asset_id}' not found"),
+                    )
+                })?;
+            if let Some(notes) = req.notes {
+                item.notes = notes;
+            }
+            if let Some(kind) = req.kind {
+                item.kind = kind;
+                changed_path = Some(item.path.clone());
+                new_kind = Some(kind);
+            }
         }
-        if let Some(kind) = req.kind {
-            item.kind = kind;
-            changed_path = Some(item.path.clone());
-            new_kind = Some(kind);
-        }
-    }
 
-    // Keep brand.default_lut synchronized when a reference's kind switches to/from LutCube
-    if let (Some(p), Some(k)) = (changed_path, new_kind) {
-        if k == BrandReferenceKind::LutCube {
-            next.default_lut = Some(p);
-        } else {
-            recompute_default_lut_if_matches(&mut next, &p);
+        // Keep brand.default_lut synchronized when a reference's kind switches to/from LutCube
+        if let (Some(p), Some(k)) = (changed_path, new_kind) {
+            if k == BrandReferenceKind::LutCube {
+                brand.default_lut = Some(p);
+            } else {
+                recompute_default_lut_if_matches(brand, &p);
+            }
         }
-    }
 
-    next.updated_at = Utc::now();
-    persist_brand_locked(&state, &persist_guard, &next, true).await?;
+        brand.updated_at = Utc::now();
+        let revision = state.next_brand_revision(&brand_id);
+        let persist_lock = state.brand_persist_lock(&brand_id);
+        let next = brand.clone();
+        let snapshot = Arc::new(next.clone());
+        (next, snapshot, persist_lock, revision)
+    };
+    state
+        .persist_brand_with_lock(persist_lock, snapshot, revision)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.invalidate_brand_font_cache(&brand_id).await;
     Ok(Json(next))
 }
 
@@ -331,23 +338,36 @@ pub async fn delete_brand_media(
     AxumPath((brand_id, asset_id)): AxumPath<(String, String)>,
 ) -> Result<Json<BrandPlaybook>, (StatusCode, String)> {
     validate_safe_id(&brand_id)?;
-    let (next_brand, removed) = {
-        let persist_guard = state.inner.brand_persist_lock.lock().await;
-        let mut next = clone_brand_or_not_found(&state, &brand_id).await?;
-        let Some(pos) = next.reference_media.iter().position(|r| r.id == asset_id) else {
+    let (next_brand, removed, snapshot, persist_lock, revision) = {
+        let mut guard = state.inner.brands.write().await;
+        let brand = guard.get_mut(&brand_id).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("brand '{brand_id}' not found"),
+            )
+        })?;
+        let Some(pos) = brand.reference_media.iter().position(|r| r.id == asset_id) else {
             return Err((
                 StatusCode::NOT_FOUND,
                 format!("brand reference '{asset_id}' not found"),
             ));
         };
-        let removed = next.reference_media.remove(pos);
+        let removed = brand.reference_media.remove(pos);
 
-        recompute_default_lut_if_matches(&mut next, &removed.path);
+        recompute_default_lut_if_matches(brand, &removed.path);
 
-        next.updated_at = Utc::now();
-        persist_brand_locked(&state, &persist_guard, &next, true).await?;
-        (next, removed)
+        brand.updated_at = Utc::now();
+        let revision = state.next_brand_revision(&brand_id);
+        let persist_lock = state.brand_persist_lock(&brand_id);
+        let next = brand.clone();
+        let snapshot = Arc::new(next.clone());
+        (next, removed, snapshot, persist_lock, revision)
     };
+    state
+        .persist_brand_with_lock(persist_lock, snapshot, revision)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.invalidate_brand_font_cache(&brand_id).await;
 
     // Scope local file deletion strictly to this brand's own brands_media/{brand_id}/ directory
     // (works cleanly for both LocalFsStorage paths and S3 cached/uploaded files)

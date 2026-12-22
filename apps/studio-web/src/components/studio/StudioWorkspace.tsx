@@ -61,6 +61,7 @@ import {
   matchesSplitShortcut,
   nextTimelineHeightPreset,
   shouldIgnoreSpaceShortcut,
+  shouldIgnoreSplitShortcut,
   SINGLE_KEY_SHORTCUTS_STORAGE_KEY,
   TIMELINE_HEIGHT_MAX,
   TIMELINE_HEIGHT_MIN,
@@ -100,6 +101,7 @@ import { InspectorPanel } from "./InspectorPanel";
 import { LogsDrawer } from "./LogsDrawer";
 import { SolarButton } from "../ui/SolarButton";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
+import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { MediaBinPanel } from "./MediaBinPanel";
 import { SourceMonitor } from "./SourceMonitor";
@@ -1776,7 +1778,7 @@ export function StudioWorkspace({
     showStatusToast,
   ]);
 
-  // Global keyboard shortcuts (disabled when modals/drawers are open or text/media/toggle inputs are focused)
+  // Global keyboard shortcuts (disabled when modals/drawers are open or text/interactive controls are focused)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (exportModalOpen || logsDrawerOpen || projectManagerOpen || modalsOpen) return;
@@ -1821,15 +1823,7 @@ export function StudioWorkspace({
         selectedClipIds.length > 0
       ) {
         const hasNonPrintableModifier = e.metaKey || e.ctrlKey;
-        if (
-          !hasNonPrintableModifier &&
-          (shouldIgnoreSpaceShortcut(target) ||
-            Boolean(
-              target?.closest?.(
-                'button, a, input[type="range"], [role="button"]:not([data-timeline-clip-id]), [role="link"], [role="slider"], [role="tab"], [role="separator"]',
-              ),
-            ))
-        ) {
+        if (!hasNonPrintableModifier && shouldIgnoreSplitShortcut(target)) {
           return;
         }
         e.preventDefault();
@@ -2321,7 +2315,7 @@ export function StudioWorkspace({
   );
 
   return (
-    <div className="relative flex min-h-dvh flex-col overflow-y-auto bg-void text-areia lg:h-dvh lg:overflow-hidden">
+    <div className="relative flex min-h-dvh flex-col overflow-x-hidden overflow-y-auto bg-void text-areia">
       <a
         href="#studio-main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:border focus:border-amarelo-ideias focus:bg-carbono focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-areia focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-amarelo-ideias"
@@ -2439,10 +2433,10 @@ export function StudioWorkspace({
         <div
         ref={studioGridRef}
         style={studioGridStyle}
-        className={`grid min-h-0 flex-1 grid-cols-1 gap-2 px-2 pt-2 ${
+        className={`grid min-h-0 flex-1 grid-cols-1 gap-2 px-2 pt-2 lg:h-[max(24rem,calc(100dvh-20.25rem))] lg:flex-none ${
           scopesOpen
-            ? "lg:grid-cols-[minmax(300px,340px)_minmax(340px,1fr)_minmax(276px,308px)] xl:grid-cols-[minmax(320px,380px)_minmax(400px,1fr)_204px_minmax(280px,320px)]"
-            : "lg:grid-cols-[minmax(320px,360px)_minmax(420px,1fr)_minmax(290px,324px)] xl:grid-cols-[minmax(350px,390px)_minmax(500px,1fr)_minmax(310px,340px)]"
+            ? "lg:grid-cols-[minmax(18.75rem,21.25rem)_minmax(21.25rem,1fr)_minmax(17.25rem,19.25rem)] xl:grid-cols-[minmax(20rem,23.75rem)_minmax(25rem,1fr)_12.75rem_minmax(17.5rem,20rem)]"
+            : "lg:grid-cols-[minmax(20rem,22.5rem)_minmax(26.25rem,1fr)_minmax(18.125rem,20.25rem)] xl:grid-cols-[minmax(21.875rem,24.375rem)_minmax(31.25rem,1fr)_minmax(19.375rem,21.25rem)]"
         }`}
       >
         {/* Left Column: AI Director, Swarm Co-Pilot & GFX Assets Bin */}
@@ -2476,7 +2470,10 @@ export function StudioWorkspace({
           data-cursor-anchor="program.stage"
           className="solaris-panel flex min-h-[320px] flex-col overflow-hidden rounded-xl lg:min-h-0"
         >
-          <div className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-areia/[0.08] px-2.5 text-2xs font-semibold uppercase tracking-[0.14em]">
+          <FluidBar
+            size="panel"
+            className="gap-x-1.5 border-b border-areia/[0.08] text-2xs font-semibold uppercase tracking-[0.14em]"
+          >
             {viewerMode === "source" ? (
               <div className="flex min-w-0 items-center">
                 <h2 className="sr-only">
@@ -2484,7 +2481,7 @@ export function StudioWorkspace({
                 </h2>
                 <SolarButton
                   onClick={() => setViewerMode("program")}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-void/70 px-2 py-0.5 text-areia/85 hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia"
+                  className="solaris-target-24 inline-flex min-h-6 shrink-0 items-center gap-1 rounded-full bg-void/70 px-2 py-0.5 leading-tight text-areia/85 hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia"
                 >
                   <span aria-hidden="true">←</span>
                   <span>Preview</span>
@@ -2496,25 +2493,19 @@ export function StudioWorkspace({
                   aria-hidden="true"
                   className="h-1.5 w-1.5 shrink-0 rounded-full bg-laranja-criacao"
                 />
-                <h2 className="truncate">Preview</h2>
+                <h2>Preview</h2>
               </div>
             )}
 
-            <div
-              className={`flex items-center gap-1.5 ${
-                viewerMode === "source" ? "min-w-0" : "shrink-0"
-              }`}
-            >
+            <FluidBarGroup className="gap-1.5">
               <span
                 title={
                   viewerMode === "program"
                     ? `${aspectBadge} · ${project.canvas.width}×${project.canvas.height}`
                     : (selectedMedia?.name ?? "No clip")
                 }
-                className={`rounded-full border border-areia/10 bg-void/70 px-2 py-0.5 tabular-nums text-amarelo-ideias ${
-                  viewerMode === "source"
-                    ? "min-w-0 truncate"
-                    : "shrink-0 whitespace-nowrap"
+                className={`rounded-full border border-areia/10 bg-void/70 px-2 py-0.5 leading-tight tabular-nums text-amarelo-ideias ${
+                  viewerMode === "source" ? "min-w-0 break-words" : ""
                 }`}
               >
                 {viewerMode === "program"
@@ -2528,7 +2519,7 @@ export function StudioWorkspace({
                 outlined
                 onClick={() => setScopesOpen((v) => !v)}
                 title={scopesOpen ? "Hide Broadcast Scopes" : "Show Broadcast Scopes"}
-                className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-2xs font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
+                className={`solaris-target-24 hidden min-h-6 shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs leading-tight font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
                   scopesOpen
                     ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
                     : "bg-void/65 text-areia/65 hover:bg-accent hover:text-areia"
@@ -2537,8 +2528,8 @@ export function StudioWorkspace({
                 <Activity className="h-3 w-3 shrink-0" />
                 <span>Scopes</span>
               </SolarToggleButton>
-            </div>
-          </div>
+            </FluidBarGroup>
+          </FluidBar>
 
           <div
             className={`relative m-1.5 min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg border border-areia/[0.06] bg-void ${
@@ -2694,7 +2685,7 @@ export function StudioWorkspace({
             setTimelineHeight(nextHeight);
           }
         }}
-        className="group -my-2 flex h-6 shrink-0 cursor-row-resize items-center justify-center select-none focus-visible:outline-none"
+        className="group solaris-target-24 flex h-6 shrink-0 cursor-row-resize items-center justify-center select-none focus-visible:outline-none"
         title="Drag or use Arrow Up/Down to resize timeline"
       >
         <span className="h-1 w-12 rounded-full bg-areia/15 transition-colors group-hover:bg-laranja-criacao/75 group-focus-visible:bg-laranja-criacao group-focus-visible:ring-2 group-focus-visible:ring-laranja-criacao/60 motion-reduce:transition-none" />

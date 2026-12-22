@@ -44,6 +44,7 @@ import {
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { FluidBar } from "../ui/FluidBar";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 import { SolarField } from "../ui/SolarField";
@@ -346,12 +347,12 @@ function ColorGradeSliderRow({
     onCommitGrade(next);
   };
   return (
-    <div className="flex items-center gap-1.5 text-caption">
+    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption">
       <label
         htmlFor={sliderId}
         onDoubleClick={handleReset}
         title="Double-click label to reset"
-        className="w-14 shrink-0 cursor-pointer select-none text-2xs text-areia/65 hover:text-areia"
+        className="min-w-[3.5rem] shrink-0 cursor-pointer select-none text-2xs text-areia/65 hover:text-areia"
       >
         {label}
       </label>
@@ -382,10 +383,10 @@ function ColorGradeSliderRow({
             [field]: parseFloat(e.currentTarget.value),
           });
         }}
-        className="solaris-slider min-w-0 flex-1 cursor-pointer"
+        className="solaris-slider min-w-[3rem] flex-1 cursor-pointer"
       />
       <span
-        className={`w-8 shrink-0 text-right tabular-nums text-2xs ${
+        className={`min-w-[2rem] shrink-0 text-right tabular-nums text-2xs ${
           isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
         }`}
       >
@@ -950,17 +951,17 @@ export const InspectorPanel = memo(function InspectorPanel({
     <aside
       ref={inspectorAsideRef}
       tabIndex={-1}
-      className="solaris-panel flex h-full flex-col overflow-hidden rounded-xl text-xs focus:outline-none"
+      className="@container solaris-panel flex h-full min-h-0 flex-col overflow-hidden rounded-xl text-xs focus:outline-none"
     >
-      {/* Pro Segmented Inspector Tabs (h-9) */}
-      <div className="solaris-scroll flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-areia/[0.08] px-2.5">
+      {/* Fluid Segmented Inspector Tabs */}
+      <FluidBar size="panel" className="border-b border-areia/[0.08]">
         <SolarTabList
           label="Inspector sections"
-          className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/75 p-0.5 text-2xs"
+          className="flex max-w-full flex-wrap items-center gap-0.5 rounded-2xl border border-border-control bg-void/75 p-0.5 text-2xs"
         >
           <SolarTab
             value="color"
-            className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2.5 font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
+            className={`solaris-target-24 inline-flex min-h-6 min-w-6 max-w-full items-center justify-center rounded-full px-2.5 py-0.5 leading-tight font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
               activeTab === "color"
                 ? "bg-laranja-criacao/25 text-areia"
                 : "text-areia/55 hover:text-areia"
@@ -970,7 +971,7 @@ export const InspectorPanel = memo(function InspectorPanel({
           </SolarTab>
           <SolarTab
             value="captions"
-            className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full px-2.5 font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
+            className={`solaris-target-24 inline-flex min-h-6 min-w-6 max-w-full items-center justify-center rounded-full px-2.5 py-0.5 leading-tight font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
               activeTab === "captions"
                 ? "bg-laranja-criacao/25 text-areia"
                 : "text-areia/55 hover:text-areia"
@@ -981,23 +982,23 @@ export const InspectorPanel = memo(function InspectorPanel({
           {hasClipControls && (
             <SolarTab
               value="clip"
-              className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center gap-1 rounded-full px-2.5 font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
+              className={`solaris-target-24 inline-flex min-h-6 min-w-6 max-w-full items-center justify-center gap-1 rounded-full px-2.5 py-0.5 leading-tight font-medium transition-colors focus-visible:outline-offset-0 motion-reduce:transition-none ${
                 activeTab === "clip"
                   ? "bg-amarelo-ideias/20 text-amarelo-ideias"
                   : "text-areia/65 hover:text-areia"
               }`}
             >
-              <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amarelo-ideias" />
+              <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-amarelo-ideias" />
               <span>Clip</span>
             </SolarTab>
           )}
         </SolarTabList>
         {activeTab !== "color" && (
-          <span className="truncate text-2xs font-medium text-text-muted">
+          <span className="text-2xs leading-tight font-medium text-text-muted">
             {activeTab === "clip" && selectedClip ? selectedClip.clip.label : "Word-sync"}
           </span>
         )}
-      </div>
+      </FluidBar>
 
       <div className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
       <SolarTabPanel value="clip" className="flex flex-col gap-2">
@@ -1720,9 +1721,9 @@ export const InspectorPanel = memo(function InspectorPanel({
         data-cursor-anchor="color.inspector"
         className="space-y-2.5"
       >
-        <div className="flex items-center justify-between gap-1.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/60">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/60">
           <span>Master Wheels</span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             {isGradeModified && (
               <CompactTabButton
                 shape="rounded"
@@ -1756,12 +1757,12 @@ export const InspectorPanel = memo(function InspectorPanel({
                 title="Add time-ranged FX adjustment clip on track FX"
                 className="gap-0.5 border border-track-fx/45 bg-track-fx/15 px-2 text-3xs font-semibold normal-case tracking-normal text-areia hover:bg-track-fx/30"
               >
-                <Plus className="h-2.5 w-2.5" />
+                <Plus className="h-2.5 w-2.5 shrink-0" />
                 <span>FX Clip</span>
               </CompactTabButton>
             )}
             <span
-              className={`truncate rounded-full px-2 py-0.5 text-3xs font-semibold normal-case tracking-normal ${
+              className={`rounded-full px-2 py-0.5 text-3xs leading-tight font-semibold normal-case tracking-normal ${
                 gradeTargetLabel.startsWith("FX")
                   ? "border border-track-fx/45 bg-track-fx/15 text-areia"
                   : "border border-amarelo-ideias/25 bg-amarelo-ideias/10 text-amarelo-ideias"
@@ -1773,7 +1774,7 @@ export const InspectorPanel = memo(function InspectorPanel({
           </div>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-areia/[0.07] bg-void/70 px-1.5 py-2 text-center">
+        <div className="grid grid-cols-1 gap-2 rounded-lg border border-areia/[0.07] bg-void/70 px-1.5 py-2 text-center @[11rem]:grid-cols-2 @[15rem]:grid-cols-3 @[15rem]:gap-1.5">
           <ColorWheelControl
             label="LIFT"
             value={grade.lift}
@@ -1857,7 +1858,7 @@ export const InspectorPanel = memo(function InspectorPanel({
 
         {/* Look Presets */}
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55">
             <span>Look Presets</span>
             {grade.look_preset ? (
               <CompactTabButton
@@ -1875,7 +1876,10 @@ export const InspectorPanel = memo(function InspectorPanel({
               <span className="text-text-muted">1-click grade</span>
             )}
           </div>
-          <SolarToggleGroup label="Color look presets" className="grid grid-cols-2 gap-1.5">
+          <SolarToggleGroup
+            label="Color look presets"
+            className="grid grid-cols-1 gap-1.5 @[14rem]:grid-cols-2"
+          >
             {COLOR_LOOK_PRESETS.map((preset) => {
               const active = activeLookId === preset.id;
               return (
@@ -1888,7 +1892,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                     onPreviewGrade(next);
                     onCommitGrade(next);
                   }}
-                  className={`flex min-h-6 items-center gap-2 rounded-lg border px-2 py-1 text-left transition-colors motion-reduce:transition-none ${
+                  className={`solaris-target-24 flex min-h-6 items-center gap-2 rounded-lg border px-2 py-1 text-left transition-colors motion-reduce:transition-none ${
                     active
                       ? "border-amarelo-ideias/55 bg-accent text-areia"
                       : "border-border-control bg-void/65 text-areia/75 hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia"
@@ -1901,7 +1905,9 @@ export const InspectorPanel = memo(function InspectorPanel({
                       background: `linear-gradient(135deg, ${preset.swatchColors[0]} 0%, ${preset.swatchColors[1]} 52%, ${preset.swatchColors[2]} 100%)`,
                     }}
                   />
-                  <span className="truncate text-2xs font-medium">{preset.label}</span>
+                  <span className="min-w-0 text-2xs leading-tight font-medium break-words">
+                    {preset.label}
+                  </span>
                 </SolarToggleButton>
               );
             })}
@@ -1921,22 +1927,25 @@ export const InspectorPanel = memo(function InspectorPanel({
             type="button"
             disabled={autoCaptionsBusy}
             onClick={() => void onAutoCaptions(captionPreset)}
-            className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-track-t1/45 bg-track-t1/15 px-3 text-caption font-semibold text-areia transition-colors hover:bg-track-t1/25 disabled:opacity-45 motion-reduce:transition-none"
+            className="solaris-target-24 flex min-h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-track-t1/45 bg-track-t1/15 px-3 py-1.5 text-caption leading-tight font-semibold text-areia transition-colors hover:bg-track-t1/25 disabled:opacity-45 motion-reduce:transition-none"
           >
             {autoCaptionsBusy ? (
-              <LoaderCircle className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+              <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
             ) : (
-              <Captions className="h-3.5 w-3.5 text-amarelo-ideias" />
+              <Captions className="h-3.5 w-3.5 shrink-0 text-amarelo-ideias" />
             )}
             <span>{autoCaptionsBusy ? "Generating Captions…" : "Auto Captions (Whisper)"}</span>
           </button>
         )}
 
-        <div className="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
+        <div className="flex flex-wrap items-center justify-between gap-1 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
           <span>Caption Style</span>
           <span className="text-text-muted">word-by-word</span>
         </div>
-        <SolarToggleGroup label="Caption style presets" className="grid grid-cols-2 gap-1.5">
+        <SolarToggleGroup
+          label="Caption style presets"
+          className="grid grid-cols-1 gap-1.5 @[14rem]:grid-cols-2"
+        >
           {CAPTION_PRESETS.map((preset) => (
             <SolarToggleButton
               key={preset.id}
@@ -2028,7 +2037,7 @@ export const InspectorPanel = memo(function InspectorPanel({
           <span>Swarm Roles</span>
           <span className="tabular-nums text-amarelo-ideias/85">6 roles</span>
         </div>
-          <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5 text-2xs">
+          <div className="grid grid-cols-1 gap-x-2.5 gap-y-1.5 text-2xs @[14rem]:grid-cols-2">
             {[
               ["caps", "bg-track-t1"],
               ["b_roll", "bg-track-v2"],
@@ -2040,18 +2049,18 @@ export const InspectorPanel = memo(function InspectorPanel({
               const count = swarmRoleCounts[role] ?? 0;
               const widthPct = count === 0 ? 0 : Math.min(100, 24 + count * 18);
               return (
-                <div key={role} className="flex items-center gap-1.5">
+                <div key={role} className="flex min-w-0 items-center gap-1.5">
                   <span
                     className={`h-1.5 w-1.5 shrink-0 rounded-full ${count > 0 ? colorClass : "bg-areia/20"}`}
                   />
-                  <span className="w-9 truncate text-areia/70">{role}</span>
+                  <span className="min-w-[2.75rem] shrink-0 text-areia/70">{role}</span>
                   <div className="h-1 flex-1 overflow-hidden rounded-full bg-grafite">
                     <div
                       className={`h-full rounded-full ${colorClass}`}
                       style={{ width: `${widthPct}%` }}
                     />
                   </div>
-                  <span className="w-3 text-right tabular-nums text-3xs text-areia/60">
+                  <span className="min-w-[1rem] shrink-0 text-right tabular-nums text-3xs text-areia/60">
                     {count}
                   </span>
                 </div>
