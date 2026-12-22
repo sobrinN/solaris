@@ -1387,21 +1387,22 @@ impl SolarisBackend for AppState {
             let assets: Vec<SavedCodeAsset> =
                 self.inner.assets.read().await.values().cloned().collect();
             let tc = self.inner.toolchain.clone();
-            match tokio::task::spawn_blocking(move || {
-                solaris_media_engine::audit_single_gfx_clip_via_chromium(
-                    &tc,
-                    &project,
-                    &brand_tokens,
-                    &assets,
-                    &brand_fonts,
-                    &clip_clone,
+            let pool = std::sync::Arc::clone(&self.inner.cdp_audit_pool);
+            self.ensure_cdp_audit_reaper_started();
+            match pool
+                .audit_single_gfx_clip(
+                    tc,
+                    project,
+                    brand_tokens,
+                    assets,
+                    brand_fonts,
+                    clip_clone,
                     true,
                 )
-            })
-            .await
+                .await
             {
-                Ok(Ok(audit)) => Ok(audit),
-                Ok(Err(_)) | Err(_) => Ok(None),
+                Ok(audit) => Ok(audit),
+                Err(_) => Ok(None),
             }
         })
     }
@@ -2349,6 +2350,409 @@ mod tests {
         let after_redo2 = state.redo(&created.id).await.expect("redo 2");
         assert_eq!(after_redo2.media_pool.len(), 300);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_gfx_clip(id: &str, headline: &str, low_contrast: bool) -> solaris_core_ir::Clip {
+        let text_color = if low_contrast { "#141010" } else { "#F7F5EF" };
+        solaris_core_ir::Clip {
+            id: id.to_string(),
+            label: format!("Clip {id}"),
+            start_sec: 0.0,
+            duration_sec: 3.5,
+            source_in_sec: 0.0,
+            transform: solaris_core_ir::Transform2D::default(),
+            audio: solaris_core_ir::AudioSettings::default(),
+            payload: solaris_core_ir::ClipKind::Gfx {
+                gfx: solaris_core_ir::GfxInstance {
+                    asset_id: None,
+                    props: serde_json::json!({}),
+                    inline_html: Some(format!(
+                        r##"<div class="clip" data-start="0" data-duration="3.5" style="position:fixed;inset:0;width:100vw;height:100vh;padding:10vh 8vw;background:#080404;">
+  <h1 id="headline" style="font-size:32px;font-weight:700;color:{text_color};">{headline}</h1>
+</div>
+<script>
+  window.__timelines = {{}};
+  const tl = gsap.timeline({{ paused: true }});
+  tl.fromTo('#headline', {{ y: 12 }}, {{ y: 40, duration: 3.2, ease: 'none' }}, 0);
+  window.__timelines.main = tl;
+</script>"##
+                    )),
+                    motion_assertions: Vec::new(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_gfx_clip_via_chromium_reuses_warm_session_and_rejects_pool_bypass() {
+        use crate::state::{AppState, ServerConfig};
+        use solaris_agent_runtime::SolarisBackend;
+        use solaris_media_engine::{CdpAuditSessionPoolConfig, MediaToolchain};
+
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_cdp_pool_regression_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::initialize_with_cdp_audit_pool_config(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            toolchain,
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: std::time::Duration::from_secs(60),
+                max_reuse_count: 100,
+            },
+        )
+        .expect("init state");
+
+        let project = state
+            .create_project(
+                "cdp_pool_regression".to_string(),
+                Some(AspectPreset::Vertical9x16),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("create project");
+
+        let clip1 = make_test_gfx_clip("reg-1", "FIRST TURN HEADLINE", false);
+        let clip2 = make_test_gfx_clip("reg-2", "SECOND TURN HEADLINE", false);
+        let clip3 = make_test_gfx_clip("reg-3", "LOW CONTRAST TURN", true);
+
+        let a1 = state
+            .audit_gfx_clip_via_chromium(&project.id, &clip1)
+            .await
+            .expect("audit 1")
+            .expect("audit 1 result");
+        let a2 = state
+            .audit_gfx_clip_via_chromium(&project.id, &clip2)
+            .await
+            .expect("audit 2")
+            .expect("audit 2 result");
+        let a3 = state
+            .audit_gfx_clip_via_chromium(&project.id, &clip3)
+            .await
+            .expect("audit 3")
+            .expect("audit 3 result");
+
+        assert_eq!(a1.clip_id, "reg-1");
+        assert_eq!(a2.clip_id, "reg-2");
+        assert_eq!(a3.clip_id, "reg-3");
+        assert!(
+            a3.report
+                .findings
+                .iter()
+                .any(|f| f.code == "contrast_aa_failure"),
+            "low-contrast clip on reused session must still be flagged: {:?}",
+            a3.report.findings
+        );
+
+        let stats = state.inner.cdp_audit_pool.stats();
+        assert_eq!(
+            stats.cold_launches, 1,
+            "regression: audit_gfx_clip_via_chromium bypassed pool or spawned fresh Chromium per call: {stats:?}"
+        );
+        assert_eq!(
+            stats.warm_reuses, 2,
+            "sequential preflight audits must reuse warm session: {stats:?}"
+        );
+        assert_eq!(stats.idle_sessions, 1);
+
+        state.cancel_all_active_jobs().await;
+        assert_eq!(state.inner.cdp_audit_pool.stats().idle_sessions, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_gfx_clip_via_chromium_caps_8_parallel_requests_to_pool_limit_of_2() {
+        use crate::state::{AppState, ServerConfig};
+        use solaris_agent_runtime::SolarisBackend;
+        use solaris_media_engine::{CdpAuditSessionPoolConfig, MediaToolchain};
+
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_cdp_pool_concurrency_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::initialize_with_cdp_audit_pool_config(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            toolchain,
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: std::time::Duration::from_secs(60),
+                max_reuse_count: 100,
+            },
+        )
+        .expect("init state");
+
+        let project = state
+            .create_project(
+                "cdp_pool_concurrency".to_string(),
+                Some(AspectPreset::Vertical9x16),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("create project");
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for idx in 0..8usize {
+            let state_c = state.clone();
+            let pid = project.id.clone();
+            let low_contrast = idx % 2 == 1;
+            let clip = make_test_gfx_clip(
+                &format!("par-{idx}"),
+                &format!("PARALLEL SCENE {idx}"),
+                low_contrast,
+            );
+            join_set.spawn(async move {
+                let audit = state_c
+                    .audit_gfx_clip_via_chromium(&pid, &clip)
+                    .await
+                    .expect("parallel audit ok")
+                    .expect("parallel audit Some");
+                (idx, low_contrast, audit)
+            });
+        }
+
+        let mut completed = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            completed.push(res.expect("join parallel task"));
+        }
+        assert_eq!(completed.len(), 8);
+        for (idx, low_contrast, audit) in completed {
+            assert_eq!(audit.clip_id, format!("par-{idx}"));
+            let has_contrast_fail = audit
+                .report
+                .findings
+                .iter()
+                .any(|f| f.code == "contrast_aa_failure");
+            assert_eq!(
+                has_contrast_fail, low_contrast,
+                "clip par-{idx} (low_contrast={low_contrast}) returned unexpected findings: {:?}",
+                audit.report.findings
+            );
+        }
+
+        let stats = state.inner.cdp_audit_pool.stats();
+        assert!(
+            stats.peak_active_sessions <= 2,
+            "active Chromium sessions exceeded pool cap of 2: {stats:?}"
+        );
+        assert!(
+            stats.cold_launches <= 2,
+            "cold launches exceeded pool cap of 2: {stats:?}"
+        );
+        assert_eq!(stats.cold_launches + stats.warm_reuses, 8);
+        assert_eq!(stats.active_sessions, 0);
+
+        state.cancel_all_active_jobs().await;
+        assert_eq!(state.inner.cdp_audit_pool.stats().idle_sessions, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_gfx_clip_via_chromium_reaps_idle_and_drains_on_shutdown() {
+        use crate::state::{AppState, ServerConfig};
+        use solaris_agent_runtime::SolarisBackend;
+        use solaris_media_engine::{CdpAuditSessionPoolConfig, MediaToolchain};
+
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_cdp_pool_idle_shutdown_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::initialize_with_cdp_audit_pool_config(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            toolchain,
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: std::time::Duration::from_millis(120),
+                max_reuse_count: 100,
+            },
+        )
+        .expect("init state");
+
+        let project = state
+            .create_project(
+                "cdp_pool_idle".to_string(),
+                Some(AspectPreset::Vertical9x16),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("create project");
+
+        let clip = make_test_gfx_clip("idle-1", "IDLE REAP TEST", false);
+        let _ = state
+            .audit_gfx_clip_via_chromium(&project.id, &clip)
+            .await
+            .expect("audit ok")
+            .expect("audit Some");
+        assert_eq!(state.inner.cdp_audit_pool.stats().idle_sessions, 1);
+
+        // Wait for background reaper to evict and tear down the idle Chromium session.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while state.inner.cdp_audit_pool.stats().idle_evictions < 1
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        let after_idle = state.inner.cdp_audit_pool.stats();
+        assert_eq!(
+            after_idle.idle_sessions, 0,
+            "idle session should have been reaped after TTL: {after_idle:?}"
+        );
+        assert!(after_idle.idle_evictions >= 1);
+
+        // Run one more audit, then cancel AppStateInner::shutdown directly to verify immediate drain.
+        let _ = state
+            .audit_gfx_clip_via_chromium(&project.id, &clip)
+            .await
+            .expect("audit 2 ok")
+            .expect("audit 2 Some");
+        assert_eq!(state.inner.cdp_audit_pool.stats().idle_sessions, 1);
+
+        state.inner.shutdown.cancel();
+        let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while state.inner.cdp_audit_pool.stats().shutdown_drains < 1
+            && tokio::time::Instant::now() < drain_deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let after_shutdown = state.inner.cdp_audit_pool.stats();
+        assert_eq!(
+            after_shutdown.idle_sessions, 0,
+            "shutdown cancel must drain all pooled sessions: {after_shutdown:?}"
+        );
+        assert!(after_shutdown.shutdown_drains >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_gfx_clip_via_chromium_10_clip_sequential_benchmark() {
+        use crate::state::{AppState, ServerConfig};
+        use solaris_agent_runtime::SolarisBackend;
+        use solaris_media_engine::{
+            CdpAuditSessionPoolConfig, MediaToolchain, audit_single_gfx_clip_via_chromium,
+        };
+
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("solaris_cdp_pool_bench_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::initialize_with_cdp_audit_pool_config(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            toolchain.clone(),
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: std::time::Duration::from_secs(60),
+                max_reuse_count: 100,
+            },
+        )
+        .expect("init state");
+
+        let project = state
+            .create_project(
+                "cdp_pool_bench".to_string(),
+                Some(AspectPreset::Vertical9x16),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("create project");
+        let brand_tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let clips: Vec<solaris_core_ir::Clip> = (0..10)
+            .map(|i| make_test_gfx_clip(&format!("bench-{i}"), &format!("BENCH CLIP {i}"), false))
+            .collect();
+
+        // Before: 10 sequential unpooled cold Chromium launches.
+        let before_start = std::time::Instant::now();
+        let mut before_cold_launches = 0u64;
+        for clip in &clips {
+            let tc = toolchain.clone();
+            let proj = project.clone();
+            let tokens = brand_tokens.clone();
+            let clip_c = clip.clone();
+            let audit = tokio::task::spawn_blocking(move || {
+                audit_single_gfx_clip_via_chromium(&tc, &proj, &tokens, &[], &[], &clip_c, true)
+            })
+            .await
+            .expect("join")
+            .expect("unpooled audit ok")
+            .expect("unpooled audit Some");
+            assert_eq!(audit.clip_id, clip.id);
+            before_cold_launches += 1;
+        }
+        let before_elapsed = before_start.elapsed();
+
+        // After: 10 sequential pooled audit_gfx_clip_via_chromium calls.
+        let after_start = std::time::Instant::now();
+        for clip in &clips {
+            let audit = state
+                .audit_gfx_clip_via_chromium(&project.id, clip)
+                .await
+                .expect("pooled audit ok")
+                .expect("pooled audit Some");
+            assert_eq!(audit.clip_id, clip.id);
+        }
+        let after_elapsed = after_start.elapsed();
+
+        let stats = state.inner.cdp_audit_pool.stats();
+        eprintln!(
+            "10-clip sequential CDP preflight benchmark: before(unpooled)={:.1}ms (cold_launches={}) vs after(pooled)={:.1}ms (cold_launches={}, warm_reuses={})",
+            before_elapsed.as_secs_f64() * 1000.0,
+            before_cold_launches,
+            after_elapsed.as_secs_f64() * 1000.0,
+            stats.cold_launches,
+            stats.warm_reuses,
+        );
+
+        assert_eq!(before_cold_launches, 10);
+        assert_eq!(stats.cold_launches, 1);
+        assert_eq!(stats.warm_reuses, 9);
+
+        state.cancel_all_active_jobs().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

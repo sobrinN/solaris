@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
@@ -25,8 +25,10 @@ use solaris_core_ir::{
     TimelineCommand, load_project, save_project_atomic, starter_code_assets,
 };
 use solaris_media_engine::{
-    AssetStorage, BrandFontData, LocalFsStorage, MediaError, MediaToolchain, S3Storage,
-    S3StorageConfig, ToolchainCapabilities,
+    AssetStorage, BrandFontData, CdpAuditSessionPool, CdpAuditSessionPoolConfig,
+    DEFAULT_CDP_AUDIT_IDLE_TTL_SECS, DEFAULT_CDP_AUDIT_POOL_MAX_SESSIONS_CAP, LocalFsStorage,
+    MAX_CDP_AUDIT_POOL_SESSIONS, MediaError, MediaToolchain, S3Storage, S3StorageConfig,
+    ToolchainCapabilities,
 };
 
 const MAX_EPHEMERAL_TOKENS: usize = 256;
@@ -48,6 +50,7 @@ pub const DEFAULT_BATCH_SYNC_CONCURRENCY: usize = 6;
 const MAX_CONCURRENT_EXPORTS_LIMIT: usize = 16;
 const MAX_CONCURRENT_ANALYSIS_LIMIT: usize = 16;
 const MAX_CONCURRENT_PROXIES_LIMIT: usize = 8;
+const MAX_GFX_AUDIT_IDLE_TTL_SECS: usize = 3600;
 const AGENT_CREDENTIALS_FILE: &str = "agent_credentials.json";
 const DISMISSED_STARTERS_FILE: &str = ".dismissed_starters.json";
 const MAX_BATCH_COMMANDS: usize = 256;
@@ -59,6 +62,13 @@ fn parse_concurrency_limit(raw: Option<&str>, default: usize, max: usize) -> usi
         .filter(|&n| n > 0)
         .map(|n| n.min(max))
         .unwrap_or(default)
+}
+
+fn default_max_concurrent_gfx_audits() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, DEFAULT_CDP_AUDIT_POOL_MAX_SESSIONS_CAP)
 }
 
 fn load_dismissed_starters(assets_dir: &Path) -> (HashSet<String>, Option<String>) {
@@ -205,6 +215,49 @@ impl std::fmt::Debug for ProjectPersistState {
             .field("last_revision", &self.last_revision)
             .field("deleted", &self.deleted)
             .field("has_pending", &self.pending.is_some())
+            .field("worker_active", &self.worker_active)
+            .field("flush_requested", &self.flush_requested)
+            .field("in_flight_write", &self.in_flight_write)
+            .finish()
+    }
+}
+
+pub struct BrandPersistState {
+    pub last_revision: Option<u64>,
+    pub pending: Option<(u64, Arc<BrandPlaybook>)>,
+    pub first_dirty_at: Option<tokio::time::Instant>,
+    pub last_dirty_at: Option<tokio::time::Instant>,
+    pub worker_active: bool,
+    pub flush_requested: bool,
+    pub in_flight_write: bool,
+    pub notify: Arc<Notify>,
+    pub flushed_tx: watch::Sender<u64>,
+    pub io_lock: Arc<Mutex<()>>,
+}
+
+impl Default for BrandPersistState {
+    fn default() -> Self {
+        let (flushed_tx, _flushed_rx) = watch::channel(0u64);
+        Self {
+            last_revision: None,
+            pending: None,
+            first_dirty_at: None,
+            last_dirty_at: None,
+            worker_active: false,
+            flush_requested: false,
+            in_flight_write: false,
+            notify: Arc::new(Notify::new()),
+            flushed_tx,
+            io_lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+impl std::fmt::Debug for BrandPersistState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrandPersistState")
+            .field("last_revision", &self.last_revision)
+            .field("pending_revision", &self.pending.as_ref().map(|(r, _)| *r))
             .field("worker_active", &self.worker_active)
             .field("flush_requested", &self.flush_requested)
             .field("in_flight_write", &self.in_flight_write)
@@ -398,12 +451,16 @@ pub struct AppStateInner {
     pub persist_debounce: std::time::Duration,
     pub persist_max_wait: std::time::Duration,
     pub project_disk_flushes: AtomicU64,
-    pub brand_persist_lock: Mutex<()>,
+    pub brand_persist_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<BrandPersistState>>>>,
+    pub brand_revisions: std::sync::Mutex<HashMap<String, u64>>,
+    pub brand_disk_flushes: AtomicU64,
     pub asset_persist_lock: Mutex<()>,
     pub credentials_persist_lock: Mutex<()>,
     pub export_semaphore: Arc<Semaphore>,
     pub analysis_semaphore: Arc<Semaphore>,
     pub proxy_semaphore: Arc<Semaphore>,
+    pub cdp_audit_pool: Arc<CdpAuditSessionPool>,
+    cdp_audit_reaper_started: AtomicBool,
     pub shutdown: CancellationToken,
     pub storage: Arc<dyn AssetStorage>,
     pub toolchain: MediaToolchain,
@@ -436,12 +493,32 @@ impl AppState {
             DEFAULT_MAX_CONCURRENT_PROXIES,
             MAX_CONCURRENT_PROXIES_LIMIT,
         );
+        let max_concurrent_gfx_audits = parse_concurrency_limit(
+            std::env::var("SOLARIS_MAX_CONCURRENT_GFX_AUDITS")
+                .ok()
+                .as_deref(),
+            default_max_concurrent_gfx_audits(),
+            MAX_CDP_AUDIT_POOL_SESSIONS,
+        );
+        let gfx_audit_idle_ttl_secs = parse_concurrency_limit(
+            std::env::var("SOLARIS_GFX_AUDIT_IDLE_TTL_SECS")
+                .ok()
+                .as_deref(),
+            DEFAULT_CDP_AUDIT_IDLE_TTL_SECS as usize,
+            MAX_GFX_AUDIT_IDLE_TTL_SECS,
+        ) as u64;
+        let cdp_audit_pool_config = CdpAuditSessionPoolConfig {
+            max_sessions: max_concurrent_gfx_audits,
+            idle_ttl: std::time::Duration::from_secs(gfx_audit_idle_ttl_secs),
+            ..CdpAuditSessionPoolConfig::default()
+        };
         Self::initialize_inner(
             config,
             toolchain,
             max_concurrent_analysis,
             max_concurrent_proxies,
             None,
+            cdp_audit_pool_config,
         )
     }
 
@@ -458,6 +535,7 @@ impl AppState {
             max_concurrent_analysis.clamp(1, MAX_CONCURRENT_ANALYSIS_LIMIT),
             max_concurrent_proxies.clamp(1, MAX_CONCURRENT_PROXIES_LIMIT),
             None,
+            CdpAuditSessionPoolConfig::default(),
         )
     }
 
@@ -473,6 +551,23 @@ impl AppState {
             DEFAULT_MAX_CONCURRENT_ANALYSIS,
             DEFAULT_MAX_CONCURRENT_PROXIES,
             Some(storage),
+            CdpAuditSessionPoolConfig::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_with_cdp_audit_pool_config(
+        config: &ServerConfig,
+        toolchain: MediaToolchain,
+        cdp_audit_pool_config: CdpAuditSessionPoolConfig,
+    ) -> std::io::Result<Self> {
+        Self::initialize_inner(
+            config,
+            toolchain,
+            DEFAULT_MAX_CONCURRENT_ANALYSIS,
+            DEFAULT_MAX_CONCURRENT_PROXIES,
+            None,
+            cdp_audit_pool_config,
         )
     }
 
@@ -482,6 +577,7 @@ impl AppState {
         max_concurrent_analysis: usize,
         max_concurrent_proxies: usize,
         storage_override: Option<Arc<dyn AssetStorage>>,
+        cdp_audit_pool_config: CdpAuditSessionPoolConfig,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(&config.workspace_dir)?;
         let workspace_dir = fs::canonicalize(&config.workspace_dir)
@@ -642,6 +738,12 @@ impl AppState {
             MAX_CONCURRENT_EXPORTS_LIMIT,
         );
 
+        let shutdown = CancellationToken::new();
+        let cdp_audit_pool = Arc::new(CdpAuditSessionPool::new(
+            cdp_audit_pool_config,
+            shutdown.clone(),
+        ));
+
         let state = Self {
             inner: Arc::new(AppStateInner {
                 workspace_dir,
@@ -669,13 +771,17 @@ impl AppState {
                 persist_debounce: DEFAULT_PROJECT_PERSIST_DEBOUNCE,
                 persist_max_wait: DEFAULT_PROJECT_PERSIST_MAX_WAIT,
                 project_disk_flushes: AtomicU64::new(0),
-                brand_persist_lock: Mutex::new(()),
+                brand_persist_locks: std::sync::Mutex::new(HashMap::new()),
+                brand_revisions: std::sync::Mutex::new(HashMap::new()),
+                brand_disk_flushes: AtomicU64::new(0),
                 asset_persist_lock: Mutex::new(()),
                 credentials_persist_lock: Mutex::new(()),
                 export_semaphore: Arc::new(Semaphore::new(max_concurrent_exports)),
                 analysis_semaphore: Arc::new(Semaphore::new(max_concurrent_analysis)),
                 proxy_semaphore: Arc::new(Semaphore::new(max_concurrent_proxies)),
-                shutdown: CancellationToken::new(),
+                cdp_audit_pool,
+                cdp_audit_reaper_started: AtomicBool::new(false),
+                shutdown,
                 storage,
                 toolchain,
                 capabilities,
@@ -706,7 +812,22 @@ impl AppState {
                 details: None,
             });
         }
+        state.ensure_cdp_audit_reaper_started();
         Ok(state)
+    }
+
+    pub(crate) fn ensure_cdp_audit_reaper_started(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self
+            .inner
+            .cdp_audit_reaper_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            drop(self.inner.cdp_audit_pool.spawn_reaper());
+        }
     }
 
     pub async fn resolve_readable_path_async(
@@ -986,6 +1107,7 @@ impl AppState {
                 tok.cancel();
             }
         }
+        let _ = self.inner.cdp_audit_pool.drain_async().await;
     }
 
     pub async fn wait_for_background_tasks(&self, timeout: std::time::Duration) {
@@ -1416,6 +1538,359 @@ impl AppState {
             }
         })
         .await;
+    }
+
+    pub fn brand_file_path(&self, brand_id: &str) -> PathBuf {
+        self.inner
+            .workspace_dir
+            .join("brands")
+            .join(format!("{brand_id}.json"))
+    }
+
+    pub fn brand_disk_flushes(&self) -> u64 {
+        self.inner.brand_disk_flushes.load(Ordering::Relaxed)
+    }
+
+    pub fn next_brand_revision(&self, brand_id: &str) -> u64 {
+        let mut revisions = self
+            .inner
+            .brand_revisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = revisions.entry(brand_id.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    pub fn brand_persist_lock(&self, brand_id: &str) -> Arc<Mutex<BrandPersistState>> {
+        let mut locks = self
+            .inner
+            .brand_persist_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(brand_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(BrandPersistState::default())))
+            .clone()
+    }
+
+    /// Records the latest dirty `Arc<BrandPlaybook>` snapshot for debounced background
+    /// persistence without waiting for disk serialization or `file.sync_all()`.
+    pub async fn enqueue_brand_persist(
+        &self,
+        lock: Arc<Mutex<BrandPersistState>>,
+        brand: Arc<BrandPlaybook>,
+        revision: u64,
+    ) {
+        let now = tokio::time::Instant::now();
+        let should_spawn = {
+            let mut state = lock.lock().await;
+            if state
+                .last_revision
+                .is_some_and(|last_rev| revision <= last_rev)
+            {
+                return;
+            }
+            let is_newer_than_pending = state
+                .pending
+                .as_ref()
+                .is_none_or(|(existing_rev, _)| revision > *existing_rev);
+            if is_newer_than_pending {
+                state.pending = Some((revision, brand));
+                state.last_dirty_at = Some(now);
+                if state.first_dirty_at.is_none() {
+                    state.first_dirty_at = Some(now);
+                }
+            }
+            state.notify.notify_one();
+            if !state.worker_active {
+                state.worker_active = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_spawn {
+            let state_bg = self.clone();
+            self.spawn_background_task(async move {
+                state_bg.run_brand_persist_worker(lock).await;
+            });
+        }
+    }
+
+    async fn run_brand_persist_worker(&self, lock: Arc<Mutex<BrandPersistState>>) {
+        enum WorkerAction {
+            Exit,
+            Sleep {
+                until: tokio::time::Instant,
+                notify: Arc<Notify>,
+            },
+            Write {
+                revision: u64,
+                brand: Arc<BrandPlaybook>,
+                io_lock: Arc<Mutex<()>>,
+            },
+        }
+
+        let shutdown = self.inner.shutdown.clone();
+        loop {
+            let action = {
+                let mut state = lock.lock().await;
+                if let Some((pending_rev, _)) = state.pending.as_ref()
+                    && state
+                        .last_revision
+                        .is_some_and(|last_rev| *pending_rev <= last_rev)
+                {
+                    state.pending = None;
+                    state.first_dirty_at = None;
+                    state.last_dirty_at = None;
+                }
+
+                if state.pending.is_none() {
+                    state.flush_requested = false;
+                    state.worker_active = false;
+                    state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                    WorkerAction::Exit
+                } else {
+                    let now = tokio::time::Instant::now();
+                    let last_dirty = state.last_dirty_at.unwrap_or(now);
+                    let first_dirty = state.first_dirty_at.unwrap_or(now);
+                    let target_deadline = (last_dirty + self.inner.persist_debounce)
+                        .min(first_dirty + self.inner.persist_max_wait);
+
+                    if state.flush_requested || shutdown.is_cancelled() || now >= target_deadline {
+                        let (revision, brand) = state.pending.take().expect("checked pending Some");
+                        state.first_dirty_at = None;
+                        state.last_dirty_at = None;
+                        state.in_flight_write = true;
+                        let io_lock = state.io_lock.clone();
+                        WorkerAction::Write {
+                            revision,
+                            brand,
+                            io_lock,
+                        }
+                    } else {
+                        WorkerAction::Sleep {
+                            until: target_deadline,
+                            notify: state.notify.clone(),
+                        }
+                    }
+                }
+            };
+
+            match action {
+                WorkerAction::Exit => return,
+                WorkerAction::Sleep { until, notify } => {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(until) => {}
+                        _ = notify.notified() => {}
+                        _ = shutdown.cancelled() => {}
+                    }
+                }
+                WorkerAction::Write {
+                    revision,
+                    brand,
+                    io_lock,
+                } => {
+                    let _io_guard = io_lock.lock().await;
+                    let should_write = {
+                        let state = lock.lock().await;
+                        !state
+                            .last_revision
+                            .is_some_and(|last_rev| revision <= last_rev)
+                    };
+
+                    if should_write {
+                        let path = self.brand_file_path(&brand.id);
+                        let brand_id = brand.id.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            save_json_atomic(brand.as_ref(), &path)
+                        })
+                        .await;
+                        let mut state = lock.lock().await;
+                        state.in_flight_write = false;
+                        match res {
+                            Ok(Ok(())) => {
+                                self.inner
+                                    .brand_disk_flushes
+                                    .fetch_add(1, Ordering::Relaxed);
+                                state.last_revision = Some(
+                                    state
+                                        .last_revision
+                                        .map_or(revision, |prev| prev.max(revision)),
+                                );
+                                if state
+                                    .pending
+                                    .as_ref()
+                                    .is_some_and(|(p_rev, _)| *p_rev <= revision)
+                                {
+                                    state.pending = None;
+                                    state.first_dirty_at = None;
+                                    state.last_dirty_at = None;
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                tracing::error!(
+                                    brand_id = %brand_id,
+                                    "failed to persist brand in background: {err}"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    brand_id = %brand_id,
+                                    "background brand persist task failed: {err}"
+                                );
+                            }
+                        }
+                        if state.pending.is_none() {
+                            state.flush_requested = false;
+                            state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        }
+                    } else {
+                        let mut state = lock.lock().await;
+                        state.in_flight_write = false;
+                        if state.pending.is_none() {
+                            state.flush_requested = false;
+                            state.flushed_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn flush_brand_with_lock(&self, lock: Arc<Mutex<BrandPersistState>>) {
+        loop {
+            let (mut rx, should_spawn) = {
+                let mut state = lock.lock().await;
+                if state.pending.is_none() && !state.in_flight_write {
+                    return;
+                }
+                state.flush_requested = true;
+                let should_spawn = if !state.worker_active && state.pending.is_some() {
+                    state.worker_active = true;
+                    true
+                } else {
+                    false
+                };
+                state.notify.notify_one();
+                (state.flushed_tx.subscribe(), should_spawn)
+            };
+            if should_spawn {
+                let state_bg = self.clone();
+                let lock_bg = lock.clone();
+                self.spawn_background_task(async move {
+                    state_bg.run_brand_persist_worker(lock_bg).await;
+                });
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Flushes any pending or in-flight background persistence for a single brand.
+    pub async fn flush_brand(&self, brand_id: &str) {
+        let lock = {
+            let locks = self
+                .inner
+                .brand_persist_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            locks.get(brand_id).cloned()
+        };
+        if let Some(lock) = lock {
+            self.flush_brand_with_lock(lock).await;
+        }
+    }
+
+    /// Flushes all pending or in-flight background persistence across all brands concurrently.
+    pub async fn flush_all_pending_brands(&self) {
+        let locks: Vec<Arc<Mutex<BrandPersistState>>> = {
+            let map = self
+                .inner
+                .brand_persist_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.values().cloned().collect()
+        };
+        if locks.is_empty() {
+            return;
+        }
+        let mut join_set = tokio::task::JoinSet::new();
+        for lock in locks {
+            let state = self.clone();
+            join_set.spawn(async move {
+                state.flush_brand_with_lock(lock).await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+
+    pub async fn persist_brand_with_lock(
+        &self,
+        lock: Arc<Mutex<BrandPersistState>>,
+        brand: Arc<BrandPlaybook>,
+        revision: u64,
+    ) -> Result<(), String> {
+        let io_lock = {
+            let state = lock.lock().await;
+            if state
+                .last_revision
+                .is_some_and(|last_rev| revision <= last_rev)
+            {
+                return Ok(());
+            }
+            state.io_lock.clone()
+        };
+        let _io_guard = io_lock.lock().await;
+        {
+            let state = lock.lock().await;
+            if state
+                .last_revision
+                .is_some_and(|last_rev| revision <= last_rev)
+            {
+                return Ok(());
+            }
+        }
+        let path = self.brand_file_path(&brand.id);
+        let brand_id = brand.id.clone();
+        let res =
+            tokio::task::spawn_blocking(move || save_json_atomic(brand.as_ref(), &path)).await;
+        let mut state = lock.lock().await;
+        match res {
+            Ok(Ok(())) => {
+                self.inner
+                    .brand_disk_flushes
+                    .fetch_add(1, Ordering::Relaxed);
+                state.last_revision = Some(
+                    state
+                        .last_revision
+                        .map_or(revision, |prev| prev.max(revision)),
+                );
+                if state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(p_rev, _)| *p_rev <= revision)
+                {
+                    state.pending = None;
+                    state.first_dirty_at = None;
+                    state.last_dirty_at = None;
+                    state.notify.notify_one();
+                }
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                tracing::error!(brand_id = %brand_id, "failed to persist brand: {err}");
+                Err(err)
+            }
+            Err(err) => {
+                let msg = format!("brand persist task failed: {err}");
+                tracing::error!(brand_id = %brand_id, "{msg}");
+                Err(msg)
+            }
+        }
     }
 
     pub fn emit(&self, event: EngineEvent) {

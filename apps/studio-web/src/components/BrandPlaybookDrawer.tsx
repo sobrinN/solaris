@@ -18,7 +18,12 @@ import type {
   BrandReferenceKind,
   SolarisEngineClient,
 } from "@solaris/engine-client";
-import { SolarDialog } from "./ui/SolarDialog";
+import {
+  SolarDialog,
+  SolarDialogBody,
+  SolarDialogFooter,
+  SolarDialogHeader,
+} from "./ui/SolarDialog";
 import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
@@ -195,11 +200,11 @@ export function BrandPlaybookDrawer({
       className="bg-void/70 backdrop-blur-sm"
     >
       {draft && (
-        <div className="flex h-full w-full max-w-lg flex-col border-l border-areia/12 bg-carbono shadow-2xl">
+        <div className="@container flex h-full min-h-0 w-full max-w-lg flex-col overflow-hidden border-l border-areia/12 bg-carbono shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-areia/10 px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <Palette className="h-4 w-4 text-laranja-criacao" />
+        <SolarDialogHeader className="py-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Palette className="h-4 w-4 shrink-0 text-laranja-criacao" />
             <h2
               id="brand-drawer-title"
               className="text-sm font-semibold tracking-[-0.015em] text-areia"
@@ -210,20 +215,20 @@ export function BrandPlaybookDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="grid h-9 w-9 place-items-center rounded-full border border-border-control text-areia/75 hover:border-areia/50 hover:text-areia"
+            className="solaris-target-24 grid h-9 w-9 shrink-0 place-items-center rounded-full border border-border-control text-areia/75 hover:border-areia/50 hover:text-areia"
             aria-label="Close Brand Playbook"
           >
             <X className="h-4 w-4" />
           </button>
-        </div>
+        </SolarDialogHeader>
 
         {/* Playbook Selector */}
-        <div className="flex items-center gap-2 border-b border-areia/10 bg-void/40 px-5 py-2.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-areia/10 bg-void/40 px-5 py-2.5">
           <SolarSelect
-            wrapperClassName="min-w-0 flex-1"
+            wrapperClassName="min-w-[min(100%,10rem)] flex-1"
             value={draft.id}
             onChange={(e) => onSelectBrand(e.target.value)}
-            className="h-8 w-full bg-grafite/80"
+            className="!min-h-8 w-full bg-grafite/80 !py-1"
             aria-label="Select Brand Playbook"
           >
             {brands.map((b) => (
@@ -235,14 +240,14 @@ export function BrandPlaybookDrawer({
           <button
             type="button"
             onClick={() => void handleCreateNew()}
-            className="flex h-8 items-center gap-1 rounded-full border border-border-control bg-void/70 px-3 text-caption text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
+            className="solaris-target-24 flex min-h-8 shrink-0 items-center gap-1 rounded-full border border-border-control bg-void/70 px-3 py-1 text-caption leading-tight text-areia/85 hover:border-amarelo-ideias/50 hover:bg-accent"
           >
-            <Plus className="h-3.5 w-3.5 text-amarelo-ideias" />
+            <Plus className="h-3.5 w-3.5 shrink-0 text-amarelo-ideias" />
             <span>New</span>
           </button>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+        <SolarDialogBody className="space-y-4 text-xs">
           <SolarLiveRegion
             variant="alert"
             className="rounded-xl border border-vermelho-foco/40 bg-vermelho-foco/15 p-2.5 text-caption text-areia"
@@ -433,7 +438,7 @@ export function BrandPlaybookDrawer({
             <span className="mb-2 block text-caption font-medium uppercase tracking-[0.14em] text-areia/60">
               Injected CSS Design Tokens
             </span>
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 gap-2.5 @[24rem]:grid-cols-2">
               {(
                 [
                   ["bg", "Background"],
@@ -445,7 +450,7 @@ export function BrandPlaybookDrawer({
               ).map(([key, label]) => (
                 <label
                   key={key}
-                  className="flex items-center justify-between rounded-xl border border-areia/10 bg-void/60 px-3 py-2"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-areia/10 bg-void/60 px-3 py-2"
                 >
                   <span className="text-caption text-areia/75">{label}</span>
                   <div className="flex items-center gap-2">
@@ -461,7 +466,7 @@ export function BrandPlaybookDrawer({
                           tokens: { ...draft.tokens, [key]: e.target.value },
                         })
                       }
-                      className="h-5 w-5 cursor-pointer rounded border-0 bg-transparent p-0"
+                      className="solaris-target-24 h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
                     />
                   </div>
                 </label>
@@ -588,13 +593,13 @@ export function BrandPlaybookDrawer({
               );
             })()}
           </div>
-        </div>
+        </SolarDialogBody>
 
-        <div className="flex items-center justify-end gap-2.5 border-t border-areia/10 px-5 py-4">
+        <SolarDialogFooter className="gap-2.5 py-4">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full border border-border-control px-4 py-2 text-xs text-areia/80 hover:bg-accent"
+            className="solaris-target-24 min-h-9 rounded-full border border-border-control px-4 py-2 text-xs leading-tight text-areia/80 hover:bg-accent"
           >
             Cancel
           </button>
@@ -602,12 +607,12 @@ export function BrandPlaybookDrawer({
             type="button"
             disabled={saving}
             onClick={() => void handleSave()}
-            className="btn-solar-outline flex items-center gap-2 px-5 py-2 text-xs font-medium text-areia disabled:opacity-50"
+            className="btn-solar-outline solaris-target-24 flex min-h-9 items-center gap-2 px-5 py-2 text-xs leading-tight font-medium text-areia disabled:opacity-50"
           >
-            <Save className="h-3.5 w-3.5 text-amarelo-ideias" />
+            <Save className="h-3.5 w-3.5 shrink-0 text-amarelo-ideias" />
             {saving ? "Saving..." : "Save Playbook"}
           </button>
-        </div>
+        </SolarDialogFooter>
         </div>
       )}
     </SolarDialog>

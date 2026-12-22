@@ -282,20 +282,59 @@ export function computeSplitterKeyHeight(
 
 const TEXT_INPUT_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
 const NON_TEXT_INPUT_TYPES = new Set(["range", "color", "checkbox", "radio", "button", "submit", "reset"]);
-const SPACE_TOGGLED_INPUT_TYPES = new Set(["checkbox", "radio"]);
+const SPACE_ACTIVATED_INPUT_TYPES = new Set(["checkbox", "radio", "color", "button", "submit", "reset"]);
 const MEDIA_ELEMENT_TAGS = new Set(["VIDEO", "AUDIO"]);
+const SPACE_INTERACTIVE_ROLES = new Set([
+  "button",
+  "tab",
+  "switch",
+  "menuitem",
+  "checkbox",
+  "radio",
+  "combobox",
+  "listbox",
+]);
+const SPLIT_ADDITIONAL_ROLES = new Set(["link", "slider", "separator"]);
+
+export const SPACE_INTERACTIVE_CONTROL_SELECTOR = [
+  "button",
+  "a[href]",
+  'input[type="color"]',
+  'input[type="button"]',
+  'input[type="submit"]',
+  'input[type="reset"]',
+  '[role="button"]:not([data-timeline-clip-id])',
+  '[role="tab"]',
+  '[role="switch"]',
+  '[role="menuitem"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="combobox"]',
+  '[role="listbox"]',
+].join(", ");
+
+const SPLIT_ADDITIONAL_CONTROL_SELECTOR = [
+  "a",
+  'input[type="range"]',
+  '[role="link"]',
+  '[role="slider"]',
+  '[role="separator"]',
+].join(", ");
 
 export interface ShortcutTargetLike {
   tagName?: string;
   type?: string;
   isContentEditable?: boolean;
+  getAttribute?: (name: string) => string | null;
+  closest?: (selector: string) => unknown;
 }
 
 export function isTextInputTarget(target: ShortcutTargetLike | null): boolean {
   if (!target) return false;
   if (target.isContentEditable) return true;
-  if (!target.tagName || !TEXT_INPUT_TAGS.has(target.tagName)) return false;
-  if (target.tagName === "INPUT" && target.type && NON_TEXT_INPUT_TYPES.has(target.type.toLowerCase())) {
+  const tagName = target.tagName?.toUpperCase();
+  if (!tagName || !TEXT_INPUT_TAGS.has(tagName)) return false;
+  if (tagName === "INPUT" && target.type && NON_TEXT_INPUT_TYPES.has(target.type.toLowerCase())) {
     return false;
   }
   return true;
@@ -304,14 +343,38 @@ export function isTextInputTarget(target: ShortcutTargetLike | null): boolean {
 export function shouldIgnoreSpaceShortcut(target: ShortcutTargetLike | null): boolean {
   if (!target) return false;
   if (isTextInputTarget(target)) return true;
+  const tagName = target.tagName?.toUpperCase();
+  if (tagName === "BUTTON") return true;
+  if (tagName === "A" && (!target.getAttribute || target.getAttribute("href") !== null)) {
+    return true;
+  }
   if (
-    target.tagName === "INPUT" &&
+    tagName === "INPUT" &&
     target.type &&
-    SPACE_TOGGLED_INPUT_TYPES.has(target.type.toLowerCase())
+    SPACE_ACTIVATED_INPUT_TYPES.has(target.type.toLowerCase())
   ) {
     return true;
   }
-  if (target.tagName && MEDIA_ELEMENT_TAGS.has(target.tagName)) return true;
+  if (tagName && MEDIA_ELEMENT_TAGS.has(tagName)) return true;
+  const role = target.getAttribute?.("role")?.toLowerCase();
+  if (role && SPACE_INTERACTIVE_ROLES.has(role)) {
+    if (role !== "button" || !target.getAttribute?.("data-timeline-clip-id")) {
+      return true;
+    }
+  }
+  if (target.closest?.(SPACE_INTERACTIVE_CONTROL_SELECTOR)) return true;
+  return false;
+}
+
+export function shouldIgnoreSplitShortcut(target: ShortcutTargetLike | null): boolean {
+  if (!target) return false;
+  if (shouldIgnoreSpaceShortcut(target)) return true;
+  const tagName = target.tagName?.toUpperCase();
+  if (tagName === "A") return true;
+  if (tagName === "INPUT" && target.type?.toLowerCase() === "range") return true;
+  const role = target.getAttribute?.("role")?.toLowerCase();
+  if (role && SPLIT_ADDITIONAL_ROLES.has(role)) return true;
+  if (target.closest?.(SPLIT_ADDITIONAL_CONTROL_SELECTOR)) return true;
   return false;
 }
 
