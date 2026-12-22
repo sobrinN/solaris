@@ -8,6 +8,7 @@ dist/
 .vite/
 *.local
 *.tsbuildinfo
+packages/gfx-runtime/src/generatedHarnessAssets.ts
 
 # Local secrets & API keys (OpenRouter API key is strictly local / OS Keychain)
 .env
