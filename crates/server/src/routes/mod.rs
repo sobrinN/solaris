@@ -723,8 +723,7 @@ struct HealthResponse {
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     let mut toolchain = state.inner.capabilities.clone();
-    toolchain.whisper_model_ready =
-        solaris_media_engine::discover_whisper_model(Some(&state.inner.workspace_dir)).is_some();
+    toolchain.whisper_model_ready = state.discover_whisper_model_cached(false).await.is_some();
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
@@ -5660,5 +5659,191 @@ mod tests {
 
         mock_server.abort();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn whisper_model_discovery_coalesces_concurrent_health_and_agent_status_requests() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_srv_whisper_concurrent_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let app = build_router(state.clone());
+        assert_eq!(state.whisper_model_discovery_scans(), 0);
+
+        let mut handles = Vec::with_capacity(20);
+        for idx in 0..20 {
+            let app = app.clone();
+            let uri = if idx % 2 == 0 {
+                "/api/v1/health"
+            } else {
+                "/api/v1/agent/status"
+            };
+            handles.push(tokio::spawn(async move {
+                let res = app
+                    .oneshot(HttpRequest::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+            }));
+        }
+
+        for handle in handles {
+            handle.await.expect("request task succeeded");
+        }
+
+        assert_eq!(
+            state.whisper_model_discovery_scans(),
+            1,
+            "20 concurrent health/agent status requests within TTL should perform at most 1 scan"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn whisper_model_discovery_detects_new_model_after_ttl_or_forced_refresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_srv_whisper_refresh_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        state.set_whisper_model_cache_ttl_for_test(std::time::Duration::from_millis(40));
+        let app = build_router(state.clone());
+
+        // Prime cache before model file exists.
+        let initial = state.discover_whisper_model_cached(false).await;
+        assert_eq!(state.whisper_model_discovery_scans(), 1);
+
+        // Add <workspace>/models/ggml-base.bin while cache is still warm.
+        let models_dir = state.inner.workspace_dir.join("models");
+        std::fs::create_dir_all(&models_dir).expect("create models dir");
+        let model_path = models_dir.join("ggml-base.bin");
+        std::fs::write(&model_path, b"fake-ggml-base").expect("write model");
+
+        // Forced refresh (used by transcribe_media fallback) detects the new model immediately.
+        let forced = state.discover_whisper_model_cached(true).await;
+        assert_eq!(forced.as_deref(), Some(model_path.as_path()));
+        assert_eq!(state.whisper_model_discovery_scans(), 2);
+
+        // Remove model and verify cached result stays warm within TTL, then updates after TTL expiry.
+        std::fs::remove_file(&model_path).expect("remove model");
+        let still_cached = state.discover_whisper_model_cached(false).await;
+        assert_eq!(still_cached.as_deref(), Some(model_path.as_path()));
+        assert_eq!(state.whisper_model_discovery_scans(), 2);
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let after_removal = state.discover_whisper_model_cached(false).await;
+        assert_eq!(after_removal, initial);
+        assert_eq!(state.whisper_model_discovery_scans(), 3);
+
+        // Re-add model and verify GET /api/v1/health and GET /api/v1/agent/status pick it up after TTL expiry.
+        std::fs::write(&model_path, b"fake-ggml-base").expect("re-write model");
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let health_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_res.status(), StatusCode::OK);
+        let health_body = axum::body::to_bytes(health_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let health_json: serde_json::Value = serde_json::from_slice(&health_body).unwrap();
+        assert_eq!(health_json["toolchain"]["whisper_model_ready"], true);
+
+        let status_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/agent/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_res.status(), StatusCode::OK);
+        let status_body = axum::body::to_bytes(status_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status_json: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status_json["whisper_model_ready"], true);
+        assert_eq!(state.whisper_model_discovery_scans(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn whisper_model_discovery_100_consecutive_health_and_agent_status_calls_scan_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_srv_whisper_100x_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let app = build_router(state.clone());
+
+        let health_start = std::time::Instant::now();
+        for _ in 0..100 {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri("/api/v1/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        let health_elapsed = health_start.elapsed();
+        let scans_after_health = state.whisper_model_discovery_scans();
+        assert_eq!(scans_after_health, 1);
+
+        let status_start = std::time::Instant::now();
+        for _ in 0..100 {
+            let res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri("/api/v1/agent/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        let status_elapsed = status_start.elapsed();
+        let scans_after_status = state.whisper_model_discovery_scans();
+        assert_eq!(scans_after_status, 1);
+
+        eprintln!(
+            "100x GET /api/v1/health: {:?} (scans={}), 100x GET /api/v1/agent/status: {:?} (total_scans={})",
+            health_elapsed, scans_after_health, status_elapsed, scans_after_status
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
