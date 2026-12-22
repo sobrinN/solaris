@@ -61,6 +61,7 @@ import {
   matchesSplitShortcut,
   nextTimelineHeightPreset,
   shouldIgnoreSpaceShortcut,
+  shouldIgnoreSplitShortcut,
   SINGLE_KEY_SHORTCUTS_STORAGE_KEY,
   TIMELINE_HEIGHT_MAX,
   TIMELINE_HEIGHT_MIN,
@@ -1775,7 +1776,7 @@ export function StudioWorkspace({
     showStatusToast,
   ]);
 
-  // Global keyboard shortcuts (disabled when modals/drawers are open or text/media/toggle inputs are focused)
+  // Global keyboard shortcuts (disabled when modals/drawers are open or text/interactive controls are focused)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (exportModalOpen || logsDrawerOpen || projectManagerOpen || modalsOpen) return;
@@ -1820,15 +1821,7 @@ export function StudioWorkspace({
         selectedClipIds.length > 0
       ) {
         const hasNonPrintableModifier = e.metaKey || e.ctrlKey;
-        if (
-          !hasNonPrintableModifier &&
-          (shouldIgnoreSpaceShortcut(target) ||
-            Boolean(
-              target?.closest?.(
-                'button, a, input[type="range"], [role="button"]:not([data-timeline-clip-id]), [role="link"], [role="slider"], [role="tab"], [role="separator"]',
-              ),
-            ))
-        ) {
+        if (!hasNonPrintableModifier && shouldIgnoreSplitShortcut(target)) {
           return;
         }
         e.preventDefault();

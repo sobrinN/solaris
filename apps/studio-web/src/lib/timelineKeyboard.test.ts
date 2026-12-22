@@ -10,6 +10,8 @@ import {
   matchesSplitShortcut,
   nextTimelineHeightPreset,
   shouldIgnoreSpaceShortcut,
+  shouldIgnoreSplitShortcut,
+  SPACE_INTERACTIVE_CONTROL_SELECTOR,
 } from "./timelineKeyboard.ts";
 
 describe("formatClipAriaLabel", () => {
@@ -177,21 +179,134 @@ describe("timeline height presets and splitter keyboard resize", () => {
 });
 
 describe("shortcut guards", () => {
-  it("ignores Space on text inputs, selects, checkboxes/radios, contentEditable, and native media elements", () => {
+  it("ignores Space on text inputs, selects, interactive controls, nested button icons, contentEditable, and native media elements", () => {
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT" }), true);
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "text" }), true);
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "checkbox" }), true);
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "radio" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "color" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "button" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "submit" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "reset" }), true);
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "TEXTAREA" }), true);
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "SELECT" }), true);
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "DIV", isContentEditable: true }), true);
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "VIDEO" }), true);
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "AUDIO" }), true);
-    // Timeline clips, ruler sliders, toolbar buttons, tabs, separators, and range/color inputs allow Space play/pause
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "BUTTON" }), true);
+    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "A" }), true);
+    assert.equal(
+      shouldIgnoreSpaceShortcut({
+        tagName: "A",
+        getAttribute: (name) => (name === "href" ? "/export" : null),
+      }),
+      true,
+    );
+    // Nested icon targets inside buttons match via closest(SPACE_INTERACTIVE_CONTROL_SELECTOR)
+    assert.equal(
+      shouldIgnoreSpaceShortcut({
+        tagName: "svg",
+        closest: (selector) => (selector === SPACE_INTERACTIVE_CONTROL_SELECTOR ? { tagName: "BUTTON" } : null),
+      }),
+      true,
+    );
+    assert.equal(
+      shouldIgnoreSpaceShortcut({
+        tagName: "SPAN",
+        closest: (selector) => (selector === SPACE_INTERACTIVE_CONTROL_SELECTOR ? { tagName: "BUTTON" } : null),
+      }),
+      true,
+    );
+    // Non-clip ARIA interactive roles
+    for (const role of ["button", "tab", "switch", "menuitem", "checkbox", "radio", "combobox", "listbox"]) {
+      assert.equal(
+        shouldIgnoreSpaceShortcut({
+          tagName: "DIV",
+          getAttribute: (name) => (name === "role" ? role : null),
+        }),
+        true,
+        `expected role="${role}" to ignore global Space`,
+      );
+    }
+
+    // Timeline clips, range sliders, splitters, and plain containers still allow Space play/pause
+    assert.equal(
+      shouldIgnoreSpaceShortcut({
+        tagName: "DIV",
+        getAttribute: (name) => {
+          if (name === "role") return "button";
+          if (name === "data-timeline-clip-id") return "clip-1";
+          return null;
+        },
+        closest: () => null,
+      }),
+      false,
+    );
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "range" }), false);
-    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "INPUT", type: "color" }), false);
-    assert.equal(shouldIgnoreSpaceShortcut({ tagName: "BUTTON" }), false);
+    assert.equal(
+      shouldIgnoreSpaceShortcut({
+        tagName: "DIV",
+        getAttribute: (name) => (name === "role" ? "slider" : null),
+        closest: () => null,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldIgnoreSpaceShortcut({
+        tagName: "DIV",
+        getAttribute: (name) => (name === "role" ? "separator" : null),
+        closest: () => null,
+      }),
+      false,
+    );
     assert.equal(shouldIgnoreSpaceShortcut({ tagName: "DIV" }), false);
+  });
+
+  it("ignores bare Split shortcut on interactive controls, sliders, links, and splitters while allowing timeline clips and plain containers", () => {
+    assert.equal(shouldIgnoreSplitShortcut({ tagName: "BUTTON" }), true);
+    assert.equal(shouldIgnoreSplitShortcut({ tagName: "INPUT", type: "color" }), true);
+    assert.equal(shouldIgnoreSplitShortcut({ tagName: "INPUT", type: "range" }), true);
+    assert.equal(
+      shouldIgnoreSplitShortcut({
+        tagName: "DIV",
+        getAttribute: (name) => (name === "role" ? "slider" : null),
+      }),
+      true,
+    );
+    assert.equal(
+      shouldIgnoreSplitShortcut({
+        tagName: "DIV",
+        getAttribute: (name) => (name === "role" ? "separator" : null),
+      }),
+      true,
+    );
+    assert.equal(
+      shouldIgnoreSplitShortcut({
+        tagName: "DIV",
+        getAttribute: (name) => (name === "role" ? "link" : null),
+      }),
+      true,
+    );
+    assert.equal(
+      shouldIgnoreSplitShortcut({
+        tagName: "DIV",
+        getAttribute: (name) => (name === "role" ? "tab" : null),
+      }),
+      true,
+    );
+    assert.equal(
+      shouldIgnoreSplitShortcut({
+        tagName: "DIV",
+        getAttribute: (name) => {
+          if (name === "role") return "button";
+          if (name === "data-timeline-clip-id") return "clip-1";
+          return null;
+        },
+        closest: () => null,
+      }),
+      false,
+    );
+    assert.equal(shouldIgnoreSplitShortcut({ tagName: "DIV" }), false);
   });
 
   it("requires Ctrl/Cmd+Shift+S by default, rejects Shift+S/Ctrl+S/Alt+S, and allows bare S only when single-key shortcuts are enabled", () => {
