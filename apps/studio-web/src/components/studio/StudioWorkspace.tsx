@@ -37,7 +37,12 @@ import { computePostDeleteClipOrder } from "../../lib/focusManagement";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { resolveCaptionFontForPreset } from "../../lib/inspectorConstants";
 import type { LogStore } from "../../lib/logStore";
-import type { LightweightStudioEvent } from "../../lib/projectDelta";
+import {
+  deriveActivityLog,
+  deriveSwarmRoleCounts,
+  useCommittedStudioOps,
+  type StudioEventStore,
+} from "../../lib/studioEventStore";
 import {
   collectActiveCaptionOverlays,
   collectActiveGfxOverlays,
@@ -127,7 +132,7 @@ interface StudioWorkspaceProps {
   project: Project;
   projects: ProjectSummary[];
   activeBrand: BrandPlaybook | null;
-  events: LightweightStudioEvent[];
+  studioEventStore: StudioEventStore;
   logStore: LogStore;
   onClearLogs: () => Promise<void>;
   wsConnected: boolean;
@@ -160,7 +165,7 @@ export function StudioWorkspace({
   project,
   projects,
   activeBrand,
-  events,
+  studioEventStore,
   logStore,
   onClearLogs,
   wsConnected,
@@ -660,44 +665,17 @@ export function StudioWorkspace({
     return () => clearInterval(timer);
   }, [isPlaying, scopesVisible]);
 
-  const activityLog = useMemo<ActivityEntry[]>(() => {
-    const fromProject: ActivityEntry[] = (project.activity_log ?? []).map(
-      (entry) => ({
-        id: `rev-${entry.revision}`,
-        agentId: entry.agent_id,
-        role: entry.role,
-        summary: entry.summary,
-        timecode: entry.timestamp.slice(11, 19),
-      }),
-    );
+  const committedOps = useCommittedStudioOps(studioEventStore);
 
-    const fromEvents: ActivityEntry[] = [];
-    for (let i = 0; i < events.length; i++) {
-      const ev = events[i];
-      if (ev.event === "op_committed") {
-        const id = `rev-${ev.revision}`;
-        if (!fromProject.some((p) => p.id === id)) {
-          fromEvents.push({
-            id,
-            agentId: ev.agent_id,
-            role: ev.role,
-            summary: ev.summary,
-            timecode: ev.timestamp.slice(11, 19),
-          });
-        }
-      }
-    }
+  const activityLog = useMemo<ActivityEntry[]>(
+    () => deriveActivityLog(project.activity_log, committedOps),
+    [project.activity_log, committedOps],
+  );
 
-    return [...fromProject, ...fromEvents].reverse().slice(0, 40);
-  }, [project.activity_log, events]);
-
-  const swarmRoleCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const item of activityLog) {
-      counts[item.role] = (counts[item.role] ?? 0) + 1;
-    }
-    return counts;
-  }, [activityLog]);
+  const swarmRoleCounts = useMemo(
+    () => deriveSwarmRoleCounts(activityLog),
+    [activityLog],
+  );
 
   const selectedMedia = useMemo(
     () =>
@@ -2297,7 +2275,7 @@ export function StudioWorkspace({
         enabled={swarmCursorsEnabled}
         swarmActive={isSwarmActive}
         activeRoles={activeSwarmRun?.active_roles ?? EMPTY_ROLES}
-        events={events}
+        studioEventStore={studioEventStore}
         totalDurationSec={totalDurationSec}
       />
 

@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import type { AgentRole } from "@solaris/engine-client";
 import type { LightweightStudioEvent } from "../../lib/projectDelta";
+import {
+  useStudioEvents,
+  type StudioEventStore,
+} from "../../lib/studioEventStore";
 import { isReducedMotionPreferred } from "../../lib/swarmCursorPreference";
 
 export interface ActiveCursorState {
@@ -132,7 +136,7 @@ interface SwarmCursorLayerProps {
   enabled: boolean;
   swarmActive?: boolean;
   activeRoles?: AgentRole[];
-  events?: LightweightStudioEvent[];
+  studioEventStore: StudioEventStore;
   totalDurationSec?: number;
 }
 
@@ -168,10 +172,35 @@ export function SwarmCursorLayer({
   enabled,
   swarmActive = false,
   activeRoles = [],
-  events = [],
+  studioEventStore,
   totalDurationSec = 24,
 }: SwarmCursorLayerProps) {
+  if (!enabled) return null;
+  return (
+    <SwarmCursorLayerActive
+      swarmActive={swarmActive}
+      activeRoles={activeRoles}
+      studioEventStore={studioEventStore}
+      totalDurationSec={totalDurationSec}
+    />
+  );
+}
+
+interface SwarmCursorLayerActiveProps {
+  swarmActive: boolean;
+  activeRoles: AgentRole[];
+  studioEventStore: StudioEventStore;
+  totalDurationSec: number;
+}
+
+function SwarmCursorLayerActive({
+  swarmActive,
+  activeRoles,
+  studioEventStore,
+  totalDurationSec,
+}: SwarmCursorLayerActiveProps) {
   const prefersReducedMotion = usePrefersReducedMotion();
+  const events = useStudioEvents(studioEventStore);
   const [cursors, setCursors] = useState<Record<string, ActiveCursorState>>({});
   const cursorsRef = useRef<Record<string, ActiveCursorState>>(cursors);
   cursorsRef.current = cursors;
@@ -182,9 +211,7 @@ export function SwarmCursorLayer({
   useEffect(() => {
     if (events.length === 0) {
       lastProcessedEventRef.current = null;
-      return;
-    }
-    if (!enabled) {
+      setCursors((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return;
     }
 
@@ -294,13 +321,13 @@ export function SwarmCursorLayer({
       }
       return next;
     });
-  }, [enabled, events, totalDurationSec, prefersReducedMotion]);
+  }, [events, totalDurationSec, prefersReducedMotion]);
 
   const activeRolesKey = activeRoles.join(",");
 
   // High-responsiveness scanning micro-motions during real Swarm LLM streaming gaps
   useEffect(() => {
-    if (!enabled || !swarmActive || prefersReducedMotion) return;
+    if (!swarmActive || prefersReducedMotion) return;
 
     const roleList = activeRolesKey ? (activeRolesKey.split(",") as AgentRole[]) : [];
 
@@ -409,14 +436,10 @@ export function SwarmCursorLayer({
       clearTimeout(initial);
       clearInterval(interval);
     };
-  }, [enabled, swarmActive, activeRolesKey, totalDurationSec, prefersReducedMotion]);
+  }, [swarmActive, activeRolesKey, totalDurationSec, prefersReducedMotion]);
 
   // Expire idle cursors cleanly after inactivity (tracked via lastRealEventAt)
   useEffect(() => {
-    if (!enabled) {
-      setCursors({});
-      return;
-    }
     const timer = setInterval(() => {
       const now = Date.now();
       setCursors((prev) => {
@@ -433,9 +456,7 @@ export function SwarmCursorLayer({
       });
     }, 1200);
     return () => clearInterval(timer);
-  }, [enabled]);
-
-  if (!enabled) return null;
+  }, []);
 
   return (
     <div
