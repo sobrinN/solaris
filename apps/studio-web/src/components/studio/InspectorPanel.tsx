@@ -48,6 +48,7 @@ import { FluidBar } from "../ui/FluidBar";
 import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 import { SolarField } from "../ui/SolarField";
+import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarNumericInput } from "../ui/SolarNumericInput";
 import { SolarPane, SolarSection } from "../ui/SolarPane";
 import { SolarSelect } from "../ui/SolarSelect";
@@ -1143,12 +1144,20 @@ export const InspectorPanel = memo(function InspectorPanel({
           }`}
         >
 
-          {gfxLintIssues.length > 0 && (
-            <div className="flex items-start gap-1.5 rounded-lg border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-2 py-1.5 text-2xs text-areia/85">
-              <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0 text-amarelo-ideias" />
-              <span>{gfxLintIssues[0].message}</span>
-            </div>
-          )}
+          <SolarLiveRegion
+            variant="status"
+            className="flex items-start gap-1.5 rounded-lg border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-2 py-1.5 text-2xs text-areia/85"
+          >
+            {gfxLintIssues.length > 0 ? (
+              <>
+                <TriangleAlert
+                  aria-hidden="true"
+                  className="mt-0.5 h-3 w-3 shrink-0 text-amarelo-ideias"
+                />
+                <span>{gfxLintIssues[0].message}</span>
+              </>
+            ) : null}
+          </SolarLiveRegion>
 
           {gfxFields.length === 0 ? (
             <div className="text-2xs text-text-muted">No editable props</div>

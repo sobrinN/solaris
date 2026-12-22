@@ -1,5 +1,24 @@
 export type LivePoliteness = "polite" | "assertive";
 
+export const DEFAULT_DEBOUNCE_MS = 150;
+
+export interface DebouncedAnnouncementOptions {
+  /** Politeness level for the announcement. Defaults to "polite". */
+  politeness?: LivePoliteness;
+  /** Trailing debounce delay in milliseconds. Defaults to 150ms. */
+  delayMs?: number;
+}
+
+export interface DebounceTimerAdapter {
+  setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeout: (handle: ReturnType<typeof setTimeout>) => void;
+}
+
+const DEFAULT_TIMER_ADAPTER: DebounceTimerAdapter = {
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimeout: (handle) => globalThis.clearTimeout(handle),
+};
+
 export interface ProgressAnnouncementOptions {
   /** Minimum percentage increment between announcements. Defaults to 25. */
   step?: number;
@@ -24,8 +43,9 @@ export interface LiveAnnouncerState {
 }
 
 /**
- * Pure controller managing polite/assertive live-region state and throttled progress
- * announcements so screen readers are never flooded with rapid percentage updates.
+ * Pure controller managing polite/assertive live-region state, keyed trailing-debounce
+ * announcements, and throttled progress announcements so screen readers are never
+ * flooded with rapid updates.
  */
 export class LiveAnnouncerController {
   private state: LiveAnnouncerState = {
@@ -36,6 +56,12 @@ export class LiveAnnouncerController {
   };
 
   private progressBuckets = new Map<string, number>();
+  private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly timers: DebounceTimerAdapter;
+
+  constructor(timers: DebounceTimerAdapter = DEFAULT_TIMER_ADAPTER) {
+    this.timers = timers;
+  }
 
   getState(): LiveAnnouncerState {
     return { ...this.state };
@@ -71,6 +97,66 @@ export class LiveAnnouncerController {
       message,
       sequence: this.state.politeSeq,
     };
+  }
+
+  /**
+   * Coalesces rapid announcements under the same key with a trailing debounce
+   * (default 150ms) so high-frequency interactions (e.g. keyboard nudges or pointer trims)
+   * announce only the settled value.
+   */
+  announceDebounced(
+    key: string,
+    rawMessage: string,
+    onEmit: (event: LiveAnnouncementEvent) => void,
+    options: DebouncedAnnouncementOptions = {},
+  ): void {
+    const message = rawMessage.trim();
+    if (!message) return;
+
+    this.cancelDebounced(key);
+
+    const politeness = options.politeness ?? "polite";
+    const delayMs =
+      options.delayMs !== undefined && Number.isFinite(options.delayMs)
+        ? Math.max(0, options.delayMs)
+        : DEFAULT_DEBOUNCE_MS;
+
+    if (delayMs === 0) {
+      const event = this.announce(message, politeness);
+      if (event) {
+        onEmit(event);
+      }
+      return;
+    }
+
+    const handle = this.timers.setTimeout(() => {
+      this.debounceTimers.delete(key);
+      const event = this.announce(message, politeness);
+      if (event) {
+        onEmit(event);
+      }
+    }, delayMs);
+    this.debounceTimers.set(key, handle);
+  }
+
+  /**
+   * Cancels a pending debounced announcement for `key`, or all pending debounced
+   * announcements when `key` is omitted.
+   */
+  cancelDebounced(key?: string): void {
+    if (key !== undefined) {
+      const existing = this.debounceTimers.get(key);
+      if (existing !== undefined) {
+        this.timers.clearTimeout(existing);
+        this.debounceTimers.delete(key);
+      }
+      return;
+    }
+
+    for (const handle of this.debounceTimers.values()) {
+      this.timers.clearTimeout(handle);
+    }
+    this.debounceTimers.clear();
   }
 
   /**

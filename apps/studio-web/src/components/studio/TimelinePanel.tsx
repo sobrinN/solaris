@@ -35,6 +35,7 @@ import {
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
+import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 import {
@@ -86,7 +87,7 @@ interface TimelinePanelProps {
   onSeek: (sec: number) => void;
   onSplitSelected?: () => void;
   onDeleteSelected?: () => void;
-  onGroupMove?: (deltaSec: number) => void;
+  onGroupMove?: (deltaSec: number, options?: { suppressAnnouncement?: boolean }) => void;
   onTrimOrMoveClip?: (
     trackId: string,
     clipId: string,
@@ -95,6 +96,7 @@ interface TimelinePanelProps {
       new_duration_sec?: number;
       new_source_in_sec?: number;
     },
+    options?: { suppressAnnouncement?: boolean },
   ) => void;
   onDropMediaOnTrack?: (trackId: string, mediaId: string, startSec: number) => void;
   onToggleTrackFlag: (
@@ -108,7 +110,6 @@ interface TimelinePanelProps {
     group: TargetMediaGroup,
     value: VideoTargetTrack | AudioTargetTrack,
   ) => void;
-  externalAnnouncement?: { id: number; message: string } | null;
 }
 
 const TRACK_STRIP_COLORS: Record<TrackKind, string> = {
@@ -438,8 +439,8 @@ export const TimelinePanel = memo(function TimelinePanel({
   targetTracks = DEFAULT_TARGET_TRACKS,
   activeTargetGroup = "video",
   onTargetTrackChange,
-  externalAnnouncement,
 }: TimelinePanelProps) {
+  const { announceDebounced } = useLiveAnnouncer();
   const [zoom, setZoom] = useState(1);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [dragPreview, setDragPreview] = useState<ClipDragPreview | null>(null);
@@ -450,9 +451,6 @@ export const TimelinePanel = memo(function TimelinePanel({
   const [emptyDropHover, setEmptyDropHover] = useState(false);
   const [showAllTracks, setShowAllTracks] = useState(true);
   const [draggingPayload, setDraggingPayload] = useState<"media" | null>(null);
-  const [liveAnnouncement, setLiveAnnouncement] = useState("");
-  const liveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
   const dragControllerRef = useRef<ClipDragController | null>(null);
   if (dragControllerRef.current === null) {
     dragControllerRef.current = createClipDragController({
@@ -495,23 +493,10 @@ export const TimelinePanel = memo(function TimelinePanel({
 
   useEffect(() => {
     return () => {
-      if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
       dragControllerRef.current?.dispose();
       marqueeControllerRef.current?.dispose();
     };
   }, []);
-
-  const announcePolite = useCallback((message: string) => {
-    if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
-    liveTimerRef.current = setTimeout(() => {
-      setLiveAnnouncement(message);
-    }, 150);
-  }, []);
-
-  useEffect(() => {
-    if (!externalAnnouncement?.message) return;
-    announcePolite(externalAnnouncement.message);
-  }, [externalAnnouncement]);
 
   const panTimeline = (direction: -1 | 1) => {
     const el = tracksContainerRef.current;
@@ -732,16 +717,23 @@ export const TimelinePanel = memo(function TimelinePanel({
       if (!edit.handled) return;
       e.preventDefault();
       e.stopPropagation();
+      const suppressWorkspaceAnnouncement = Boolean(edit.announcement);
       if (edit.isGroupMove && edit.groupDeltaSec !== undefined && emitGroupMove) {
-        emitGroupMove(edit.groupDeltaSec);
+        emitGroupMove(edit.groupDeltaSec, {
+          suppressAnnouncement: suppressWorkspaceAnnouncement,
+        });
       } else if (edit.patch && emitTrimOrMove) {
-        emitTrimOrMove(track.id, clip.id, edit.patch);
+        emitTrimOrMove(track.id, clip.id, edit.patch, {
+          suppressAnnouncement: suppressWorkspaceAnnouncement,
+        });
       }
       if (edit.announcement) {
-        announcePolite(edit.announcement);
+        announceDebounced("timeline-edit", edit.announcement, {
+          politeness: "polite",
+        });
       }
     },
-    [announcePolite, handleClipClick],
+    [announceDebounced, handleClipClick],
   );
 
   const beginClipDrag = useCallback(
@@ -1160,11 +1152,6 @@ export const TimelinePanel = memo(function TimelinePanel({
           )}
         </FluidBarGroup>
       </FluidBar>
-
-      {/* Polite live region for keyboard timeline edits */}
-      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
-        {liveAnnouncement}
-      </div>
 
       {/* Tracks */}
       <div

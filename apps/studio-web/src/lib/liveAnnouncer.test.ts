@@ -1,11 +1,54 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  DEFAULT_DEBOUNCE_MS,
   LiveAnnouncerController,
   LiveSinkRegistry,
+  type DebounceTimerAdapter,
+  type LiveAnnouncementEvent,
   type LiveAnnouncementSink,
   type LivePoliteness,
 } from "./liveAnnouncer.ts";
+
+function createFakeTimers() {
+  let nextId = 1;
+  let now = 0;
+  const tasks = new Map<number, { dueAt: number; fn: () => void }>();
+
+  const adapter: DebounceTimerAdapter = {
+    setTimeout(fn, ms) {
+      const id = nextId++;
+      tasks.set(id, { dueAt: now + ms, fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimeout(handle) {
+      tasks.delete(handle as unknown as number);
+    },
+  };
+
+  const advance = (ms: number) => {
+    now += ms;
+    while (true) {
+      let nextTask: [number, { dueAt: number; fn: () => void }] | null = null;
+      for (const entry of tasks.entries()) {
+        if (entry[1].dueAt <= now) {
+          if (!nextTask || entry[1].dueAt < nextTask[1].dueAt) {
+            nextTask = entry;
+          }
+        }
+      }
+      if (!nextTask) break;
+      tasks.delete(nextTask[0]);
+      nextTask[1].fn();
+    }
+  };
+
+  return {
+    adapter,
+    advance,
+    pendingCount: () => tasks.size,
+  };
+}
 
 function createMockSink() {
   const commits: Array<{ politeness: LivePoliteness; message: string }> = [];
@@ -211,3 +254,84 @@ test("LiveAnnouncerController + LiveSinkRegistry route polite, assertive, repeat
     { politeness: "assertive", message: "Background sync failed" },
   ]);
 });
+
+test("LiveAnnouncerController coalesces rapid keyed debounced announcements over default 150ms window", () => {
+  const timers = createFakeTimers();
+  const controller = new LiveAnnouncerController(timers.adapter);
+  const emitted: LiveAnnouncementEvent[] = [];
+
+  assert.equal(DEFAULT_DEBOUNCE_MS, 150);
+
+  controller.announceDebounced("timeline-edit", "Intro moved to 1.10s", (e) => emitted.push(e));
+  timers.advance(50);
+  controller.announceDebounced("timeline-edit", "Intro moved to 1.20s", (e) => emitted.push(e));
+  timers.advance(100);
+  controller.announceDebounced("timeline-edit", "Intro moved to 1.30s", (e) => emitted.push(e));
+
+  // Still inside trailing window of the last call
+  timers.advance(149);
+  assert.equal(emitted.length, 0);
+
+  // Trailing edge fires once with the settled message
+  timers.advance(1);
+  assert.deepEqual(emitted, [
+    { politeness: "polite", message: "Intro moved to 1.30s", sequence: 1 },
+  ]);
+  assert.equal(timers.pendingCount(), 0);
+
+  // Subsequent identical debounced announcement increments sequence for repeat speech
+  controller.announceDebounced("timeline-edit", "Intro moved to 1.30s", (e) => emitted.push(e));
+  timers.advance(150);
+  assert.deepEqual(emitted, [
+    { politeness: "polite", message: "Intro moved to 1.30s", sequence: 1 },
+    { politeness: "polite", message: "Intro moved to 1.30s", sequence: 2 },
+  ]);
+});
+
+test("LiveAnnouncerController debounces independent keys separately and supports cancelDebounced, delayMs=0, and blank input", () => {
+  const timers = createFakeTimers();
+  const controller = new LiveAnnouncerController(timers.adapter);
+  const emitted: LiveAnnouncementEvent[] = [];
+
+  // Blank input is ignored
+  controller.announceDebounced("timeline-edit", "   ", (e) => emitted.push(e));
+  assert.equal(timers.pendingCount(), 0);
+
+  // delayMs=0 emits synchronously
+  controller.announceDebounced("instant", "Immediate status", (e) => emitted.push(e), {
+    delayMs: 0,
+  });
+  assert.deepEqual(emitted, [
+    { politeness: "polite", message: "Immediate status", sequence: 1 },
+  ]);
+
+  // Independent keys do not cancel each other
+  controller.announceDebounced("key-a", "Nudged clip A", (e) => emitted.push(e), {
+    delayMs: 100,
+  });
+  controller.announceDebounced("key-b", "Trimmed clip B", (e) => emitted.push(e), {
+    delayMs: 200,
+    politeness: "assertive",
+  });
+  assert.equal(timers.pendingCount(), 2);
+
+  // Cancel only key-a
+  controller.cancelDebounced("key-a");
+  assert.equal(timers.pendingCount(), 1);
+
+  timers.advance(200);
+  assert.deepEqual(emitted, [
+    { politeness: "polite", message: "Immediate status", sequence: 1 },
+    { politeness: "assertive", message: "Trimmed clip B", sequence: 1 },
+  ]);
+
+  // Cancel all pending keys
+  controller.announceDebounced("key-c", "Pending C", (e) => emitted.push(e));
+  controller.announceDebounced("key-d", "Pending D", (e) => emitted.push(e));
+  assert.equal(timers.pendingCount(), 2);
+  controller.cancelDebounced();
+  assert.equal(timers.pendingCount(), 0);
+  timers.advance(500);
+  assert.equal(emitted.length, 2);
+});
+

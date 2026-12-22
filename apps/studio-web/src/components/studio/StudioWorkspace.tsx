@@ -102,6 +102,19 @@ import {
   type VideoTargetTrack,
 } from "../../lib/targetTracks";
 import {
+  formatAddFxGradeAnnouncement,
+  formatAddMediaAnnouncement,
+  formatClipTrimOrMoveAnnouncement,
+  formatDeleteAnnouncement,
+  formatGroupMoveAnnouncement,
+  formatQaCompleteAnnouncement,
+  formatQaStartAnnouncement,
+  formatRedoAnnouncement,
+  formatSplitAnnouncement,
+  formatTrackFlagAnnouncement,
+  formatUndoAnnouncement,
+} from "../../lib/statusAnnouncements";
+import {
   BroadcastScopes,
   type BroadcastScopesHandle,
   type SampledPixelFrame,
@@ -278,15 +291,6 @@ export function StudioWorkspace({
     setTargetTracks(DEFAULT_TARGET_TRACKS);
   }, [project.id, playheadStore]);
   const [targetTracks, setTargetTracks] = useState<TargetTrackState>(DEFAULT_TARGET_TRACKS);
-  const [timelineAnnouncement, setTimelineAnnouncement] = useState<{
-    id: number;
-    message: string;
-  } | null>(null);
-  const timelineAnnouncementSeqRef = useRef(0);
-  const announceTimeline = useCallback((message: string) => {
-    timelineAnnouncementSeqRef.current += 1;
-    setTimelineAnnouncement({ id: timelineAnnouncementSeqRef.current, message });
-  }, []);
 
   useEffect(() => {
     setTargetTracks((prev) => {
@@ -361,7 +365,7 @@ export function StudioWorkspace({
     [client, project.id],
   );
 
-  const { announce } = useLiveAnnouncer();
+  const { announce, announceDebounced } = useLiveAnnouncer();
   const mainContentRef = useRef<HTMLElement | null>(null);
   const timelineContainerRef = useRef<HTMLElement | null>(null);
   const statusToastRef = useRef<HTMLDivElement | null>(null);
@@ -417,10 +421,12 @@ export function StudioWorkspace({
   );
 
   const showStatusToast = useCallback(
-    (message: string) => {
+    (message: string, options?: { announce?: boolean }) => {
       toastSequenceRef.current += 1;
       setStatusToast({ id: toastSequenceRef.current, message });
-      announce(message, "polite");
+      if (options?.announce !== false) {
+        announce(message, "polite");
+      }
     },
     [announce],
   );
@@ -1027,19 +1033,21 @@ export function StudioWorkspace({
     try {
       const updated = await client.undo(project.id);
       onProjectUpdate(updated);
+      announce(formatUndoAnnouncement(), "polite");
     } catch {
       // Nothing to undo
     }
-  }, [client, project.id, onProjectUpdate]);
+  }, [client, project.id, onProjectUpdate, announce]);
 
   const handleRedo = useCallback(async () => {
     try {
       const updated = await client.redo(project.id);
       onProjectUpdate(updated);
+      announce(formatRedoAnnouncement(), "polite");
     } catch {
       // Nothing to redo
     }
-  }, [client, project.id, onProjectUpdate]);
+  }, [client, project.id, onProjectUpdate, announce]);
 
   const handleCommitGrade = useCallback(
     async (grade: ColorGrade) => {
@@ -1082,11 +1090,20 @@ export function StudioWorkspace({
           { agent_id: "user", role: "user" },
         );
         onProjectUpdate(res.project);
+        const updatedTrack = res.project.tracks.find((t) => t.id === trackId);
+        announce(
+          formatTrackFlagAnnouncement(
+            updatedTrack?.code ?? trackId.toUpperCase(),
+            field,
+            value,
+          ),
+          "polite",
+        );
       } catch (err) {
         showErrorToast(err, "Failed to toggle track flag");
       }
     },
-    [client, project.id, onProjectUpdate, showErrorToast],
+    [client, project.id, onProjectUpdate, announce, showErrorToast],
   );
 
   const handleImportMediaFiles = useCallback(
@@ -1380,8 +1397,13 @@ export function StudioWorkspace({
         setSelectedClipIds([clipId]);
         setSelectionAnchorId(clipId);
         const placedTrack = res.project.tracks.find((t) => t.id === trackId);
-        announceTimeline(
-          `Placed ${item.name} on ${placedTrack ? formatTrackLabel(placedTrack) : trackId.toUpperCase()} at ${startSec.toFixed(1)}s`,
+        announce(
+          formatAddMediaAnnouncement(
+            item.name,
+            placedTrack ? formatTrackLabel(placedTrack) : trackId.toUpperCase(),
+            startSec,
+          ),
+          "polite",
         );
       } catch (err) {
         showErrorToast(err, `Failed to place '${item.name}' on ${trackId.toUpperCase()}`);
@@ -1396,7 +1418,7 @@ export function StudioWorkspace({
       targetTracks,
       playheadStore,
       onProjectUpdate,
-      announceTimeline,
+      announce,
       showErrorToast,
     ],
   );
@@ -1427,7 +1449,7 @@ export function StudioWorkspace({
         onProjectUpdate(res.project);
         setSelectedClipIds([clipId]);
         setSelectionAnchorId(clipId);
-        announceTimeline(built.announcement);
+        announce(built.announcement, "polite");
       } catch (err) {
         showErrorToast(err, "Failed to move clip to selected track");
       }
@@ -1437,7 +1459,7 @@ export function StudioWorkspace({
       project.id,
       project.tracks,
       onProjectUpdate,
-      announceTimeline,
+      announce,
       showErrorToast,
     ],
   );
@@ -1451,6 +1473,7 @@ export function StudioWorkspace({
         new_duration_sec?: number;
         new_source_in_sec?: number;
       },
+      options?: { suppressAnnouncement?: boolean },
     ) => {
       try {
         const res = await client.applyOp(
@@ -1464,11 +1487,21 @@ export function StudioWorkspace({
           { agent_id: "user", role: "user" },
         );
         onProjectUpdate(res.project);
+        if (!options?.suppressAnnouncement) {
+          const updatedClip = res.project.tracks
+            .find((t) => t.id === trackId)
+            ?.clips.find((c) => c.id === clipId);
+          announceDebounced(
+            "timeline-edit",
+            formatClipTrimOrMoveAnnouncement(updatedClip?.label ?? "Clip", patch),
+            { politeness: "polite" },
+          );
+        }
       } catch (err) {
         showErrorToast(err, "Failed to move/trim clip (track may be locked)");
       }
     },
-    [client, project.id, onProjectUpdate, showErrorToast],
+    [client, project.id, onProjectUpdate, announceDebounced, showErrorToast],
   );
 
   const handleUpdateClipTransform = useCallback(
@@ -1599,7 +1632,11 @@ export function StudioWorkspace({
   );
 
   const handleApplyBatchCommand = useCallback(
-    async (command: TimelineCommand, lockedSkipped = 0): Promise<boolean> => {
+    async (
+      command: TimelineCommand,
+      lockedSkipped = 0,
+      options?: { skipLockedToastAnnouncement?: boolean },
+    ): Promise<boolean> => {
       try {
         const res = await client.applyOp(project.id, command, {
           agent_id: "user",
@@ -1609,6 +1646,7 @@ export function StudioWorkspace({
         if (lockedSkipped > 0) {
           showStatusToast(
             `Skipped ${lockedSkipped} locked ${lockedSkipped === 1 ? "clip" : "clips"}.`,
+            { announce: !options?.skipLockedToastAnnouncement },
           );
         }
         return true;
@@ -1621,7 +1659,7 @@ export function StudioWorkspace({
   );
 
   const handleGroupMove = useCallback(
-    async (deltaSec: number) => {
+    async (deltaSec: number, options?: { suppressAnnouncement?: boolean }) => {
       const cmd = buildGroupMoveBatch(selectedClips, deltaSec);
       const skipped = lockedClipCount(selectedClips);
       if (!cmd) {
@@ -1630,18 +1668,37 @@ export function StudioWorkspace({
         }
         return;
       }
-      await handleApplyBatchCommand(cmd, skipped);
+      const suppressAnnouncement = Boolean(options?.suppressAnnouncement);
+      const applied = await handleApplyBatchCommand(cmd, skipped, {
+        skipLockedToastAnnouncement: !suppressAnnouncement,
+      });
+      if (!applied || suppressAnnouncement) return;
+      const movedCount = cmd.type === "batch" ? cmd.commands.length : 1;
+      const firstUnlocked = selectedClips.find((s) => !s.locked);
+      const firstCmd = cmd.type === "batch" ? cmd.commands[0] : cmd;
+      const actualDeltaSec =
+        firstUnlocked &&
+        firstCmd?.type === "trim_clip" &&
+        firstCmd.new_start_sec !== undefined
+          ? firstCmd.new_start_sec - firstUnlocked.clip.start_sec
+          : deltaSec;
+      announceDebounced(
+        "timeline-edit",
+        formatGroupMoveAnnouncement(movedCount, actualDeltaSec, skipped),
+        { politeness: "polite" },
+      );
     },
-    [handleApplyBatchCommand, selectedClips, showStatusToast],
+    [handleApplyBatchCommand, selectedClips, showStatusToast, announceDebounced],
   );
 
   const handleSplitSelectedClip = useCallback(async () => {
     if (selectedClips.length === 0) return;
     let seq = 0;
     const stamp = Date.now().toString(36);
+    const splitAtSec = playheadStore.getTime();
     const cmd = buildBatchSplitAtPlayhead(
       selectedClips,
-      playheadStore.getTime(),
+      splitAtSec,
       () => `clip_r_${stamp}_${seq++}`,
     );
     const skipped = lockedClipCount(selectedClips);
@@ -1651,8 +1708,13 @@ export function StudioWorkspace({
       }
       return;
     }
-    await handleApplyBatchCommand(cmd, skipped);
-  }, [handleApplyBatchCommand, playheadStore, selectedClips, showStatusToast]);
+    const applied = await handleApplyBatchCommand(cmd, skipped, {
+      skipLockedToastAnnouncement: true,
+    });
+    if (!applied) return;
+    const splitCount = cmd.type === "batch" ? cmd.commands.length : 1;
+    announce(formatSplitAnnouncement(splitCount, splitAtSec, skipped), "polite");
+  }, [handleApplyBatchCommand, playheadStore, selectedClips, showStatusToast, announce]);
 
   const handleDeleteSelectedClip = useCallback(async () => {
     if (selectedClips.length === 0) return;
@@ -1678,8 +1740,11 @@ export function StudioWorkspace({
       focusedClipId,
     );
 
-    const applied = await handleApplyBatchCommand(cmd, skipped);
+    const applied = await handleApplyBatchCommand(cmd, skipped, {
+      skipLockedToastAnnouncement: true,
+    });
     if (!applied) return;
+    announce(formatDeleteAnnouncement(deletedIds.size, skipped), "polite");
 
     const escapeAttr = (value: string) =>
       typeof CSS !== "undefined" && typeof CSS.escape === "function"
@@ -1708,6 +1773,7 @@ export function StudioWorkspace({
     );
     setSelectionAnchorId(null);
   }, [
+    announce,
     handleApplyBatchCommand,
     project.tracks,
     scheduleClipDeleteFocus,
@@ -1943,10 +2009,11 @@ export function StudioWorkspace({
       onProjectUpdate(res.project);
       setSelectedClipIds([clipId]);
       setSelectionAnchorId(clipId);
+      announce(formatAddFxGradeAnnouncement(startSec), "polite");
     } catch (err) {
       showErrorToast(err, "Failed to add FX grade clip (FX track may be locked)");
     }
-  }, [client, project.id, playheadStore, totalDurationSec, onProjectUpdate, showErrorToast]);
+  }, [client, project.id, playheadStore, totalDurationSec, onProjectUpdate, announce, showErrorToast]);
 
   const handleStartSwarm = useCallback(
     async (options: StartSwarmOptions) => {
@@ -2094,10 +2161,12 @@ export function StudioWorkspace({
     const pid = project.id;
     setQaRunning(true);
     setQaError(null);
+    announce(formatQaStartAnnouncement(), "polite");
     try {
       const report = await client.runProjectQa(pid, true);
       if (activeProjectIdRef.current !== pid) return;
       onQaReportChange(report);
+      announce(formatQaCompleteAnnouncement(report), "polite");
       const updated = await client.getProject(pid);
       if (activeProjectIdRef.current !== pid) return;
       onProjectUpdate(updated);
@@ -2108,7 +2177,7 @@ export function StudioWorkspace({
     } finally {
       setQaRunning(false);
     }
-  }, [qaRunning, project.id, client, onQaReportChange, onProjectUpdate]);
+  }, [qaRunning, project.id, client, onQaReportChange, onProjectUpdate, announce]);
 
   const totalClipCount = useMemo(
     () => project.tracks.reduce((acc, t) => acc + t.clips.length, 0),
@@ -2648,7 +2717,6 @@ export function StudioWorkspace({
           targetTracks={targetTracks}
           activeTargetGroup={activeTargetGroup}
           onTargetTrackChange={handleTargetTrackChange}
-          externalAnnouncement={timelineAnnouncement}
         />
       </div>
       </main>
