@@ -40,9 +40,11 @@ import {
   computeRulerTicks,
   formatCompactDuration,
   snapTimeSec,
+  type RulerTick,
 } from "../../lib/timelineFormat";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { StudioToolbar, StudioToolbarGroup } from "../ui/StudioToolbar";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 import {
@@ -58,13 +60,19 @@ import {
   formatClipAriaLabel,
 } from "../../lib/timelineKeyboard";
 import {
-  clampGroupDelta,
   computeNextMarqueeSelection,
   rangeSelection,
-  snapshotMarqueeClipRects,
   toggleSelection,
-  type MarqueeRect,
 } from "../../lib/timelineSelection";
+import {
+  computeClipMaxDurationSec,
+  createClipDragController,
+  createMarqueeController,
+  type ClipDragController,
+  type ClipDragPreview,
+  type MarqueeController,
+  type MarqueeDraft,
+} from "../../lib/timelinePointer";
 import { buildWaveformPath, sliceWaveformPeaks } from "../../lib/timelineWaveform";
 
 interface TimelinePanelProps {
@@ -124,13 +132,13 @@ const TRACK_STRIP_COLORS: Record<TrackKind, string> = {
 };
 
 const TRACK_CLIP_TINTS: Record<TrackKind, string> = {
-  text: "bg-track-t1/[0.16] border-track-t1/40 hover:border-track-t1/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  gfx: "bg-track-g1/[0.16] border-track-g1/40 hover:border-track-g1/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  b_roll: "bg-track-v2/[0.16] border-track-v2/40 hover:border-track-v2/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  a_roll: "bg-track-v1/[0.16] border-track-v1/40 hover:border-track-v1/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  grade: "bg-track-fx/[0.18] border-track-fx/45 hover:border-track-fx/75 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  voice: "bg-track-a1/[0.16] border-track-a1/40 hover:border-track-a1/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
-  music: "bg-track-a2/[0.16] border-track-a2/40 hover:border-track-a2/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  text: "bg-track-t1/[0.16] border-border-track-t1 hover:border-track-t1 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  gfx: "bg-track-g1/[0.16] border-border-track-g1 hover:border-track-g1 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  b_roll: "bg-track-v2/[0.16] border-border-track-v2 hover:border-track-v2 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  a_roll: "bg-track-v1/[0.16] border-border-track-v1 hover:border-track-v1 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  grade: "bg-track-fx/[0.18] border-border-track-fx hover:border-track-fx shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  voice: "bg-track-a1/[0.16] border-border-track-a1 hover:border-track-a1 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
+  music: "bg-track-a2/[0.16] border-border-track-a2 hover:border-track-a2 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]",
 };
 
 const TRACK_WAVEFORM_COLORS: Record<TrackKind, string> = {
@@ -155,7 +163,7 @@ function getTrackWaveformColor(track: Track): string {
 
 function getTrackClipTint(track: Track): string {
   if (track.id === "t2") {
-    return "bg-track-t2/[0.16] border-track-t2/40 hover:border-track-t2/70 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]";
+    return "bg-track-t2/[0.16] border-border-track-t2 hover:border-track-t2 shadow-[inset_0_1px_0_rgba(247,245,239,0.08)]";
   }
   return TRACK_CLIP_TINTS[track.kind];
 }
@@ -186,31 +194,7 @@ function PlayheadTimecode({
   );
 }
 
-interface ClipDragPreview {
-  trackId: string;
-  clipId: string;
-  mode: "move" | "trim-left" | "trim-right" | "group-move";
-  originX: number;
-  laneWidth: number;
-  origStart: number;
-  origDur: number;
-  origSourceIn: number;
-  curStart: number;
-  curDur: number;
-  curSourceIn: number;
-  groupDeltaSec: number;
-  groupMoved: boolean;
-}
-
-interface MarqueeDraft {
-  originX: number;
-  originY: number;
-  curX: number;
-  curY: number;
-  additive: boolean;
-  baseIds: string[];
-  active: boolean;
-}
+const EMPTY_PEAKS: readonly number[] = [];
 
 const ClipWaveformSvg = memo(function ClipWaveformSvg({
   peaks,
@@ -231,6 +215,208 @@ const ClipWaveformSvg = memo(function ClipWaveformSvg({
     >
       <path d={path} fill="currentColor" />
     </svg>
+  );
+});
+
+const TimelineGridlinesLayer = memo(function TimelineGridlinesLayer({
+  ticks,
+  zoom,
+}: {
+  ticks: readonly RulerTick[];
+  zoom: number;
+}) {
+  const majorTicks = useMemo(
+    () => ticks.filter((tick) => tick.major && tick.sec !== 0),
+    [ticks],
+  );
+  return (
+    <div
+      aria-hidden="true"
+      data-timeline-gridlines="true"
+      className="pointer-events-none absolute inset-0 z-[1] flex items-stretch"
+    >
+      <div className="w-48 shrink-0" />
+      <div
+        className="relative min-w-0 flex-1"
+        style={zoom > 1 ? { minWidth: `${Math.round(zoom * 100)}%` } : undefined}
+      >
+        {majorTicks.map((tick) => (
+          <span
+            key={tick.sec}
+            className="absolute top-0 bottom-0 w-px bg-areia/[0.045]"
+            style={{ left: `${tick.pct}%` }}
+          />
+        ))}
+      </div>
+    </div>
+  );
+});
+
+interface TimelineClipItemProps {
+  track: Track;
+  clip: Clip;
+  selected: boolean;
+  canTrim: boolean;
+  timelineSpan: number;
+  previewStartSec?: number;
+  previewDurSec?: number;
+  previewSourceInSec?: number;
+  baseWaveformPeaks?: readonly number[];
+  rawWaveformPeaks?: readonly number[];
+  mediaDurationSec: number;
+  maxMediaDurationSec: number | null;
+  onBeginClipDrag: (
+    e: React.PointerEvent,
+    track: Track,
+    clip: Clip,
+    mode: "move" | "trim-left" | "trim-right",
+  ) => void;
+  onUpdateClipDrag: (e: React.PointerEvent) => void;
+  onFinishClipDrag: (e: React.PointerEvent) => void;
+  onCancelClipDrag: (e: React.PointerEvent) => void;
+  onClipClick: (e: React.MouseEvent | React.KeyboardEvent, clipId: string) => void;
+  onClipKeyDown: (
+    e: React.KeyboardEvent,
+    track: Track,
+    clip: Clip,
+    selected: boolean,
+    maxMediaDurationSec: number | null,
+  ) => void;
+}
+
+const TimelineClipItem = memo(function TimelineClipItem({
+  track,
+  clip,
+  selected,
+  canTrim,
+  timelineSpan,
+  previewStartSec,
+  previewDurSec,
+  previewSourceInSec,
+  baseWaveformPeaks,
+  rawWaveformPeaks,
+  mediaDurationSec,
+  maxMediaDurationSec,
+  onBeginClipDrag,
+  onUpdateClipDrag,
+  onFinishClipDrag,
+  onCancelClipDrag,
+  onClipClick,
+  onClipKeyDown,
+}: TimelineClipItemProps) {
+  const effectiveStart = previewStartSec ?? clip.start_sec;
+  const effectiveDur = previewDurSec ?? clip.duration_sec;
+  const effectiveSourceIn = previewSourceInSec ?? clip.source_in_sec;
+
+  const leftPct = (effectiveStart / timelineSpan) * 100;
+  const widthPct = Math.max(1.8, (effectiveDur / timelineSpan) * 100);
+
+  const slicedPeaks = useMemo(() => {
+    if (
+      rawWaveformPeaks &&
+      rawWaveformPeaks.length > 0 &&
+      (effectiveSourceIn !== clip.source_in_sec || effectiveDur !== clip.duration_sec)
+    ) {
+      return sliceWaveformPeaks(
+        rawWaveformPeaks,
+        mediaDurationSec,
+        effectiveSourceIn,
+        effectiveDur,
+      );
+    }
+    return baseWaveformPeaks ?? EMPTY_PEAKS;
+  }, [
+    baseWaveformPeaks,
+    rawWaveformPeaks,
+    mediaDurationSec,
+    clip.source_in_sec,
+    clip.duration_sec,
+    effectiveSourceIn,
+    effectiveDur,
+  ]);
+  const showWave = slicedPeaks.length > 0;
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      aria-pressed={selected}
+      aria-label={formatClipAriaLabel(
+        {
+          label: clip.label,
+          start_sec: effectiveStart,
+          duration_sec: effectiveDur,
+        },
+        track.code,
+        track.locked,
+      )}
+      data-timeline-clip-id={clip.id}
+      data-cursor-anchor={`timeline.clip.${clip.id}`}
+      onPointerDown={(e) => onBeginClipDrag(e, track, clip, "move")}
+      onPointerMove={onUpdateClipDrag}
+      onPointerUp={onFinishClipDrag}
+      onPointerCancel={onCancelClipDrag}
+      onClick={(e) => onClipClick(e, clip.id)}
+      onKeyDown={(e) => onClipKeyDown(e, track, clip, selected, maxMediaDurationSec)}
+      title={`${clip.label} (${effectiveStart.toFixed(2)}s · ${effectiveDur.toFixed(2)}s)`}
+      className={`solaris-focus-inset group absolute top-[1px] bottom-[1px] z-[2] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-2xs text-areia/95 transition-colors motion-reduce:transition-none ${
+        track.locked
+          ? "cursor-not-allowed opacity-75"
+          : "cursor-grab active:cursor-grabbing"
+      } ${
+        selected
+          ? "border-amarelo-ideias bg-carbono/95 ring-1 ring-laranja-criacao/75 shadow-[0_0_12px_-3px_rgba(247,183,51,0.45)]"
+          : getTrackClipTint(track)
+      }`}
+      style={{
+        left: `${leftPct}%`,
+        width: `${widthPct}%`,
+      }}
+    >
+      <div
+        className={`absolute inset-x-0 top-0 h-[2px] ${getTrackStripColor(track)}`}
+      />
+      {canTrim && (
+        <div
+          data-trim-handle="left"
+          aria-hidden="true"
+          onPointerDown={(e) => onBeginClipDrag(e, track, clip, "trim-left")}
+          onPointerMove={onUpdateClipDrag}
+          onPointerUp={onFinishClipDrag}
+          onPointerCancel={onCancelClipDrag}
+          title="Drag to trim clip start"
+          className="solaris-trim-handle absolute top-0 bottom-0 left-0 z-10 flex cursor-ew-resize items-center justify-start pl-[2.5px]"
+        >
+          <span className="h-3 w-[2.5px] rounded-full bg-amarelo-ideias/0 transition-colors group-hover:bg-amarelo-ideias/75 motion-reduce:transition-none" />
+        </div>
+      )}
+      {canTrim && (
+        <div
+          data-trim-handle="right"
+          aria-hidden="true"
+          onPointerDown={(e) => onBeginClipDrag(e, track, clip, "trim-right")}
+          onPointerMove={onUpdateClipDrag}
+          onPointerUp={onFinishClipDrag}
+          onPointerCancel={onCancelClipDrag}
+          title="Drag to trim clip duration"
+          className="solaris-trim-handle absolute top-0 right-0 bottom-0 z-10 flex cursor-ew-resize items-center justify-end pr-[2.5px]"
+        >
+          <span className="h-3 w-[2.5px] rounded-full bg-amarelo-ideias/0 transition-colors group-hover:bg-amarelo-ideias/75 motion-reduce:transition-none" />
+        </div>
+      )}
+      {showWave && (
+        <ClipWaveformSvg
+          peaks={slicedPeaks}
+          colorClass={getTrackWaveformColor(track)}
+        />
+      )}
+      <span className="relative min-w-0 font-medium leading-tight break-words">
+        {clip.label}
+      </span>{" "}
+      <span className="relative tabular-nums shrink-0 text-3xs leading-none text-areia/55">
+        {formatCompactDuration(effectiveDur)}
+      </span>
+    </div>
   );
 });
 
@@ -267,10 +453,7 @@ export const TimelinePanel = memo(function TimelinePanel({
   const [zoom, setZoom] = useState(1);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [dragPreview, setDragPreview] = useState<ClipDragPreview | null>(null);
-  const dragPreviewRef = useRef<ClipDragPreview | null>(null);
   const [marquee, setMarquee] = useState<MarqueeDraft | null>(null);
-  const marqueeRef = useRef<MarqueeDraft | null>(null);
-  const marqueeClipRectsRef = useRef<MarqueeRect[]>([]);
   const lastMarqueeSelectionRef = useRef<string[]>(selectedClipIds);
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
   const [dropHoverTrackId, setDropHoverTrackId] = useState<string | null>(null);
@@ -280,18 +463,60 @@ export const TimelinePanel = memo(function TimelinePanel({
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const liveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const dragControllerRef = useRef<ClipDragController | null>(null);
+  if (dragControllerRef.current === null) {
+    dragControllerRef.current = createClipDragController({
+      onPreviewChange: setDragPreview,
+    });
+  }
+
+  const marqueeControllerRef = useRef<MarqueeController | null>(null);
+  if (marqueeControllerRef.current === null) {
+    marqueeControllerRef.current = createMarqueeController({
+      onMarqueeEmit: (draft) => {
+        setMarquee(draft);
+        if (draft.active) {
+          const nextSelection = computeNextMarqueeSelection(
+            marqueeControllerRef.current?.getClipRects() ?? [],
+            {
+              x: draft.originX,
+              y: draft.originY,
+              width: draft.curX - draft.originX,
+              height: draft.curY - draft.originY,
+            },
+            draft.additive,
+            draft.baseIds,
+            lastMarqueeSelectionRef.current,
+          );
+          if (nextSelection) {
+            lastMarqueeSelectionRef.current = nextSelection.ids;
+            latestStateRef.current.onSelectionChange(
+              nextSelection.ids,
+              nextSelection.anchorId,
+            );
+          }
+        }
+      },
+      onMarqueeClear: () => {
+        setMarquee(null);
+      },
+    });
+  }
+
   useEffect(() => {
     return () => {
       if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
+      dragControllerRef.current?.dispose();
+      marqueeControllerRef.current?.dispose();
     };
   }, []);
 
-  const announcePolite = (message: string) => {
+  const announcePolite = useCallback((message: string) => {
     if (liveTimerRef.current) clearTimeout(liveTimerRef.current);
     liveTimerRef.current = setTimeout(() => {
       setLiveAnnouncement(message);
     }, 150);
-  };
+  }, []);
 
   useEffect(() => {
     if (!externalAnnouncement?.message) return;
@@ -400,12 +625,42 @@ export const TimelinePanel = memo(function TimelinePanel({
     [timelineSpan, zoom],
   );
 
-  const seekFromPointer = (el: HTMLDivElement, clientX: number) => {
+  const latestStateRef = useRef({
+    selectedClipIds,
+    selectedSet,
+    selectionAnchorId,
+    timelineClipOrder,
+    unlockedSelectedClips,
+    snapEnabled,
+    timelineSpan,
+    mediaById,
+    onSelectionChange,
+    onGroupMove,
+    onTrimOrMoveClip,
+    onSeek,
+  });
+  latestStateRef.current = {
+    selectedClipIds,
+    selectedSet,
+    selectionAnchorId,
+    timelineClipOrder,
+    unlockedSelectedClips,
+    snapEnabled,
+    timelineSpan,
+    mediaById,
+    onSelectionChange,
+    onGroupMove,
+    onTrimOrMoveClip,
+    onSeek,
+  };
+
+  const seekFromPointer = useCallback((el: HTMLDivElement, clientX: number) => {
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return;
+    const span = latestStateRef.current.timelineSpan;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    onSeek(Math.min(timelineSpan, ratio * timelineSpan));
-  };
+    latestStateRef.current.onSeek(Math.min(span, ratio * span));
+  }, []);
 
   const resetZoomFit = () => {
     setZoom(1);
@@ -414,155 +669,186 @@ export const TimelinePanel = memo(function TimelinePanel({
     }
   };
 
-  const handleClipClick = (
-    e: React.MouseEvent | React.KeyboardEvent,
-    clipId: string,
-  ) => {
-    e.stopPropagation();
-    const isToggle = e.metaKey || e.ctrlKey;
-    if (e.shiftKey) {
-      const anchor = selectionAnchorId ?? selectedClipIds[0] ?? clipId;
-      const next = rangeSelection(timelineClipOrder, anchor, clipId);
-      onSelectionChange(next, anchor);
-      return;
-    }
-    if (isToggle) {
-      const next = toggleSelection(selectedClipIds, clipId);
-      onSelectionChange(next, next.length > 0 ? clipId : null);
-      return;
-    }
-    onSelectionChange([clipId], clipId);
-  };
-
-  const beginClipDrag = (
-    e: React.PointerEvent,
-    track: Track,
-    clip: Clip,
-    mode: "move" | "trim-left" | "trim-right",
-  ) => {
-    if (e.button !== 0) return;
-    // Let modifier clicks select without starting a drag
-    if (mode === "move" && (e.metaKey || e.ctrlKey || e.shiftKey)) {
+  const handleClipClick = useCallback(
+    (e: React.MouseEvent | React.KeyboardEvent, clipId: string) => {
       e.stopPropagation();
-      return;
-    }
-    const isGroupMove =
-      mode === "move" &&
-      Boolean(onGroupMove) &&
-      selectedSet.has(clip.id) &&
-      selectedClipIds.length > 1;
-    if (!isGroupMove && (track.locked || !onTrimOrMoveClip)) return;
-    if (isGroupMove && unlockedSelectedClips.length === 0) return;
-
-    e.stopPropagation();
-    const laneEl = (e.currentTarget as HTMLElement).closest<HTMLElement>("[data-timeline-lane]");
-    const laneWidth = laneEl?.getBoundingClientRect().width ?? 0;
-    if (laneWidth <= 0) return;
-
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    const state: ClipDragPreview = {
-      trackId: track.id,
-      clipId: clip.id,
-      mode: isGroupMove ? "group-move" : mode,
-      originX: e.clientX,
-      laneWidth,
-      origStart: clip.start_sec,
-      origDur: clip.duration_sec,
-      origSourceIn: clip.source_in_sec,
-      curStart: clip.start_sec,
-      curDur: clip.duration_sec,
-      curSourceIn: clip.source_in_sec,
-      groupDeltaSec: 0,
-      groupMoved: false,
-    };
-    dragPreviewRef.current = state;
-    setDragPreview(state);
-    if (!isGroupMove) {
-      onSelectionChange([clip.id], clip.id);
-    }
-  };
-
-  const updateClipDrag = (e: React.PointerEvent) => {
-    const st = dragPreviewRef.current;
-    if (!st) return;
-    e.stopPropagation();
-    const dx = e.clientX - st.originX;
-    const deltaSec = (dx / st.laneWidth) * timelineSpan;
-
-    if (st.mode === "group-move") {
-      const snappedDelta = snapEnabled ? Math.round(deltaSec * 10) / 10 : deltaSec;
-      const clamped = clampGroupDelta(unlockedSelectedClips, snappedDelta);
-      const rounded = Math.round(clamped * 1000) / 1000;
-      const updated: ClipDragPreview = {
-        ...st,
-        groupDeltaSec: rounded,
-        groupMoved: st.groupMoved || Math.abs(dx) > 3,
-      };
-      dragPreviewRef.current = updated;
-      setDragPreview(updated);
-      return;
-    }
-
-    let nextStart = st.origStart;
-    let nextDur = st.origDur;
-    let nextSourceIn = st.origSourceIn;
-
-    if (st.mode === "move") {
-      nextStart = snapTimeSec(Math.max(0, st.origStart + deltaSec), snapEnabled);
-    } else if (st.mode === "trim-right") {
-      const trackObj = tracks.find((t) => t.id === st.trackId);
-      const clipObj = trackObj?.clips.find((c) => c.id === st.clipId);
-      let maxDur = Infinity;
-      if (clipObj?.payload.kind === "media") {
-        const mediaId = clipObj.payload.media_id;
-        const asset = mediaById.get(mediaId);
-        if (
-          asset &&
-          (asset.kind === "video" || asset.kind === "audio") &&
-          asset.intelligence.duration_sec > 0
-        ) {
-          maxDur = Math.max(0.15, asset.intelligence.duration_sec - st.origSourceIn);
-        }
+      const {
+        selectedClipIds: curSelectedIds,
+        selectionAnchorId: curAnchorId,
+        timelineClipOrder: curOrder,
+        onSelectionChange: emitSelection,
+      } = latestStateRef.current;
+      const isToggle = e.metaKey || e.ctrlKey;
+      if (e.shiftKey) {
+        const anchor = curAnchorId ?? curSelectedIds[0] ?? clipId;
+        const next = rangeSelection(curOrder, anchor, clipId);
+        emitSelection(next, anchor);
+        return;
       }
-      const snappedEnd = snapTimeSec(
-        Math.max(st.origStart + 0.15, st.origStart + st.origDur + deltaSec),
-        snapEnabled,
+      if (isToggle) {
+        const next = toggleSelection(curSelectedIds, clipId);
+        emitSelection(next, next.length > 0 ? clipId : null);
+        return;
+      }
+      emitSelection([clipId], clipId);
+    },
+    [],
+  );
+
+  const handleClipKeyDown = useCallback(
+    (
+      e: React.KeyboardEvent,
+      track: Track,
+      clip: Clip,
+      selected: boolean,
+      maxMediaDurationSec: number | null,
+    ) => {
+      const {
+        selectedClipIds: curSelectedIds,
+        onSelectionChange: emitSelection,
+        onGroupMove: emitGroupMove,
+        onTrimOrMoveClip: emitTrimOrMove,
+      } = latestStateRef.current;
+
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.shiftKey || e.metaKey || e.ctrlKey) {
+          handleClipClick(e, clip.id);
+        } else if (selected && curSelectedIds.length === 1) {
+          emitSelection([], null);
+        } else {
+          emitSelection([clip.id], clip.id);
+        }
+        return;
+      }
+
+      const edit = computeKeyboardClipEdit(
+        clip,
+        track,
+        e.key,
+        {
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+        },
+        {
+          maxMediaDurationSec,
+          isMultiSelected:
+            selected && curSelectedIds.length > 1 && Boolean(emitGroupMove),
+        },
       );
-      nextDur = Math.min(maxDur, Math.max(0.15, Number((snappedEnd - st.origStart).toFixed(3))));
-    } else if (st.mode === "trim-left") {
-      const maxShift = st.origDur - 0.15;
-      const minShift = Math.max(-st.origStart, -st.origSourceIn);
-      const rawStart = Math.max(0, st.origStart + deltaSec);
-      const snappedStart = snapTimeSec(rawStart, snapEnabled);
-      const shift = Math.max(minShift, Math.min(maxShift, snappedStart - st.origStart));
-      nextStart = st.origStart + shift;
-      nextDur = st.origDur - shift;
-      nextSourceIn = Math.max(0, st.origSourceIn + shift);
-    }
+      if (!edit.handled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (edit.isGroupMove && edit.groupDeltaSec !== undefined && emitGroupMove) {
+        emitGroupMove(edit.groupDeltaSec);
+      } else if (edit.patch && emitTrimOrMove) {
+        emitTrimOrMove(track.id, clip.id, edit.patch);
+      }
+      if (edit.announcement) {
+        announcePolite(edit.announcement);
+      }
+    },
+    [announcePolite, handleClipClick],
+  );
 
-    const updated: ClipDragPreview = {
-      ...st,
-      curStart: Number(nextStart.toFixed(3)),
-      curDur: Number(nextDur.toFixed(3)),
-      curSourceIn: Number(nextSourceIn.toFixed(3)),
-    };
-    dragPreviewRef.current = updated;
-    setDragPreview(updated);
-  };
+  const beginClipDrag = useCallback(
+    (
+      e: React.PointerEvent,
+      track: Track,
+      clip: Clip,
+      mode: "move" | "trim-left" | "trim-right",
+    ) => {
+      if (e.button !== 0) return;
+      // Let modifier clicks select without starting a drag
+      if (mode === "move" && (e.metaKey || e.ctrlKey || e.shiftKey)) {
+        e.stopPropagation();
+        return;
+      }
+      const {
+        onGroupMove: emitGroupMove,
+        onTrimOrMoveClip: emitTrimOrMove,
+        selectedSet: curSelectedSet,
+        selectedClipIds: curSelectedIds,
+        unlockedSelectedClips: curUnlockedSelected,
+        mediaById: curMediaById,
+        onSelectionChange: emitSelection,
+      } = latestStateRef.current;
 
-  const finishClipDrag = (e: React.PointerEvent) => {
-    const st = dragPreviewRef.current;
-    if (!st) return;
+      const isGroupMove =
+        mode === "move" &&
+        Boolean(emitGroupMove) &&
+        curSelectedSet.has(clip.id) &&
+        curSelectedIds.length > 1;
+      if (!isGroupMove && (track.locked || !emitTrimOrMove)) return;
+      if (isGroupMove && curUnlockedSelected.length === 0) return;
+
+      e.stopPropagation();
+      const laneEl = (e.currentTarget as HTMLElement).closest<HTMLElement>(
+        "[data-timeline-lane]",
+      );
+      const laneWidth = laneEl?.getBoundingClientRect().width ?? 0;
+      if (laneWidth <= 0) return;
+
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      const state: ClipDragPreview = {
+        trackId: track.id,
+        clipId: clip.id,
+        mode: isGroupMove ? "group-move" : mode,
+        originX: e.clientX,
+        laneWidth,
+        origStart: clip.start_sec,
+        origDur: clip.duration_sec,
+        origSourceIn: clip.source_in_sec,
+        maxDur: computeClipMaxDurationSec(clip, curMediaById),
+        curStart: clip.start_sec,
+        curDur: clip.duration_sec,
+        curSourceIn: clip.source_in_sec,
+        groupDeltaSec: 0,
+        groupMoved: false,
+      };
+      dragControllerRef.current?.begin(state);
+      if (!isGroupMove) {
+        emitSelection([clip.id], clip.id);
+      }
+    },
+    [],
+  );
+
+  const updateClipDrag = useCallback((e: React.PointerEvent) => {
+    const controller = dragControllerRef.current;
+    if (!controller || !controller.getCurrent()) return;
+    e.stopPropagation();
+    const {
+      timelineSpan: curSpan,
+      snapEnabled: curSnap,
+      unlockedSelectedClips: curUnlockedSelected,
+    } = latestStateRef.current;
+    controller.move(e.clientX, {
+      timelineSpan: curSpan,
+      snapEnabled: curSnap,
+      unlockedSelectedClips: curUnlockedSelected,
+    });
+  }, []);
+
+  const finishClipDrag = useCallback((e: React.PointerEvent) => {
+    const controller = dragControllerRef.current;
+    if (!controller || !controller.getCurrent()) return;
     e.stopPropagation();
     if ((e.currentTarget as HTMLElement).hasPointerCapture(e.pointerId)) {
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     }
-    dragPreviewRef.current = null;
-    setDragPreview(null);
+    const st = controller.finish();
+    if (!st) return;
+
+    const { onGroupMove: emitGroupMove, onTrimOrMoveClip: emitTrimOrMove } =
+      latestStateRef.current;
 
     if (st.mode === "group-move") {
-      if (Math.abs(st.groupDeltaSec) > 0.01 && onGroupMove) {
-        onGroupMove(st.groupDeltaSec);
+      if (Math.abs(st.groupDeltaSec) > 0.01 && emitGroupMove) {
+        emitGroupMove(st.groupDeltaSec);
       }
       return;
     }
@@ -571,90 +857,90 @@ export const TimelinePanel = memo(function TimelinePanel({
       Math.abs(st.curStart - st.origStart) > 0.01 ||
       Math.abs(st.curDur - st.origDur) > 0.01 ||
       Math.abs(st.curSourceIn - st.origSourceIn) > 0.01;
-    if (changed && onTrimOrMoveClip) {
-      onTrimOrMoveClip(st.trackId, st.clipId, {
+    if (changed && emitTrimOrMove) {
+      emitTrimOrMove(st.trackId, st.clipId, {
         new_start_sec: st.curStart,
         new_duration_sec: st.curDur,
         new_source_in_sec: st.curSourceIn,
       });
     }
-  };
+  }, []);
 
-  const computeMarqueeSelection = (draft: MarqueeDraft) => {
-    const nextSelection = computeNextMarqueeSelection(
-      marqueeClipRectsRef.current,
-      {
-        x: draft.originX,
-        y: draft.originY,
-        width: draft.curX - draft.originX,
-        height: draft.curY - draft.originY,
-      },
-      draft.additive,
-      draft.baseIds,
-      lastMarqueeSelectionRef.current,
-    );
-    if (!nextSelection) return;
-    lastMarqueeSelectionRef.current = nextSelection.ids;
-    onSelectionChange(nextSelection.ids, nextSelection.anchorId);
-  };
+  const cancelClipDrag = useCallback((e: React.PointerEvent) => {
+    const controller = dragControllerRef.current;
+    if (!controller || !controller.getCurrent()) return;
+    e.stopPropagation();
+    if ((e.currentTarget as HTMLElement).hasPointerCapture(e.pointerId)) {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    }
+    controller.cancel();
+  }, []);
 
-  const beginLanePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    const container = tracksContainerRef.current;
-    if (!container) {
-      seekFromPointer(e.currentTarget, e.clientX);
-      return;
-    }
-    const { containerRect, clipRects } = snapshotMarqueeClipRects(container);
-    marqueeClipRectsRef.current = clipRects;
-    lastMarqueeSelectionRef.current = selectedClipIds;
-    const x = e.clientX - containerRect.left + container.scrollLeft;
-    const y = e.clientY - containerRect.top + container.scrollTop;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    const draft: MarqueeDraft = {
-      originX: x,
-      originY: y,
-      curX: x,
-      curY: y,
-      additive: e.shiftKey,
-      baseIds: selectedClipIds,
-      active: false,
-    };
-    marqueeRef.current = draft;
-    setMarquee(draft);
-  };
+  const beginLanePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      const container = tracksContainerRef.current;
+      if (!container) {
+        seekFromPointer(e.currentTarget, e.clientX);
+        return;
+      }
+      const curSelectedIds = latestStateRef.current.selectedClipIds;
+      lastMarqueeSelectionRef.current = curSelectedIds;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      marqueeControllerRef.current?.begin(
+        container,
+        e.clientX,
+        e.clientY,
+        e.shiftKey,
+        curSelectedIds,
+      );
+    },
+    [seekFromPointer],
+  );
 
-  const updateLanePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const draft = marqueeRef.current;
-    if (!draft || dragPreviewRef.current) return;
-    const container = tracksContainerRef.current;
-    if (!container) return;
-    const containerRect = container.getBoundingClientRect();
-    const x = e.clientX - containerRect.left + container.scrollLeft;
-    const y = e.clientY - containerRect.top + container.scrollTop;
-    const active =
-      draft.active || Math.hypot(x - draft.originX, y - draft.originY) > 4;
-    const next: MarqueeDraft = { ...draft, curX: x, curY: y, active };
-    marqueeRef.current = next;
-    setMarquee(next);
-    if (active) {
-      computeMarqueeSelection(next);
-    }
-  };
+  const updateLanePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const controller = marqueeControllerRef.current;
+      if (
+        !controller ||
+        !controller.isActive() ||
+        dragControllerRef.current?.getCurrent()
+      ) {
+        return;
+      }
+      const container = tracksContainerRef.current;
+      if (!container) return;
+      controller.move(e.clientX, e.clientY, container.scrollLeft, container.scrollTop);
+    },
+    [],
+  );
 
-  const finishLanePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    const draft = marqueeRef.current;
-    if (!draft) return;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    marqueeRef.current = null;
-    marqueeClipRectsRef.current = [];
-    setMarquee(null);
-    if (!draft.active) {
-      seekFromPointer(e.currentTarget, e.clientX);
-    }
-  };
+  const finishLanePointerUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const controller = marqueeControllerRef.current;
+      if (!controller || !controller.isActive()) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      const draft = controller.finish();
+      if (draft && !draft.active) {
+        seekFromPointer(e.currentTarget, e.clientX);
+      }
+    },
+    [seekFromPointer],
+  );
+
+  const cancelLanePointer = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const controller = marqueeControllerRef.current;
+      if (!controller || !controller.isActive()) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      controller.cancel();
+    },
+    [],
+  );
 
   const marqueeBoxStyle =
     marquee && marquee.active
@@ -781,20 +1067,20 @@ export const TimelinePanel = memo(function TimelinePanel({
         </StudioToolbarGroup>
 
         <StudioToolbarGroup className="gap-x-2 gap-y-1.5 text-caption text-areia/60">
-          <button
-            type="button"
+          <SolarToggleButton
+            active={snapEnabled}
+            accentTone="gold"
             onClick={() => setSnapEnabled((v) => !v)}
-            aria-pressed={snapEnabled}
             title={snapEnabled ? "Snapping enabled (0.1s grid)" : "Snapping disabled"}
             className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
               snapEnabled
-                ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
+                ? "bg-amarelo-ideias/12 text-amarelo-ideias"
                 : "border-border-control bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
             }`}
           >
             <Magnet className="h-3 w-3 shrink-0" />
             <span className="hidden sm:inline">Snap</span>
-          </button>
+          </SolarToggleButton>
 
           <div className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/65 px-0.5 py-0">
             <CompactIconButton
@@ -868,10 +1154,10 @@ export const TimelinePanel = memo(function TimelinePanel({
           )}
 
           {onToggleSingleKeyShortcuts && (
-            <button
-              type="button"
+            <SolarToggleButton
+              active={singleKeyShortcuts}
+              accentTone="gold"
               onClick={onToggleSingleKeyShortcuts}
-              aria-pressed={singleKeyShortcuts}
               aria-label={
                 singleKeyShortcuts
                   ? "Single-key S split shortcut enabled (off by default); Ctrl/Cmd+Shift+S also splits"
@@ -884,13 +1170,13 @@ export const TimelinePanel = memo(function TimelinePanel({
               }
               className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
                 singleKeyShortcuts
-                  ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
+                  ? "bg-amarelo-ideias/12 text-amarelo-ideias"
                   : "border-areia/12 bg-void/65 text-areia/70 hover:bg-accent hover:text-areia"
               }`}
             >
               <Keyboard className="h-3 w-3 shrink-0" />
               <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "⌘⇧S"}</span>
-            </button>
+            </SolarToggleButton>
           )}
         </StudioToolbarGroup>
       </StudioToolbar>
@@ -1073,354 +1359,234 @@ export const TimelinePanel = memo(function TimelinePanel({
           </div>
         ) : null}
 
-        {visibleTracks.map((track, trackIdx) => {
-          const acceptsMediaDrop =
-            Boolean(onDropMediaOnTrack) &&
-            !track.locked &&
-            (track.id === "v1" || track.id === "v2" || track.id === "a1" || track.id === "a2");
-          const isPopulated =
-            track.clips.length > 0 ||
-            activeTrackSet.has(track.id) ||
-            dropHoverTrackId === track.id;
-          const isActiveTargetTrack =
-            !track.locked &&
-            (targetTracks.video === track.id || targetTracks.audio === track.id);
+        {visibleTracks.length > 0 && (
+          <div className="relative">
+            <div className="flex flex-col divide-y divide-areia/[0.06]">
+              {visibleTracks.map((track, trackIdx) => {
+                const acceptsMediaDrop =
+                  Boolean(onDropMediaOnTrack) &&
+                  !track.locked &&
+                  (track.id === "v1" || track.id === "v2" || track.id === "a1" || track.id === "a2");
+                const isPopulated =
+                  track.clips.length > 0 ||
+                  activeTrackSet.has(track.id) ||
+                  dropHoverTrackId === track.id;
+                const isActiveTargetTrack =
+                  !track.locked &&
+                  (targetTracks.video === track.id || targetTracks.audio === track.id);
+                const canTrimTrack = !track.locked && Boolean(onTrimOrMoveClip);
+                const canShowWave =
+                  track.kind === "a_roll" ||
+                  track.kind === "voice" ||
+                  track.kind === "music";
 
-          return (
-            <div
-              key={track.id}
-              data-cursor-anchor={`timeline.track.${track.id}`}
-              className="flex min-h-[1.625rem] shrink-0 items-stretch"
-            >
-              {/* Track Header */}
-              <div
-                className={`sticky left-0 z-20 flex w-48 shrink-0 items-center justify-between gap-1 border-r border-areia/10 py-0.5 pr-1.5 pl-0 backdrop-blur-sm ${
-                  isActiveTargetTrack ? "bg-carbono/95" : "bg-void/95"
-                }`}
-              >
-                <div
-                  className="flex min-w-0 items-center gap-1.5"
-                  title={`${track.code} ${track.name} · ${track.subtitle}`}
-                >
-                  <span
-                    className={`w-[3px] shrink-0 self-stretch ${
-                      isActiveTargetTrack
-                        ? "bg-amarelo-ideias opacity-100"
-                        : `${isPopulated ? "opacity-100" : "opacity-45"} ${getTrackStripColor(track)}`
-                    }`}
-                  />
-                  <div className="flex min-w-0 flex-wrap items-center gap-1">
-                    <span
-                      className={`text-2xs leading-tight font-semibold tracking-[0.08em] break-words ${
-                        isActiveTargetTrack
-                          ? "text-amarelo-ideias"
-                          : isPopulated
-                            ? "text-areia"
-                            : "text-areia/65"
-                      }`}
-                    >
-                      {track.code} {track.name}
-                    </span>
-                    {track.clips.length > 0 && (
-                      <span className="tabular-nums shrink-0 rounded bg-grafite/90 px-1 text-3xs font-medium text-areia/60">
-                        {track.clips.length}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-0">
-                  <CompactIconButton
-                    onClick={() => onToggleTrackFlag(track.id, "solo", !track.solo)}
-                    aria-pressed={track.solo}
-                    className={`text-3xs font-bold ${
-                      track.solo
-                        ? "bg-amarelo-ideias text-void"
-                        : "text-text-muted hover:bg-accent hover:text-areia"
-                    }`}
-                    aria-label={`Solo ${track.code}`}
-                    title={`Solo ${track.code}`}
+                return (
+                  <div
+                    key={track.id}
+                    data-cursor-anchor={`timeline.track.${track.id}`}
+                    className="flex min-h-[1.625rem] shrink-0 items-stretch"
                   >
-                    S
-                  </CompactIconButton>
-                  <CompactIconButton
-                    onClick={() => onToggleTrackFlag(track.id, "muted", !track.muted)}
-                    aria-pressed={track.muted}
-                    className={
-                      track.muted
-                        ? "border border-vermelho-foco/55 bg-vermelho-foco/25 text-areia"
-                        : "text-icon-muted hover:bg-accent hover:text-areia"
-                    }
-                    aria-label={`Mute ${track.code}`}
-                    title={`Mute ${track.code}`}
-                  >
-                    {track.muted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
-                  </CompactIconButton>
-                  <CompactIconButton
-                    onClick={() => onToggleTrackFlag(track.id, "locked", !track.locked)}
-                    aria-pressed={track.locked}
-                    className={
-                      track.locked
-                        ? "bg-amarelo-ideias/15 text-amarelo-ideias"
-                        : "text-icon-muted hover:bg-accent hover:text-areia"
-                    }
-                    aria-label={`Lock ${track.code}`}
-                    title={`Lock ${track.code}`}
-                  >
-                    <Lock className="h-3 w-3" />
-                  </CompactIconButton>
-                </div>
-              </div>
-
-              {/* Track Lane */}
-              <div
-                data-timeline-lane
-                style={zoom > 1 ? { minWidth: `${Math.round(zoom * 100)}%` } : undefined}
-                onDragOver={(e) => {
-                  const hasMedia =
-                    acceptsMediaDrop &&
-                    e.dataTransfer.types.includes("application/x-solaris-media-id");
-                  if (hasMedia) {
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = "copy";
-                    setDropHoverTrackId(track.id);
-                  }
-                }}
-                onDragLeave={() => {
-                  if (dropHoverTrackId === track.id) setDropHoverTrackId(null);
-                }}
-                onDrop={(e) => {
-                  setDropHoverTrackId(null);
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const ratio =
-                    rect.width > 0
-                      ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-                      : 0;
-                  const dropSec = ratio * timelineSpan;
-
-                  if (!acceptsMediaDrop || !onDropMediaOnTrack) return;
-                  const mediaId = e.dataTransfer.getData("application/x-solaris-media-id");
-                  if (!mediaId) return;
-                  e.preventDefault();
-                  onDropMediaOnTrack(track.id, mediaId, snapTimeSec(dropSec, snapEnabled));
-                }}
-                onPointerDown={beginLanePointerDown}
-                onPointerMove={updateLanePointerMove}
-                onPointerUp={finishLanePointerUp}
-                onPointerCancel={finishLanePointerUp}
-                className={`relative min-w-0 flex-1 cursor-pointer select-none transition-colors motion-reduce:transition-none ${
-                  dropHoverTrackId === track.id
-                    ? "bg-laranja-criacao/15"
-                    : isActiveTargetTrack
-                      ? "bg-amarelo-ideias/[0.06]"
-                      : trackIdx % 2 === 0
-                        ? "bg-void/55"
-                        : "bg-void/38"
-                }`}
-              >
-                {/* Vertical timecode gridlines */}
-                {rulerTicks.map((tick) => {
-                  if (!tick.major || tick.sec === 0) return null;
-                  return (
-                    <span
-                      key={tick.sec}
-                      aria-hidden="true"
-                      className="pointer-events-none absolute top-0 bottom-0 w-px bg-areia/[0.045]"
-                      style={{ left: `${tick.pct}%` }}
-                    />
-                  );
-                })}
-                {track.clips.map((clip) => {
-                  const selected = selectedSet.has(clip.id);
-                  const isSinglePreview =
-                    dragPreview &&
-                    dragPreview.mode !== "group-move" &&
-                    dragPreview.trackId === track.id &&
-                    dragPreview.clipId === clip.id;
-                  const isGroupPreview =
-                    dragPreview?.mode === "group-move" && selected && !track.locked;
-
-                  const effectiveStart = isSinglePreview
-                    ? dragPreview.curStart
-                    : isGroupPreview
-                      ? Math.max(0, clip.start_sec + dragPreview.groupDeltaSec)
-                      : clip.start_sec;
-                  const effectiveDur = isSinglePreview ? dragPreview.curDur : clip.duration_sec;
-                  const effectiveSourceIn = isSinglePreview
-                    ? dragPreview.curSourceIn
-                    : clip.source_in_sec;
-
-                  const leftPct = (effectiveStart / timelineSpan) * 100;
-                  const widthPct = Math.max(1.8, (effectiveDur / timelineSpan) * 100);
-                  const payload = clip.payload;
-                  const canShowWave =
-                    track.kind === "a_roll" ||
-                    track.kind === "voice" ||
-                    track.kind === "music";
-                  const mediaAsset =
-                    payload.kind === "media" ? mediaById.get(payload.media_id) : undefined;
-                  let slicedPeaks: number[] = [];
-                  if (canShowWave && payload.kind === "media") {
-                    if (
-                      isSinglePreview &&
-                      (effectiveSourceIn !== clip.source_in_sec ||
-                        effectiveDur !== clip.duration_sec)
-                    ) {
-                      const rawPeaks = mediaAsset?.intelligence.waveform_peaks ?? [];
-                      if (rawPeaks.length > 0) {
-                        slicedPeaks = sliceWaveformPeaks(
-                          rawPeaks,
-                          mediaAsset?.intelligence.duration_sec ?? 0,
-                          effectiveSourceIn,
-                          effectiveDur,
-                        );
-                      }
-                    } else {
-                      slicedPeaks = waveformPeaksByClipId.get(clip.id) ?? [];
-                    }
-                  }
-                  const showWave = slicedPeaks.length > 0;
-
-                  const maxMediaDurationSec =
-                    mediaAsset &&
-                    (mediaAsset.kind === "video" || mediaAsset.kind === "audio") &&
-                    mediaAsset.intelligence.duration_sec > 0
-                      ? mediaAsset.intelligence.duration_sec
-                      : null;
-
-                  return (
+                    {/* Track Header */}
                     <div
-                      key={clip.id}
-                      role="button"
-                      tabIndex={0}
-                      aria-pressed={selected}
-                      aria-label={formatClipAriaLabel(
-                        {
-                          label: clip.label,
-                          start_sec: effectiveStart,
-                          duration_sec: effectiveDur,
-                        },
-                        track.code,
-                        track.locked,
-                      )}
-                      data-timeline-clip-id={clip.id}
-                      data-cursor-anchor={`timeline.clip.${clip.id}`}
-                      onPointerDown={(e) => beginClipDrag(e, track, clip, "move")}
-                      onPointerMove={updateClipDrag}
-                      onPointerUp={finishClipDrag}
-                      onPointerCancel={finishClipDrag}
-                      onClick={(e) => handleClipClick(e, clip.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          if (e.shiftKey || e.metaKey || e.ctrlKey) {
-                            handleClipClick(e, clip.id);
-                          } else if (selected && selectedClipIds.length === 1) {
-                            onSelectionChange([], null);
-                          } else {
-                            onSelectionChange([clip.id], clip.id);
-                          }
-                          return;
-                        }
-                        const edit = computeKeyboardClipEdit(
-                          clip,
-                          track,
-                          e.key,
-                          {
-                            shiftKey: e.shiftKey,
-                            altKey: e.altKey,
-                            ctrlKey: e.ctrlKey,
-                            metaKey: e.metaKey,
-                          },
-                          {
-                            maxMediaDurationSec,
-                            isMultiSelected:
-                              selected && selectedClipIds.length > 1 && Boolean(onGroupMove),
-                          },
-                        );
-                        if (!edit.handled) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        if (edit.isGroupMove && edit.groupDeltaSec !== undefined && onGroupMove) {
-                          onGroupMove(edit.groupDeltaSec);
-                        } else if (edit.patch && onTrimOrMoveClip) {
-                          onTrimOrMoveClip(track.id, clip.id, edit.patch);
-                        }
-                        if (edit.announcement) {
-                          announcePolite(edit.announcement);
-                        }
-                      }}
-                      title={`${clip.label} (${effectiveStart.toFixed(2)}s · ${effectiveDur.toFixed(2)}s)`}
-                      className={`solaris-focus-inset group absolute top-[1px] bottom-[1px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-2xs text-areia/95 transition-colors motion-reduce:transition-none ${
-                        track.locked
-                          ? "cursor-not-allowed opacity-75"
-                          : "cursor-grab active:cursor-grabbing"
-                      } ${
-                        selected
-                          ? "border-amarelo-ideias bg-carbono/95 ring-1 ring-laranja-criacao/75 shadow-[0_0_12px_-3px_rgba(247,183,51,0.45)]"
-                          : getTrackClipTint(track)
+                      className={`sticky left-0 z-20 flex w-48 shrink-0 items-center justify-between gap-1 border-r border-areia/10 py-0.5 pr-1.5 pl-0 backdrop-blur-sm ${
+                        isActiveTargetTrack ? "bg-carbono/95" : "bg-void/95"
                       }`}
-                      style={{
-                        left: `${leftPct}%`,
-                        width: `${widthPct}%`,
-                      }}
                     >
                       <div
-                        className={`absolute inset-x-0 top-0 h-[2px] ${getTrackStripColor(track)}`}
-                      />
-                      {!track.locked && onTrimOrMoveClip && (
-                        <div
-                          data-trim-handle="left"
-                          aria-hidden="true"
-                          onPointerDown={(e) => beginClipDrag(e, track, clip, "trim-left")}
-                          onPointerMove={updateClipDrag}
-                          onPointerUp={finishClipDrag}
-                          onPointerCancel={finishClipDrag}
-                          title="Drag to trim clip start"
-                          className="solaris-trim-handle absolute top-0 bottom-0 left-0 z-10 flex cursor-ew-resize items-center justify-start pl-[2.5px]"
-                        >
-                          <span className="h-3 w-[2.5px] rounded-full bg-amarelo-ideias/0 transition-colors group-hover:bg-amarelo-ideias/75 motion-reduce:transition-none" />
-                        </div>
-                      )}
-                      {!track.locked && onTrimOrMoveClip && (
-                        <div
-                          data-trim-handle="right"
-                          aria-hidden="true"
-                          onPointerDown={(e) => beginClipDrag(e, track, clip, "trim-right")}
-                          onPointerMove={updateClipDrag}
-                          onPointerUp={finishClipDrag}
-                          onPointerCancel={finishClipDrag}
-                          title="Drag to trim clip duration"
-                          className="solaris-trim-handle absolute top-0 right-0 bottom-0 z-10 flex cursor-ew-resize items-center justify-end pr-[2.5px]"
-                        >
-                          <span className="h-3 w-[2.5px] rounded-full bg-amarelo-ideias/0 transition-colors group-hover:bg-amarelo-ideias/75 motion-reduce:transition-none" />
-                        </div>
-                      )}
-                      {showWave && (
-                        <ClipWaveformSvg
-                          peaks={slicedPeaks}
-                          colorClass={getTrackWaveformColor(track)}
+                        className="flex min-w-0 items-center gap-1.5"
+                        title={`${track.code} ${track.name} · ${track.subtitle}`}
+                      >
+                        <span
+                          className={`w-[3px] shrink-0 self-stretch ${
+                            isActiveTargetTrack
+                              ? "bg-amarelo-ideias opacity-100"
+                              : `${isPopulated ? "opacity-100" : "opacity-45"} ${getTrackStripColor(track)}`
+                          }`}
                         />
-                      )}
-                      <span className="relative min-w-0 font-medium leading-tight break-words">
-                        {clip.label}
-                      </span>{" "}
-                      <span className="relative tabular-nums shrink-0 text-3xs leading-none text-areia/55">
-                        {formatCompactDuration(effectiveDur)}
-                      </span>
+                        <div className="flex min-w-0 flex-wrap items-center gap-1">
+                          <span
+                            className={`text-2xs leading-tight font-semibold tracking-[0.08em] break-words ${
+                              isActiveTargetTrack
+                                ? "text-amarelo-ideias"
+                                : isPopulated
+                                  ? "text-areia"
+                                  : "text-areia/65"
+                            }`}
+                          >
+                            {track.code} {track.name}
+                          </span>
+                          {track.clips.length > 0 && (
+                            <span className="tabular-nums shrink-0 rounded bg-grafite/90 px-1 text-3xs font-medium text-areia/60">
+                              {track.clips.length}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-0">
+                        <CompactIconButton
+                          onClick={() => onToggleTrackFlag(track.id, "solo", !track.solo)}
+                          aria-pressed={track.solo}
+                          className={`text-3xs font-bold ${
+                            track.solo
+                              ? "bg-amarelo-ideias text-void"
+                              : "text-text-muted hover:bg-accent hover:text-areia"
+                          }`}
+                          aria-label={`Solo ${track.code}`}
+                          title={`Solo ${track.code}`}
+                        >
+                          S
+                        </CompactIconButton>
+                        <CompactIconButton
+                          onClick={() => onToggleTrackFlag(track.id, "muted", !track.muted)}
+                          aria-pressed={track.muted}
+                          className={
+                            track.muted
+                              ? "border border-vermelho-foco/55 bg-vermelho-foco/25 text-areia"
+                              : "text-icon-muted hover:bg-accent hover:text-areia"
+                          }
+                          aria-label={`Mute ${track.code}`}
+                          title={`Mute ${track.code}`}
+                        >
+                          {track.muted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+                        </CompactIconButton>
+                        <CompactIconButton
+                          onClick={() => onToggleTrackFlag(track.id, "locked", !track.locked)}
+                          aria-pressed={track.locked}
+                          className={
+                            track.locked
+                              ? "bg-amarelo-ideias/15 text-amarelo-ideias"
+                              : "text-icon-muted hover:bg-accent hover:text-areia"
+                          }
+                          aria-label={`Lock ${track.code}`}
+                          title={`Lock ${track.code}`}
+                        >
+                          <Lock className="h-3 w-3" />
+                        </CompactIconButton>
+                      </div>
                     </div>
-                  );
-                })}
 
-                {/* Playhead Line */}
-                <div
-                  className="pointer-events-none absolute top-0 bottom-0 z-10 w-[1.5px] bg-laranja-criacao shadow-[0_0_8px_rgba(240,90,0,0.85)]"
-                  style={{ left: "var(--playhead-pct, 0%)" }}
-                />
-              </div>
+                    {/* Track Lane */}
+                    <div
+                      data-timeline-lane
+                      style={zoom > 1 ? { minWidth: `${Math.round(zoom * 100)}%` } : undefined}
+                      onDragOver={(e) => {
+                        const hasMedia =
+                          acceptsMediaDrop &&
+                          e.dataTransfer.types.includes("application/x-solaris-media-id");
+                        if (hasMedia) {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = "copy";
+                          setDropHoverTrackId(track.id);
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (dropHoverTrackId === track.id) setDropHoverTrackId(null);
+                      }}
+                      onDrop={(e) => {
+                        setDropHoverTrackId(null);
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const ratio =
+                          rect.width > 0
+                            ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+                            : 0;
+                        const dropSec = ratio * timelineSpan;
+
+                        if (!acceptsMediaDrop || !onDropMediaOnTrack) return;
+                        const mediaId = e.dataTransfer.getData("application/x-solaris-media-id");
+                        if (!mediaId) return;
+                        e.preventDefault();
+                        onDropMediaOnTrack(track.id, mediaId, snapTimeSec(dropSec, snapEnabled));
+                      }}
+                      onPointerDown={beginLanePointerDown}
+                      onPointerMove={updateLanePointerMove}
+                      onPointerUp={finishLanePointerUp}
+                      onPointerCancel={cancelLanePointer}
+                      className={`relative min-w-0 flex-1 cursor-pointer select-none transition-colors motion-reduce:transition-none ${
+                        dropHoverTrackId === track.id
+                          ? "bg-laranja-criacao/15"
+                          : isActiveTargetTrack
+                            ? "bg-amarelo-ideias/[0.06]"
+                            : trackIdx % 2 === 0
+                              ? "bg-void/55"
+                              : "bg-void/38"
+                      }`}
+                    >
+                      {track.clips.map((clip) => {
+                        const selected = selectedSet.has(clip.id);
+                        const isSinglePreview =
+                          dragPreview !== null &&
+                          dragPreview.mode !== "group-move" &&
+                          dragPreview.trackId === track.id &&
+                          dragPreview.clipId === clip.id;
+                        const isGroupPreview =
+                          dragPreview?.mode === "group-move" && selected && !track.locked;
+
+                        const previewStartSec = isSinglePreview
+                          ? dragPreview.curStart
+                          : isGroupPreview
+                            ? Math.max(0, clip.start_sec + dragPreview.groupDeltaSec)
+                            : undefined;
+                        const previewDurSec = isSinglePreview
+                          ? dragPreview.curDur
+                          : undefined;
+                        const previewSourceInSec = isSinglePreview
+                          ? dragPreview.curSourceIn
+                          : undefined;
+
+                        const mediaAsset =
+                          clip.payload.kind === "media"
+                            ? mediaById.get(clip.payload.media_id)
+                            : undefined;
+                        const rawWaveformPeaks =
+                          canShowWave && clip.payload.kind === "media"
+                            ? mediaAsset?.intelligence.waveform_peaks
+                            : undefined;
+                        const maxMediaDurationSec =
+                          mediaAsset &&
+                          (mediaAsset.kind === "video" || mediaAsset.kind === "audio") &&
+                          mediaAsset.intelligence.duration_sec > 0
+                            ? mediaAsset.intelligence.duration_sec
+                            : null;
+
+                        return (
+                          <TimelineClipItem
+                            key={clip.id}
+                            track={track}
+                            clip={clip}
+                            selected={selected}
+                            canTrim={canTrimTrack}
+                            timelineSpan={timelineSpan}
+                            previewStartSec={previewStartSec}
+                            previewDurSec={previewDurSec}
+                            previewSourceInSec={previewSourceInSec}
+                            baseWaveformPeaks={waveformPeaksByClipId.get(clip.id)}
+                            rawWaveformPeaks={rawWaveformPeaks}
+                            mediaDurationSec={mediaAsset?.intelligence.duration_sec ?? 0}
+                            maxMediaDurationSec={maxMediaDurationSec}
+                            onBeginClipDrag={beginClipDrag}
+                            onUpdateClipDrag={updateClipDrag}
+                            onFinishClipDrag={finishClipDrag}
+                            onCancelClipDrag={cancelClipDrag}
+                            onClipClick={handleClipClick}
+                            onClipKeyDown={handleClipKeyDown}
+                          />
+                        );
+                      })}
+
+                      {/* Playhead Line */}
+                      <div
+                        className="pointer-events-none absolute top-0 bottom-0 z-10 w-[1.5px] bg-laranja-criacao shadow-[0_0_8px_rgba(240,90,0,0.85)]"
+                        style={{ left: "var(--playhead-pct, 0%)" }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-          );
-        })}
+            {/* Single memoized vertical timecode gridlines layer */}
+            <TimelineGridlinesLayer ticks={rulerTicks} zoom={zoom} />
+          </div>
+        )}
 
         {marqueeBoxStyle && (
           <div

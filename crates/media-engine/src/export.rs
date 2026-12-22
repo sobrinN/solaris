@@ -548,12 +548,26 @@ pub fn build_export_plan_with_options(
         current_v = "[vseq]".to_string();
     }
 
-    // Tier-2 Per-Clip RGBA Overlay PNGs / Sequences (from Headless Chromium for G1/T1 clips)
+    // Tier-2 Per-Clip RGBA Overlay PNGs / Sequences / Concat Playlists (from Headless Chromium for G1/T1/T2 clips)
     for (idx, ov) in options.overlay_images.iter().enumerate() {
         let ov_idx = input_count;
         input_count += 1;
         let next_tag = format!("[vov{idx}]");
-        if ov.is_sequence {
+        if ov.is_concat {
+            inputs.extend([
+                "-f".into(),
+                "concat".into(),
+                "-safe".into(),
+                "0".into(),
+                "-i".into(),
+                ov.path.to_string_lossy().to_string(),
+            ]);
+            let shifted = format!("[vov_s{idx}]");
+            filters.push(format!(
+                "[{ov_idx}:v]setpts=PTS-STARTPTS+{:.3}/TB{shifted};{current_v}{shifted}overlay=0:0:enable='between(t,{:.3},{:.3})':eof_action=pass{ov_fmt}{next_tag}",
+                ov.start_sec, ov.start_sec, ov.end_sec
+            ));
+        } else if ov.is_sequence {
             let ov_fps = sanitize_f64(ov.fps.unwrap_or(fps_float), fps_float, 0.001, 60.0);
             inputs.extend([
                 "-framerate".into(),
@@ -4236,5 +4250,112 @@ mod tests {
             "expected V1 embedded audio when V1 is soloed:\n{}",
             solo_v1.filter_complex
         );
+    }
+
+    #[test]
+    fn concat_caption_lane_emits_one_input_and_one_overlay_filter_for_300_words() {
+        let mut p = seeded_project();
+        p.canvas.width = 1920;
+        p.canvas.height = 1080;
+
+        // Add 300 spoken words across T1 caption clips (180 seconds total)
+        let mut words = Vec::with_capacity(300);
+        for i in 0..300 {
+            words.push(solaris_core_ir::CaptionWord {
+                text: format!("w{i}"),
+                start_sec: (i as f64) * 0.6,
+                end_sec: ((i + 1) as f64) * 0.6,
+            });
+        }
+        track_mut(&mut p, "t1").clips.push(Clip {
+            id: "c_cap_300".into(),
+            label: "300-word narration".into(),
+            start_sec: 0.0,
+            duration_sec: 180.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Caption {
+                caption: solaris_core_ir::CaptionBlock {
+                    words,
+                    preset: solaris_core_ir::CaptionPreset::Minimal,
+                    font_family: "Sora".into(),
+                    highlight_color: "#F7B733".into(),
+                },
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+
+        let overlays = [OverlayImageSpec::concat(
+            PathBuf::from("/tmp/caption_lane_1.ffconcat"),
+            0.0,
+            180.0,
+        )];
+
+        for (format, expected_fmt_flag, out_name) in [
+            (ExportFormat::Mp4, ":format=auto", "/tmp/out.mp4"),
+            (ExportFormat::MovProRes4444, ":format=rgb", "/tmp/out.mov"),
+            (ExportFormat::WebmAlpha, ":format=rgb", "/tmp/out.webm"),
+        ] {
+            let req = ExportRequest {
+                format,
+                quality: ExportQuality::High,
+                target_lufs: -14.0,
+                output_name: None,
+            };
+            let plan = build_export_plan_with_options(
+                &p,
+                &req,
+                Path::new(out_name),
+                ExportPlanOptions {
+                    overlay_sequence_dir: None,
+                    overlay_images: &overlays,
+                    resolved_lut_path: None,
+                },
+                &[],
+            )
+            .expect("concat plan must build");
+
+            // Exactly 1 `-f concat -safe 0 -i` input for the 300-word caption track
+            let concat_input_count = plan
+                .inputs
+                .windows(6)
+                .filter(|w| {
+                    w[0] == "-f"
+                        && w[1] == "concat"
+                        && w[2] == "-safe"
+                        && w[3] == "0"
+                        && w[4] == "-i"
+                        && w[5] == "/tmp/caption_lane_1.ffconcat"
+                })
+                .count();
+            assert_eq!(concat_input_count, 1, "format={format:?}");
+
+            // Exactly 1 overlay filter node for the packed caption lane
+            let ov_nodes = plan
+                .filter_complex
+                .matches("overlay=0:0:enable='between(t,0.000,180.000)':eof_action=pass")
+                .count();
+            assert_eq!(
+                ov_nodes, 1,
+                "expected 1 concat overlay node for format={format:?}, got:\n{}",
+                plan.filter_complex
+            );
+            assert!(
+                plan.filter_complex
+                    .contains("setpts=PTS-STARTPTS+0.000/TB[vov_s0]"),
+                "expected setpts shift on concat stream:\n{}",
+                plan.filter_complex
+            );
+            assert!(
+                plan.filter_complex.contains(&format!(
+                    "overlay=0:0:enable='between(t,0.000,180.000)':eof_action=pass{expected_fmt_flag}[vov0]"
+                )),
+                "expected {expected_fmt_flag} for format={format:?}:\n{}",
+                plan.filter_complex
+            );
+        }
     }
 }
