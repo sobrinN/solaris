@@ -162,7 +162,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
           type="button"
           disabled={importing}
           onClick={() => fileInputRef.current?.click()}
-          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-laranja-criacao/40 bg-laranja-criacao/15 px-2.5 text-2xs font-semibold text-areia transition-colors hover:bg-laranja-criacao/25 disabled:opacity-45 motion-reduce:transition-none"
+          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-border-accent-orange bg-laranja-criacao/15 px-2.5 text-2xs font-semibold text-areia transition-colors hover:border-laranja-criacao hover:bg-laranja-criacao/25 disabled:opacity-45 motion-reduce:transition-none"
         >
           {importing ? (
             <LoaderCircle className="h-3 w-3 animate-spin motion-reduce:animate-none" />
@@ -361,7 +361,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                           void onAutoCaptions(media);
                         }}
                         title="Transcribe if needed and place word-synced captions on T1"
-                        className="inline-flex h-6 items-center gap-1 rounded-md border border-track-t1/40 bg-track-t1/15 px-2 text-2xs font-medium text-areia hover:bg-track-t1/25 disabled:opacity-45"
+                        className="inline-flex h-6 items-center gap-1 rounded-md border border-border-track-t1 bg-track-t1/15 px-2 text-2xs font-medium text-areia transition-colors hover:border-track-t1 hover:bg-track-t1/25 disabled:opacity-45 motion-reduce:transition-none"
                       >
                         <Captions className="h-3 w-3 text-amarelo-ideias" />
                         <span>Captions</span>

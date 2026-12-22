@@ -381,3 +381,120 @@ describe("SolarPane, SolarSection, and clip Mute toggle contracts (WCAG 1.3.1, 2
   });
 });
 
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.trim().replace(/^#/, "");
+  assert.match(clean, /^[0-9a-fA-F]{6}$/, `Expected 6-digit hex color, got "${hex}"`);
+  return [
+    Number.parseInt(clean.slice(0, 2), 16),
+    Number.parseInt(clean.slice(2, 4), 16),
+    Number.parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const linearize = (channel: number) => {
+    const s = channel / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b);
+}
+
+function contrastRatio(
+  fg: [number, number, number],
+  bg: [number, number, number],
+): number {
+  const l1 = relativeLuminance(fg);
+  const l2 = relativeLuminance(bg);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function compositeRgbaOverRgb(
+  fg: [number, number, number, number],
+  bg: [number, number, number],
+): [number, number, number] {
+  const [r, g, b, a] = fg;
+  return [
+    Math.round(r * a + bg[0] * (1 - a)),
+    Math.round(g * a + bg[1] * (1 - a)),
+    Math.round(b * a + bg[2] * (1 - a)),
+  ];
+}
+
+describe("semantic border tokens and WCAG 2.2 SC 1.4.11 non-text contrast", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const globalsCssPath = path.join(srcRoot, "styles", "globals.css");
+  const css = fs.readFileSync(globalsCssPath, "utf8");
+  const themeMatch = css.match(/@theme\s*\{([\s\S]*?)\}/);
+  assert.ok(themeMatch, "Expected @theme block in globals.css");
+  const themeBlock = themeMatch[1];
+
+  const getThemeHex = (tokenName: string): string => {
+    const match = themeBlock.match(new RegExp(`${tokenName}\\s*:\\s*(#[0-9a-fA-F]{6})\\s*;`));
+    assert.ok(match, `Expected ${tokenName} hex token inside @theme in globals.css`);
+    return match[1];
+  };
+
+  it("defines all 10 opaque semantic border tokens with >= 3.5:1 contrast across all dark Studio surfaces", () => {
+    const voidRgb = parseHexRgb(getThemeHex("--color-void"));
+    const carbonoRgb = parseHexRgb(getThemeHex("--color-carbono"));
+    const panelTopRgb = compositeRgbaOverRgb([26, 14, 14, 0.78], voidRgb);
+    const panelBottomRgb = compositeRgbaOverRgb([14, 8, 8, 0.92], voidRgb);
+
+    const surfaces: Array<[string, [number, number, number]]> = [
+      ["--color-void", voidRgb],
+      [".solaris-panel top stop", panelTopRgb],
+      [".solaris-panel bottom stop", panelBottomRgb],
+      ["--color-carbono", carbonoRgb],
+    ];
+
+    const borderTokens = [
+      "--color-border-track-t2",
+      "--color-border-track-t1",
+      "--color-border-track-g1",
+      "--color-border-track-v2",
+      "--color-border-track-v1",
+      "--color-border-track-fx",
+      "--color-border-track-a1",
+      "--color-border-track-a2",
+      "--color-border-accent-orange",
+      "--color-border-accent-gold",
+    ] as const;
+
+    for (const token of borderTokens) {
+      const tokenRgb = parseHexRgb(getThemeHex(token));
+      for (const [surfaceName, surfaceRgb] of surfaces) {
+        const ratio = contrastRatio(tokenRgb, surfaceRgb);
+        assert.ok(
+          ratio >= 3.5,
+          `Expected ${token} on ${surfaceName} to be >= 3.5:1, got ${ratio.toFixed(2)}:1`,
+        );
+      }
+    }
+  });
+
+  it("ensures hover border tokens have strictly higher relative luminance than resting border tokens", () => {
+    const pairs: Array<[string, string]> = [
+      ["--color-border-track-t2", "--color-track-t2"],
+      ["--color-border-track-t1", "--color-track-t1"],
+      ["--color-border-track-g1", "--color-track-g1"],
+      ["--color-border-track-v2", "--color-track-v2"],
+      ["--color-border-track-v1", "--color-track-v1"],
+      ["--color-border-track-fx", "--color-track-fx"],
+      ["--color-border-track-a1", "--color-track-a1"],
+      ["--color-border-track-a2", "--color-track-a2"],
+      ["--color-border-accent-orange", "--color-laranja-criacao"],
+      ["--color-border-accent-gold", "--color-amarelo-ideias"],
+    ];
+
+    for (const [restingToken, hoverToken] of pairs) {
+      const restingLum = relativeLuminance(parseHexRgb(getThemeHex(restingToken)));
+      const hoverLum = relativeLuminance(parseHexRgb(getThemeHex(hoverToken)));
+      assert.ok(
+        hoverLum > restingLum,
+        `Expected ${hoverToken} luminance (${hoverLum.toFixed(4)}) > ${restingToken} luminance (${restingLum.toFixed(4)})`,
+      );
+    }
+  });
+});
