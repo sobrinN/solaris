@@ -5,6 +5,8 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 pub mod backend;
+#[cfg(test)]
+mod concurrent_storage_tests;
 pub mod routes;
 pub mod state;
 
