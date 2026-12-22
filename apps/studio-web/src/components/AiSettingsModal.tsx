@@ -22,7 +22,12 @@ import {
   isDesktopTauri,
   saveDesktopOpenRouterKey,
 } from "../lib/engineBridge";
-import { SolarDialog } from "./ui/SolarDialog";
+import {
+  SolarDialog,
+  SolarDialogBody,
+  SolarDialogFooter,
+  SolarDialogHeader,
+} from "./ui/SolarDialog";
 import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
@@ -240,11 +245,11 @@ export function AiSettingsModal({
       aria-labelledby="ai-settings-title"
       className="bg-void/80 p-4 backdrop-blur-md"
     >
-      <div className="flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-areia/14 bg-carbono shadow-2xl">
+      <div className="flex max-h-[88dvh] min-h-0 w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-areia/14 bg-carbono shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-areia/10 px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <Cpu className="h-4 w-4 text-amarelo-ideias" />
+        <SolarDialogHeader>
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Cpu className="h-4 w-4 shrink-0 text-amarelo-ideias" />
             <h2 id="ai-settings-title" className="text-sm font-semibold text-areia">
               AI Director, OpenRouter BYOK &amp; MCP Mode
             </h2>
@@ -252,14 +257,14 @@ export function AiSettingsModal({
           <button
             type="button"
             onClick={onClose}
-            className="grid h-8 w-8 place-items-center rounded-full border border-border-control text-areia/75 hover:text-areia"
+            className="solaris-target-24 grid h-8 w-8 shrink-0 place-items-center rounded-full border border-border-control text-areia/75 hover:text-areia"
             aria-label="Close AI settings"
           >
             <X className="h-4 w-4" />
           </button>
-        </div>
+        </SolarDialogHeader>
 
-        <div className="flex-1 space-y-5 overflow-y-auto p-5 text-xs">
+        <SolarDialogBody className="space-y-5 text-xs">
           <SolarLiveRegion
             variant="alert"
             className="rounded-xl border border-vermelho-foco/45 bg-vermelho-foco/15 px-3 py-2 text-areia"
@@ -335,14 +340,14 @@ export function AiSettingsModal({
                         if (apiKeyError) setApiKeyError(null);
                       }}
                       placeholder="sk-or-v1-..."
-                      className={`solaris-focus-ring h-9 min-w-[220px] flex-1 rounded-xl border bg-carbono px-3 text-xs text-areia placeholder:text-text-muted ${
+                      className={`solaris-focus-ring min-h-9 min-w-[min(100%,12rem)] flex-1 rounded-xl border bg-carbono px-3 py-1.5 text-xs text-areia placeholder:text-text-muted ${
                         apiKeyError ? "border-vermelho-foco" : "border-border-control"
                       }`}
                     />
                     <button
                       type="submit"
                       disabled={savingKey || !apiKeyInput.trim()}
-                      className="btn-solar-outline h-9 px-4 text-xs font-medium text-areia disabled:opacity-45"
+                      className="btn-solar-outline solaris-target-24 min-h-9 px-4 py-1.5 text-xs leading-tight font-medium text-areia disabled:opacity-45"
                     >
                       {savingKey ? "Saving..." : "Save Key"}
                     </button>
@@ -351,9 +356,9 @@ export function AiSettingsModal({
                         type="button"
                         disabled={savingKey}
                         onClick={() => void handleClearKey()}
-                        className="flex h-9 items-center gap-1 rounded-full border border-vermelho-foco px-3 text-xs text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
+                        className="solaris-target-24 flex min-h-9 items-center gap-1 rounded-full border border-vermelho-foco px-3 py-1.5 text-xs leading-tight text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
                       >
-                        <Trash2 className="h-3.5 w-3.5 text-vermelho-foco" />
+                        <Trash2 className="h-3.5 w-3.5 shrink-0 text-vermelho-foco" />
                         <span>Clear</span>
                       </button>
                     )}
@@ -365,10 +370,10 @@ export function AiSettingsModal({
 
           {/* Section 2: Model Advisor */}
           <section className="space-y-3 rounded-2xl border border-areia/12 bg-void/60 p-4">
-            <div className="flex items-center justify-between gap-2">
-              <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
                 <div className="flex items-center gap-1.5 font-semibold text-areia">
-                  <Sparkles className="h-3.5 w-3.5 text-amarelo-ideias" />
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-amarelo-ideias" />
                   <span>OpenRouter Model Advisor</span>
                 </div>
                 <p className="mt-0.5 text-2xs text-areia/55">
@@ -386,10 +391,10 @@ export function AiSettingsModal({
                     setRefreshingModels(false);
                   }
                 }}
-                className="flex items-center gap-1 rounded-full border border-border-control bg-carbono px-2.5 py-1 text-2xs text-areia/80 hover:border-amarelo-ideias/50 disabled:opacity-45"
+                className="solaris-target-24 flex min-h-7 shrink-0 items-center gap-1 rounded-full border border-border-control bg-carbono px-2.5 py-1 text-2xs leading-tight text-areia/80 hover:border-amarelo-ideias/50 disabled:opacity-45"
               >
                 <RefreshCw
-                  className={`h-3 w-3 text-amarelo-ideias ${
+                  className={`h-3 w-3 shrink-0 text-amarelo-ideias ${
                     refreshingModels ? "animate-spin motion-reduce:animate-none" : ""
                   }`}
                 />
@@ -397,7 +402,7 @@ export function AiSettingsModal({
               </button>
             </div>
 
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-2xs font-medium uppercase tracking-[0.14em] text-areia/55">
                 Active Swarm Model
               </span>
@@ -509,25 +514,25 @@ export function AiSettingsModal({
               ].map((row) => (
                 <div
                   key={row.id}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-areia/10 bg-carbono px-3 py-2"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-areia/10 bg-carbono px-3 py-2"
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="text-2xs uppercase tracking-[0.12em] text-areia/50">
                       {row.label}
                     </div>
-                    <code className="block truncate font-sans tabular-nums text-caption text-areia/90">
+                    <code className="block break-all font-sans tabular-nums text-caption text-areia/90">
                       {row.value}
                     </code>
                   </div>
                   <button
                     type="button"
                     onClick={() => copyText(row.id, row.value, row.label)}
-                    className="flex shrink-0 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-2xs text-areia/80 hover:border-amarelo-ideias/50"
+                    className="solaris-target-24 flex min-h-7 shrink-0 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-2xs leading-tight text-areia/80 hover:border-amarelo-ideias/50"
                   >
                     {copiedId === row.id ? (
-                      <Check className="h-3 w-3 text-amarelo-ideias" />
+                      <Check className="h-3 w-3 shrink-0 text-amarelo-ideias" />
                     ) : (
-                      <Copy className="h-3 w-3 text-laranja-criacao" />
+                      <Copy className="h-3 w-3 shrink-0 text-laranja-criacao" />
                     )}
                     <span>{copiedId === row.id ? "Copied" : "Copy"}</span>
                   </button>
@@ -535,17 +540,17 @@ export function AiSettingsModal({
               ))}
             </div>
           </section>
-        </div>
+        </SolarDialogBody>
 
-        <div className="flex justify-end border-t border-areia/10 px-5 py-3">
+        <SolarDialogFooter>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full border border-border-control px-4 py-1.5 text-xs text-areia/85 hover:bg-accent"
+            className="solaris-target-24 min-h-8 rounded-full border border-border-control px-4 py-1.5 text-xs leading-tight text-areia/85 hover:bg-accent"
           >
             Done
           </button>
-        </div>
+        </SolarDialogFooter>
       </div>
     </SolarDialog>
   );
