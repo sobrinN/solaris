@@ -1206,6 +1206,58 @@ fn is_positive_numeric(raw: &str) -> bool {
     parse_js_number(raw).is_some_and(|v| v > 0.0)
 }
 
+fn skip_js_quoted(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if start >= len {
+        return len;
+    }
+    let quote = bytes[start];
+    if !matches!(quote, b'\'' | b'"' | b'`') {
+        return start;
+    }
+    let mut i = start + 1;
+    while i < len {
+        if bytes[i] == b'\\' && i + 1 < len {
+            i = advance_utf8_char(s, i + 1);
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i = advance_utf8_char(s, i);
+    }
+    len
+}
+
+fn find_top_level_byte(s: &str, start: usize, target: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if matches!(b, b'\'' | b'"' | b'`') {
+            i = skip_js_quoted(s, i);
+            continue;
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            _ if b == target && paren == 0 && brace == 0 && bracket == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn find_matching_delim(s: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
     let bytes = s.as_bytes();
     let len = bytes.len();
@@ -1213,20 +1265,8 @@ fn find_matching_delim(s: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> O
     let mut i = open_idx;
     while i < len {
         let b = bytes[i];
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let quote = b;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            i = skip_js_quoted(s, i);
             continue;
         }
         if b == open_ch {
@@ -1243,47 +1283,11 @@ fn find_matching_delim(s: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> O
 }
 
 fn split_top_level_comma(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
     let mut out = Vec::new();
     let mut start = 0usize;
-    let mut i = 0usize;
-    let mut paren = 0usize;
-    let mut brace = 0usize;
-    let mut bracket = 0usize;
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let quote = b;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        match b {
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'{' => brace += 1,
-            b'}' => brace = brace.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            b',' if paren == 0 && brace == 0 && bracket == 0 => {
-                out.push(s[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
+    while let Some(comma) = find_top_level_byte(s, start, b',') {
+        out.push(s[start..comma].trim());
+        start = comma + 1;
     }
     let tail = s[start..].trim();
     if !tail.is_empty() {
@@ -1293,43 +1297,7 @@ fn split_top_level_comma(s: &str) -> Vec<&str> {
 }
 
 fn find_top_level_colon(entry: &str) -> Option<usize> {
-    let bytes = entry.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut paren = 0usize;
-    let mut brace = 0usize;
-    let mut bracket = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let quote = b;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        match b {
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'{' => brace += 1,
-            b'}' => brace = brace.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            b':' if paren == 0 && brace == 0 && bracket == 0 => return Some(i),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
+    find_top_level_byte(entry, 0, b':')
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1479,20 +1447,8 @@ fn collect_js_aliases_and_timelines(js: &str) -> (HashMap<String, String>, HashS
     let mut i = 0usize;
 
     while i < len {
-        if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
-            let q = bytes[i];
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i = advance_utf8_char(js, i + 1);
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i = advance_utf8_char(js, i);
-            }
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            i = skip_js_quoted(js, i);
             continue;
         }
         let matched_kw = ["const", "let", "var"].iter().find(|&&kw| {
@@ -1721,20 +1677,8 @@ fn scan_gsap_script(
 
     while i < len {
         let b = bytes[i];
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let q = b;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i = advance_utf8_char(js, i + 1);
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i = advance_utf8_char(js, i);
-            }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            i = skip_js_quoted(js, i);
             chained_tl = None;
             continue;
         }
@@ -4644,6 +4588,83 @@ mod tests {
                 .any(|f| f.code == "no-external-resource"),
             "expected no-external-resource finding for srcset with multibyte UTF-8 filenames, got {:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn skip_js_quoted_handles_escapes_unterminated_and_multibyte_utf8() {
+        // Single, double, and backtick strings with escaped quotes and escaped backslashes
+        let s1 = r#"'he\'s here', next"#;
+        assert_eq!(skip_js_quoted(s1, 0), 12);
+        assert_eq!(&s1[skip_js_quoted(s1, 0)..], ", next");
+
+        let s2 = r#""a\\\"b": 1"#;
+        assert_eq!(skip_js_quoted(s2, 0), 8);
+        assert_eq!(&s2[skip_js_quoted(s2, 0)..], ": 1");
+
+        let s3 = r#"`hello \`world\``)"#;
+        assert_eq!(skip_js_quoted(s3, 0), 17);
+        assert_eq!(&s3[skip_js_quoted(s3, 0)..], ")");
+
+        // Escaped backslash immediately before closing quote
+        let s4 = r#"'trail\\', after"#;
+        assert_eq!(skip_js_quoted(s4, 0), 9);
+        assert_eq!(&s4[skip_js_quoted(s4, 0)..], ", after");
+
+        // Unterminated strings and trailing backslash at end of input
+        let unterminated = "'unterminated";
+        assert_eq!(skip_js_quoted(unterminated, 0), unterminated.len());
+        let trailing_bs = r#""trailing\"#;
+        assert_eq!(skip_js_quoted(trailing_bs, 0), trailing_bs.len());
+
+        // Multibyte UTF-8 characters (including escaped multibyte char) inside quotes
+        let utf8 = r#"'café \é 🎉', rest"#;
+        let end = skip_js_quoted(utf8, 0);
+        assert!(utf8.is_char_boundary(end));
+        assert_eq!(&utf8[end..], ", rest");
+
+        // Non-quote start returns start; out-of-bounds returns len
+        assert_eq!(skip_js_quoted("abc", 0), 0);
+        assert_eq!(skip_js_quoted("abc", 10), 3);
+    }
+
+    #[test]
+    fn top_level_delimiter_helpers_handle_nesting_quotes_unbalanced_and_utf8() {
+        // Nested delimiters and quoted separators
+        let args = r#"fn(1, "a, b"), { k: [1, 2], m: 'x\'y,z' }, `t,u`, "#;
+        assert_eq!(
+            split_top_level_comma(args),
+            vec![r#"fn(1, "a, b")"#, r#"{ k: [1, 2], m: 'x\'y,z' }"#, "`t,u`"]
+        );
+
+        // Preserve empty middle segments, drop empty trimmed tail
+        assert_eq!(split_top_level_comma("a, , b,   "), vec!["a", "", "b"]);
+        assert_eq!(split_top_level_comma("   "), Vec::<&str>::new());
+
+        // Stray/unbalanced closing delimiters use saturating_sub(1)
+        assert_eq!(split_top_level_comma("a), b], c}"), vec!["a)", "b]", "c}"]);
+        let colon_stray = "foo)bar]: baz";
+        assert_eq!(find_top_level_colon(colon_stray), Some(8));
+
+        // Nested and quoted colons are skipped by find_top_level_colon
+        let entry = r#"label("a:b", { c: 1 }): [x:y]"#;
+        assert_eq!(find_top_level_colon(entry), Some(22));
+        assert_eq!(find_top_level_colon("fn(a: 1, 'b: 2')"), None);
+
+        // Unterminated string hides following target byte
+        assert_eq!(find_top_level_byte("'unterminated, still", 0, b','), None);
+        assert_eq!(find_top_level_colon("'unterminated: still"), None);
+
+        // Multibyte UTF-8 outside and inside quotes
+        let utf8_entry = r#"π('é:🎉', [—]): "α:β""#;
+        let colon = find_top_level_colon(utf8_entry).expect("top-level colon");
+        assert_eq!(&utf8_entry[colon..], r#": "α:β""#);
+
+        // find_matching_delim skips escaped quotes and multibyte UTF-8
+        let call = r#"("a)\"b", 'é)', `🎉)`)"#;
+        assert_eq!(
+            find_matching_delim(call, 0, b'(', b')'),
+            Some(call.len() - 1)
         );
     }
 }
