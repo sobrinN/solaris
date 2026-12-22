@@ -50,7 +50,7 @@ export function TargetTrackSelect({
         )
       }
       wrapperClassName={wrapperClassName}
-      className={`!h-6 !pl-2.5 !pr-6 !text-2xs font-medium ${
+      className={`!min-h-6 !py-0.5 !pl-2.5 !pr-6 !text-2xs leading-tight font-medium ${
         isExplicit
           ? "!border-amarelo-ideias/55 !bg-amarelo-ideias/12 !text-amarelo-ideias hover:!border-amarelo-ideias/80"
           : "!bg-void/70 !text-areia/80"

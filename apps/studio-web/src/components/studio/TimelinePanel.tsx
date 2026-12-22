@@ -33,6 +33,7 @@ import {
 } from "../../lib/timelineFormat";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 import {
   DEFAULT_TARGET_TRACKS,
@@ -665,12 +666,12 @@ export const TimelinePanel = memo(function TimelinePanel({
       className="solaris-panel flex min-h-0 flex-col overflow-hidden rounded-xl focus:outline-none"
     >
       {/* Transport Bar */}
-      <div className="solaris-scroll flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-areia/[0.08] px-3">
-        <div className="flex min-w-0 items-center gap-1.5">
+      <FluidBar size="panel" className="border-b border-areia/[0.08] px-3">
+        <FluidBarGroup className="gap-x-1.5 gap-y-1.5">
           <button
             type="button"
             onClick={() => onSeek(0)}
-            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            className="solaris-target-24 grid min-h-6 min-w-6 place-items-center rounded-full border border-border-control text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Jump to start"
             title="Jump to start"
           >
@@ -679,7 +680,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           <button
             type="button"
             onClick={() => onSeek(Math.max(0, playheadStore.getTime() - 1))}
-            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            className="solaris-target-24 grid min-h-6 min-w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Step back 1 second"
             title="Step back 1s"
           >
@@ -688,7 +689,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           <button
             type="button"
             onClick={onTogglePlay}
-            className="grid h-7 w-7 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_0_14px_-2px_rgba(240,90,0,0.7)] transition-transform hover:scale-105 active:scale-95 motion-reduce:transition-none"
+            className="solaris-target-24 grid h-7 w-7 shrink-0 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_0_14px_-2px_rgba(240,90,0,0.7)] transition-transform hover:scale-105 active:scale-95 motion-reduce:transition-none"
             aria-label={isPlaying ? "Pause" : "Play"}
             title={isPlaying ? "Pause (Space)" : "Play (Space)"}
           >
@@ -701,14 +702,14 @@ export const TimelinePanel = memo(function TimelinePanel({
           <button
             type="button"
             onClick={() => onSeek(Math.min(timelineSpan, playheadStore.getTime() + 1))}
-            className="grid h-6 w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            className="solaris-target-24 grid min-h-6 min-w-6 place-items-center rounded-full border border-border-control text-areia/65 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
             aria-label="Step forward 1 second"
             title="Step forward 1s"
           >
             <ChevronRight className="h-3 w-3" />
           </button>
 
-          <div className="ml-2 flex items-baseline gap-1.5">
+          <div className="ml-1 flex flex-wrap items-baseline gap-1.5">
             <PlayheadTimecode playheadStore={playheadStore} fps={safeFps} />
             <span className="tabular-nums text-caption text-text-muted">
               / {formatTimecode(timelineSpan, safeFps)}
@@ -716,7 +717,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           </div>
 
           {onTargetTrackChange && (
-            <div className="ml-2 flex items-center border-l border-areia/12 pl-2">
+            <div className="ml-1 flex max-w-full items-center border-l border-areia/12 pl-2">
               <TargetTrackSelect
                 tracks={tracks}
                 group={activeTargetGroup}
@@ -727,9 +728,9 @@ export const TimelinePanel = memo(function TimelinePanel({
           )}
 
           {selectedClipIds.length > 0 && (
-            <div className="ml-2.5 flex items-center gap-1 border-l border-areia/12 pl-2.5">
+            <div className="ml-1.5 flex flex-wrap items-center gap-1 border-l border-areia/12 pl-2">
               {selectedClipIds.length > 1 && (
-                <span className="tabular-nums mr-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/15 px-2 py-0.5 text-2xs font-medium text-amarelo-ideias">
+                <span className="tabular-nums mr-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/15 px-2 py-0.5 text-2xs leading-tight font-medium text-amarelo-ideias">
                   {selectedClipIds.length} selected
                 </span>
               )}
@@ -737,10 +738,10 @@ export const TimelinePanel = memo(function TimelinePanel({
                 <button
                   type="button"
                   onClick={onSplitSelected}
-                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-2xs text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
+                  className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-0.5 text-2xs leading-tight text-areia/85 transition-colors hover:border-laranja-criacao/50 hover:bg-accent motion-reduce:transition-none"
                   title={`Split selected clip(s) at playhead (${singleKeyShortcuts ? "S or Ctrl/Cmd+Shift+S" : "Ctrl/Cmd+Shift+S"})`}
                 >
-                  <Scissors className="h-3 w-3 text-laranja-criacao" />
+                  <Scissors className="h-3 w-3 shrink-0 text-laranja-criacao" />
                   <span>Split</span>
                 </button>
               )}
@@ -748,30 +749,30 @@ export const TimelinePanel = memo(function TimelinePanel({
                 <button
                   type="button"
                   onClick={onDeleteSelected}
-                  className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-2xs text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
+                  className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-0.5 text-2xs leading-tight text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
                   title="Delete selected clip(s) (Delete)"
                 >
-                  <Trash2 className="h-3 w-3 text-vermelho-foco" />
+                  <Trash2 className="h-3 w-3 shrink-0 text-vermelho-foco" />
                   <span>Delete</span>
                 </button>
               )}
             </div>
           )}
-        </div>
+        </FluidBarGroup>
 
-        <div className="flex shrink-0 items-center gap-2 text-caption text-areia/60">
+        <FluidBarGroup className="gap-x-2 gap-y-1.5 text-caption text-areia/60">
           <button
             type="button"
             onClick={() => setSnapEnabled((v) => !v)}
             aria-pressed={snapEnabled}
             title={snapEnabled ? "Snapping enabled (0.1s grid)" : "Snapping disabled"}
-            className={`flex h-6 items-center gap-1 rounded-full border px-2 text-2xs font-medium transition-colors motion-reduce:transition-none ${
+            className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
               snapEnabled
                 ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
                 : "border-border-control bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
             }`}
           >
-            <Magnet className="h-3 w-3" />
+            <Magnet className="h-3 w-3 shrink-0" />
             <span className="hidden sm:inline">Snap</span>
           </button>
 
@@ -786,7 +787,7 @@ export const TimelinePanel = memo(function TimelinePanel({
             >
               <ZoomOut className="h-3 w-3" />
             </CompactIconButton>
-            <span className="tabular-nums w-8 text-center text-2xs text-areia/85">
+            <span className="tabular-nums min-w-[2rem] px-0.5 text-center text-2xs text-areia/85">
               {zoom.toFixed(1)}×
             </span>
             <CompactIconButton
@@ -816,9 +817,9 @@ export const TimelinePanel = memo(function TimelinePanel({
               onClick={onCycleHeight}
               aria-label={`Timeline height: ${heightPresetLabel ?? "Standard"}. Click to cycle preset`}
               title="Cycle timeline height (Compact, Standard, Tall)"
-              className="flex h-6 items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-2 text-2xs font-medium text-areia/75 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-2 py-0.5 text-2xs leading-tight font-medium text-areia/75 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
             >
-              <ChevronsUpDown className="h-3 w-3 text-areia/60" />
+              <ChevronsUpDown className="h-3 w-3 shrink-0 text-areia/60" />
               <span>{heightPresetLabel ?? "Height"}</span>
             </button>
           )}
@@ -830,7 +831,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                 onClick={() => panTimeline(-1)}
                 aria-label="Pan timeline left"
                 title="Pan timeline left"
-                className="grid h-6 w-6 place-items-center border-r border-areia/10 text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+                className="solaris-target-24 grid min-h-6 min-w-6 place-items-center border-r border-areia/10 text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
               >
                 <ChevronLeft className="h-3 w-3" />
               </button>
@@ -839,7 +840,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                 onClick={() => panTimeline(1)}
                 aria-label="Pan timeline right"
                 title="Pan timeline right"
-                className="grid h-6 w-6 place-items-center text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+                className="solaris-target-24 grid min-h-6 min-w-6 place-items-center text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
               >
                 <ChevronRight className="h-3 w-3" />
               </button>
@@ -861,18 +862,18 @@ export const TimelinePanel = memo(function TimelinePanel({
                   ? "Single-key S split enabled (off by default). Ctrl/Cmd+Shift+S also splits. Click to disable single-key S."
                   : "Single-key S split is off by default (use Ctrl/Cmd+Shift+S to split). Click to enable single-key S."
               }
-              className={`flex h-6 items-center gap-1 rounded-full border px-2 text-2xs font-medium transition-colors motion-reduce:transition-none ${
+              className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
                 singleKeyShortcuts
                   ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
                   : "border-areia/12 bg-void/65 text-areia/70 hover:bg-accent hover:text-areia"
               }`}
             >
-              <Keyboard className="h-3 w-3" />
+              <Keyboard className="h-3 w-3 shrink-0" />
               <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "⌘⇧S"}</span>
             </button>
           )}
-        </div>
-      </div>
+        </FluidBarGroup>
+      </FluidBar>
 
       {/* Polite live region for keyboard timeline edits */}
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
@@ -910,18 +911,18 @@ export const TimelinePanel = memo(function TimelinePanel({
           }
         }}
         onDrop={() => setDraggingPayload(null)}
-        className={`relative flex min-h-0 flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-44 scroll-pt-6 ${
+        className={`relative flex min-h-0 flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-48 scroll-pt-6 ${
           zoom > 1 ? "overflow-x-auto" : "overflow-x-hidden"
         }`}
       >
         {/* Timecode Ruler */}
-        <div className="sticky top-0 z-20 flex h-6 shrink-0 items-stretch bg-void/95 backdrop-blur-sm">
-          <div className="sticky left-0 z-30 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 bg-void/95 px-2.5 text-2xs font-medium uppercase tracking-[0.12em] text-areia/50 backdrop-blur-sm">
+        <div className="sticky top-0 z-20 flex min-h-6 shrink-0 items-stretch bg-void/95 backdrop-blur-sm">
+          <div className="sticky left-0 z-30 flex w-48 shrink-0 flex-wrap items-center justify-between gap-1 border-r border-areia/10 bg-void/95 px-2.5 py-0.5 text-2xs font-medium uppercase tracking-[0.12em] text-areia/50 backdrop-blur-sm">
             <h2>Tracks</h2>
             <button
               type="button"
               onClick={() => setShowAllTracks((v) => !v)}
-              className="tabular-nums rounded-full border border-border-control bg-carbono/80 px-2 py-0.5 text-3xs font-semibold tracking-normal text-areia/70 transition-colors hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              className="solaris-target-24 tabular-nums inline-flex min-h-6 items-center justify-center rounded-full border border-border-control bg-carbono/80 px-2 py-0.5 text-3xs leading-tight font-semibold tracking-normal text-areia/70 transition-colors hover:border-laranja-criacao/40 hover:bg-accent hover:text-areia motion-reduce:transition-none"
               title={
                 showAllTracks
                   ? "Show only active tracks"
@@ -1073,7 +1074,7 @@ export const TimelinePanel = memo(function TimelinePanel({
             >
               {/* Track Header */}
               <div
-                className={`sticky left-0 z-20 flex w-44 shrink-0 items-center justify-between border-r border-areia/10 pr-1.5 pl-0 backdrop-blur-sm ${
+                className={`sticky left-0 z-20 flex w-48 shrink-0 items-center justify-between gap-1 border-r border-areia/10 py-0.5 pr-1.5 pl-0 backdrop-blur-sm ${
                   isActiveTargetTrack ? "bg-carbono/95" : "bg-void/95"
                 }`}
               >
@@ -1082,15 +1083,15 @@ export const TimelinePanel = memo(function TimelinePanel({
                   title={`${track.code} ${track.name} · ${track.subtitle}`}
                 >
                   <span
-                    className={`w-[3px] self-stretch ${
+                    className={`w-[3px] shrink-0 self-stretch ${
                       isActiveTargetTrack
                         ? "bg-amarelo-ideias opacity-100"
                         : `${isPopulated ? "opacity-100" : "opacity-45"} ${getTrackStripColor(track)}`
                     }`}
                   />
-                  <div className="flex min-w-0 items-center gap-1">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1">
                     <span
-                      className={`truncate text-2xs font-semibold tracking-[0.08em] ${
+                      className={`text-2xs leading-tight font-semibold tracking-[0.08em] break-words ${
                         isActiveTargetTrack
                           ? "text-amarelo-ideias"
                           : isPopulated
@@ -1381,7 +1382,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                           colorClass={getTrackWaveformColor(track)}
                         />
                       )}
-                      <span className="relative truncate font-medium leading-none">
+                      <span className="relative min-w-0 font-medium leading-tight break-words">
                         {clip.label}
                       </span>{" "}
                       <span className="relative tabular-nums shrink-0 text-3xs leading-none text-areia/55">
