@@ -36,8 +36,11 @@ import { createLogStore, type LogStore } from "./lib/logStore";
 import {
   applyProjectDelta,
   toLightweightStudioEvent,
-  type LightweightStudioEvent,
 } from "./lib/projectDelta";
+import {
+  createStudioEventStore,
+  type StudioEventStore,
+} from "./lib/studioEventStore";
 
 const StudioWorkspace = lazy(() => import("./components/studio/StudioWorkspace"));
 
@@ -82,7 +85,11 @@ export function App() {
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [draftProject, setDraftProject] = useState<Project | null>(null);
   const [draftUploading, setDraftUploading] = useState(false);
-  const [events, setEvents] = useState<LightweightStudioEvent[]>([]);
+  const studioEventStoreRef = useRef<StudioEventStore | null>(null);
+  if (!studioEventStoreRef.current) {
+    studioEventStoreRef.current = createStudioEventStore();
+  }
+  const studioEventStore = studioEventStoreRef.current;
   const logStoreRef = useRef<LogStore | null>(null);
   if (!logStoreRef.current) {
     logStoreRef.current = createLogStore();
@@ -403,7 +410,7 @@ export function App() {
         if (!active || activeProjectIdRef.current !== pid) return;
         const lightEvent = toLightweightStudioEvent(envelope);
         if (lightEvent) {
-          setEvents((prev) => [...prev.slice(-119), lightEvent]);
+          studioEventStore.push(lightEvent);
         }
         if (envelope.payload.event === "op_committed") {
           const { project, needsResync } = applyProjectDelta(
@@ -504,7 +511,7 @@ export function App() {
       active = false;
       unsubscribe();
     };
-  }, [client, activeProject?.id, applyProjectIfNewer, applyExportJobIfNewer, applySwarmRunIfNewer, logStore]);
+  }, [client, activeProject?.id, applyProjectIfNewer, applyExportJobIfNewer, applySwarmRunIfNewer, logStore, studioEventStore]);
 
   const clearDraftState = useCallback(() => {
     setDraftProject(null);
@@ -514,14 +521,14 @@ export function App() {
   }, []);
 
   const resetProjectSessionState = useCallback(() => {
-    setEvents([]);
+    studioEventStore.clear();
     logStore.clear();
     setExportJob(null);
     setActiveSwarmRun(null);
     setSwarmStartError(null);
     setQaReport(null);
     setExternalPlayheadSeek(null);
-  }, [logStore]);
+  }, [logStore, studioEventStore]);
 
   const activateProject = useCallback(
     (project: Project, options?: { syncBrandPlaybook?: boolean }) => {
@@ -604,12 +611,13 @@ export function App() {
     projectSwitchSeqRef.current += 1;
     activeProjectIdRef.current = null;
     activeProjectRef.current = null;
+    studioEventStore.clear();
     setActiveProject(null);
     setExportJob(null);
     setActiveSwarmRun(null);
     setQaReport(null);
     setSwarmStartError(null);
-  }, []);
+  }, [studioEventStore]);
 
   const handleOpenBrandDrawer = useCallback(() => {
     setBrandDrawerOpen(true);
@@ -929,7 +937,7 @@ export function App() {
             project={activeProject}
             projects={recentProjects}
             activeBrand={activeBrand}
-            events={events}
+            studioEventStore={studioEventStore}
             logStore={logStore}
             onClearLogs={handleClearLogs}
             wsConnected={wsConnected}
