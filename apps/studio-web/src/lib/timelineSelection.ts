@@ -43,6 +43,48 @@ export function rangeSelection(
   return order.slice(Math.min(anchor, target), Math.max(anchor, target) + 1);
 }
 
+export interface ResolveClipClickSelectionInput {
+  selectedIds: readonly string[];
+  clipId: string;
+  order: readonly string[];
+  anchorId: string | null;
+  shiftKey?: boolean;
+  toggleKey?: boolean;
+  multiSelectMode?: boolean;
+}
+
+export interface ClipSelectionResult {
+  ids: string[];
+  anchorId: string | null;
+}
+
+export function resolveClipClickSelection({
+  selectedIds,
+  clipId,
+  order,
+  anchorId,
+  shiftKey = false,
+  toggleKey = false,
+  multiSelectMode = false,
+}: ResolveClipClickSelectionInput): ClipSelectionResult {
+  if (shiftKey) {
+    const anchor = anchorId ?? selectedIds[0] ?? clipId;
+    const next = rangeSelection(order, anchor, clipId);
+    return { ids: next, anchorId: next.length > 0 ? anchor : null };
+  }
+  if (toggleKey || multiSelectMode) {
+    const next = toggleSelection(selectedIds, clipId);
+    const nextAnchor =
+      next.length > 0
+        ? next.includes(clipId)
+          ? clipId
+          : next[next.length - 1]
+        : null;
+    return { ids: next, anchorId: nextAnchor };
+  }
+  return { ids: [clipId], anchorId: clipId };
+}
+
 export function marqueeHits(rects: readonly MarqueeRect[], box: MarqueeBox): string[] {
   const left = Math.min(box.x, box.x + box.width);
   const right = Math.max(box.x, box.x + box.width);

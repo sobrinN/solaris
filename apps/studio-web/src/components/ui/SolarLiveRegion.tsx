@@ -14,6 +14,7 @@ import {
 import {
   LiveAnnouncerController,
   LiveSinkRegistry,
+  type DebouncedAnnouncementOptions,
   type LiveAnnouncementSink,
   type LivePoliteness,
   type ProgressAnnouncementOptions,
@@ -21,6 +22,12 @@ import {
 
 export interface LiveAnnouncerContextValue {
   announce: (message: string, politeness?: LivePoliteness) => void;
+  announceDebounced: (
+    key: string,
+    message: string,
+    options?: DebouncedAnnouncementOptions,
+  ) => void;
+  cancelDebounced: (key?: string) => void;
   announceProgress: (
     key: string,
     percent: number,
@@ -32,6 +39,8 @@ export interface LiveAnnouncerContextValue {
 
 const NOOP_ANNOUNCER: LiveAnnouncerContextValue = {
   announce: () => {},
+  announceDebounced: () => {},
+  cancelDebounced: () => {},
   announceProgress: () => {},
   resetProgress: () => {},
 };
@@ -217,6 +226,31 @@ export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
     [commitAnnouncement],
   );
 
+  const announceDebounced = useCallback(
+    (key: string, message: string, options?: DebouncedAnnouncementOptions) => {
+      controllerRef.current?.announceDebounced(
+        key,
+        message,
+        (event) => {
+          commitAnnouncement(event.politeness, event.message);
+        },
+        options,
+      );
+    },
+    [commitAnnouncement],
+  );
+
+  const cancelDebounced = useCallback((key?: string) => {
+    controllerRef.current?.cancelDebounced(key);
+  }, []);
+
+  useEffect(() => {
+    const controller = controllerRef.current;
+    return () => {
+      controller?.cancelDebounced();
+    };
+  }, []);
+
   const announceProgress = useCallback(
     (
       key: string,
@@ -237,8 +271,8 @@ export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<LiveAnnouncerContextValue>(
-    () => ({ announce, announceProgress, resetProgress }),
-    [announce, announceProgress, resetProgress],
+    () => ({ announce, announceDebounced, cancelDebounced, announceProgress, resetProgress }),
+    [announce, announceDebounced, cancelDebounced, announceProgress, resetProgress],
   );
 
   const registryValue = useMemo<LiveSinkRegistryContextValue>(
