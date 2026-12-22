@@ -38,6 +38,7 @@ import {
   toLightweightStudioEvent,
   type LightweightStudioEvent,
 } from "./lib/projectDelta";
+import { useViewTransitionFocus } from "./lib/useViewTransitionFocus";
 
 const StudioWorkspace = lazy(() => import("./components/studio/StudioWorkspace"));
 
@@ -618,6 +619,12 @@ export function App() {
   const handleOpenAiSettings = useCallback(() => {
     setAiSettingsOpen(true);
   }, []);
+
+  useViewTransitionFocus(
+    activeProject ? "studio" : "chat",
+    activeProject ? "studio-main-content" : "pre-editor-main-content",
+    { disabled: !client || authRequired || brandDrawerOpen || aiSettingsOpen },
+  );
 
   if (!client) {
     return (

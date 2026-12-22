@@ -27,6 +27,7 @@ import { REFINEMENT_CHIPS } from "../../lib/refinementChips";
 import { resolveSwarmProgress } from "../../lib/swarmProgress";
 import type { PlayheadStore } from "../../lib/playheadStore";
 import type { SelectedClip } from "../../lib/timelineSelection";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
@@ -174,6 +175,8 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const recordedRunIdRef = useRef<string | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const contextPillRemoveRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -556,7 +559,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
             {/* Context Pills (selected clips) */}
             {activeContextClips.length > 0 && (
               <div className="flex flex-wrap items-center gap-1">
-                {activeContextClips.map(({ clip }) => (
+                {activeContextClips.map(({ clip }, index) => (
                   <span
                     key={clip.id}
                     className="inline-flex max-w-[164px] items-center gap-0.5 rounded-full border border-amarelo-ideias/35 bg-amarelo-ideias/10 py-0 pr-0.5 pl-2 text-2xs text-areia"
@@ -565,9 +568,30 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                       {clip.label}
                     </span>
                     <CompactIconButton
+                      ref={(el) => {
+                        if (el) {
+                          contextPillRemoveRefs.current.set(clip.id, el);
+                        } else {
+                          contextPillRemoveRefs.current.delete(clip.id);
+                        }
+                      }}
                       shape="pill"
                       aria-label={`Remove ${clip.label} from prompt context`}
-                      onClick={() => {
+                      onClick={(e) => {
+                        const nextClipId = activeContextClips[index + 1]?.clip.id ?? null;
+                        const prevClipId = activeContextClips[index - 1]?.clip.id ?? null;
+                        scheduleFocusHandoff(
+                          [
+                            nextClipId
+                              ? () => contextPillRemoveRefs.current.get(nextClipId)
+                              : null,
+                            prevClipId
+                              ? () => contextPillRemoveRefs.current.get(prevClipId)
+                              : null,
+                            () => composerRef.current,
+                          ],
+                          { removedControl: e.currentTarget },
+                        );
                         setOmittedClipIds((prev) => [...prev, clip.id]);
                         onRemoveSelectedClip?.(clip.id);
                       }}

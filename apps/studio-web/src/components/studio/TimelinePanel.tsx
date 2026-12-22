@@ -33,6 +33,7 @@ import {
 } from "../../lib/timelineFormat";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 import {
   DEFAULT_TARGET_TRACKS,
@@ -262,6 +263,10 @@ export const TimelinePanel = memo(function TimelinePanel({
   const marqueeClipRectsRef = useRef<MarqueeRect[]>([]);
   const lastMarqueeSelectionRef = useRef<string[]>(selectedClipIds);
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
+  const snapButtonRef = useRef<HTMLButtonElement | null>(null);
+  const zoomOutButtonRef = useRef<HTMLButtonElement | null>(null);
+  const zoomInButtonRef = useRef<HTMLButtonElement | null>(null);
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const [dropHoverTrackId, setDropHoverTrackId] = useState<string | null>(null);
   const [emptyDropHover, setEmptyDropHover] = useState(false);
   const [showAllTracks, setShowAllTracks] = useState(true);
@@ -397,6 +402,12 @@ export const TimelinePanel = memo(function TimelinePanel({
   };
 
   const resetZoomFit = () => {
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    scheduleFocusHandoff(
+      [() => zoomInButtonRef.current, () => snapButtonRef.current],
+      { removedControl },
+    );
     setZoom(1);
     if (tracksContainerRef.current) {
       tracksContainerRef.current.scrollLeft = 0;
@@ -761,6 +772,7 @@ export const TimelinePanel = memo(function TimelinePanel({
 
         <div className="flex shrink-0 items-center gap-2 text-caption text-areia/60">
           <button
+            ref={snapButtonRef}
             type="button"
             onClick={() => setSnapEnabled((v) => !v)}
             aria-pressed={snapEnabled}
@@ -777,8 +789,18 @@ export const TimelinePanel = memo(function TimelinePanel({
 
           <div className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/65 px-0.5 py-0">
             <CompactIconButton
+              ref={zoomOutButtonRef}
               shape="pill"
-              onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+              onClick={() => {
+                const nextZoom = Math.max(1, Number((zoom - 0.5).toFixed(1)));
+                if (nextZoom <= 1) {
+                  scheduleFocusHandoff(
+                    [() => zoomInButtonRef.current, () => snapButtonRef.current],
+                    { removedControl: zoomOutButtonRef.current },
+                  );
+                }
+                setZoom(nextZoom);
+              }}
               disabled={zoom <= 1}
               className="text-areia/75 hover:bg-accent hover:text-areia disabled:opacity-35"
               aria-label="Zoom out timeline"
@@ -790,8 +812,18 @@ export const TimelinePanel = memo(function TimelinePanel({
               {zoom.toFixed(1)}×
             </span>
             <CompactIconButton
+              ref={zoomInButtonRef}
               shape="pill"
-              onClick={() => setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(1))))}
+              onClick={() => {
+                const nextZoom = Math.min(4, Number((zoom + 0.5).toFixed(1)));
+                if (nextZoom >= 4) {
+                  scheduleFocusHandoff(
+                    [() => zoomOutButtonRef.current, () => snapButtonRef.current],
+                    { removedControl: zoomInButtonRef.current },
+                  );
+                }
+                setZoom(nextZoom);
+              }}
               disabled={zoom >= 4}
               className="text-areia/75 hover:bg-accent hover:text-areia disabled:opacity-35"
               aria-label="Zoom in timeline"

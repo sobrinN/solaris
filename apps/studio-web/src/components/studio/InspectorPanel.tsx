@@ -869,6 +869,11 @@ export const InspectorPanel = memo(function InspectorPanel({
   const effectiveGrade = useMemo(() => resolveEffectiveColorGrade(grade), [grade]);
   const activeLookId = useMemo(() => matchingColorLookId(grade), [grade]);
   const inspectorAsideRef = useRef<HTMLElement | null>(null);
+  const transitionKindSelectRef = useRef<HTMLSelectElement | null>(null);
+  const speedRateInputRef = useRef<HTMLInputElement | null>(null);
+  const addFxClipButtonRef = useRef<HTMLButtonElement | null>(null);
+  const masterWheelsGroupRef = useRef<HTMLDivElement | null>(null);
+  const firstLookPresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const { scheduleFocusHandoff, hasPendingHandoff } = useRemovalFocusHandoff();
   const isBatchMode = Boolean(
     selectedClips && selectedClips.length > 1 && onApplyBatchCommand,
@@ -1472,7 +1477,11 @@ export const InspectorPanel = memo(function InspectorPanel({
               {trans && (
                 <CompactTabButton
                   shape="rounded"
-                  onClick={() => {
+                  onClick={(e) => {
+                    scheduleFocusHandoff([() => transitionKindSelectRef.current], {
+                      removedControl: e.currentTarget,
+                      deferUntilRemoved: true,
+                    });
                     editingTransDurRef.current = false;
                     setTransitionDurDraft(null);
                     onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, null);
@@ -1486,6 +1495,7 @@ export const InspectorPanel = memo(function InspectorPanel({
             <label className="flex items-center justify-between gap-2 text-2xs">
               <span className="text-areia/60">Kind</span>
               <select
+                ref={transitionKindSelectRef}
                 aria-label="Clip transition in kind"
                 value={trans?.kind ?? ""}
                 onChange={(e) => {
@@ -1594,7 +1604,11 @@ export const InspectorPanel = memo(function InspectorPanel({
               {isSpeedModified && (
                 <CompactTabButton
                   shape="rounded"
-                  onClick={() => {
+                  onClick={(e) => {
+                    scheduleFocusHandoff([() => speedRateInputRef.current], {
+                      removedControl: e.currentTarget,
+                      deferUntilRemoved: true,
+                    });
                     editingSpeedRef.current = false;
                     setSpeedDraft(null);
                     onUpdateClipSpeed(selectedClip.trackId, selectedClip.clip.id, null, null);
@@ -1608,6 +1622,7 @@ export const InspectorPanel = memo(function InspectorPanel({
             <label className="flex items-center gap-2 text-2xs">
               <span className="w-10 text-areia/60">Rate</span>
               <input
+                ref={speedRateInputRef}
                 type="range"
                 aria-label="Clip playback rate"
                 min={0.25}
@@ -1725,7 +1740,20 @@ export const InspectorPanel = memo(function InspectorPanel({
             {isGradeModified && (
               <CompactTabButton
                 shape="rounded"
-                onClick={() => {
+                onClick={(e) => {
+                  scheduleFocusHandoff(
+                    [
+                      () => addFxClipButtonRef.current,
+                      () =>
+                        masterWheelsGroupRef.current?.querySelector<HTMLElement>(
+                          '[role="slider"], [tabindex="0"]',
+                        ) ?? null,
+                    ],
+                    {
+                      removedControl: e.currentTarget,
+                      deferUntilRemoved: true,
+                    },
+                  );
                   const resetGrade: ColorGrade = {
                     ...grade,
                     lift: { r: 0, g: 0, b: 0 },
@@ -1751,6 +1779,7 @@ export const InspectorPanel = memo(function InspectorPanel({
             )}
             {onAddFxGradeClip && (
               <CompactTabButton
+                ref={addFxClipButtonRef}
                 onClick={onAddFxGradeClip}
                 title="Add time-ranged FX adjustment clip on track FX"
                 className="gap-0.5 border border-track-fx/45 bg-track-fx/15 px-2 text-3xs font-semibold normal-case tracking-normal text-areia hover:bg-track-fx/30"
@@ -1772,7 +1801,10 @@ export const InspectorPanel = memo(function InspectorPanel({
           </div>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-areia/[0.07] bg-void/70 px-1.5 py-2 text-center">
+        <div
+          ref={masterWheelsGroupRef}
+          className="grid grid-cols-3 gap-1.5 rounded-lg border border-areia/[0.07] bg-void/70 px-1.5 py-2 text-center"
+        >
           <ColorWheelControl
             label="LIFT"
             value={grade.lift}
@@ -1861,7 +1893,11 @@ export const InspectorPanel = memo(function InspectorPanel({
             {grade.look_preset ? (
               <CompactTabButton
                 shape="rounded"
-                onClick={() => {
+                onClick={(e) => {
+                  scheduleFocusHandoff([() => firstLookPresetButtonRef.current], {
+                    removedControl: e.currentTarget,
+                    deferUntilRemoved: true,
+                  });
                   const next = { ...grade, look_preset: null };
                   onPreviewGrade(next);
                   onCommitGrade(next);
@@ -1875,11 +1911,12 @@ export const InspectorPanel = memo(function InspectorPanel({
             )}
           </div>
           <SolarToggleGroup label="Color look presets" className="grid grid-cols-2 gap-1.5">
-            {COLOR_LOOK_PRESETS.map((preset) => {
+            {COLOR_LOOK_PRESETS.map((preset, idx) => {
               const active = activeLookId === preset.id;
               return (
                 <SolarToggleButton
                   key={preset.id}
+                  ref={idx === 0 ? firstLookPresetButtonRef : undefined}
                   active={active}
                   title={preset.description}
                   onClick={() => {
