@@ -34,12 +34,15 @@ pub use frames::{
     resize_rgba_area_bilinear, resolve_active_visual_clip,
 };
 pub use gfx_render::{
-    BrandFontData, BrandFontFace, ClipGfxDomAudit, GfxDomAuditFinding, GfxDomAuditReport,
-    OverlayImageSpec, OverlayRenderProgress, PropInterpolationOptions,
-    audit_project_gfx_via_chromium, audit_single_gfx_clip_via_chromium, build_caption_overlay_html,
-    build_overlay_html, escape_ffconcat_path, interpolate_props, merge_json_props,
-    render_batch_frame_overlays_via_chromium, render_project_overlays_via_chromium_with_progress,
-    suggest_compliant_foreground_color, wcag_contrast_ratio,
+    BrandFontData, BrandFontFace, CdpAuditSessionPool, CdpAuditSessionPoolConfig,
+    CdpAuditSessionPoolStats, ClipGfxDomAudit, DEFAULT_CDP_AUDIT_IDLE_TTL_SECS,
+    DEFAULT_CDP_AUDIT_MAX_REUSE_COUNT, DEFAULT_CDP_AUDIT_POOL_MAX_SESSIONS_CAP, GfxDomAuditFinding,
+    GfxDomAuditReport, MAX_CDP_AUDIT_POOL_SESSIONS, OverlayImageSpec, OverlayRenderProgress,
+    PropInterpolationOptions, audit_project_gfx_via_chromium, audit_single_gfx_clip_via_chromium,
+    build_caption_overlay_html, build_overlay_html, escape_ffconcat_path, interpolate_props,
+    merge_json_props, render_batch_frame_overlays_via_chromium,
+    render_project_overlays_via_chromium_with_progress, suggest_compliant_foreground_color,
+    wcag_contrast_ratio,
 };
 pub use lut::{ParsedCubeLut, parse_cube_file, parse_cube_str};
 pub use probe::{ProbeSummary, parse_ffprobe_json, probe_media};

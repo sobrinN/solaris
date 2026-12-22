@@ -598,7 +598,7 @@ pub fn spawn_media_analysis_task(
         };
         if let Some((project, persist_lock)) = snap1 {
             state_runner
-                .persist_project_with_lock(persist_lock, project)
+                .enqueue_project_persist(persist_lock, project)
                 .await;
         }
 
@@ -671,7 +671,7 @@ pub fn spawn_media_analysis_task(
                 };
                 if let Some((project, persist_lock)) = snap2 {
                     state_runner
-                        .persist_project_with_lock(persist_lock, project)
+                        .enqueue_project_persist(persist_lock, project)
                         .await;
                 }
             }
@@ -2013,5 +2013,341 @@ exit 0
             bounded_proxy_peak < unbounded_proxy_peak,
             "bounded proxy peak ({bounded_proxy_peak}) should be strictly lower than unbounded ({unbounded_proxy_peak})"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bulk_import_coalesces_media_analysis_disk_flushes_and_persists_all_metadata() {
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_project_analysis_coalesce_{}",
+            Uuid::new_v4()
+        ));
+        let tracker = FakeToolchainTracker::new(&dir, "0.02", "0.02");
+        let state = AppState::initialize_with_test_overrides(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            tracker.toolchain.clone(),
+            4,
+            2,
+        )
+        .expect("init state");
+
+        let project = Project::new_default("Coalesced Analysis", AspectPreset::Landscape16x9);
+        let pid = project.id.clone();
+        state
+            .persist_project_locked(Arc::new(project.clone()))
+            .await;
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid.clone(), ProjectEngine::new(project));
+
+        let files_dir = dir.join("uploads").join("coalesce_videos");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let clip_count = 8usize;
+        let mut items = Vec::with_capacity(clip_count);
+        for i in 0..clip_count {
+            let p = files_dir.join(format!("clip_{i:02}.mp4"));
+            std::fs::write(&p, b"fake-mp4-bytes").unwrap();
+            items.push(serde_json::json!({
+                "path": p.to_string_lossy(),
+                "role_hint": "b_roll"
+            }));
+        }
+
+        let flushes_before = state.project_disk_flushes();
+        let mut rx = state.inner.events_tx.subscribe();
+        let app = crate::routes::build_router(state.clone());
+        let body = serde_json::to_string(&serde_json::json!({ "paths": items })).unwrap();
+        let res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{pid}/media/import"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Foreground import must remain synchronously durable (1 flush).
+        let flushes_after_import = state.project_disk_flushes();
+        assert_eq!(
+            flushes_after_import - flushes_before,
+            1,
+            "initial import_media must perform exactly 1 synchronous disk flush"
+        );
+
+        // Wait for all 2*N = 16 fast-probe + proxy OpCommitted events.
+        let mut total_intel_ops = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while total_intel_ops < clip_count * 2 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    let decoded = ev.decode_envelope().expect("decode event");
+                    if let EngineEvent::OpCommitted {
+                        command_kind,
+                        delta,
+                        ..
+                    } = decoded.payload
+                        && command_kind == "update_media_intelligence"
+                        && delta.upserted_media.len() == 1
+                    {
+                        total_intel_ops += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert_eq!(total_intel_ops, clip_count * 2);
+
+        state.flush_project(&pid).await;
+        let bg_flushes = state.project_disk_flushes() - flushes_after_import;
+        assert!(
+            bg_flushes >= 1 && bg_flushes < clip_count as u64,
+            "expected coalesced background project flushes in 1..{clip_count} (baseline without coalescing = {}), got {bg_flushes}",
+            clip_count * 2
+        );
+
+        // Reload from disk and verify all N assets have persisted intelligence and proxy paths.
+        let reloaded =
+            solaris_core_ir::load_project(&state.project_file_path(&pid)).expect("reload project");
+        assert_eq!(reloaded.media_pool.len(), clip_count);
+        for asset in &reloaded.media_pool {
+            assert!(
+                asset.intelligence.analyzed,
+                "asset {} must have persisted fast analysis",
+                asset.id
+            );
+            assert!(
+                asset.intelligence.proxy_path.is_some(),
+                "asset {} must have persisted proxy_path",
+                asset.id
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn brand_upload_coalesces_analysis_disk_flushes_and_persists_all_intelligence() {
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_brand_analysis_coalesce_{}",
+            Uuid::new_v4()
+        ));
+        let tracker = FakeToolchainTracker::new(&dir, "0.02", "0.02");
+        let state = AppState::initialize_with_test_overrides(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            tracker.toolchain.clone(),
+            4,
+            2,
+        )
+        .expect("init state");
+
+        let app = crate::routes::build_router(state.clone());
+        let boundary = "----SolarisBrandCoalesceBoundary";
+        let clip_count = 6usize;
+        let mut body = String::new();
+        for i in 0..clip_count {
+            body.push_str(&format!(
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"file\"; filename=\"ref_{i:02}.mp4\"\r\n\
+                 Content-Type: video/mp4\r\n\r\n\
+                 fake-brand-video-{i}\r\n"
+            ));
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
+
+        let flushes_before = state.brand_disk_flushes();
+        let res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/solaris-default/media")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Foreground upload must perform exactly 1 synchronous flush.
+        let flushes_after_upload = state.brand_disk_flushes();
+        assert_eq!(
+            flushes_after_upload - flushes_before,
+            1,
+            "initial upload_brand_media must perform exactly 1 synchronous disk flush"
+        );
+
+        // Wait for all 6 background brand analyses to finish in memory.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let analyzed = {
+                let guard = state.inner.brands.read().await;
+                guard.get("solaris-default").map_or(0, |b| {
+                    b.reference_media
+                        .iter()
+                        .filter(|m| m.intelligence.analyzed)
+                        .count()
+                })
+            };
+            if analyzed == clip_count || tokio::time::Instant::now() >= deadline {
+                assert_eq!(analyzed, clip_count, "all brand items must finish analysis");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        state.flush_all_pending_brands().await;
+        let bg_flushes = state.brand_disk_flushes() - flushes_after_upload;
+        assert!(
+            bg_flushes >= 1 && bg_flushes < clip_count as u64,
+            "expected coalesced background brand flushes in 1..{clip_count} (baseline without coalescing = {clip_count}), got {bg_flushes}"
+        );
+
+        // Reload brand JSON from disk and verify all N reference items have persisted intelligence.
+        let raw = std::fs::read_to_string(state.brand_file_path("solaris-default"))
+            .expect("read persisted brand JSON");
+        let reloaded: solaris_core_ir::BrandPlaybook =
+            serde_json::from_str(&raw).expect("parse persisted brand JSON");
+        assert_eq!(reloaded.reference_media.len(), clip_count);
+        for item in &reloaded.reference_media {
+            assert!(
+                item.intelligence.analyzed,
+                "brand reference {} must have persisted intelligence on disk",
+                item.id
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_project_cancels_pending_media_analysis_writes() {
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_delete_cancels_analysis_{}",
+            Uuid::new_v4()
+        ));
+        let tracker = FakeToolchainTracker::new(&dir, "0.02", "0.02");
+        let state = AppState::initialize_with_test_overrides(
+            &ServerConfig {
+                workspace_dir: dir.clone(),
+                ..ServerConfig::default()
+            },
+            tracker.toolchain.clone(),
+            4,
+            2,
+        )
+        .expect("init state");
+
+        let project = Project::new_default("Delete Pending Analysis", AspectPreset::Landscape16x9);
+        let pid = project.id.clone();
+        state
+            .persist_project_locked(Arc::new(project.clone()))
+            .await;
+        state
+            .inner
+            .projects
+            .write()
+            .await
+            .insert(pid.clone(), ProjectEngine::new(project));
+
+        let files_dir = dir.join("uploads").join("delete_videos");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let mut items = Vec::new();
+        for i in 0..4 {
+            let p = files_dir.join(format!("clip_{i:02}.mp4"));
+            std::fs::write(&p, b"fake-mp4-bytes").unwrap();
+            items.push(serde_json::json!({
+                "path": p.to_string_lossy(),
+                "role_hint": "b_roll"
+            }));
+        }
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let app = crate::routes::build_router(state.clone());
+        let body = serde_json::to_string(&serde_json::json!({ "paths": items })).unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/projects/{pid}/media/import"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Wait for at least one analysis OpCommitted event so a debounced save is pending.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_analysis = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+                && let Ok(decoded) = ev.decode_envelope()
+                && let EngineEvent::OpCommitted { command_kind, .. } = decoded.payload
+                && command_kind == "update_media_intelligence"
+            {
+                saw_analysis = true;
+                break;
+            }
+        }
+        assert!(
+            saw_analysis,
+            "expected at least one analysis update before delete"
+        );
+
+        // Delete the project while analysis saves are pending/in-flight.
+        let del_res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/projects/{pid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+        assert!(!state.project_file_path(&pid).exists());
+
+        // Wait past debounce window and confirm deleted project file is never recreated.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            !state.project_file_path(&pid).exists(),
+            "pending media analysis writes must not recreate deleted project file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

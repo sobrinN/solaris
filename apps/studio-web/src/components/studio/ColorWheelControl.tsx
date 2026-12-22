@@ -149,7 +149,7 @@ export function ColorWheelControl({
       aria-label={`${label} color wheel`}
       className="flex min-w-0 flex-col items-center gap-1.5"
     >
-      <div className="flex w-full items-center justify-between gap-1 px-0.5">
+      <div className="flex w-full flex-wrap items-center justify-between gap-1 px-0.5">
         <span className="text-3xs font-semibold tracking-[0.14em] text-areia/70">
           {label}
         </span>
