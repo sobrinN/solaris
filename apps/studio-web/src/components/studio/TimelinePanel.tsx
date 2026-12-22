@@ -4,6 +4,7 @@ import {
   ChevronRight,
   ChevronsUpDown,
   Keyboard,
+  ListChecks,
   Lock,
   Magnet,
   Pause,
@@ -33,6 +34,7 @@ import {
 } from "../../lib/timelineFormat";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 import {
   DEFAULT_TARGET_TRACKS,
@@ -49,9 +51,9 @@ import {
 import {
   clampGroupDelta,
   computeNextMarqueeSelection,
-  rangeSelection,
+  countOf,
+  resolveClipClickSelection,
   snapshotMarqueeClipRects,
-  toggleSelection,
   type MarqueeRect,
 } from "../../lib/timelineSelection";
 import { buildWaveformPath, sliceWaveformPeaks } from "../../lib/timelineWaveform";
@@ -255,6 +257,7 @@ export const TimelinePanel = memo(function TimelinePanel({
 }: TimelinePanelProps) {
   const [zoom, setZoom] = useState(1);
   const [snapEnabled, setSnapEnabled] = useState(true);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [dragPreview, setDragPreview] = useState<ClipDragPreview | null>(null);
   const dragPreviewRef = useRef<ClipDragPreview | null>(null);
   const [marquee, setMarquee] = useState<MarqueeDraft | null>(null);
@@ -409,18 +412,23 @@ export const TimelinePanel = memo(function TimelinePanel({
   ) => {
     e.stopPropagation();
     const isToggle = e.metaKey || e.ctrlKey;
-    if (e.shiftKey) {
-      const anchor = selectionAnchorId ?? selectedClipIds[0] ?? clipId;
-      const next = rangeSelection(timelineClipOrder, anchor, clipId);
-      onSelectionChange(next, anchor);
-      return;
+    const result = resolveClipClickSelection({
+      selectedIds: selectedClipIds,
+      clipId,
+      order: timelineClipOrder,
+      anchorId: selectionAnchorId,
+      shiftKey: e.shiftKey,
+      toggleKey: isToggle,
+      multiSelectMode,
+    });
+    onSelectionChange(result.ids, result.anchorId);
+    if (multiSelectMode || isToggle || e.shiftKey) {
+      announcePolite(
+        result.ids.length === 0
+          ? "Selection cleared."
+          : `${countOf(result.ids.length, "clip")} selected.`,
+      );
     }
-    if (isToggle) {
-      const next = toggleSelection(selectedClipIds, clipId);
-      onSelectionChange(next, next.length > 0 ? clipId : null);
-      return;
-    }
-    onSelectionChange([clipId], clipId);
   };
 
   const beginClipDrag = (
@@ -430,8 +438,8 @@ export const TimelinePanel = memo(function TimelinePanel({
     mode: "move" | "trim-left" | "trim-right",
   ) => {
     if (e.button !== 0) return;
-    // Let modifier clicks select without starting a drag
-    if (mode === "move" && (e.metaKey || e.ctrlKey || e.shiftKey)) {
+    // Let modifier clicks or multi-select mode select without starting a drag
+    if (mode === "move" && (multiSelectMode || e.metaKey || e.ctrlKey || e.shiftKey)) {
       e.stopPropagation();
       return;
     }
@@ -605,7 +613,7 @@ export const TimelinePanel = memo(function TimelinePanel({
       originY: y,
       curX: x,
       curY: y,
-      additive: e.shiftKey,
+      additive: e.shiftKey || multiSelectMode,
       baseIds: selectedClipIds,
       active: false,
     };
@@ -755,11 +763,51 @@ export const TimelinePanel = memo(function TimelinePanel({
                   <span>Delete</span>
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectionChange([], null);
+                  announcePolite("Selection cleared.");
+                }}
+                aria-label="Clear selection"
+                title="Clear selection (Escape)"
+                className="flex h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 text-2xs text-areia/75 transition-colors hover:border-areia/35 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              >
+                <span>Clear</span>
+              </button>
             </div>
           )}
         </div>
 
         <div className="flex shrink-0 items-center gap-2 text-caption text-areia/60">
+          <SolarToggleButton
+            mode="pressed"
+            active={multiSelectMode}
+            onClick={() => {
+              const next = !multiSelectMode;
+              setMultiSelectMode(next);
+              announcePolite(
+                next
+                  ? "Multi-select mode on. Click clips to add or remove them from selection."
+                  : "Multi-select mode off.",
+              );
+            }}
+            aria-label="Multi-select"
+            title={
+              multiSelectMode
+                ? "Multi-select mode on — click clips to toggle selection (click to exit before dragging clips)"
+                : "Multi-select mode — click multiple clips without dragging or holding modifier keys"
+            }
+            className={`flex h-6 items-center gap-1 rounded-full border px-2 text-2xs font-medium transition-colors motion-reduce:transition-none ${
+              multiSelectMode
+                ? "border-amarelo-ideias/40 bg-amarelo-ideias/12 text-amarelo-ideias"
+                : "border-border-control bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
+            }`}
+          >
+            <ListChecks className="h-3 w-3" />
+            <span className="hidden sm:inline">Multi-select</span>
+          </SolarToggleButton>
+
           <button
             type="button"
             onClick={() => setSnapEnabled((v) => !v)}
@@ -1292,12 +1340,12 @@ export const TimelinePanel = memo(function TimelinePanel({
                         if (e.key === "Enter") {
                           e.preventDefault();
                           e.stopPropagation();
-                          if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                          if (e.shiftKey || e.metaKey || e.ctrlKey || multiSelectMode) {
                             handleClipClick(e, clip.id);
                           } else if (selected && selectedClipIds.length === 1) {
                             onSelectionChange([], null);
                           } else {
-                            onSelectionChange([clip.id], clip.id);
+                            handleClipClick(e, clip.id);
                           }
                           return;
                         }
@@ -1333,7 +1381,9 @@ export const TimelinePanel = memo(function TimelinePanel({
                       className={`solaris-focus-inset group absolute top-[1px] bottom-[1px] flex items-center justify-between gap-1.5 overflow-hidden rounded-[5px] border px-2 text-left text-2xs text-areia/95 transition-colors motion-reduce:transition-none ${
                         track.locked
                           ? "cursor-not-allowed opacity-75"
-                          : "cursor-grab active:cursor-grabbing"
+                          : multiSelectMode
+                            ? "cursor-pointer"
+                            : "cursor-grab active:cursor-grabbing"
                       } ${
                         selected
                           ? "border-amarelo-ideias bg-carbono/95 ring-1 ring-laranja-criacao/75 shadow-[0_0_12px_-3px_rgba(247,183,51,0.45)]"
@@ -1351,6 +1401,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                         <div
                           data-trim-handle="left"
                           aria-hidden="true"
+                          onClick={(e) => e.stopPropagation()}
                           onPointerDown={(e) => beginClipDrag(e, track, clip, "trim-left")}
                           onPointerMove={updateClipDrag}
                           onPointerUp={finishClipDrag}
@@ -1365,6 +1416,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                         <div
                           data-trim-handle="right"
                           aria-hidden="true"
+                          onClick={(e) => e.stopPropagation()}
                           onPointerDown={(e) => beginClipDrag(e, track, clip, "trim-right")}
                           onPointerMove={updateClipDrag}
                           onPointerUp={finishClipDrag}
