@@ -17,11 +17,11 @@ interface SolarSelectBaseProps
 export type SolarSelectProps = SolarSelectBaseProps & AccessibleSelectName;
 
 const VARIANT_CLASSES: Record<NonNullable<SolarSelectProps["variant"]>, string> = {
-  pill: "h-9 rounded-full border border-border-control bg-grafite/75 pl-3 pr-7 text-xs text-areia hover:border-areia/50",
+  pill: "solaris-target-24 min-h-9 rounded-full border border-border-control bg-grafite/75 py-1.5 pl-3 pr-7 text-xs leading-snug text-areia hover:border-areia/50",
   field:
-    "h-9 w-full rounded-xl border border-border-control bg-void/75 pl-3 pr-8 text-xs text-areia hover:border-areia/50",
+    "solaris-target-24 min-h-9 w-full rounded-xl border border-border-control bg-void/75 py-1.5 pl-3 pr-8 text-xs leading-snug text-areia hover:border-areia/50",
   ghost:
-    "h-7 rounded-full border border-transparent bg-transparent pl-2 pr-6 text-caption font-medium text-areia hover:bg-areia/[0.06]",
+    "solaris-target-24 min-h-7 rounded-full border border-transparent bg-transparent py-1 pl-2 pr-6 text-caption leading-snug font-medium text-areia hover:bg-areia/[0.06]",
 };
 
 export function SolarSelect({

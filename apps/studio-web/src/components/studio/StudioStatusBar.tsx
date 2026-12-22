@@ -1,5 +1,6 @@
 import { memo } from "react";
 import { formatCompactDuration } from "../../lib/timelineFormat";
+import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 
 interface StudioStatusBarProps {
@@ -26,12 +27,16 @@ export const StudioStatusBar = memo(function StudioStatusBar({
   singleKeyShortcuts = false,
 }: StudioStatusBarProps) {
   return (
-    <footer className="flex h-6 shrink-0 items-center justify-between gap-3 border-t border-areia/[0.08] bg-carbono/90 px-3 text-2xs text-text-muted">
-      <div className="flex min-w-0 items-center gap-2.5">
-        <SolarLiveRegion as="span" variant="status" className="flex items-center gap-1.5">
+    <FluidBar
+      as="footer"
+      size="status"
+      className="border-t border-areia/[0.08] bg-carbono/90 text-2xs leading-tight text-text-muted"
+    >
+      <FluidBarGroup className="gap-x-2.5 gap-y-0.5">
+        <SolarLiveRegion as="span" variant="status" className="inline-flex items-center gap-1.5">
           <span
             aria-hidden="true"
-            className={`h-1.5 w-1.5 rounded-full ${
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
               wsConnected ? "bg-track-a1" : "bg-vermelho-foco"
             }`}
           />
@@ -49,9 +54,9 @@ export const StudioStatusBar = memo(function StudioStatusBar({
         <span className="tabular-nums text-amarelo-ideias/85">
           {formatCompactDuration(totalDurationSec)}
         </span>
-      </div>
+      </FluidBarGroup>
 
-      <div className="hidden items-center gap-3 text-2xs text-text-muted xl:flex">
+      <FluidBarGroup className="hidden gap-x-3 gap-y-0.5 text-2xs text-text-muted xl:flex">
         <span>Space Play</span>
         <span aria-hidden="true">·</span>
         <span>{singleKeyShortcuts ? "S Split" : "⌘⇧S Split"}</span>
@@ -59,9 +64,9 @@ export const StudioStatusBar = memo(function StudioStatusBar({
         <span>⌘Z Undo</span>
         <span aria-hidden="true">·</span>
         <span>Drag Marquee</span>
-      </div>
+      </FluidBarGroup>
 
-      <div className="flex shrink-0 items-center gap-2 tabular-nums text-areia/65">
+      <FluidBarGroup className="gap-x-2 gap-y-0.5 tabular-nums text-areia/65">
         <span>{aspectBadge}</span>
         <span aria-hidden="true" className="text-text-muted">·</span>
         <span>
@@ -69,7 +74,7 @@ export const StudioStatusBar = memo(function StudioStatusBar({
         </span>
         <span aria-hidden="true" className="text-text-muted">·</span>
         <span>{Math.round(fps)} FPS</span>
-      </div>
-    </footer>
+      </FluidBarGroup>
+    </FluidBar>
   );
 });
