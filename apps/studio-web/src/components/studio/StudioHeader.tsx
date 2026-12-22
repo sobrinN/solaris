@@ -177,6 +177,7 @@ export const StudioHeader = memo(function StudioHeader({
 
         <SolarToggleButton
           active={swarmCursorsEnabled}
+          accentTone="orange"
           onClick={onToggleSwarmCursors}
           title={
             wsConnected
@@ -185,7 +186,7 @@ export const StudioHeader = memo(function StudioHeader({
           }
           className={`solaris-target-24 flex min-h-7 items-center gap-2 rounded-full border px-2.5 py-1 text-caption leading-tight transition-colors motion-reduce:transition-none ${
             swarmCursorsEnabled
-              ? "border-laranja-criacao/55 bg-accent text-areia"
+              ? "bg-accent text-areia"
               : "border-border-control bg-void/70 text-areia/75 hover:bg-accent hover:text-areia"
           }`}
         >

@@ -1781,9 +1781,10 @@ export const InspectorPanel = memo(function InspectorPanel({
             {onAddFxGradeClip && (
               <CompactTabButton
                 ref={addFxClipButtonRef}
+                accentTone="fx"
                 onClick={onAddFxGradeClip}
                 title="Add time-ranged FX adjustment clip on track FX"
-                className="gap-0.5 border border-track-fx/45 bg-track-fx/15 px-2 text-3xs font-semibold normal-case tracking-normal text-areia hover:bg-track-fx/30"
+                className="gap-0.5 bg-track-fx/15 px-2 text-3xs font-semibold normal-case tracking-normal text-areia hover:bg-track-fx/30"
               >
                 <Plus className="h-2.5 w-2.5 shrink-0" />
                 <span>FX Clip</span>
