@@ -18,6 +18,8 @@ import {
   lockedClipCount,
   type SelectedClip,
 } from "../../lib/timelineSelection";
+import { CompactIconButton } from "../ui/CompactIconButton";
+import { SolarButton } from "../ui/SolarButton";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 interface BatchInspectorProps {
@@ -106,15 +108,16 @@ export function BatchInspector({
             {summary.trackCount === 1 ? "track" : "tracks"} · {summary.durationSec.toFixed(1)}s
           </span>
         </div>
-        <button
-          type="button"
+        <CompactIconButton
+          shape="pill"
+          outlined
           onClick={onClearSelection}
           aria-label="Clear selection"
           title="Clear selection (Escape)"
-          className="grid h-6 w-6 shrink-0 place-items-center rounded-full border border-areia/14 text-areia/70 hover:bg-accent hover:text-areia"
+          className="text-areia/70 hover:bg-accent hover:text-areia"
         >
           <X className="h-3 w-3" />
-        </button>
+        </CompactIconButton>
       </div>
 
       <div className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-2.5">
@@ -135,33 +138,30 @@ export function BatchInspector({
         </div>
         <div className="grid grid-cols-4 gap-1">
           {NUDGE_STEPS.map(({ delta, label }) => (
-            <button
+            <SolarButton
               key={label}
-              type="button"
               onClick={() => dispatchBatch(buildNudgeBatch(selection, delta))}
-              className="tabular-nums rounded-lg border border-areia/14 bg-carbono px-1.5 py-1 text-2xs text-areia/85 transition-colors hover:border-laranja-criacao/55 hover:bg-accent motion-reduce:transition-none"
+              className="tabular-nums rounded-lg bg-carbono px-1.5 py-1 text-2xs text-areia/85 hover:border-laranja-criacao/55 hover:bg-accent"
             >
               {label}
-            </button>
+            </SolarButton>
           ))}
         </div>
         <div className="grid grid-cols-2 gap-1.5 pt-0.5">
-          <button
-            type="button"
+          <SolarButton
             onClick={() => dispatchBatch(buildAlignStartsBatch(selection))}
-            className="flex items-center justify-center gap-1 rounded-lg border border-areia/14 bg-carbono px-2 py-1.5 text-2xs text-areia/85 transition-colors hover:border-amarelo-ideias/55 hover:bg-accent motion-reduce:transition-none"
+            className="flex items-center justify-center gap-1 rounded-lg bg-carbono px-2 py-1.5 text-2xs text-areia/85 hover:border-amarelo-ideias/55 hover:bg-accent"
           >
             <AlignStartVertical className="h-3 w-3 text-amarelo-ideias" />
             <span>Align starts</span>
-          </button>
-          <button
-            type="button"
+          </SolarButton>
+          <SolarButton
             onClick={() => dispatchBatch(buildCloseGapsBatch(selection))}
-            className="flex items-center justify-center gap-1 rounded-lg border border-areia/14 bg-carbono px-2 py-1.5 text-2xs text-areia/85 transition-colors hover:border-laranja-criacao/55 hover:bg-accent motion-reduce:transition-none"
+            className="flex items-center justify-center gap-1 rounded-lg bg-carbono px-2 py-1.5 text-2xs text-areia/85 hover:border-laranja-criacao/55 hover:bg-accent"
           >
             <Minimize2 className="h-3 w-3 text-laranja-criacao" />
             <span>Close gaps</span>
-          </button>
+          </SolarButton>
         </div>
       </div>
 
@@ -347,13 +347,14 @@ export function BatchInspector({
                 <SolarToggleButton
                   key={preset.id}
                   active={active}
+                  outlined
                   onClick={() =>
                     dispatchBatch(buildCaptionStyleBatch(selection, { preset: preset.id }))
                   }
-                  className={`rounded-xl border px-2.5 py-1.5 text-left text-caption transition-colors motion-reduce:transition-none ${
+                  className={`rounded-xl px-2.5 py-1.5 text-left text-caption transition-colors motion-reduce:transition-none ${
                     active
                       ? "border-amarelo-ideias/60 bg-accent text-areia"
-                      : "border-areia/10 bg-carbono/80 text-areia/75 hover:bg-accent"
+                      : "bg-carbono/80 text-areia/75 hover:bg-accent"
                   }`}
                 >
                   {preset.label}

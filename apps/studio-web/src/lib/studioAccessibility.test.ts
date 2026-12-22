@@ -291,3 +291,157 @@ describe("rem typography tokens and static resize-text guard (WCAG 1.4.4)", () =
     );
   });
 });
+
+function parseHexColor(hex: string): [number, number, number] {
+  const normalized = hex.trim().replace(/^#/, "");
+  assert.match(normalized, /^[0-9a-fA-F]{6}$/, `Expected 6-digit hex color, got "${hex}"`);
+  return [
+    Number.parseInt(normalized.slice(0, 2), 16),
+    Number.parseInt(normalized.slice(2, 4), 16),
+    Number.parseInt(normalized.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance(hex: string): number {
+  const channels = parseHexColor(hex).map((channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function contrastRatio(hexA: string, hexB: string): number {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function extractJsxOpeningTags(
+  source: string,
+  tagNames: readonly string[],
+): Array<{ tag: string; startIdx: number; raw: string }> {
+  const results: Array<{ tag: string; startIdx: number; raw: string }> = [];
+  const startRe = new RegExp(`<(${tagNames.join("|")})(?=[\\s/>])`, "g");
+  let match: RegExpExecArray | null;
+  while ((match = startRe.exec(source)) !== null) {
+    const tag = match[1];
+    const startIdx = match.index;
+    let index = match.index + match[0].length;
+    let braceDepth = 0;
+    let quote: string | null = null;
+    while (index < source.length) {
+      const ch = source[index];
+      if (quote) {
+        if (ch === "\\") {
+          index += 2;
+          continue;
+        }
+        if (ch === quote) {
+          quote = null;
+        }
+        index += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        index += 1;
+        continue;
+      }
+      if (ch === "{") {
+        braceDepth += 1;
+        index += 1;
+        continue;
+      }
+      if (ch === "}") {
+        if (braceDepth > 0) braceDepth -= 1;
+        index += 1;
+        continue;
+      }
+      if (ch === ">" && braceDepth === 0) {
+        results.push({ tag, startIdx, raw: source.slice(startIdx, index + 1) });
+        break;
+      }
+      index += 1;
+    }
+  }
+  return results;
+}
+
+describe("control border contrast tokens and static non-text contrast guard (WCAG 1.4.11)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+  it("ensures --color-border-control meets >= 3.0:1 contrast on void, carbono, and grafite", () => {
+    const globalsCssPath = path.join(srcRoot, "styles", "globals.css");
+    const css = fs.readFileSync(globalsCssPath, "utf8");
+    const themeMatch = css.match(/@theme\s*\{([\s\S]*?)\}/);
+    assert.ok(themeMatch, "Expected @theme block in globals.css");
+    const themeBlock = themeMatch[1];
+
+    const readHexToken = (token: string): string => {
+      const tokenMatch = themeBlock.match(new RegExp(`${token}\\s*:\\s*(#[0-9a-fA-F]{6})\\s*;`));
+      assert.ok(tokenMatch, `Expected hex token ${token} inside @theme in globals.css`);
+      return tokenMatch[1];
+    };
+
+    const borderControl = readHexToken("--color-border-control");
+    const darkSurfaces: Array<[string, string]> = [
+      ["--color-void", readHexToken("--color-void")],
+      ["--color-carbono", readHexToken("--color-carbono")],
+      ["--color-grafite", readHexToken("--color-grafite")],
+    ];
+
+    for (const [surfaceToken, surfaceHex] of darkSurfaces) {
+      const ratio = contrastRatio(borderControl, surfaceHex);
+      assert.ok(
+        ratio >= 3.0,
+        `Expected --color-border-control (${borderControl}) to achieve >= 3.0:1 on ${surfaceToken} (${surfaceHex}), got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  });
+
+  it("forbids low-alpha border-areia utilities (< 45%) on interactive button controls in components/", () => {
+    const componentsRoot = path.join(srcRoot, "components");
+    const interactiveButtonTags = [
+      "button",
+      "CompactIconButton",
+      "CompactTabButton",
+      "SolarButton",
+      "SolarToggleButton",
+    ] as const;
+    const lowAlphaBorderAreiaRe =
+      /(?<![a-z0-9-:])border(?:-[trblxy])?-areia\/(?:\[(0?\.\d+|\d+(?:\.\d+)?)%?\]|(\d+(?:\.\d+)?))/g;
+
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(componentsRoot)) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const relPath = path.relative(srcRoot, filePath);
+      const source = fs.readFileSync(filePath, "utf8");
+      for (const { tag, startIdx, raw } of extractJsxOpeningTags(source, interactiveButtonTags)) {
+        for (const match of raw.matchAll(lowAlphaBorderAreiaRe)) {
+          const bracketVal = match[1];
+          const numericVal = match[2];
+          const opacityPct = bracketVal
+            ? match[0].includes("%")
+              ? Number.parseFloat(bracketVal)
+              : Number.parseFloat(bracketVal) * 100
+            : Number.parseFloat(numericVal);
+          if (opacityPct < 45) {
+            const matchOffset = startIdx + (match.index ?? 0);
+            const lineNo = source.slice(0, matchOffset).split(/\r?\n/).length;
+            violations.push(
+              `${relPath}:${lineNo}: <${tag}> uses low-alpha "${match[0]}" (${opacityPct}% < 45%)`,
+            );
+          }
+        }
+      }
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Found interactive button controls using low-alpha border-areia utilities that violate WCAG 2.2 SC 1.4.11 (>= 3:1):\n${violations.join("\n")}`,
+    );
+  });
+});

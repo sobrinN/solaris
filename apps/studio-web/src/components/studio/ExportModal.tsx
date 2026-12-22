@@ -28,6 +28,7 @@ import {
   supportsExportDestinationPicker,
   type ExportDestinationTarget,
 } from "../../lib/exportDelivery";
+import { SolarButton } from "../ui/SolarButton";
 import { SolarDialog } from "../ui/SolarDialog";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
@@ -786,14 +787,13 @@ export function ExportModal({
                 {currentDelivery?.status === "error" && (
                   <>
                     <div className="break-words">{currentDelivery.error}</div>
-                    <button
-                      type="button"
+                    <SolarButton
                       disabled={manualSaving}
                       onClick={() => void handleManualSave()}
-                      className="rounded-full border border-areia/25 bg-carbono px-2.5 py-0.5 text-2xs font-medium text-areia hover:bg-accent disabled:opacity-50"
+                      className="rounded-full bg-carbono px-2.5 py-0.5 text-2xs font-medium text-areia hover:bg-accent disabled:opacity-50"
                     >
                       {manualSaving ? "Retrying..." : "Retry Download"}
-                    </button>
+                    </SolarButton>
                   </>
                 )}
               </SolarLiveRegion>

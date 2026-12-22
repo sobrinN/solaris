@@ -24,6 +24,7 @@ import {
 import { formatCompactDuration } from "../../lib/timelineFormat";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
+import { SolarButton } from "../ui/SolarButton";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 
 export interface MediaBinPanelProps {
@@ -191,18 +192,18 @@ export const MediaBinPanel = memo(function MediaBinPanel({
         }`}
       >
         {mediaPool.length === 0 ? (
-          <button
+          <SolarButton
             ref={emptyStateButtonRef}
-            type="button"
+            variant="dashed"
             onClick={() => fileInputRef.current?.click()}
-            className="flex w-full flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-areia/20 bg-void/45 px-4 py-8 text-center transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
+            className="flex w-full flex-col items-center justify-center gap-2 rounded-xl bg-void/45 px-4 py-8 text-center hover:border-laranja-criacao/45 hover:bg-accent"
           >
             <Upload className="h-5 w-5 text-amarelo-ideias" />
             <p className="text-xs font-medium text-areia">Drop video, audio, or images here</p>
             <p className="text-2xs text-areia/50">
               Drag media onto any timeline track or transcribe with Whisper for synced captions
             </p>
-          </button>
+          </SolarButton>
         ) : (
           mediaPool.map((media, mediaIndex) => {
             const isSelected = selectedMediaId === media.id;
@@ -300,21 +301,19 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                   </select>
 
                   {media.kind !== "document" && (
-                    <button
-                      type="button"
+                    <SolarButton
                       onClick={(e) => {
                         e.stopPropagation();
                         onPreviewInSource(media.id);
                       }}
                       title="Inspect clip & IN/OUT trim"
-                      className="h-6 rounded-md border border-areia/12 bg-void/70 px-2 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia"
+                      className="h-6 rounded-md bg-void/70 px-2 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia"
                     >
                       Inspect
-                    </button>
+                    </SolarButton>
                   )}
 
-                  <button
-                    type="button"
+                  <SolarButton
                     onClick={(e) => {
                       e.stopPropagation();
                       const resolvedTrackId = tracks
@@ -323,23 +322,22 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                         : undefined;
                       void onAddToTimeline(media, resolvedTrackId);
                     }}
-                    className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/14 bg-carbono px-2 text-2xs font-medium text-areia hover:border-laranja-criacao/50 hover:bg-accent"
+                    className="inline-flex h-6 items-center gap-1 rounded-md bg-carbono px-2 text-2xs font-medium text-areia hover:border-laranja-criacao/50 hover:bg-accent"
                   >
                     <Plus className="h-3 w-3 text-amarelo-ideias" />
                     <span>Timeline</span>
-                  </button>
+                  </SolarButton>
 
                   {hasSpeechCapable && (
                     <>
-                      <button
-                        type="button"
+                      <SolarButton
                         disabled={isTranscribing}
                         onClick={(e) => {
                           e.stopPropagation();
                           void onTranscribe(media.id);
                         }}
                         title="Run Whisper / STT transcription"
-                        className="inline-flex h-6 items-center gap-1 rounded-md border border-areia/12 bg-void/70 px-2 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia disabled:opacity-45"
+                        className="inline-flex h-6 items-center gap-1 rounded-md bg-void/70 px-2 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia disabled:opacity-45"
                       >
                         {isTranscribing ? (
                           <LoaderCircle className="h-3 w-3 animate-spin motion-reduce:animate-none" />
@@ -351,7 +349,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                             ? `${intel.transcript.length}w`
                             : "Transcribe"}
                         </span>
-                      </button>
+                      </SolarButton>
 
                       <button
                         type="button"

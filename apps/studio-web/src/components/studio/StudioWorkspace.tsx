@@ -98,7 +98,9 @@ import {
 import { ExportModal } from "./ExportModal";
 import { InspectorPanel } from "./InspectorPanel";
 import { LogsDrawer } from "./LogsDrawer";
+import { SolarButton } from "../ui/SolarButton";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
+import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { MediaBinPanel } from "./MediaBinPanel";
 import { SourceMonitor } from "./SourceMonitor";
 import { StudioHeader } from "./StudioHeader";
@@ -2480,14 +2482,13 @@ export function StudioWorkspace({
                 <h2 className="sr-only">
                   Source Monitor{selectedMedia?.name ? `: ${selectedMedia.name}` : ""}
                 </h2>
-                <button
-                  type="button"
+                <SolarButton
                   onClick={() => setViewerMode("program")}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-areia/12 bg-void/70 px-2 py-0.5 text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-void/70 px-2 py-0.5 text-areia/85 hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia"
                 >
                   <span aria-hidden="true">←</span>
                   <span>Preview</span>
-                </button>
+                </SolarButton>
               </div>
             ) : (
               <div className="flex min-w-0 items-center gap-1.5 text-areia/80">
@@ -2522,20 +2523,20 @@ export function StudioWorkspace({
                     : `${aspectBadge} · ${project.canvas.width}×${project.canvas.height}`
                   : (selectedMedia?.name ?? "No clip")}
               </span>
-              <button
-                type="button"
+              <SolarToggleButton
+                active={scopesOpen}
+                outlined
                 onClick={() => setScopesOpen((v) => !v)}
                 title={scopesOpen ? "Hide Broadcast Scopes" : "Show Broadcast Scopes"}
-                aria-pressed={scopesOpen}
-                className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
+                className={`hidden shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-2xs font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
                   scopesOpen
                     ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
-                    : "border-areia/12 bg-void/65 text-areia/65 hover:bg-accent hover:text-areia"
+                    : "bg-void/65 text-areia/65 hover:bg-accent hover:text-areia"
                 }`}
               >
                 <Activity className="h-3 w-3 shrink-0" />
                 <span>Scopes</span>
-              </button>
+              </SolarToggleButton>
             </div>
           </div>
 

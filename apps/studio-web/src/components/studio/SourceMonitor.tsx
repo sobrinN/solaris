@@ -11,6 +11,7 @@ import {
   type TargetTrackState,
   type VideoTargetTrack,
 } from "../../lib/targetTracks";
+import { SolarButton } from "../ui/SolarButton";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 
 interface SourceMonitorProps {
@@ -220,25 +221,23 @@ export function SourceMonitor({
         <div className="flex flex-wrap items-center justify-between gap-1.5 text-2xs">
           {media.kind !== "image" && (
             <div className="flex items-center gap-1">
-              <button
-                type="button"
+              <SolarButton
                 onClick={handleMarkIn}
-                className="rounded border border-areia/14 bg-void/70 px-1.5 py-0.5 text-areia/80 hover:border-amarelo-ideias/50"
+                className="rounded bg-void/70 px-1.5 py-0.5 text-areia/80 hover:border-amarelo-ideias/50"
                 title="Mark Source IN at current source time"
               >
                 IN <span className="tabular-nums text-amarelo-ideias">{safeInSec.toFixed(1)}s</span>
-              </button>
-              <button
-                type="button"
+              </SolarButton>
+              <SolarButton
                 onClick={handleMarkOut}
-                className="rounded border border-areia/14 bg-void/70 px-1.5 py-0.5 text-areia/80 hover:border-amarelo-ideias/50"
+                className="rounded bg-void/70 px-1.5 py-0.5 text-areia/80 hover:border-amarelo-ideias/50"
                 title="Mark Source OUT at current source time"
               >
                 OUT{" "}
                 <span className="tabular-nums text-amarelo-ideias">
                   {(safeOutSec ?? totalSec).toFixed(1)}s
                 </span>
-              </button>
+              </SolarButton>
             </div>
           )}
           <div className="ml-auto flex items-center gap-1.5">
