@@ -18,6 +18,7 @@ import {
   lockedClipCount,
   type SelectedClip,
 } from "../../lib/timelineSelection";
+import { SolarPane, SolarSection } from "../ui/SolarPane";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 interface BatchInspectorProps {
@@ -91,16 +92,17 @@ export function BatchInspector({
       : "#F7B733");
 
   return (
-    <aside
+    <SolarPane
+      as="aside"
       aria-label="Batch clip inspector"
       className="solaris-panel flex h-full flex-col overflow-hidden rounded-xl text-xs"
     >
       {/* Header (h-9) */}
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-areia/[0.08] px-2.5">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="text-2xs font-semibold uppercase tracking-[0.14em] text-amarelo-ideias">
+          <h2 className="text-2xs font-semibold uppercase tracking-[0.14em] text-amarelo-ideias">
             Batch Edit
-          </span>
+          </h2>
           <span className="truncate tabular-nums text-2xs text-areia/65">
             {summary.clipCount} clips · {summary.trackCount}{" "}
             {summary.trackCount === 1 ? "track" : "tracks"} · {summary.durationSec.toFixed(1)}s
@@ -129,10 +131,11 @@ export function BatchInspector({
       )}
 
       {/* Timing */}
-      <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
-        <div className="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
-          Timing
-        </div>
+      <SolarSection
+        title="Timing"
+        titleClassName="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60"
+        className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5"
+      >
         <div className="grid grid-cols-4 gap-1">
           {NUDGE_STEPS.map(({ delta, label }) => (
             <button
@@ -163,13 +166,14 @@ export function BatchInspector({
             <span>Close gaps</span>
           </button>
         </div>
-      </div>
+      </SolarSection>
 
       {/* Transform2D */}
-      <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
-        <div className="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
-          Transform2D
-        </div>
+      <SolarSection
+        title="Transform2D"
+        titleClassName="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60"
+        className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5"
+      >
         <div className="grid grid-cols-2 gap-1.5 text-2xs">
           {(
             [
@@ -238,17 +242,20 @@ export function BatchInspector({
             );
           })}
         </div>
-      </div>
+      </SolarSection>
 
       {/* Audio (media clips only) */}
       {audioClips.length > 0 && (
-        <div className="space-y-2 rounded-xl border border-track-a1/30 bg-void/70 p-2.5">
-          <div className="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-track-a1">
-            <span>Audio</span>
+        <SolarSection
+          title="Audio"
+          headerClassName="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-track-a1"
+          actions={
             <span className="tabular-nums font-normal normal-case text-areia/55">
               {audioClips.length} {audioClips.length === 1 ? "clip" : "clips"}
             </span>
-          </div>
+          }
+          className="space-y-2 rounded-xl border border-track-a1/30 bg-void/70 p-2.5"
+        >
           <div className="space-y-0 text-2xs">
             {(
               [
@@ -309,16 +316,16 @@ export function BatchInspector({
               );
             })}
           </div>
-        </div>
+        </SolarSection>
       )}
 
       {/* Captions (caption clips only) */}
       {captionClips.length > 0 && (
-        <div className="space-y-2 rounded-xl border border-track-t1/35 bg-void/70 p-2.5">
-          <div className="flex items-center justify-between">
-            <span className="text-2xs font-semibold uppercase tracking-[0.14em] text-track-t1">
-              Captions ({captionClips.length})
-            </span>
+        <SolarSection
+          title={`Captions (${captionClips.length})`}
+          headerClassName="flex items-center justify-between"
+          titleClassName="text-2xs font-semibold uppercase tracking-[0.14em] text-track-t1"
+          actions={
             <label className="flex items-center gap-1.5 text-2xs text-areia/65">
               {captionColorMixed.mixed && !captionColorDraft && (
                 <span className="text-amarelo-ideias/80">Mixed</span>
@@ -339,7 +346,9 @@ export function BatchInspector({
                 className="solaris-target-24 h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0.5"
               />
             </label>
-          </div>
+          }
+          className="space-y-2 rounded-xl border border-track-t1/35 bg-void/70 p-2.5"
+        >
           <SolarToggleGroup label="Batch caption style presets" className="grid grid-cols-2 gap-1.5">
             {CAPTION_PRESETS.map((preset) => {
               const active = !captionPresetMixed.mixed && captionPresetMixed.value === preset.id;
@@ -361,9 +370,9 @@ export function BatchInspector({
               );
             })}
           </SolarToggleGroup>
-        </div>
+        </SolarSection>
       )}
       </div>
-    </aside>
+    </SolarPane>
   );
 }

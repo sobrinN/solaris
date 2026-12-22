@@ -49,6 +49,7 @@ import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 import { SolarField } from "../ui/SolarField";
 import { SolarNumericInput } from "../ui/SolarNumericInput";
+import { SolarPane, SolarSection } from "../ui/SolarPane";
 import { SolarSelect } from "../ui/SolarSelect";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
@@ -947,9 +948,12 @@ export const InspectorPanel = memo(function InspectorPanel({
 
   return (
     <SolarTabs value={activeTab} onValueChange={setInspectorTab}>
-    <aside
+    <SolarPane
+      as="aside"
       ref={inspectorAsideRef}
       tabIndex={-1}
+      title="Inspector"
+      titleVisibility="sr-only"
       className="@container solaris-panel flex h-full min-h-0 flex-col overflow-hidden rounded-xl text-xs focus:outline-none"
     >
       {/* Fluid Segmented Inspector Tabs */}
@@ -1003,16 +1007,18 @@ export const InspectorPanel = memo(function InspectorPanel({
       <SolarTabPanel value="clip" className="flex flex-col gap-2">
       {/* Single-pointer Timing Card */}
       {showTimingControls && selectedClip && (
-        <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65">
-              Timing
-            </span>
+        <SolarSection
+          title="Timing"
+          headerClassName="flex items-center justify-between gap-2"
+          titleClassName="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65"
+          actions={
             <span className="flex min-w-0 items-center gap-1 truncate text-2xs font-medium text-amarelo-ideias/90">
               {selectedClipLocked && <Lock className="h-3 w-3 shrink-0 text-amarelo-ideias" />}
               <span className="truncate">{selectedClip.clip.label}</span>
             </span>
-          </div>
+          }
+          className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5"
+        >
 
           {reassignTrackOptions.length > 0 && onReassignClipTrack && (
             <SolarField
@@ -1123,24 +1129,19 @@ export const InspectorPanel = memo(function InspectorPanel({
               </button>
             ))}
           </div>
-        </div>
+        </SolarSection>
       )}
       {/* Contextual Selected GFX Prop Editor */}
       {selectedClip && selectedGfx && (
-        <div
+        <SolarSection
+          title={`${selectedClip.trackId === "t2" ? "T2 GFX" : "GFX"} · ${selectedClip.clip.label}`}
+          titleClassName={`truncate text-2xs font-semibold uppercase tracking-[0.14em] ${
+            selectedClip.trackId === "t2" ? "text-track-t2" : "text-track-g1"
+          }`}
           className={`space-y-2.5 rounded-xl border bg-void/70 p-2.5 ${
             selectedClip.trackId === "t2" ? "border-track-t2/35" : "border-track-g1/35"
           }`}
         >
-          <div className="flex items-center justify-between gap-1">
-            <span
-              className={`truncate text-2xs font-semibold uppercase tracking-[0.14em] ${
-                selectedClip.trackId === "t2" ? "text-track-t2" : "text-track-g1"
-              }`}
-            >
-              {selectedClip.trackId === "t2" ? "T2 GFX" : "GFX"} · {selectedClip.clip.label}
-            </span>
-          </div>
 
           {gfxLintIssues.length > 0 && (
             <div className="flex items-start gap-1.5 rounded-lg border border-amarelo-ideias/35 bg-amarelo-ideias/10 px-2 py-1.5 text-2xs text-areia/85">
@@ -1197,24 +1198,18 @@ export const InspectorPanel = memo(function InspectorPanel({
               )}
             </div>
           )}
-        </div>
+        </SolarSection>
       )}
 
       {/* Contextual Caption Text & Highlight Editor */}
       {selectedClip && selectedCaption && onUpdateCaptionClip && (
-        <div
-          className={`space-y-2 rounded-xl border bg-void/70 p-2.5 ${
-            selectedClip.trackId === "t2" ? "border-track-t2/35" : "border-track-t1/35"
+        <SolarSection
+          title={`Caption Clip · ${selectedClip.trackId.toUpperCase()}`}
+          headerClassName="flex items-center justify-between gap-2"
+          titleClassName={`text-2xs font-semibold uppercase tracking-[0.14em] ${
+            selectedClip.trackId === "t2" ? "text-track-t2" : "text-track-t1"
           }`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span
-              className={`text-2xs font-semibold uppercase tracking-[0.14em] ${
-                selectedClip.trackId === "t2" ? "text-track-t2" : "text-track-t1"
-              }`}
-            >
-              Caption Clip · {selectedClip.trackId.toUpperCase()}
-            </span>
+          actions={
             <SolarField
               label="Highlight Color"
               className="flex items-center gap-1.5"
@@ -1231,7 +1226,11 @@ export const InspectorPanel = memo(function InspectorPanel({
                 />
               )}
             </SolarField>
-          </div>
+          }
+          className={`space-y-2 rounded-xl border bg-void/70 p-2.5 ${
+            selectedClip.trackId === "t2" ? "border-track-t2/35" : "border-track-t1/35"
+          }`}
+        >
           <SolarField
             label="Caption Text"
             labelClassName="mb-1 text-2xs tracking-[0.14em]"
@@ -1260,14 +1259,16 @@ export const InspectorPanel = memo(function InspectorPanel({
               />
             )}
           </SolarField>
-        </div>
+        </SolarSection>
       )}
 
       {/* Contextual Transform2D Controls */}
       {showTransformControls && selectedClip && effectiveTransform && (
-        <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
-          <div className="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65">
-            <span className="truncate">Transform · {selectedClip.clip.label}</span>
+        <SolarSection
+          title={`Transform · ${selectedClip.clip.label}`}
+          titleClassName="truncate"
+          headerClassName="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65"
+          actions={
             <CompactTabButton
               shape="rounded"
               onClick={() =>
@@ -1284,7 +1285,9 @@ export const InspectorPanel = memo(function InspectorPanel({
             >
               Reset
             </CompactTabButton>
-          </div>
+          }
+          className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5"
+        >
           <div className="grid grid-cols-2 gap-1.5 text-2xs">
             {(
               [
@@ -1346,17 +1349,18 @@ export const InspectorPanel = memo(function InspectorPanel({
               </label>
             ))}
           </div>
-        </div>
+        </SolarSection>
       )}
 
       {/* Contextual AudioSettings Controls */}
       {showAudioControls && selectedClip && effectiveAudio && (
-        <div className="space-y-2 rounded-xl border border-track-a1/30 bg-void/70 p-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-1 text-2xs font-semibold uppercase tracking-[0.14em] text-track-a1">
-            <span>Audio Mix</span>
+        <SolarSection
+          title="Audio Mix"
+          headerClassName="flex flex-wrap items-center justify-between gap-1 text-2xs font-semibold uppercase tracking-[0.14em] text-track-a1"
+          actions={
             <div className="flex flex-wrap items-center gap-1">
-              <CompactTabButton
-                shape="rounded"
+              <SolarToggleButton
+                active={effectiveAudio.gain_db <= -80}
                 onClick={() => {
                   const isMuted = effectiveAudio.gain_db <= -80;
                   commitAudio({
@@ -1365,24 +1369,19 @@ export const InspectorPanel = memo(function InspectorPanel({
                   });
                 }}
                 title={effectiveAudio.gain_db <= -80 ? "Unmute clip audio" : "Mute clip audio"}
-                className={`gap-1 px-1.5 text-2xs font-medium normal-case ${
+                className={`solaris-target-24 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center gap-1 rounded-md px-1.5 text-2xs font-medium normal-case transition-colors focus-visible:outline-offset-0 disabled:opacity-45 motion-reduce:transition-none ${
                   effectiveAudio.gain_db <= -80
                     ? "border border-vermelho-foco/50 bg-vermelho-foco/20 text-areia"
                     : "border border-border-control bg-carbono text-areia/75 hover:text-areia"
                 }`}
               >
                 {effectiveAudio.gain_db <= -80 ? (
-                  <>
-                    <VolumeX className="h-3 w-3" />
-                    <span>Muted</span>
-                  </>
+                  <VolumeX className="h-3 w-3" aria-hidden="true" />
                 ) : (
-                  <>
-                    <Volume2 className="h-3 w-3" />
-                    <span>Mute</span>
-                  </>
+                  <Volume2 className="h-3 w-3" aria-hidden="true" />
                 )}
-              </CompactTabButton>
+                <span>Mute</span>
+              </SolarToggleButton>
               <label className="flex min-h-6 cursor-pointer items-center gap-0.5 text-2xs font-normal normal-case text-areia/80">
                 <input
                   type="checkbox"
@@ -1432,7 +1431,9 @@ export const InspectorPanel = memo(function InspectorPanel({
                 <span>Comp</span>
               </label>
             </div>
-          </div>
+          }
+          className="space-y-2 rounded-xl border border-track-a1/30 bg-void/70 p-2.5"
+        >
           <div className="space-y-0 text-2xs">
             {AUDIO_SLIDER_SPECS.map((spec) => (
               <AudioSliderRow
@@ -1452,7 +1453,7 @@ export const InspectorPanel = memo(function InspectorPanel({
               />
             ))}
           </div>
-        </div>
+        </SolarSection>
       )}
 
       {/* Contextual Transition In Controls */}
@@ -1467,10 +1468,11 @@ export const InspectorPanel = memo(function InspectorPanel({
           Math.min(5.0, transitionDurDraft ?? trans?.duration_sec ?? defaultDur),
         );
         return (
-          <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
-            <div className="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65">
-              <span>Transition In</span>
-              {trans && (
+          <SolarSection
+            title="Transition In"
+            headerClassName="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65"
+            actions={
+              trans ? (
                 <CompactTabButton
                   shape="rounded"
                   onClick={() => {
@@ -1482,8 +1484,10 @@ export const InspectorPanel = memo(function InspectorPanel({
                 >
                   Clear
                 </CompactTabButton>
-              )}
-            </div>
+              ) : undefined
+            }
+            className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5"
+          >
             <label className="flex items-center justify-between gap-2 text-2xs">
               <span className="text-areia/60">Kind</span>
               <select
@@ -1575,7 +1579,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                 </span>
               </label>
             )}
-          </div>
+          </SolarSection>
         );
       })()}
 
@@ -1589,10 +1593,11 @@ export const InspectorPanel = memo(function InspectorPanel({
           (clipRate !== null && Math.abs(clipRate - 1.0) > 0.005) || clipRamp !== null;
 
         return (
-          <div className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5">
-            <div className="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65">
-              <span>Speed &amp; Ramp</span>
-              {isSpeedModified && (
+          <SolarSection
+            title="Speed & Ramp"
+            headerClassName="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65"
+            actions={
+              isSpeedModified ? (
                 <CompactTabButton
                   shape="rounded"
                   onClick={() => {
@@ -1604,8 +1609,10 @@ export const InspectorPanel = memo(function InspectorPanel({
                 >
                   Reset
                 </CompactTabButton>
-              )}
-            </div>
+              ) : undefined
+            }
+            className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5"
+          >
             <label className="flex items-center gap-2 text-2xs">
               <span className="w-10 text-areia/60">Rate</span>
               <input
@@ -1707,7 +1714,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                 );
               })}
             </SolarToggleGroup>
-          </div>
+          </SolarSection>
         );
       })()}
 
@@ -1720,59 +1727,63 @@ export const InspectorPanel = memo(function InspectorPanel({
         data-cursor-anchor="color.inspector"
         className="space-y-2.5"
       >
-        <div className="flex flex-wrap items-center justify-between gap-1.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/60">
-          <span>Master Wheels</span>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {isGradeModified && (
-              <CompactTabButton
-                shape="rounded"
-                onClick={() => {
-                  const resetGrade: ColorGrade = {
-                    ...grade,
-                    lift: { r: 0, g: 0, b: 0 },
-                    gamma: { r: 0, g: 0, b: 0 },
-                    gain: { r: 0, g: 0, b: 0 },
-                    temp: 0,
-                    tint: 0,
-                    contrast: 1,
-                    saturation: 1,
-                    exposure: 0,
-                    brightness: 0,
-                    vignette: 0,
-                    grain: 0,
-                    look_preset: null,
-                  };
-                  onPreviewGrade(resetGrade);
-                  onCommitGrade(resetGrade);
-                }}
-                className="px-1.5 text-2xs font-medium normal-case tracking-normal text-areia/70 hover:text-amarelo-ideias"
+        <SolarSection
+          title="Master Wheels"
+          headerClassName="flex flex-wrap items-center justify-between gap-1.5 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/60"
+          actions={
+            <div className="flex flex-wrap items-center gap-1.5">
+              {isGradeModified && (
+                <CompactTabButton
+                  shape="rounded"
+                  onClick={() => {
+                    const resetGrade: ColorGrade = {
+                      ...grade,
+                      lift: { r: 0, g: 0, b: 0 },
+                      gamma: { r: 0, g: 0, b: 0 },
+                      gain: { r: 0, g: 0, b: 0 },
+                      temp: 0,
+                      tint: 0,
+                      contrast: 1,
+                      saturation: 1,
+                      exposure: 0,
+                      brightness: 0,
+                      vignette: 0,
+                      grain: 0,
+                      look_preset: null,
+                    };
+                    onPreviewGrade(resetGrade);
+                    onCommitGrade(resetGrade);
+                  }}
+                  className="px-1.5 text-2xs font-medium normal-case tracking-normal text-areia/70 hover:text-amarelo-ideias"
+                >
+                  Reset
+                </CompactTabButton>
+              )}
+              {onAddFxGradeClip && (
+                <CompactTabButton
+                  accentTone="fx"
+                  onClick={onAddFxGradeClip}
+                  title="Add time-ranged FX adjustment clip on track FX"
+                  className="gap-0.5 bg-track-fx/15 px-2 text-3xs font-semibold normal-case tracking-normal text-areia hover:bg-track-fx/30"
+                >
+                  <Plus className="h-2.5 w-2.5 shrink-0" />
+                  <span>FX Clip</span>
+                </CompactTabButton>
+              )}
+              <span
+                className={`rounded-full px-2 py-0.5 text-3xs leading-tight font-semibold normal-case tracking-normal ${
+                  gradeTargetLabel.startsWith("FX")
+                    ? "border border-track-fx/45 bg-track-fx/15 text-areia"
+                    : "border border-amarelo-ideias/25 bg-amarelo-ideias/10 text-amarelo-ideias"
+                }`}
+                title={`Color controls currently target ${gradeTargetLabel}`}
               >
-                Reset
-              </CompactTabButton>
-            )}
-            {onAddFxGradeClip && (
-              <CompactTabButton
-                accentTone="fx"
-                onClick={onAddFxGradeClip}
-                title="Add time-ranged FX adjustment clip on track FX"
-                className="gap-0.5 bg-track-fx/15 px-2 text-3xs font-semibold normal-case tracking-normal text-areia hover:bg-track-fx/30"
-              >
-                <Plus className="h-2.5 w-2.5 shrink-0" />
-                <span>FX Clip</span>
-              </CompactTabButton>
-            )}
-            <span
-              className={`rounded-full px-2 py-0.5 text-3xs leading-tight font-semibold normal-case tracking-normal ${
-                gradeTargetLabel.startsWith("FX")
-                  ? "border border-track-fx/45 bg-track-fx/15 text-areia"
-                  : "border border-amarelo-ideias/25 bg-amarelo-ideias/10 text-amarelo-ideias"
-              }`}
-              title={`Color controls currently target ${gradeTargetLabel}`}
-            >
-              {gradeTargetLabel}
-            </span>
-          </div>
-        </div>
+                {gradeTargetLabel}
+              </span>
+            </div>
+          }
+          className="space-y-2.5"
+        >
 
         <div className="grid grid-cols-1 gap-2 rounded-lg border border-areia/[0.07] bg-void/70 px-1.5 py-2 text-center @[11rem]:grid-cols-2 @[15rem]:grid-cols-3 @[15rem]:gap-1.5">
           <ColorWheelControl
@@ -1855,12 +1866,14 @@ export const InspectorPanel = memo(function InspectorPanel({
             </label>
           )}
         </div>
+        </SolarSection>
 
         {/* Look Presets */}
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center justify-between gap-1 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55">
-            <span>Look Presets</span>
-            {grade.look_preset ? (
+        <SolarSection
+          title="Look Presets"
+          headerClassName="flex flex-wrap items-center justify-between gap-1 text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55"
+          actions={
+            grade.look_preset ? (
               <CompactTabButton
                 shape="rounded"
                 onClick={() => {
@@ -1874,8 +1887,10 @@ export const InspectorPanel = memo(function InspectorPanel({
               </CompactTabButton>
             ) : (
               <span className="text-text-muted">1-click grade</span>
-            )}
-          </div>
+            )
+          }
+          className="space-y-1.5"
+        >
           <SolarToggleGroup
             label="Color look presets"
             className="grid grid-cols-1 gap-1.5 @[14rem]:grid-cols-2"
@@ -1912,7 +1927,7 @@ export const InspectorPanel = memo(function InspectorPanel({
               );
             })}
           </SolarToggleGroup>
-        </div>
+        </SolarSection>
       </SolarTabPanel>
 
       {/* Captions */}
@@ -1938,10 +1953,12 @@ export const InspectorPanel = memo(function InspectorPanel({
           </button>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-1 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
-          <span>Caption Style</span>
-          <span className="text-text-muted">word-by-word</span>
-        </div>
+        <SolarSection
+          title="Caption Style"
+          headerClassName="flex flex-wrap items-center justify-between gap-1 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60"
+          actions={<span className="text-text-muted">word-by-word</span>}
+          className="space-y-3"
+        >
         <SolarToggleGroup
           label="Caption style presets"
           className="grid grid-cols-1 gap-1.5 @[14rem]:grid-cols-2"
@@ -2029,14 +2046,16 @@ export const InspectorPanel = memo(function InspectorPanel({
           </div>
           );
         })()}
+        </SolarSection>
       </SolarTabPanel>
 
       {/* Swarm Telemetry */}
-      <div className="mt-auto space-y-1.5 border-t border-areia/[0.08] pt-2.5">
-        <div className="flex items-center justify-between text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55">
-          <span>Swarm Roles</span>
-          <span className="tabular-nums text-amarelo-ideias/85">6 roles</span>
-        </div>
+      <SolarSection
+        title="Swarm Roles"
+        headerClassName="flex items-center justify-between text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55"
+        actions={<span className="tabular-nums text-amarelo-ideias/85">6 roles</span>}
+        className="mt-auto space-y-1.5 border-t border-areia/[0.08] pt-2.5"
+      >
           <div className="grid grid-cols-1 gap-x-2.5 gap-y-1.5 text-2xs @[14rem]:grid-cols-2">
             {[
               ["caps", "bg-track-t1"],
@@ -2067,9 +2086,9 @@ export const InspectorPanel = memo(function InspectorPanel({
               );
             })}
           </div>
-        </div>
+      </SolarSection>
       </div>
-    </aside>
+    </SolarPane>
     </SolarTabs>
   );
 });

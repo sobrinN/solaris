@@ -111,6 +111,7 @@ import { InspectorPanel } from "./InspectorPanel";
 import { LogsDrawer } from "./LogsDrawer";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
+import { SolarPane } from "../ui/SolarPane";
 import { SolarToast } from "../ui/SolarToast";
 import { MediaBinPanel } from "./MediaBinPanel";
 import { SourceMonitor } from "./SourceMonitor";
@@ -2386,17 +2387,20 @@ export function StudioWorkspace({
         </div>
 
         {/* Center Hero Stage: Program Monitor */}
-        <div
+        <SolarPane
+          as="section"
           data-cursor-anchor="program.stage"
           className="solaris-panel flex min-h-[320px] flex-col overflow-hidden rounded-xl lg:min-h-0"
         >
+          {({ headingId }) => (
+            <>
           <FluidBar
             size="panel"
             className="gap-x-1.5 border-b border-areia/[0.08] text-2xs font-semibold uppercase tracking-[0.14em]"
           >
             {viewerMode === "source" ? (
               <div className="flex min-w-0 items-center">
-                <h2 className="sr-only">
+                <h2 id={headingId} className="sr-only">
                   Source Monitor{selectedMedia?.name ? `: ${selectedMedia.name}` : ""}
                 </h2>
                 <button
@@ -2414,7 +2418,7 @@ export function StudioWorkspace({
                   aria-hidden="true"
                   className="h-1.5 w-1.5 shrink-0 rounded-full bg-laranja-criacao"
                 />
-                <h2>Preview</h2>
+                <h2 id={headingId}>Preview</h2>
               </div>
             )}
 
@@ -2500,7 +2504,9 @@ export function StudioWorkspace({
               />
             </div>
           )}
-        </div>
+            </>
+          )}
+        </SolarPane>
 
         {/* Optional Broadcast Scopes Column (mounted only when visible on xl+) */}
         {scopesVisible && (
