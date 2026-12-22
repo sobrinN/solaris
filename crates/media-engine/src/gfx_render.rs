@@ -4,8 +4,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -17,6 +17,8 @@ use solaris_core_ir::{
     BrandTokens, CaptionBlock, CaptionPreset, Clip, ClipKind, Project, QaSeverity, SavedCodeAsset,
     TrackKind,
 };
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::MediaError;
@@ -107,6 +109,23 @@ impl ChildGuard {
         self.child = None;
     }
 
+    fn wait_gracefully(&mut self, timeout: Duration) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.child = None;
+                    return;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    }
+
     fn kill_and_wait(&mut self) {
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
@@ -125,7 +144,16 @@ struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        for attempt in 0..8u64 {
+            match fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if attempt < 7 => {
+                    std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+                }
+                Err(_) => return,
+            }
+        }
     }
 }
 
@@ -346,6 +374,15 @@ struct ChromiumCdpSession {
     _profile_dir: TempDirGuard,
     next_id: u64,
     viewport: (u32, u32, f64),
+}
+
+impl Drop for ChromiumCdpSession {
+    fn drop(&mut self) {
+        // Ask Chromium to shut down its browser + helper subprocesses cleanly before
+        // ChildGuard force-kills and TempDirGuard deletes the profile directory.
+        let _ = self.send_command_no_wait("Browser.close", json!({}));
+        self._child.wait_gracefully(Duration::from_millis(250));
+    }
 }
 
 impl ChromiumCdpSession {
@@ -624,6 +661,15 @@ impl ChromiumCdpSession {
                 "refused non-opaque top-level frame URL '{url}'"
             )));
         }
+        Ok(())
+    }
+
+    /// Resets a pooled CDP session to the target viewport and `about:blank` while preserving
+    /// `Network.setBlockedURLs` / `Fetch.enable` isolation and verifying opaque-origin framing.
+    fn reset_for_audit(&mut self, css_w: u32, css_h: u32, dpr: f64) -> Result<(), MediaError> {
+        self.set_viewport(css_w, css_h, dpr)?;
+        let _ = self.navigate_url_and_wait("about:blank")?;
+        self.assert_opaque_origin_frame()?;
         Ok(())
     }
 
@@ -4531,6 +4577,534 @@ where
     Ok(ordered.into_iter().map(|(_, audit)| audit).collect())
 }
 
+pub const DEFAULT_CDP_AUDIT_POOL_MAX_SESSIONS_CAP: usize = 4;
+pub const MAX_CDP_AUDIT_POOL_SESSIONS: usize = 8;
+pub const DEFAULT_CDP_AUDIT_IDLE_TTL_SECS: u64 = 60;
+pub const DEFAULT_CDP_AUDIT_MAX_REUSE_COUNT: u64 = 100;
+
+/// Configuration for [`CdpAuditSessionPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CdpAuditSessionPoolConfig {
+    pub max_sessions: usize,
+    pub idle_ttl: Duration,
+    pub max_reuse_count: u64,
+}
+
+impl Default for CdpAuditSessionPoolConfig {
+    fn default() -> Self {
+        let default_cap = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, DEFAULT_CDP_AUDIT_POOL_MAX_SESSIONS_CAP);
+        Self {
+            max_sessions: default_cap,
+            idle_ttl: Duration::from_secs(DEFAULT_CDP_AUDIT_IDLE_TTL_SECS),
+            max_reuse_count: DEFAULT_CDP_AUDIT_MAX_REUSE_COUNT,
+        }
+    }
+}
+
+/// Runtime telemetry snapshot for [`CdpAuditSessionPool`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CdpAuditSessionPoolStats {
+    pub cold_launches: u64,
+    pub warm_reuses: u64,
+    pub unhealthy_evictions: u64,
+    pub max_reuse_recycles: u64,
+    pub idle_evictions: u64,
+    pub shutdown_drains: u64,
+    pub active_sessions: usize,
+    pub peak_active_sessions: usize,
+    pub idle_sessions: usize,
+}
+
+trait PoolableAuditSession: Send + 'static {
+    fn reset_for_audit(&mut self, css_w: u32, css_h: u32, dpr: f64) -> Result<(), MediaError>;
+}
+
+impl PoolableAuditSession for CdpAuditSession {
+    fn reset_for_audit(&mut self, css_w: u32, css_h: u32, dpr: f64) -> Result<(), MediaError> {
+        self.session.reset_for_audit(css_w, css_h, dpr)
+    }
+}
+
+struct PooledAuditEntry<S> {
+    session: S,
+    chrome_path: PathBuf,
+    use_count: u64,
+    last_used_at: Instant,
+}
+
+struct ActiveSessionGuard<'a, S: PoolableAuditSession> {
+    core: &'a CdpSessionPoolCore<S>,
+}
+
+impl<'a, S: PoolableAuditSession> ActiveSessionGuard<'a, S> {
+    fn enter(core: &'a CdpSessionPoolCore<S>) -> Self {
+        let current = core.active_sessions.fetch_add(1, Ordering::AcqRel) + 1;
+        core.peak_active_sessions
+            .fetch_max(current, Ordering::AcqRel);
+        Self { core }
+    }
+}
+
+impl<S: PoolableAuditSession> Drop for ActiveSessionGuard<'_, S> {
+    fn drop(&mut self) {
+        self.core.active_sessions.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct CdpSessionPoolCore<S: PoolableAuditSession> {
+    config: CdpAuditSessionPoolConfig,
+    semaphore: Arc<Semaphore>,
+    idle: Mutex<VecDeque<PooledAuditEntry<S>>>,
+    shutdown: CancellationToken,
+    closed: AtomicBool,
+    cold_launches: AtomicU64,
+    warm_reuses: AtomicU64,
+    unhealthy_evictions: AtomicU64,
+    max_reuse_recycles: AtomicU64,
+    idle_evictions: AtomicU64,
+    shutdown_drains: AtomicU64,
+    active_sessions: AtomicUsize,
+    peak_active_sessions: AtomicUsize,
+}
+
+impl<S: PoolableAuditSession> CdpSessionPoolCore<S> {
+    fn new(config: CdpAuditSessionPoolConfig, shutdown: CancellationToken) -> Self {
+        let clamped_config = CdpAuditSessionPoolConfig {
+            max_sessions: config.max_sessions.clamp(1, MAX_CDP_AUDIT_POOL_SESSIONS),
+            idle_ttl: config.idle_ttl,
+            max_reuse_count: config.max_reuse_count.max(1),
+        };
+        Self {
+            semaphore: Arc::new(Semaphore::new(clamped_config.max_sessions)),
+            config: clamped_config,
+            idle: Mutex::new(VecDeque::new()),
+            shutdown,
+            closed: AtomicBool::new(false),
+            cold_launches: AtomicU64::new(0),
+            warm_reuses: AtomicU64::new(0),
+            unhealthy_evictions: AtomicU64::new(0),
+            max_reuse_recycles: AtomicU64::new(0),
+            idle_evictions: AtomicU64::new(0),
+            shutdown_drains: AtomicU64::new(0),
+            active_sessions: AtomicUsize::new(0),
+            peak_active_sessions: AtomicUsize::new(0),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.shutdown.is_cancelled()
+    }
+
+    fn stats(&self) -> CdpAuditSessionPoolStats {
+        let idle_sessions = self.idle.lock().unwrap_or_else(|e| e.into_inner()).len();
+        CdpAuditSessionPoolStats {
+            cold_launches: self.cold_launches.load(Ordering::Relaxed),
+            warm_reuses: self.warm_reuses.load(Ordering::Relaxed),
+            unhealthy_evictions: self.unhealthy_evictions.load(Ordering::Relaxed),
+            max_reuse_recycles: self.max_reuse_recycles.load(Ordering::Relaxed),
+            idle_evictions: self.idle_evictions.load(Ordering::Relaxed),
+            shutdown_drains: self.shutdown_drains.load(Ordering::Relaxed),
+            active_sessions: self.active_sessions.load(Ordering::Acquire),
+            peak_active_sessions: self.peak_active_sessions.load(Ordering::Acquire),
+            idle_sessions,
+        }
+    }
+
+    async fn acquire_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, MediaError> {
+        if self.is_closed() {
+            return Err(MediaError::ProcessFailed(
+                "CDP audit session pool is shut down".to_string(),
+            ));
+        }
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => {
+                Err(MediaError::ProcessFailed(
+                    "CDP audit session pool is shut down".to_string(),
+                ))
+            }
+            permit = Arc::clone(&self.semaphore).acquire_owned() => {
+                let permit = permit.map_err(|_| {
+                    MediaError::ProcessFailed("CDP audit session pool is shut down".to_string())
+                })?;
+                if self.is_closed() {
+                    return Err(MediaError::ProcessFailed(
+                        "CDP audit session pool is shut down".to_string(),
+                    ));
+                }
+                Ok(permit)
+            }
+        }
+    }
+
+    fn take_expired_idle(&self) -> Vec<PooledAuditEntry<S>> {
+        let now = Instant::now();
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = VecDeque::with_capacity(guard.len());
+        let mut expired = Vec::new();
+        while let Some(entry) = guard.pop_front() {
+            if now.saturating_duration_since(entry.last_used_at) >= self.config.idle_ttl {
+                expired.push(entry);
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        *guard = kept;
+        expired
+    }
+
+    fn reap_idle(&self) -> usize {
+        let expired = self.take_expired_idle();
+        let count = expired.len();
+        drop(expired);
+        if count > 0 {
+            self.idle_evictions
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+        count
+    }
+
+    async fn reap_idle_async(&self) -> usize {
+        let expired = self.take_expired_idle();
+        let count = expired.len();
+        if count > 0 {
+            let _ = tokio::task::spawn_blocking(move || drop(expired)).await;
+            self.idle_evictions
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+        count
+    }
+
+    fn take_all_idle_and_close(&self) -> Vec<PooledAuditEntry<S>> {
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        self.closed.store(true, Ordering::Release);
+        self.semaphore.close();
+        guard.drain(..).collect()
+    }
+
+    fn drain(&self) -> usize {
+        let drained = self.take_all_idle_and_close();
+        let count = drained.len();
+        drop(drained);
+        if count > 0 {
+            self.shutdown_drains
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+        count
+    }
+
+    async fn drain_async(&self) -> usize {
+        let drained = self.take_all_idle_and_close();
+        let count = drained.len();
+        if count > 0 {
+            let _ = tokio::task::spawn_blocking(move || drop(drained)).await;
+            self.shutdown_drains
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+        count
+    }
+
+    fn checkout_warm(
+        &self,
+        chrome_path: &Path,
+        gfx_w: u32,
+        gfx_h: u32,
+        gfx_dpr: f64,
+    ) -> Option<(S, u64)> {
+        loop {
+            let now = Instant::now();
+            let mut discarded = Vec::new();
+            let candidate = {
+                let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                let mut found = None;
+                while let Some(entry) = guard.pop_back() {
+                    if now.saturating_duration_since(entry.last_used_at) >= self.config.idle_ttl {
+                        self.idle_evictions.fetch_add(1, Ordering::Relaxed);
+                        discarded.push(entry);
+                        continue;
+                    }
+                    if entry.use_count >= self.config.max_reuse_count {
+                        self.max_reuse_recycles.fetch_add(1, Ordering::Relaxed);
+                        discarded.push(entry);
+                        continue;
+                    }
+                    if entry.chrome_path != chrome_path {
+                        discarded.push(entry);
+                        continue;
+                    }
+                    found = Some(entry);
+                    break;
+                }
+                found
+            };
+            // Always tear down discarded Chromium processes outside the mutex lock.
+            drop(discarded);
+
+            let mut entry = candidate?;
+            if entry.session.reset_for_audit(gfx_w, gfx_h, gfx_dpr).is_ok() {
+                self.warm_reuses.fetch_add(1, Ordering::Relaxed);
+                return Some((entry.session, entry.use_count));
+            }
+            // Pre-audit reset failed (crashed browser, timeout, or non-opaque frame): discard.
+            drop(entry);
+            self.unhealthy_evictions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn run_with_session_blocking<R, FLaunch, FWork>(
+        &self,
+        chrome_path: PathBuf,
+        gfx_w: u32,
+        gfx_h: u32,
+        gfx_dpr: f64,
+        launch_fn: FLaunch,
+        work_fn: FWork,
+    ) -> Result<R, MediaError>
+    where
+        FLaunch: FnOnce() -> Result<S, MediaError>,
+        FWork: FnOnce(&mut S) -> Result<R, MediaError>,
+    {
+        if self.is_closed() {
+            return Err(MediaError::ProcessFailed(
+                "CDP audit session pool is shut down".to_string(),
+            ));
+        }
+
+        let (mut session, mut use_count) =
+            if let Some(warm) = self.checkout_warm(&chrome_path, gfx_w, gfx_h, gfx_dpr) {
+                warm
+            } else {
+                if self.is_closed() {
+                    return Err(MediaError::ProcessFailed(
+                        "CDP audit session pool is shut down".to_string(),
+                    ));
+                }
+                let mut fresh = launch_fn()?;
+                if let Err(err) = fresh.reset_for_audit(gfx_w, gfx_h, gfx_dpr) {
+                    drop(fresh);
+                    self.unhealthy_evictions.fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
+                self.cold_launches.fetch_add(1, Ordering::Relaxed);
+                (fresh, 0)
+            };
+
+        let _active_guard = ActiveSessionGuard::enter(self);
+        let work_res = work_fn(&mut session);
+        match work_res {
+            Err(err) => {
+                drop(session);
+                self.unhealthy_evictions.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+            Ok(output) => {
+                use_count += 1;
+                if self.is_closed() {
+                    drop(session);
+                    self.shutdown_drains.fetch_add(1, Ordering::Relaxed);
+                } else if use_count >= self.config.max_reuse_count {
+                    drop(session);
+                    self.max_reuse_recycles.fetch_add(1, Ordering::Relaxed);
+                } else if session.reset_for_audit(gfx_w, gfx_h, gfx_dpr).is_err() {
+                    drop(session);
+                    self.unhealthy_evictions.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.is_closed() {
+                        drop(guard);
+                        drop(session);
+                        self.shutdown_drains.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        guard.push_back(PooledAuditEntry {
+                            session,
+                            chrome_path,
+                            use_count,
+                            last_used_at: Instant::now(),
+                        });
+                    }
+                }
+                Ok(output)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn execute<R, FLaunch, FWork>(
+        self: &Arc<Self>,
+        chrome_path: PathBuf,
+        gfx_w: u32,
+        gfx_h: u32,
+        gfx_dpr: f64,
+        launch_fn: FLaunch,
+        work_fn: FWork,
+    ) -> Result<R, MediaError>
+    where
+        R: Send + 'static,
+        FLaunch: FnOnce() -> Result<S, MediaError> + Send + 'static,
+        FWork: FnOnce(&mut S) -> Result<R, MediaError> + Send + 'static,
+    {
+        let permit = self.acquire_permit().await?;
+        let core = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            core.run_with_session_blocking(chrome_path, gfx_w, gfx_h, gfx_dpr, launch_fn, work_fn)
+        })
+        .await
+        .map_err(|e| MediaError::ProcessFailed(format!("CDP audit task join error: {e}")))?
+    }
+}
+
+/// Bounded warm headless Chromium CDP session pool with idle TTL eviction and shutdown draining.
+pub struct CdpAuditSessionPool {
+    core: Arc<CdpSessionPoolCore<CdpAuditSession>>,
+    stop_reaper: CancellationToken,
+}
+
+impl CdpAuditSessionPool {
+    pub fn new(config: CdpAuditSessionPoolConfig, shutdown: CancellationToken) -> Self {
+        let stop_reaper = shutdown.child_token();
+        Self {
+            core: Arc::new(CdpSessionPoolCore::new(config, shutdown)),
+            stop_reaper,
+        }
+    }
+
+    pub fn config(&self) -> CdpAuditSessionPoolConfig {
+        self.core.config
+    }
+
+    pub fn stats(&self) -> CdpAuditSessionPoolStats {
+        self.core.stats()
+    }
+
+    /// Synchronously reaps idle sessions that have exceeded `idle_ttl`.
+    pub fn reap_idle(&self) -> usize {
+        self.core.reap_idle()
+    }
+
+    /// Asynchronously reaps idle sessions that have exceeded `idle_ttl` without blocking Tokio workers.
+    pub async fn reap_idle_async(&self) -> usize {
+        self.core.reap_idle_async().await
+    }
+
+    /// Closes the pool and drains all idle sessions synchronously.
+    pub fn drain(&self) -> usize {
+        self.core.drain()
+    }
+
+    /// Closes the pool and drains all idle sessions asynchronously (tearing down Chromium on a blocking thread).
+    pub async fn drain_async(&self) -> usize {
+        self.core.drain_async().await
+    }
+
+    /// Spawns a background Tokio task that periodically reaps idle sessions and immediately
+    /// drains the pool when `shutdown` cancels or when this pool is dropped.
+    pub fn spawn_reaper(&self) -> tokio::task::JoinHandle<()> {
+        let weak: Weak<CdpSessionPoolCore<CdpAuditSession>> = Arc::downgrade(&self.core);
+        let stop = self.stop_reaper.clone();
+        let interval_dur = (self.core.config.idle_ttl / 2)
+            .clamp(Duration::from_millis(25), Duration::from_secs(15));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate initial tick.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => {
+                        if let Some(core) = weak.upgrade() {
+                            let _ = core.drain_async().await;
+                        }
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let Some(core) = weak.upgrade() else {
+                            break;
+                        };
+                        let _ = core.reap_idle_async().await;
+                    }
+                }
+            }
+        })
+    }
+
+    /// Runs a single-clip Chromium CDP preflight audit using a bounded warm pooled session.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn audit_single_gfx_clip(
+        &self,
+        toolchain: MediaToolchain,
+        project: Project,
+        brand_tokens: BrandTokens,
+        saved_assets: Vec<SavedCodeAsset>,
+        brand_fonts: Vec<BrandFontData>,
+        clip: Clip,
+        fast_preflight: bool,
+    ) -> Result<Option<ClipGfxDomAudit>, MediaError> {
+        if !matches!(clip.payload, ClipKind::Gfx { .. })
+            || !clip.duration_sec.is_finite()
+            || clip.duration_sec <= 0.05
+        {
+            return Ok(None);
+        }
+        let Some(chrome_path) = toolchain.chromium_path.clone() else {
+            return Err(MediaError::ToolchainUnavailable(
+                "headless Chromium not found; skipping deterministic DOM/contrast audit"
+                    .to_string(),
+            ));
+        };
+
+        let w = project.canvas.width.max(2);
+        let h = project.canvas.height.max(2);
+        let (gfx_w, gfx_h, gfx_dpr) = gfx_design_viewport(w, h);
+
+        let permit = self.core.acquire_permit().await?;
+        let core = Arc::clone(&self.core);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let env = prepare_cdp_audit_env(&toolchain, &project, &brand_tokens)?;
+            let ctx = ClipAuditContext {
+                brand_tokens: &brand_tokens,
+                saved_assets: &saved_assets,
+                brand_fonts: &brand_fonts,
+                brand_bg_rgb: env.brand_bg_rgb,
+                v_clips: &env.v_clips,
+                caption_clips: &env.caption_clips,
+                aspect_str: &env.aspect_str,
+                is_portrait: env.is_portrait,
+                fast_preflight,
+            };
+            core.run_with_session_blocking(
+                chrome_path,
+                gfx_w,
+                gfx_h,
+                gfx_dpr,
+                || env.launch_session(),
+                |worker| {
+                    audit_clip_with_session(
+                        &mut worker.session,
+                        &worker.profile_root,
+                        0,
+                        &clip,
+                        &ctx,
+                    )
+                },
+            )
+        })
+        .await
+        .map_err(|e| MediaError::ProcessFailed(format!("CDP audit task join error: {e}")))?
+    }
+}
+
+impl Drop for CdpAuditSessionPool {
+    fn drop(&mut self) {
+        self.stop_reaper.cancel();
+    }
+}
+
 /// Runs a fast single-clip Chromium CDP preflight audit on an unsaved or newly placed GFX clip.
 pub fn audit_single_gfx_clip_via_chromium(
     toolchain: &MediaToolchain,
@@ -7743,5 +8317,404 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                 assert_eq!(pf.timestamp_sec, sf.timestamp_sec);
             }
         }
+    }
+
+    struct FakeAuditSession {
+        id: usize,
+        resets: usize,
+        fail_next_reset: bool,
+        dropped_counter: Arc<AtomicUsize>,
+    }
+
+    impl PoolableAuditSession for FakeAuditSession {
+        fn reset_for_audit(
+            &mut self,
+            _css_w: u32,
+            _css_h: u32,
+            _dpr: f64,
+        ) -> Result<(), MediaError> {
+            self.resets += 1;
+            if self.fail_next_reset {
+                return Err(MediaError::ProcessFailed(
+                    "refused non-opaque top-level frame URL 'https://evil.example'".to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for FakeAuditSession {
+        fn drop(&mut self) {
+            self.dropped_counter.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[tokio::test]
+    async fn cdp_session_pool_reuses_warm_session_and_resets_before_and_after() {
+        let shutdown = CancellationToken::new();
+        let pool = Arc::new(CdpSessionPoolCore::<FakeAuditSession>::new(
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: Duration::from_secs(60),
+                max_reuse_count: 100,
+            },
+            shutdown,
+        ));
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let chrome = PathBuf::from("/fake/chrome");
+
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let next_id_c = Arc::clone(&next_id);
+            let dropped_c = Arc::clone(&dropped);
+            let (id, resets_at_work) = pool
+                .execute(
+                    chrome.clone(),
+                    390,
+                    844,
+                    2.0,
+                    move || {
+                        Ok(FakeAuditSession {
+                            id: next_id_c.fetch_add(1, Ordering::AcqRel),
+                            resets: 0,
+                            fail_next_reset: false,
+                            dropped_counter: dropped_c,
+                        })
+                    },
+                    |s| Ok((s.id, s.resets)),
+                )
+                .await
+                .expect("pooled audit should succeed");
+            seen.push((id, resets_at_work));
+        }
+
+        // All 5 calls reused session #1; each call performed pre- and post-audit reset.
+        assert_eq!(seen, vec![(1, 1), (1, 3), (1, 5), (1, 7), (1, 9)]);
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+        let stats = pool.stats();
+        assert_eq!(stats.cold_launches, 1);
+        assert_eq!(stats.warm_reuses, 4);
+        assert_eq!(stats.idle_sessions, 1);
+        assert_eq!(stats.active_sessions, 0);
+
+        assert_eq!(pool.drain(), 1);
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn cdp_session_pool_bounds_concurrent_permits() {
+        let shutdown = CancellationToken::new();
+        let pool = Arc::new(CdpSessionPoolCore::<FakeAuditSession>::new(
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: Duration::from_secs(60),
+                max_reuse_count: 100,
+            },
+            shutdown,
+        ));
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let pool_c = Arc::clone(&pool);
+            let next_id_c = Arc::clone(&next_id);
+            let dropped_c = Arc::clone(&dropped);
+            let in_flight_c = Arc::clone(&in_flight);
+            let max_in_flight_c = Arc::clone(&max_in_flight);
+            handles.push(tokio::spawn(async move {
+                pool_c
+                    .execute(
+                        PathBuf::from("/fake/chrome"),
+                        390,
+                        844,
+                        2.0,
+                        move || {
+                            Ok(FakeAuditSession {
+                                id: next_id_c.fetch_add(1, Ordering::AcqRel),
+                                resets: 0,
+                                fail_next_reset: false,
+                                dropped_counter: dropped_c,
+                            })
+                        },
+                        move |_s| {
+                            let cur = in_flight_c.fetch_add(1, Ordering::AcqRel) + 1;
+                            max_in_flight_c.fetch_max(cur, Ordering::AcqRel);
+                            std::thread::sleep(Duration::from_millis(25));
+                            in_flight_c.fetch_sub(1, Ordering::AcqRel);
+                            Ok(i)
+                        },
+                    )
+                    .await
+                    .expect("concurrent task should succeed")
+            }));
+        }
+
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.expect("join"));
+        }
+        results.sort_unstable();
+        assert_eq!(results, (0..8).collect::<Vec<_>>());
+        assert!(
+            max_in_flight.load(Ordering::Acquire) <= 2,
+            "concurrent work exceeded pool cap of 2"
+        );
+        let stats = pool.stats();
+        assert!(stats.peak_active_sessions <= 2);
+        assert!(stats.cold_launches <= 2);
+        assert_eq!(stats.cold_launches + stats.warm_reuses, 8);
+    }
+
+    #[tokio::test]
+    async fn cdp_session_pool_evicts_unhealthy_sessions_on_error_and_reset_failure() {
+        let shutdown = CancellationToken::new();
+        let pool = Arc::new(CdpSessionPoolCore::<FakeAuditSession>::new(
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: Duration::from_secs(60),
+                max_reuse_count: 100,
+            },
+            shutdown,
+        ));
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let chrome = PathBuf::from("/fake/chrome");
+
+        // 1. Audit work returns an error -> session #1 is evicted and dropped immediately.
+        let err = pool
+            .execute(
+                chrome.clone(),
+                390,
+                844,
+                2.0,
+                {
+                    let next_id = Arc::clone(&next_id);
+                    let dropped = Arc::clone(&dropped);
+                    move || {
+                        Ok(FakeAuditSession {
+                            id: next_id.fetch_add(1, Ordering::AcqRel),
+                            resets: 0,
+                            fail_next_reset: false,
+                            dropped_counter: dropped,
+                        })
+                    }
+                },
+                |_s| Err::<(), MediaError>(MediaError::ProcessFailed("simulated timeout".into())),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated timeout"));
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+        assert_eq!(pool.stats().idle_sessions, 0);
+        assert_eq!(pool.stats().unhealthy_evictions, 1);
+
+        // 2. Post-audit reset fails (e.g., opaque-origin violation) -> session #2 is evicted & never reused.
+        let id2 = pool
+            .execute(
+                chrome.clone(),
+                390,
+                844,
+                2.0,
+                {
+                    let next_id = Arc::clone(&next_id);
+                    let dropped = Arc::clone(&dropped);
+                    move || {
+                        Ok(FakeAuditSession {
+                            id: next_id.fetch_add(1, Ordering::AcqRel),
+                            resets: 0,
+                            fail_next_reset: false,
+                            dropped_counter: dropped,
+                        })
+                    }
+                },
+                |s| {
+                    s.fail_next_reset = true;
+                    Ok(s.id)
+                },
+            )
+            .await
+            .expect("audit returned Ok before post-reset failure");
+        assert_eq!(id2, 2);
+        assert_eq!(dropped.load(Ordering::Acquire), 2);
+        assert_eq!(pool.stats().idle_sessions, 0);
+        assert_eq!(pool.stats().unhealthy_evictions, 2);
+
+        // 3. Next checkout must launch a brand new healthy session #3.
+        let id3 = pool
+            .execute(
+                chrome,
+                390,
+                844,
+                2.0,
+                {
+                    let next_id = Arc::clone(&next_id);
+                    let dropped = Arc::clone(&dropped);
+                    move || {
+                        Ok(FakeAuditSession {
+                            id: next_id.fetch_add(1, Ordering::AcqRel),
+                            resets: 0,
+                            fail_next_reset: false,
+                            dropped_counter: dropped,
+                        })
+                    }
+                },
+                |s| Ok(s.id),
+            )
+            .await
+            .expect("healthy launch");
+        assert_eq!(id3, 3);
+        assert_eq!(pool.stats().idle_sessions, 1);
+    }
+
+    #[tokio::test]
+    async fn cdp_session_pool_recycles_after_max_reuse_threshold() {
+        let shutdown = CancellationToken::new();
+        let pool = Arc::new(CdpSessionPoolCore::<FakeAuditSession>::new(
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: Duration::from_secs(60),
+                max_reuse_count: 3,
+            },
+            shutdown,
+        ));
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let chrome = PathBuf::from("/fake/chrome");
+
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let next_id_c = Arc::clone(&next_id);
+            let dropped_c = Arc::clone(&dropped);
+            let id = pool
+                .execute(
+                    chrome.clone(),
+                    390,
+                    844,
+                    2.0,
+                    move || {
+                        Ok(FakeAuditSession {
+                            id: next_id_c.fetch_add(1, Ordering::AcqRel),
+                            resets: 0,
+                            fail_next_reset: false,
+                            dropped_counter: dropped_c,
+                        })
+                    },
+                    |s| Ok(s.id),
+                )
+                .await
+                .expect("audit");
+            ids.push(id);
+        }
+
+        // First 3 audits share session #1, then #1 is recycled and 4th audit launches #2.
+        assert_eq!(ids, vec![1, 1, 1, 2]);
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+        let stats = pool.stats();
+        assert_eq!(stats.cold_launches, 2);
+        assert_eq!(stats.warm_reuses, 2);
+        assert_eq!(stats.max_reuse_recycles, 1);
+    }
+
+    #[tokio::test]
+    async fn cdp_session_pool_reaps_idle_sessions_after_ttl() {
+        let shutdown = CancellationToken::new();
+        let pool = Arc::new(CdpSessionPoolCore::<FakeAuditSession>::new(
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: Duration::from_millis(40),
+                max_reuse_count: 100,
+            },
+            shutdown,
+        ));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_c = Arc::clone(&dropped);
+
+        let _ = pool
+            .execute(
+                PathBuf::from("/fake/chrome"),
+                390,
+                844,
+                2.0,
+                move || {
+                    Ok(FakeAuditSession {
+                        id: 1,
+                        resets: 0,
+                        fail_next_reset: false,
+                        dropped_counter: dropped_c,
+                    })
+                },
+                |s| Ok(s.id),
+            )
+            .await
+            .expect("audit");
+
+        assert_eq!(pool.stats().idle_sessions, 1);
+        assert_eq!(dropped.load(Ordering::Acquire), 0);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let reaped = pool.reap_idle_async().await;
+        assert_eq!(reaped, 1);
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+        assert_eq!(pool.stats().idle_sessions, 0);
+        assert_eq!(pool.stats().idle_evictions, 1);
+    }
+
+    #[tokio::test]
+    async fn cdp_session_pool_drains_and_rejects_on_shutdown() {
+        let shutdown = CancellationToken::new();
+        let pool = Arc::new(CdpSessionPoolCore::<FakeAuditSession>::new(
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: Duration::from_secs(60),
+                max_reuse_count: 100,
+            },
+            shutdown.clone(),
+        ));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_c = Arc::clone(&dropped);
+
+        let _ = pool
+            .execute(
+                PathBuf::from("/fake/chrome"),
+                390,
+                844,
+                2.0,
+                move || {
+                    Ok(FakeAuditSession {
+                        id: 1,
+                        resets: 0,
+                        fail_next_reset: false,
+                        dropped_counter: dropped_c,
+                    })
+                },
+                |s| Ok(s.id),
+            )
+            .await
+            .expect("audit");
+        assert_eq!(pool.stats().idle_sessions, 1);
+
+        shutdown.cancel();
+        let drained = pool.drain_async().await;
+        assert_eq!(drained, 1);
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+        assert_eq!(pool.stats().idle_sessions, 0);
+        assert_eq!(pool.stats().shutdown_drains, 1);
+
+        // Subsequent checkouts must fail cleanly once shut down.
+        let post_shutdown = pool
+            .execute(
+                PathBuf::from("/fake/chrome"),
+                390,
+                844,
+                2.0,
+                || unreachable!("must not launch after shutdown"),
+                |_s| Ok(()),
+            )
+            .await;
+        assert!(post_shutdown.is_err());
     }
 }
