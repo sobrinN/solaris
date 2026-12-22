@@ -37,6 +37,6 @@ pub use swarm::{
     run_qa_pass, run_qa_pass_with_options, run_swarm,
 };
 pub use tools::{
-    ToolAnnotations, ToolOutput, ToolSpec, all_tools, execute_tool, is_mutating_tool,
-    tools_for_role,
+    ToolAnnotations, ToolOutput, ToolSpec, all_tools, all_tools_static, execute_tool,
+    is_mutating_tool, tools_for_role,
 };
