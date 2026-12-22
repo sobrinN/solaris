@@ -389,8 +389,8 @@ export function PreEditorChat({
                 ref={recentTriggerRef}
                 mode="expanded"
                 active={recentOpen}
+                controlsId={RECENT_PROJECTS_PANEL_ID}
                 aria-haspopup="dialog"
-                aria-controls={RECENT_PROJECTS_PANEL_ID}
                 onClick={() => setRecentOpen((v) => !v)}
                 className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-border-control bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-laranja-criacao/45 hover:bg-accent motion-reduce:transition-none"
               >

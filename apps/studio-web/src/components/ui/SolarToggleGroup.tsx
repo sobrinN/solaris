@@ -35,6 +35,8 @@ export interface SolarToggleButtonProps
   active?: boolean;
   /** Value for `aria-current` when `mode="current"` and `active` is true (defaults to `"true"`). */
   currentValue?: SolarAriaCurrent;
+  /** Controlled panel/dialog ID; emits `aria-controls` only when `mode="expanded"` and `active` is true. */
+  controlsId?: string;
   children: ReactNode;
 }
 
@@ -46,6 +48,7 @@ export function SolarToggleButton({
   mode = "pressed",
   active,
   currentValue = "true",
+  controlsId,
   type = "button",
   children,
   ref,
@@ -53,7 +56,12 @@ export function SolarToggleButton({
 }: SolarToggleButtonProps) {
   const ariaStateProps =
     mode === "expanded"
-      ? { "aria-expanded": active }
+      ? {
+          "aria-expanded": active,
+          ...(controlsId !== undefined
+            ? { "aria-controls": active ? controlsId : undefined }
+            : {}),
+        }
       : mode === "current"
         ? { "aria-current": active ? currentValue : undefined }
         : { "aria-pressed": active ?? false };
