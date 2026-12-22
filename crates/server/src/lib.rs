@@ -42,12 +42,17 @@ impl EmbeddedServerHandle {
         }
 
         let flush_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if tokio::time::timeout(flush_remaining, self.state.flush_all_pending_projects())
-            .await
-            .is_err()
+        if tokio::time::timeout(flush_remaining, async {
+            tokio::join!(
+                self.state.flush_all_pending_projects(),
+                self.state.flush_all_pending_brands(),
+            );
+        })
+        .await
+        .is_err()
         {
             tracing::warn!(
-                "embedded solaris-server timed out flushing pending projects within {timeout:?}"
+                "embedded solaris-server timed out flushing pending projects and brands within {timeout:?}"
             );
         }
 
