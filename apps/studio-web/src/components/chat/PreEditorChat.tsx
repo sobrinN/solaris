@@ -509,7 +509,11 @@ export function PreEditorChat({
       </header>
 
       {/* Unified Centered Intake Stage (Hero + Composer + Starter Chips) */}
-      <main className="relative z-10 mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-4 pb-16 pt-8 sm:pb-20 sm:pt-10">
+      <main
+        id="pre-editor-main-content"
+        tabIndex={-1}
+        className="relative z-10 mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-4 pb-16 pt-8 focus:outline-none sm:pb-20 sm:pt-10"
+      >
         {/* Hero Headline (clean editorial stack without duplicate center orb) */}
         <div className="flex max-w-2xl flex-col items-center text-center">
           <h1 className="text-[clamp(1.95rem,3.6vw,2.85rem)] font-light leading-[1.12] tracking-[-0.03em] text-areia">

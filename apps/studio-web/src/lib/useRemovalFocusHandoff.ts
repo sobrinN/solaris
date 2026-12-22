@@ -1,18 +1,45 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  isControlRemovedOrDisabled,
   restoreFocusAfterRemoval,
   shouldTransferFocusAfterRemoval,
   type FocusCandidate,
-} from "./focusManagement";
+  type RemovalFocusDocument,
+} from "./focusManagement.ts";
 
 export interface RemovalFocusHandoffOptions {
-  /** Element (or container) being removed; used to avoid stealing focus after async work. */
+  /** Element (or container) being removed or disabled; used to avoid stealing focus after async work. */
   removedControl?: HTMLElement | null;
+  /**
+   * When true, wait across subsequent renders until `removedControl` unmounts
+   * or becomes disabled before transferring focus (for async prop updates).
+   */
+  deferUntilRemoved?: boolean;
 }
 
-interface PendingFocusHandoff {
+export interface PendingFocusHandoff {
   candidates: ReadonlyArray<FocusCandidate>;
   removedControl: HTMLElement | null;
+  deferUntilRemoved: boolean;
+}
+
+export type PendingFocusHandoffDecision = "wait" | "cancel" | "transfer";
+
+export function evaluatePendingFocusHandoff(
+  pending: Pick<PendingFocusHandoff, "removedControl" | "deferUntilRemoved">,
+  doc: RemovalFocusDocument | null = typeof document !== "undefined" ? document : null,
+): PendingFocusHandoffDecision {
+  if (!shouldTransferFocusAfterRemoval(pending.removedControl, doc)) {
+    return "cancel";
+  }
+  if (
+    pending.deferUntilRemoved &&
+    pending.removedControl &&
+    !isControlRemovedOrDisabled(pending.removedControl)
+  ) {
+    return "wait";
+  }
+  return "transfer";
 }
 
 export interface RemovalFocusHandoffController {
@@ -25,12 +52,13 @@ export interface RemovalFocusHandoffController {
 }
 
 /**
- * Captures an ordered list of post-removal focus candidates before or during a
- * destructive action and applies focus after the React commit completes.
+ * Captures an ordered list of post-removal/post-disable focus candidates before
+ * or during an action and applies focus after the React commit completes (or
+ * after a deferred async prop update removes/disables the trigger control).
  */
 export function useRemovalFocusHandoff(): RemovalFocusHandoffController {
   const pendingRef = useRef<PendingFocusHandoff | null>(null);
-  const [pendingVersion, setPendingVersion] = useState(0);
+  const [, setPendingVersion] = useState(0);
 
   const scheduleFocusHandoff = useCallback(
     (
@@ -43,7 +71,11 @@ export function useRemovalFocusHandoff(): RemovalFocusHandoffController {
           : typeof document !== "undefined" && document.activeElement instanceof HTMLElement
             ? document.activeElement
             : null;
-      pendingRef.current = { candidates, removedControl };
+      pendingRef.current = {
+        candidates,
+        removedControl,
+        deferUntilRemoved: Boolean(options?.deferUntilRemoved),
+      };
       setPendingVersion((v) => v + 1);
     },
     [],
@@ -58,13 +90,16 @@ export function useRemovalFocusHandoff(): RemovalFocusHandoffController {
   useEffect(() => {
     const pending = pendingRef.current;
     if (!pending) return;
-    pendingRef.current = null;
 
-    if (!shouldTransferFocusAfterRemoval(pending.removedControl)) {
+    const decision = evaluatePendingFocusHandoff(pending);
+    if (decision === "wait") {
       return;
     }
-    restoreFocusAfterRemoval(pending.candidates);
-  }, [pendingVersion]);
+    pendingRef.current = null;
+    if (decision === "transfer") {
+      restoreFocusAfterRemoval(pending.candidates);
+    }
+  });
 
   useEffect(() => {
     return () => {

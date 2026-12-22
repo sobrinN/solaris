@@ -132,9 +132,26 @@ export function restoreFocusAfterRemoval(
 }
 
 /**
- * Guards post-removal focus transfers so async deletions only move focus when
- * focus fell back to body/documentElement, is disconnected, or remains inside
- * the removed control.
+ * Returns true when a trigger control has been unmounted, disabled, hidden, or
+ * made inert, meaning it can no longer retain keyboard focus.
+ */
+export function isControlRemovedOrDisabled(
+  el: HTMLElement | null | undefined,
+): boolean {
+  if (!el) return true;
+  if (!el.isConnected) return true;
+  if (el.hasAttribute("disabled")) return true;
+  if (el.hasAttribute("hidden") || el.hasAttribute("inert")) return true;
+  if (typeof el.closest === "function" && el.closest("[inert], [hidden]")) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Guards post-removal focus transfers so async deletions or self-disabling
+ * controls only move focus when focus fell back to body/documentElement, is
+ * disconnected, rests on a disabled control, or remains inside the removed control.
  */
 export function shouldTransferFocusAfterRemoval(
   removedControl?: HTMLElement | null,
@@ -145,6 +162,9 @@ export function shouldTransferFocusAfterRemoval(
   if (!active) return true;
   if (active === doc.body || active === doc.documentElement) return true;
   if (!active.isConnected) return true;
+  if (typeof active.hasAttribute === "function" && active.hasAttribute("disabled")) {
+    return true;
+  }
   if (removedControl && (active === removedControl || removedControl.contains(active))) {
     return true;
   }

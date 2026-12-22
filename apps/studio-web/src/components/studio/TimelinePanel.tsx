@@ -45,6 +45,7 @@ import {
 } from "../../lib/timelineFormat";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { SolarButton } from "../ui/SolarButton";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
@@ -466,6 +467,10 @@ export const TimelinePanel = memo(function TimelinePanel({
   const [marquee, setMarquee] = useState<MarqueeDraft | null>(null);
   const lastMarqueeSelectionRef = useRef<string[]>(selectedClipIds);
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
+  const snapButtonRef = useRef<HTMLButtonElement | null>(null);
+  const zoomOutButtonRef = useRef<HTMLButtonElement | null>(null);
+  const zoomInButtonRef = useRef<HTMLButtonElement | null>(null);
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const [dropHoverTrackId, setDropHoverTrackId] = useState<string | null>(null);
   const [emptyDropHover, setEmptyDropHover] = useState(false);
   const [showAllTracks, setShowAllTracks] = useState(true);
@@ -659,6 +664,12 @@ export const TimelinePanel = memo(function TimelinePanel({
   }, []);
 
   const resetZoomFit = () => {
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    scheduleFocusHandoff(
+      [() => zoomInButtonRef.current, () => snapButtonRef.current],
+      { removedControl },
+    );
     setZoom(1);
     if (tracksContainerRef.current) {
       tracksContainerRef.current.scrollLeft = 0;
@@ -691,6 +702,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           result.ids.length === 0
             ? "Selection cleared."
             : `${countOf(result.ids.length, "clip")} selected.`,
+          "polite",
         );
       }
     },
@@ -1104,6 +1116,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                 next
                   ? "Multi-select mode on. Click clips to add or remove them from selection."
                   : "Multi-select mode off.",
+                "polite",
               );
             }}
             aria-label="Multi-select"
@@ -1122,6 +1135,7 @@ export const TimelinePanel = memo(function TimelinePanel({
             <span className="hidden sm:inline">Multi-select</span>
           </SolarToggleButton>
           <SolarToggleButton
+            ref={snapButtonRef}
             active={snapEnabled}
             accentTone="gold"
             onClick={() => setSnapEnabled((v) => !v)}
@@ -1138,8 +1152,18 @@ export const TimelinePanel = memo(function TimelinePanel({
 
           <div className="flex items-center gap-0.5 rounded-full border border-border-control bg-void/65 px-0.5 py-0">
             <CompactIconButton
+              ref={zoomOutButtonRef}
               shape="pill"
-              onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+              onClick={() => {
+                const nextZoom = Math.max(1, Number((zoom - 0.5).toFixed(1)));
+                if (nextZoom <= 1) {
+                  scheduleFocusHandoff(
+                    [() => zoomInButtonRef.current, () => snapButtonRef.current],
+                    { removedControl: zoomOutButtonRef.current },
+                  );
+                }
+                setZoom(nextZoom);
+              }}
               disabled={zoom <= 1}
               className="text-areia/75 hover:bg-accent hover:text-areia disabled:opacity-35"
               aria-label="Zoom out timeline"
@@ -1151,8 +1175,18 @@ export const TimelinePanel = memo(function TimelinePanel({
               {zoom.toFixed(1)}×
             </span>
             <CompactIconButton
+              ref={zoomInButtonRef}
               shape="pill"
-              onClick={() => setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(1))))}
+              onClick={() => {
+                const nextZoom = Math.min(4, Number((zoom + 0.5).toFixed(1)));
+                if (nextZoom >= 4) {
+                  scheduleFocusHandoff(
+                    [() => zoomOutButtonRef.current, () => snapButtonRef.current],
+                    { removedControl: zoomInButtonRef.current },
+                  );
+                }
+                setZoom(nextZoom);
+              }}
               disabled={zoom >= 4}
               className="text-areia/75 hover:bg-accent hover:text-areia disabled:opacity-35"
               aria-label="Zoom in timeline"

@@ -4,6 +4,7 @@ import {
   computePostDeleteClipOrder,
   focusFirstInContainer,
   getFocusableElements,
+  isControlRemovedOrDisabled,
   isElementFocusable,
   restoreFocus,
   restoreFocusAfterRemoval,
@@ -249,6 +250,31 @@ describe("focusManagement", () => {
       ),
       false,
     );
+
+    const disabledActiveBtn = new MockElement({ connected: true, attrs: { disabled: "" } });
+    assert.equal(shouldTransferFocusAfterRemoval(null, makeDoc(disabledActiveBtn)), true);
+    assert.equal(
+      shouldTransferFocusAfterRemoval(
+        disabledActiveBtn as unknown as HTMLElement,
+        makeDoc(disabledActiveBtn),
+      ),
+      true,
+    );
+  });
+
+  it("isControlRemovedOrDisabled identifies disconnected, disabled, hidden, and inert controls", () => {
+    const enabled = new MockElement();
+    const disabled = new MockElement({ attrs: { disabled: "" } });
+    const disconnected = new MockElement({ connected: false });
+    const hidden = new MockElement({ attrs: { hidden: "" } });
+    const inert = new MockElement({ inertAncestor: true });
+
+    assert.equal(isControlRemovedOrDisabled(null), true);
+    assert.equal(isControlRemovedOrDisabled(enabled as unknown as HTMLElement), false);
+    assert.equal(isControlRemovedOrDisabled(disabled as unknown as HTMLElement), true);
+    assert.equal(isControlRemovedOrDisabled(disconnected as unknown as HTMLElement), true);
+    assert.equal(isControlRemovedOrDisabled(hidden as unknown as HTMLElement), true);
+    assert.equal(isControlRemovedOrDisabled(inert as unknown as HTMLElement), true);
   });
 
   it("computePostDeleteClipOrder prefers next same-track clip, then previous, then other tracks", () => {
