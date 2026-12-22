@@ -154,9 +154,9 @@ export const MediaBinPanel = memo(function MediaBinPanel({
       />
 
       <div className="flex items-center justify-between gap-2 border-b border-areia/[0.08] px-3 py-2">
-        <div className="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
+        <h3 className="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
           Project Media ({mediaPool.length})
-        </div>
+        </h3>
         <button
           ref={importButtonRef}
           type="button"

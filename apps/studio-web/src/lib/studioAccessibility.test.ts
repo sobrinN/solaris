@@ -340,6 +340,95 @@ describe("responsive wrapping studio toolbars (WCAG 1.4.10 Reflow)", () => {
   });
 });
 
+describe("SolarPane, SolarSection, and clip Mute toggle contracts (WCAG 1.3.1, 2.4.6, 4.1.2)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const readSrc = (...segments: string[]) =>
+    fs.readFileSync(path.join(srcRoot, ...segments), "utf8");
+
+  it("defines SolarPane as a named section/aside landmark with useId and ref forwarding", () => {
+    const source = readSrc("components", "ui", "SolarPane.tsx");
+    assert.match(source, /export function SolarPane\b/);
+    assert.match(source, /useId\(/);
+    assert.match(source, /"aria-labelledby":\s*resolvedLabelledBy/);
+    assert.match(source, /"aria-label":\s*ariaLabel/);
+    assert.match(source, /<aside\s+\{\.\.\.landmarkProps\}/);
+    assert.match(source, /<section\s+\{\.\.\.landmarkProps\}/);
+    assert.match(source, /\bref,/);
+  });
+
+  it("defines SolarSection as a non-landmark div container with a semantic h3 heading", () => {
+    const source = readSrc("components", "ui", "SolarPane.tsx");
+    const sectionBlock = source.slice(source.indexOf("export function SolarSection"));
+    assert.match(sectionBlock, /export function SolarSection\b/);
+    assert.match(sectionBlock, /<div\s+\{\.\.\.rest\}/);
+    assert.match(sectionBlock, /<h3\b/);
+    assert.doesNotMatch(sectionBlock, /<(section|aside)\b/);
+  });
+
+  it("adopts SolarPane and sr-only responsive Director h2 heading in SwarmActivityPanel", () => {
+    const source = readSrc("components", "studio", "SwarmActivityPanel.tsx");
+    assert.match(source, /<SolarPane\b[\s\S]*?as="section"/);
+    assert.match(
+      source,
+      /<h2\b[\s\S]*?id=\{headingId\}[\s\S]*?sr-only @\[21\.5rem\]:not-sr-only @\[21\.5rem\]:inline/,
+    );
+    assert.doesNotMatch(source, /hidden\s+(?:truncate\s+)?@\[(?:345px|21\.5rem)\]:inline/);
+  });
+
+  it("adopts SolarPane on center monitor, BroadcastScopes, BatchInspector, and h3 on MediaBinPanel", () => {
+    const workspace = readSrc("components", "studio", "StudioWorkspace.tsx");
+    assert.match(
+      workspace,
+      /<SolarPane\b[\s\S]*?data-cursor-anchor="program\.stage"/,
+    );
+    assert.match(workspace, /<h2 id=\{headingId\} className="sr-only">\s*Source Monitor/);
+    assert.match(workspace, /<h2 id=\{headingId\}>Preview<\/h2>/);
+
+    const scopes = readSrc("components", "studio", "BroadcastScopes.tsx");
+    assert.match(scopes, /<SolarPane\b[\s\S]*?data-cursor-anchor="scopes\.panel"/);
+    assert.match(scopes, /<h2 id=\{headingId\}>Scopes<\/h2>/);
+    for (const heading of ["Waveform · Luma", "Vectorscope", "Loudness"]) {
+      assert.match(scopes, new RegExp(`<SolarSection[\\s\\S]*?title="${heading}"`));
+    }
+
+    const batch = readSrc("components", "studio", "BatchInspector.tsx");
+    assert.match(batch, /<SolarPane\b[\s\S]*?as="aside"[\s\S]*?aria-label="Batch clip inspector"/);
+    assert.match(batch, /<h2[^>]*>\s*Batch Edit\s*<\/h2>/);
+    for (const heading of ["Timing", "Transform2D", "Audio"]) {
+      assert.match(batch, new RegExp(`<SolarSection[\\s\\S]*?title="${heading}"`));
+    }
+    assert.match(batch, /<SolarSection[\s\S]*?title=\{`Captions \(\$\{captionClips\.length\}\)`\}/);
+
+    const mediaBin = readSrc("components", "studio", "MediaBinPanel.tsx");
+    assert.match(mediaBin, /<h3[^>]*>\s*Project Media \(\{mediaPool\.length\}\)\s*<\/h3>/);
+  });
+
+  it("adopts SolarPane with ref/tabIndex, SolarSection cards, and SolarToggleButton mute in InspectorPanel", () => {
+    const inspector = readSrc("components", "studio", "InspectorPanel.tsx");
+    assert.match(
+      inspector,
+      /<SolarPane\b[\s\S]*?as="aside"[\s\S]*?ref=\{inspectorAsideRef\}[\s\S]*?tabIndex=\{-1\}[\s\S]*?title="Inspector"/,
+    );
+    for (const heading of [
+      "Timing",
+      "Audio Mix",
+      "Transition In",
+      "Speed & Ramp",
+      "Master Wheels",
+      "Look Presets",
+      "Caption Style",
+      "Swarm Roles",
+    ]) {
+      assert.match(inspector, new RegExp(`<SolarSection[\\s\\S]*?title="${heading}"`));
+    }
+    assert.match(
+      inspector,
+      /<SolarToggleButton[\s\S]*?active=\{effectiveAudio\.gain_db <= -80\}[\s\S]*?solaris-target-24[\s\S]*?<span>Mute<\/span>[\s\S]*?<\/SolarToggleButton>/,
+    );
+    assert.doesNotMatch(inspector, /<span>Muted<\/span>/);
+  });
+});
+
 function parseHexRgb(hex: string): [number, number, number] {
   const clean = hex.trim().replace(/^#/, "");
   assert.match(clean, /^[0-9a-fA-F]{6}$/, `Expected 6-digit hex color, got "${hex}"`);
