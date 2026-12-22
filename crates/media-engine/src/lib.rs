@@ -18,8 +18,7 @@ pub use analyze::{
 pub use error::MediaError;
 pub use export::{
     ExportFfmpegPlan, ExportPlanOptions, append_color_grade_filters, build_atempo_filters,
-    build_color_grade_core_filters, build_export_plan, build_export_plan_with_options,
-    build_video_setpts_expr, escape_ffmpeg_filter_path, execute_export,
+    build_export_plan_with_options, build_video_setpts_expr, escape_ffmpeg_filter_path,
     execute_export_with_progress, xfade_transition_name,
 };
 pub use ffmpeg::{MediaToolchain, ToolchainCapabilities, detect_chromium_binary};
