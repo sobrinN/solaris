@@ -396,11 +396,12 @@ function ColorGradeSliderRow({
       </span>
       <CompactIconButton
         shape="pill"
+        outlined
         aria-label={`Reset ${label}`}
         title={`Reset ${label}`}
         disabled={!isChanged}
         onClick={handleReset}
-        className="border border-areia/10 bg-carbono/80 text-areia/60 hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
+        className="bg-carbono/80 text-areia/60 hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
       >
         <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
       </CompactIconButton>

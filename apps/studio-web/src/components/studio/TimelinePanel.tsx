@@ -45,6 +45,7 @@ import {
 } from "../../lib/timelineFormat";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
+import { SolarButton } from "../ui/SolarButton";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { StudioToolbar, StudioToolbarGroup } from "../ui/StudioToolbar";
@@ -1075,18 +1076,17 @@ export const TimelinePanel = memo(function TimelinePanel({
                   <span>Delete</span>
                 </button>
               )}
-              <button
-                type="button"
+              <SolarButton
                 onClick={() => {
                   onSelectionChange([], null);
                   announce("Selection cleared.");
                 }}
                 aria-label="Clear selection"
                 title="Clear selection (Escape)"
-                className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-0.5 text-2xs leading-tight text-areia/75 transition-colors hover:border-areia/35 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+                className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-full bg-void/70 px-2.5 py-0.5 text-2xs leading-tight text-areia/75 hover:bg-accent hover:text-areia"
               >
                 <span>Clear</span>
-              </button>
+              </SolarButton>
             </div>
           )}
         </StudioToolbarGroup>
@@ -1094,6 +1094,7 @@ export const TimelinePanel = memo(function TimelinePanel({
         <StudioToolbarGroup className="gap-x-2 gap-y-1.5 text-caption text-areia/60">
           <SolarToggleButton
             mode="pressed"
+            outlined
             active={multiSelectMode}
             accentTone="gold"
             onClick={() => {
@@ -1111,10 +1112,10 @@ export const TimelinePanel = memo(function TimelinePanel({
                 ? "Multi-select mode on — click clips to toggle selection (click to exit before dragging clips)"
                 : "Multi-select mode — click multiple clips without dragging or holding modifier keys"
             }
-            className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
+            className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
               multiSelectMode
                 ? "bg-amarelo-ideias/12 text-amarelo-ideias"
-                : "border-border-control bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
+                : "bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
             }`}
           >
             <ListChecks className="h-3 w-3 shrink-0" />
@@ -1171,26 +1172,25 @@ export const TimelinePanel = memo(function TimelinePanel({
           </div>
 
           {onCycleHeight && (
-            <button
-              type="button"
+            <SolarButton
               onClick={onCycleHeight}
               aria-label={`Timeline height: ${heightPresetLabel ?? "Standard"}. Click to cycle preset`}
               title="Cycle timeline height (Compact, Standard, Tall)"
-              className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border border-areia/12 bg-void/65 px-2 py-0.5 text-2xs leading-tight font-medium text-areia/75 transition-colors hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia motion-reduce:transition-none"
+              className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-full bg-void/65 px-2 py-0.5 text-2xs leading-tight font-medium text-areia/75 hover:border-laranja-criacao/45 hover:bg-accent hover:text-areia"
             >
               <ChevronsUpDown className="h-3 w-3 shrink-0 text-areia/60" />
               <span>{heightPresetLabel ?? "Height"}</span>
-            </button>
+            </SolarButton>
           )}
 
           {zoom > 1 && (
-            <div className="flex items-center overflow-hidden rounded-full border border-areia/12 bg-void/65">
+            <div className="flex items-center overflow-hidden rounded-full border border-border-control bg-void/65">
               <button
                 type="button"
                 onClick={() => panTimeline(-1)}
                 aria-label="Pan timeline left"
                 title="Pan timeline left"
-                className="solaris-target-24 grid min-h-6 min-w-6 place-items-center border-r border-areia/10 text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+                className="solaris-target-24 grid min-h-6 min-w-6 place-items-center border-r border-border-control text-areia/75 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
               >
                 <ChevronLeft className="h-3 w-3" />
               </button>
@@ -1209,6 +1209,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           {onToggleSingleKeyShortcuts && (
             <SolarToggleButton
               active={singleKeyShortcuts}
+              outlined
               accentTone="gold"
               onClick={onToggleSingleKeyShortcuts}
               aria-label={
@@ -1221,10 +1222,10 @@ export const TimelinePanel = memo(function TimelinePanel({
                   ? "Single-key S split enabled (off by default). Ctrl/Cmd+Shift+S also splits. Click to disable single-key S."
                   : "Single-key S split is off by default (use Ctrl/Cmd+Shift+S to split). Click to enable single-key S."
               }
-              className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
+              className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
                 singleKeyShortcuts
                   ? "bg-amarelo-ideias/12 text-amarelo-ideias"
-                  : "border-areia/12 bg-void/65 text-areia/70 hover:bg-accent hover:text-areia"
+                  : "bg-void/65 text-areia/70 hover:bg-accent hover:text-areia"
               }`}
             >
               <Keyboard className="h-3 w-3 shrink-0" />
