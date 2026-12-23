@@ -1381,6 +1381,116 @@ async fn run_worker_turn_loop(
     }
 }
 
+const fn role_uses_attached_documents(role: AgentRole) -> bool {
+    matches!(
+        role,
+        AgentRole::Razor | AgentRole::BRoll | AgentRole::Caps | AgentRole::Gfx
+    )
+}
+
+const fn role_uses_saved_gfx_assets(role: AgentRole) -> bool {
+    matches!(role, AgentRole::Gfx)
+}
+
+const fn worker_on_demand_context_note(role: AgentRole) -> &'static str {
+    if matches!(role, AgentRole::Gfx) {
+        " Context JSON is role-scoped; call `media_get_manifest` or `assets_search` to inspect any omitted media intelligence or graphics template `props_schema`/`default_props` on demand."
+    } else {
+        " Context JSON is role-scoped; call `media_get_manifest` to inspect any omitted media intelligence fields on demand."
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_worker_user_prompt(
+    role: AgentRole,
+    instruction: &str,
+    programmatic_visuals: bool,
+    target_duration_sec: f64,
+    project: &Project,
+    brand: &BrandPlaybook,
+    assets: &[SavedCodeAsset],
+    director_plan: Option<&DirectorPlan>,
+    attached_documents: Option<&[serde_json::Value]>,
+) -> serde_json::Value {
+    let compact_media = crate::media_summary::summarize_media_pool(
+        &project.media_pool,
+        crate::media_summary::MediaSummaryPreset::for_worker_role(role),
+    );
+
+    let compact_tracks: Vec<serde_json::Value> = project
+        .tracks
+        .iter()
+        .filter(|t| !t.clips.is_empty())
+        .map(|t| {
+            let clips: Vec<serde_json::Value> = t
+                .clips
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "label": c.label,
+                        "start_sec": c.start_sec,
+                        "duration_sec": c.duration_sec,
+                    })
+                })
+                .collect();
+            json!({ "id": t.id, "code": t.code, "clips": clips })
+        })
+        .collect();
+
+    let burned_in_subtitles = director_plan.is_some_and(|p| p.burned_in_subtitles);
+    let burned_in_subtitle_region = director_plan
+        .map(|p| p.burned_in_subtitle_region.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+    let subject_safe_regions = director_plan
+        .map(|p| p.subject_safe_regions.as_str())
+        .unwrap_or("");
+    let footage_palette: Vec<String> = director_plan
+        .map(|p| p.footage_palette.clone())
+        .unwrap_or_default();
+
+    let mut prompt = json!({
+        "task": instruction,
+        "project_id": project.id,
+        "production_mode": if programmatic_visuals { "programmatic_zero_asset" } else { "footage_edit" },
+        "target_duration_sec": target_duration_sec,
+        "canvas": project.canvas,
+        "brand": brand_context_json(brand),
+        "burned_in_subtitles": burned_in_subtitles,
+        "burned_in_subtitle_region": burned_in_subtitle_region,
+        "subject_safe_regions": subject_safe_regions,
+        "footage_palette": footage_palette,
+        "media_pool": compact_media,
+        "placed_tracks": compact_tracks,
+    });
+    let obj = prompt.as_object_mut().expect("worker prompt json object");
+
+    if role_uses_attached_documents(role) {
+        obj.insert(
+            "attached_documents".into(),
+            json!(attached_documents.unwrap_or(&[])),
+        );
+    }
+
+    if role_uses_saved_gfx_assets(role) {
+        let compact_assets: Vec<serde_json::Value> = assets
+            .iter()
+            .map(|a| {
+                json!({
+                    "id": a.id,
+                    "name": a.name,
+                    "category": a.category,
+                    "default_duration_sec": a.default_duration_sec,
+                })
+            })
+            .collect();
+        obj.insert("saved_gfx_assets".into(), json!(compact_assets));
+    }
+
+    prompt
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_llm_worker_loop(
     backend: &Arc<dyn SolarisBackend>,
@@ -1417,47 +1527,13 @@ pub(crate) async fn run_llm_worker_loop(
     }
     let skills = skill_sections.join("\n\n");
 
-    let compact_media = crate::media_summary::summarize_media_pool(
-        &project.media_pool,
-        crate::media_summary::MediaSummaryPreset::Worker,
-    );
-
-    let compact_tracks: Vec<serde_json::Value> = project
-        .tracks
-        .iter()
-        .filter(|t| !t.clips.is_empty())
-        .map(|t| {
-            let clips: Vec<serde_json::Value> = t
-                .clips
-                .iter()
-                .map(|c| {
-                    json!({
-                        "id": c.id,
-                        "label": c.label,
-                        "start_sec": c.start_sec,
-                        "duration_sec": c.duration_sec,
-                    })
-                })
-                .collect();
-            json!({ "id": t.id, "code": t.code, "clips": clips })
+    let attached_documents = if role_uses_attached_documents(role) {
+        Some(match prefetched_documents {
+            Some(docs) => docs.to_vec(),
+            None => collect_document_excerpts(backend.as_ref(), project, cancel).await?,
         })
-        .collect();
-
-    let compact_assets: Vec<serde_json::Value> = assets
-        .iter()
-        .map(|a| {
-            json!({
-                "id": a.id,
-                "name": a.name,
-                "default_duration_sec": a.default_duration_sec,
-                "default_props": a.default_props,
-            })
-        })
-        .collect();
-
-    let attached_documents = match prefetched_documents {
-        Some(docs) => docs.to_vec(),
-        None => collect_document_excerpts(backend.as_ref(), project, cancel).await?,
+    } else {
+        None
     };
 
     let programmatic_role_brief = if programmatic_visuals {
@@ -1516,18 +1592,7 @@ pub(crate) async fn run_llm_worker_loop(
         }
     };
 
-    let burned_in_subtitles = director_plan.is_some_and(|p| p.burned_in_subtitles);
-    let burned_in_subtitle_region = director_plan
-        .map(|p| p.burned_in_subtitle_region.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("none");
-    let subject_safe_regions = director_plan
-        .map(|p| p.subject_safe_regions.as_str())
-        .unwrap_or("");
-    let footage_palette: Vec<String> = director_plan
-        .map(|p| p.footage_palette.clone())
-        .unwrap_or_default();
-
+    let on_demand_context_note = worker_on_demand_context_note(role);
     let mode_override = if mode == SwarmRunMode::Refine {
         "\n\n## REFINEMENT / EDIT-EXISTING-CUT MODE\nYou are editing an EXISTING timeline cut. Preserve existing clips unless the user asked to change or remove them; edit existing clips by clip id when modifying them, and add newly requested elements cleanly on your tracks without duplicating existing clips."
     } else {
@@ -1535,25 +1600,20 @@ pub(crate) async fn run_llm_worker_loop(
     };
     let system_prompt = format!(
         "You are Solaris specialist '{agent_id}' ({role:?}) on project '{}'. \
-         You may ONLY mutate tracks {:?}. Call only the provided tools to make clean atomic edits, then reply concisely when finished.{mode_override}{programmatic_role_brief}\n\n{skills}",
+         You may ONLY mutate tracks {:?}. Call only the provided tools to make clean atomic edits, then reply concisely when finished.{on_demand_context_note}{mode_override}{programmatic_role_brief}\n\n{skills}",
         project.id, allowed_tracks
     );
-    let user_prompt = json!({
-        "task": instruction,
-        "project_id": project.id,
-        "production_mode": if programmatic_visuals { "programmatic_zero_asset" } else { "footage_edit" },
-        "target_duration_sec": target_duration_sec,
-        "canvas": project.canvas,
-        "brand": brand_context_json(brand),
-        "burned_in_subtitles": burned_in_subtitles,
-        "burned_in_subtitle_region": burned_in_subtitle_region,
-        "subject_safe_regions": subject_safe_regions,
-        "footage_palette": footage_palette,
-        "media_pool": compact_media,
-        "attached_documents": attached_documents,
-        "placed_tracks": compact_tracks,
-        "saved_gfx_assets": compact_assets,
-    })
+    let user_prompt = build_worker_user_prompt(
+        role,
+        instruction,
+        programmatic_visuals,
+        target_duration_sec,
+        project,
+        brand,
+        assets,
+        director_plan,
+        attached_documents.as_deref(),
+    )
     .to_string();
 
     let mut messages = vec![
@@ -2566,5 +2626,382 @@ mod tests {
                 Some(format!("call_{turn}").as_str())
             );
         }
+    }
+
+    fn benchmark_project_and_docs() -> (
+        Project,
+        BrandPlaybook,
+        Vec<SavedCodeAsset>,
+        DirectorPlan,
+        Vec<serde_json::Value>,
+    ) {
+        use solaris_core_ir::{
+            AspectPreset, MediaAsset, MediaIntelligenceManifest, MediaKind, TimeSpan,
+            TranscriptWord, starter_code_assets,
+        };
+
+        let mut project =
+            Project::new_default("Benchmark Swarm Project", AspectPreset::Vertical9x16);
+        for idx in 0..6 {
+            project.media_pool.push(MediaAsset {
+                id: format!("media-{idx}"),
+                name: format!("camera-roll-{idx}.mp4"),
+                path: format!("/tmp/camera-roll-{idx}.mp4"),
+                kind: MediaKind::Video,
+                role_hint: if idx == 0 { "a_roll" } else { "b_roll" }.to_string(),
+                added_at: chrono::Utc::now(),
+                intelligence: MediaIntelligenceManifest {
+                    width: Some(1920),
+                    height: Some(1080),
+                    fps: Some(30.0),
+                    codec: Some("h264".to_string()),
+                    color_space: Some("bt709".to_string()),
+                    default_reframe: None,
+                    duration_sec: 120.0,
+                    has_audio: true,
+                    is_log_footage: idx % 2 == 0,
+                    integrated_lufs: Some(-16.5),
+                    silences: (0..80)
+                        .map(|s| TimeSpan {
+                            start_sec: s as f64 * 1.4,
+                            end_sec: s as f64 * 1.4 + 0.35,
+                        })
+                        .collect(),
+                    beats: (0..80).map(|b| b as f64 * 0.5).collect(),
+                    scene_cuts: (0..60).map(|c| c as f64 * 1.8).collect(),
+                    transcript: (0..300)
+                        .map(|w| TranscriptWord {
+                            word: format!("word{w}"),
+                            start_sec: w as f64 * 0.3,
+                            end_sec: w as f64 * 0.3 + 0.2,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            });
+        }
+
+        let brand = BrandPlaybook::solaris_default();
+        let assets = starter_code_assets();
+        let director_plan = DirectorPlan {
+            burned_in_subtitles: true,
+            burned_in_subtitle_region: "bottom 15%".to_string(),
+            subject_safe_regions: "center-face 30%..65%".to_string(),
+            footage_palette: vec!["#1A0E0E".to_string(), "#F05A00".to_string()],
+            ..DirectorPlan::default()
+        };
+        let docs: Vec<serde_json::Value> = (0..3)
+            .map(|d| {
+                json!({
+                    "id": format!("doc-{d}"),
+                    "name": format!("script-{d}.md"),
+                    "excerpt": "A".repeat(3000),
+                })
+            })
+            .collect();
+
+        (project, brand, assets, director_plan, docs)
+    }
+
+    /// Reconstructs the pre-projection (unscoped) worker user_prompt for deterministic comparison.
+    #[allow(clippy::too_many_arguments)]
+    fn build_unscoped_baseline_worker_prompt(
+        instruction: &str,
+        programmatic_visuals: bool,
+        target_duration_sec: f64,
+        project: &Project,
+        brand: &BrandPlaybook,
+        assets: &[SavedCodeAsset],
+        director_plan: Option<&DirectorPlan>,
+        attached_documents: &[serde_json::Value],
+    ) -> serde_json::Value {
+        let compact_media = crate::media_summary::summarize_media_pool(
+            &project.media_pool,
+            crate::media_summary::MediaSummaryPreset::Worker,
+        );
+        let compact_tracks: Vec<serde_json::Value> = project
+            .tracks
+            .iter()
+            .filter(|t| !t.clips.is_empty())
+            .map(|t| {
+                let clips: Vec<serde_json::Value> = t
+                    .clips
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "id": c.id,
+                            "label": c.label,
+                            "start_sec": c.start_sec,
+                            "duration_sec": c.duration_sec,
+                        })
+                    })
+                    .collect();
+                json!({ "id": t.id, "code": t.code, "clips": clips })
+            })
+            .collect();
+        let compact_assets: Vec<serde_json::Value> = assets
+            .iter()
+            .map(|a| {
+                json!({
+                    "id": a.id,
+                    "name": a.name,
+                    "default_duration_sec": a.default_duration_sec,
+                    "default_props": a.default_props,
+                })
+            })
+            .collect();
+        let burned_in_subtitles = director_plan.is_some_and(|p| p.burned_in_subtitles);
+        let burned_in_subtitle_region = director_plan
+            .map(|p| p.burned_in_subtitle_region.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        let subject_safe_regions = director_plan
+            .map(|p| p.subject_safe_regions.as_str())
+            .unwrap_or("");
+        let footage_palette: Vec<String> = director_plan
+            .map(|p| p.footage_palette.clone())
+            .unwrap_or_default();
+
+        json!({
+            "task": instruction,
+            "project_id": project.id,
+            "production_mode": if programmatic_visuals { "programmatic_zero_asset" } else { "footage_edit" },
+            "target_duration_sec": target_duration_sec,
+            "canvas": project.canvas,
+            "brand": brand_context_json(brand),
+            "burned_in_subtitles": burned_in_subtitles,
+            "burned_in_subtitle_region": burned_in_subtitle_region,
+            "subject_safe_regions": subject_safe_regions,
+            "footage_palette": footage_palette,
+            "media_pool": compact_media,
+            "attached_documents": attached_documents,
+            "placed_tracks": compact_tracks,
+            "saved_gfx_assets": compact_assets,
+        })
+    }
+
+    #[test]
+    fn worker_user_prompt_scopes_gfx_assets_documents_and_preserves_brief_fields() {
+        let (project, brand, assets, director_plan, docs) = benchmark_project_and_docs();
+        assert_eq!(assets.len(), 30, "expected 30 starter GFX assets");
+
+        let non_gfx_roles = [
+            AgentRole::Razor,
+            AgentRole::BRoll,
+            AgentRole::Grade,
+            AgentRole::Caps,
+            AgentRole::Mix,
+        ];
+        for role in non_gfx_roles {
+            let prompt = build_worker_user_prompt(
+                role,
+                "execute role task",
+                false,
+                30.0,
+                &project,
+                &brand,
+                &assets,
+                Some(&director_plan),
+                Some(&docs),
+            );
+            let obj = prompt.as_object().unwrap();
+            assert!(
+                !obj.contains_key("saved_gfx_assets"),
+                "{role:?} must omit saved_gfx_assets"
+            );
+            assert_eq!(obj["burned_in_subtitles"], true);
+            assert_eq!(obj["subject_safe_regions"], "center-face 30%..65%");
+            assert_eq!(obj["footage_palette"], json!(["#1A0E0E", "#F05A00"]));
+        }
+
+        // Grade and Mix omit attached_documents; Razor, BRoll, Caps, Gfx include it.
+        for role in [AgentRole::Grade, AgentRole::Mix] {
+            assert!(!role_uses_attached_documents(role));
+            let prompt = build_worker_user_prompt(
+                role,
+                "execute role task",
+                false,
+                30.0,
+                &project,
+                &brand,
+                &assets,
+                Some(&director_plan),
+                Some(&docs),
+            );
+            assert!(
+                !prompt
+                    .as_object()
+                    .unwrap()
+                    .contains_key("attached_documents"),
+                "{role:?} must omit attached_documents"
+            );
+        }
+        for role in [
+            AgentRole::Razor,
+            AgentRole::BRoll,
+            AgentRole::Caps,
+            AgentRole::Gfx,
+        ] {
+            assert!(role_uses_attached_documents(role));
+            let prompt = build_worker_user_prompt(
+                role,
+                "execute role task",
+                false,
+                30.0,
+                &project,
+                &brand,
+                &assets,
+                Some(&director_plan),
+                Some(&docs),
+            );
+            assert_eq!(
+                prompt["attached_documents"].as_array().unwrap().len(),
+                3,
+                "{role:?} must include attached_documents"
+            );
+        }
+
+        // Gfx includes compact saved_gfx_assets with category and without default_props, and retains scene_cuts.
+        let gfx_prompt = build_worker_user_prompt(
+            AgentRole::Gfx,
+            "add overlays",
+            false,
+            30.0,
+            &project,
+            &brand,
+            &assets,
+            Some(&director_plan),
+            Some(&docs),
+        );
+        let gfx_assets = gfx_prompt["saved_gfx_assets"].as_array().unwrap();
+        assert_eq!(gfx_assets.len(), 30);
+        for item in gfx_assets {
+            let obj = item.as_object().unwrap();
+            assert!(obj.contains_key("id"));
+            assert!(obj.contains_key("name"));
+            assert!(obj.contains_key("category"));
+            assert!(obj.contains_key("default_duration_sec"));
+            assert!(
+                !obj.contains_key("default_props"),
+                "Gfx inline saved_gfx_assets must omit default_props"
+            );
+        }
+        assert!(
+            gfx_prompt["media_pool"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("scene_cuts"),
+            "Gfx must retain scene_cuts for cut-aligned overlay timing"
+        );
+
+        // Grade retains scene_cuts as well.
+        let grade_prompt = build_worker_user_prompt(
+            AgentRole::Grade,
+            "grade footage",
+            false,
+            30.0,
+            &project,
+            &brand,
+            &assets,
+            Some(&director_plan),
+            Some(&docs),
+        );
+        assert!(
+            grade_prompt["media_pool"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("scene_cuts"),
+            "Grade must retain scene_cuts"
+        );
+
+        // On-demand context note mentions media_get_manifest for all roles and assets_search for Gfx.
+        assert!(worker_on_demand_context_note(AgentRole::Gfx).contains("media_get_manifest"));
+        assert!(worker_on_demand_context_note(AgentRole::Gfx).contains("assets_search"));
+        assert!(worker_on_demand_context_note(AgentRole::Grade).contains("media_get_manifest"));
+        assert!(!worker_on_demand_context_note(AgentRole::Grade).contains("assets_search"));
+    }
+
+    #[test]
+    fn role_scoped_worker_prompts_measurably_reduce_bytes_across_6_worker_swarm() {
+        let (project, brand, assets, director_plan, docs) = benchmark_project_and_docs();
+        let roles = [
+            AgentRole::Razor,
+            AgentRole::BRoll,
+            AgentRole::Grade,
+            AgentRole::Caps,
+            AgentRole::Gfx,
+            AgentRole::Mix,
+        ];
+
+        let mut total_before_bytes = 0usize;
+        let mut total_after_bytes = 0usize;
+
+        for role in roles {
+            let before_bytes = build_unscoped_baseline_worker_prompt(
+                "Execute specialist edit on assigned tracks",
+                false,
+                30.0,
+                &project,
+                &brand,
+                &assets,
+                Some(&director_plan),
+                &docs,
+            )
+            .to_string()
+            .len();
+
+            let after_bytes = build_worker_user_prompt(
+                role,
+                "Execute specialist edit on assigned tracks",
+                false,
+                30.0,
+                &project,
+                &brand,
+                &assets,
+                Some(&director_plan),
+                Some(&docs),
+            )
+            .to_string()
+            .len();
+
+            let reduction_pct = (1.0 - (after_bytes as f64 / before_bytes as f64)) * 100.0;
+            eprintln!(
+                "role={role:?}: before={before_bytes} B (~{} tok), after={after_bytes} B (~{} tok), reduction={reduction_pct:.1}%",
+                before_bytes / 4,
+                after_bytes / 4,
+            );
+
+            assert!(
+                after_bytes < before_bytes,
+                "expected {role:?} user_prompt bytes to decrease (before={before_bytes}, after={after_bytes})"
+            );
+            // Non-graphics roles drop saved_gfx_assets + role-irrelevant fields; require meaningful savings.
+            if role != AgentRole::Gfx {
+                assert!(
+                    reduction_pct >= 15.0,
+                    "expected >= 15% reduction for non-graphics role {role:?}, got {reduction_pct:.1}%"
+                );
+            } else {
+                assert!(
+                    reduction_pct >= 50.0,
+                    "expected >= 50% reduction for Gfx role, got {reduction_pct:.1}%"
+                );
+            }
+
+            total_before_bytes += before_bytes;
+            total_after_bytes += after_bytes;
+        }
+
+        let total_reduction_pct =
+            (1.0 - (total_after_bytes as f64 / total_before_bytes as f64)) * 100.0;
+        eprintln!(
+            "6-worker swarm total: before={total_before_bytes} B (~{} tok), after={total_after_bytes} B (~{} tok), reduction={total_reduction_pct:.1}%",
+            total_before_bytes / 4,
+            total_after_bytes / 4,
+        );
+        assert!(
+            total_reduction_pct >= 55.0,
+            "expected >= 55% total 6-worker swarm prompt byte reduction, got {total_reduction_pct:.1}%"
+        );
     }
 }

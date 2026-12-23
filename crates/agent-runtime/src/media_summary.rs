@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
-use solaris_core_ir::MediaAsset;
+use solaris_core_ir::{AgentRole, MediaAsset};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TranscriptFormat {
+    None,
     TimedWords(usize),
     PlainPreview(usize),
 }
@@ -11,8 +12,12 @@ pub(crate) enum TranscriptFormat {
 pub(crate) struct MediaSummaryOptions {
     pub max_assets: Option<usize>,
     pub transcript: TranscriptFormat,
+    pub include_visual_metadata: bool,
+    pub include_has_audio: bool,
     pub include_codec_metadata: bool,
+    pub include_default_reframe: bool,
     pub include_silences: bool,
+    pub max_silences: Option<usize>,
     pub include_silence_count: bool,
     pub max_beats: Option<usize>,
     pub include_beat_count: bool,
@@ -24,17 +29,39 @@ pub(crate) struct MediaSummaryOptions {
 pub(crate) enum MediaSummaryPreset {
     Director,
     Worker,
+    WorkerRazor,
+    WorkerBRoll,
+    WorkerGrade,
+    WorkerCaps,
+    WorkerGfx,
+    WorkerMix,
     Refine,
     Planner,
 }
 
 impl MediaSummaryPreset {
+    pub(crate) const fn for_worker_role(role: AgentRole) -> Self {
+        match role {
+            AgentRole::Razor => Self::WorkerRazor,
+            AgentRole::BRoll => Self::WorkerBRoll,
+            AgentRole::Grade => Self::WorkerGrade,
+            AgentRole::Caps => Self::WorkerCaps,
+            AgentRole::Gfx => Self::WorkerGfx,
+            AgentRole::Mix => Self::WorkerMix,
+            _ => Self::Worker,
+        }
+    }
+
     pub(crate) const fn options(self) -> MediaSummaryOptions {
         const BASE: MediaSummaryOptions = MediaSummaryOptions {
             max_assets: None,
             transcript: TranscriptFormat::TimedWords(250),
+            include_visual_metadata: true,
+            include_has_audio: true,
             include_codec_metadata: true,
+            include_default_reframe: true,
             include_silences: true,
+            max_silences: None,
             include_silence_count: false,
             max_beats: None,
             include_beat_count: false,
@@ -55,9 +82,61 @@ impl MediaSummaryPreset {
                 include_integrated_lufs: true,
                 ..BASE
             },
+            Self::WorkerRazor => MediaSummaryOptions {
+                include_codec_metadata: false,
+                max_silences: Some(32),
+                include_silence_count: true,
+                max_beats: Some(48),
+                max_scene_cuts: Some(32),
+                ..BASE
+            },
+            Self::WorkerBRoll => MediaSummaryOptions {
+                transcript: TranscriptFormat::PlainPreview(60),
+                include_codec_metadata: false,
+                include_silences: false,
+                max_beats: Some(48),
+                max_scene_cuts: Some(32),
+                ..BASE
+            },
+            Self::WorkerGrade => MediaSummaryOptions {
+                transcript: TranscriptFormat::None,
+                include_has_audio: false,
+                include_default_reframe: false,
+                include_silences: false,
+                max_scene_cuts: Some(32),
+                ..BASE
+            },
+            Self::WorkerCaps => MediaSummaryOptions {
+                include_visual_metadata: false,
+                include_codec_metadata: false,
+                include_default_reframe: false,
+                include_silences: false,
+                ..BASE
+            },
+            Self::WorkerGfx => MediaSummaryOptions {
+                transcript: TranscriptFormat::PlainPreview(60),
+                include_codec_metadata: false,
+                include_default_reframe: false,
+                include_silences: false,
+                max_beats: Some(48),
+                max_scene_cuts: Some(32),
+                ..BASE
+            },
+            Self::WorkerMix => MediaSummaryOptions {
+                transcript: TranscriptFormat::None,
+                include_visual_metadata: false,
+                include_codec_metadata: false,
+                include_default_reframe: false,
+                max_silences: Some(32),
+                include_silence_count: true,
+                max_beats: Some(48),
+                include_integrated_lufs: true,
+                ..BASE
+            },
             Self::Refine => MediaSummaryOptions {
                 max_assets: Some(16),
                 include_codec_metadata: false,
+                include_default_reframe: false,
                 ..BASE
             },
             Self::Planner => MediaSummaryOptions {
@@ -87,18 +166,35 @@ pub(crate) fn summarize_media_pool(
 fn summarize_media_asset(m: &MediaAsset, opts: MediaSummaryOptions) -> Value {
     let i = &m.intelligence;
     let mut val = json!({
-        "id": m.id, "name": m.name, "kind": m.kind, "role_hint": m.role_hint,
-        "width": i.width, "height": i.height, "fps": i.fps,
-        "duration_sec": i.duration_sec, "has_audio": i.has_audio, "is_log_footage": i.is_log_footage,
+        "id": m.id,
+        "name": m.name,
+        "kind": m.kind,
+        "role_hint": m.role_hint,
+        "duration_sec": i.duration_sec,
     });
     let obj = val.as_object_mut().expect("json object");
+    if opts.include_visual_metadata {
+        obj.insert("width".into(), json!(i.width));
+        obj.insert("height".into(), json!(i.height));
+        obj.insert("fps".into(), json!(i.fps));
+        obj.insert("is_log_footage".into(), json!(i.is_log_footage));
+    }
+    if opts.include_has_audio {
+        obj.insert("has_audio".into(), json!(i.has_audio));
+    }
     if opts.include_codec_metadata {
         obj.insert("codec".into(), json!(i.codec));
         obj.insert("color_space".into(), json!(i.color_space));
+    }
+    if opts.include_default_reframe {
         obj.insert("default_reframe".into(), json!(i.default_reframe));
     }
     if opts.include_silences {
-        obj.insert("silences".into(), json!(i.silences));
+        let silences = match opts.max_silences {
+            Some(max) => json!(&i.silences[..i.silences.len().min(max)]),
+            None => json!(i.silences),
+        };
+        obj.insert("silences".into(), silences);
     }
     if opts.include_silence_count {
         obj.insert("silence_count".into(), json!(i.silences.len()));
@@ -122,6 +218,7 @@ fn summarize_media_asset(m: &MediaAsset, opts: MediaSummaryOptions) -> Value {
         obj.insert("integrated_lufs".into(), json!(i.integrated_lufs));
     }
     match opts.transcript {
+        TranscriptFormat::None => {}
         TranscriptFormat::TimedWords(max) => {
             let words: Vec<Value> = i
                 .transcript
@@ -356,5 +453,182 @@ mod tests {
         assert_eq!(words.len(), 40);
         assert_eq!(words[0], "w0");
         assert_eq!(words[39], "w39");
+    }
+
+    fn sample_asset_with_many_silences(idx: usize) -> MediaAsset {
+        let mut asset = sample_asset(idx);
+        asset.intelligence.silences = (0..80)
+            .map(|i| TimeSpan {
+                start_sec: i as f64 * 2.0,
+                end_sec: i as f64 * 2.0 + 0.4,
+            })
+            .collect();
+        asset
+    }
+
+    #[test]
+    fn role_scoped_worker_presets_emit_expected_keys_and_bounds() {
+        let pool = vec![sample_asset_with_many_silences(0)];
+
+        // Razor: bounded silences + silence_count, scene_cuts, beats, timed transcript words
+        let razor =
+            &summarize_media_pool(&pool, MediaSummaryPreset::for_worker_role(AgentRole::Razor))[0];
+        assert_eq!(
+            key_set(razor),
+            expected_keys(&[
+                "id",
+                "name",
+                "kind",
+                "role_hint",
+                "duration_sec",
+                "width",
+                "height",
+                "fps",
+                "is_log_footage",
+                "has_audio",
+                "default_reframe",
+                "silences",
+                "silence_count",
+                "beats",
+                "scene_cuts",
+                "transcript_words",
+                "transcript",
+            ])
+        );
+        assert_eq!(razor["silences"].as_array().unwrap().len(), 32);
+        assert_eq!(razor["silence_count"], 80);
+        assert_eq!(razor["beats"].as_array().unwrap().len(), 48);
+        assert_eq!(razor["scene_cuts"].as_array().unwrap().len(), 32);
+        assert_eq!(razor["transcript_words"], 450);
+        assert_eq!(razor["transcript"].as_array().unwrap().len(), 250);
+
+        // BRoll: scene_cuts, beats, PlainPreview transcript without timed words or silences
+        let broll =
+            &summarize_media_pool(&pool, MediaSummaryPreset::for_worker_role(AgentRole::BRoll))[0];
+        assert_eq!(
+            key_set(broll),
+            expected_keys(&[
+                "id",
+                "name",
+                "kind",
+                "role_hint",
+                "duration_sec",
+                "width",
+                "height",
+                "fps",
+                "is_log_footage",
+                "has_audio",
+                "default_reframe",
+                "beats",
+                "scene_cuts",
+                "transcript_preview",
+            ])
+        );
+        assert_eq!(broll["beats"].as_array().unwrap().len(), 48);
+        assert_eq!(broll["scene_cuts"].as_array().unwrap().len(), 32);
+        assert_eq!(
+            broll["transcript_preview"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .count(),
+            60
+        );
+
+        // Caps: timed transcript words, has_audio, duration_sec without silences, beats, scene_cuts, lufs, or codec
+        let caps =
+            &summarize_media_pool(&pool, MediaSummaryPreset::for_worker_role(AgentRole::Caps))[0];
+        assert_eq!(
+            key_set(caps),
+            expected_keys(&[
+                "id",
+                "name",
+                "kind",
+                "role_hint",
+                "duration_sec",
+                "has_audio",
+                "transcript_words",
+                "transcript",
+            ])
+        );
+        assert_eq!(caps["transcript_words"], 450);
+        assert_eq!(caps["transcript"].as_array().unwrap().len(), 250);
+
+        // Gfx: scene_cuts, beats, PlainPreview transcript without timed words, silences, or lufs
+        let gfx =
+            &summarize_media_pool(&pool, MediaSummaryPreset::for_worker_role(AgentRole::Gfx))[0];
+        assert_eq!(
+            key_set(gfx),
+            expected_keys(&[
+                "id",
+                "name",
+                "kind",
+                "role_hint",
+                "duration_sec",
+                "width",
+                "height",
+                "fps",
+                "is_log_footage",
+                "has_audio",
+                "beats",
+                "scene_cuts",
+                "transcript_preview",
+            ])
+        );
+        assert_eq!(gfx["beats"].as_array().unwrap().len(), 48);
+        assert_eq!(gfx["scene_cuts"].as_array().unwrap().len(), 32);
+        assert_eq!(
+            gfx["transcript_preview"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .count(),
+            60
+        );
+
+        // Grade: visual + color fields + scene_cuts without transcript, silences, beats, or lufs
+        let grade =
+            &summarize_media_pool(&pool, MediaSummaryPreset::for_worker_role(AgentRole::Grade))[0];
+        assert_eq!(
+            key_set(grade),
+            expected_keys(&[
+                "id",
+                "name",
+                "kind",
+                "role_hint",
+                "duration_sec",
+                "width",
+                "height",
+                "fps",
+                "is_log_footage",
+                "codec",
+                "color_space",
+                "scene_cuts",
+            ])
+        );
+        assert_eq!(grade["scene_cuts"].as_array().unwrap().len(), 32);
+
+        // Mix: audio fields + beats + bounded silences + silence_count without transcript, scene_cuts, codec, color_space, default_reframe
+        let mix =
+            &summarize_media_pool(&pool, MediaSummaryPreset::for_worker_role(AgentRole::Mix))[0];
+        assert_eq!(
+            key_set(mix),
+            expected_keys(&[
+                "id",
+                "name",
+                "kind",
+                "role_hint",
+                "duration_sec",
+                "has_audio",
+                "silences",
+                "silence_count",
+                "beats",
+                "integrated_lufs",
+            ])
+        );
+        assert_eq!(mix["silences"].as_array().unwrap().len(), 32);
+        assert_eq!(mix["silence_count"], 80);
+        assert_eq!(mix["beats"].as_array().unwrap().len(), 48);
+        assert_eq!(mix["integrated_lufs"], -16.0);
     }
 }
