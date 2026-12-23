@@ -584,6 +584,210 @@ describe("control border contrast tokens and static non-text contrast guard (WCA
       `Found interactive button controls using low-alpha border-areia utilities that violate WCAG 2.2 SC 1.4.11 (>= 3:1):\n${violations.join("\n")}`,
     );
   });
+
+  it("forbids low-alpha bg-areia or border-areia utilities (< 45%) on interactive role=separator elements and their child handles", () => {
+    const componentsRoot = path.join(srcRoot, "components");
+    const lowAlphaAreiaControlRe =
+      /(?<![a-z0-9-:])(?:bg|border(?:-[trblxy])?)-areia\/(?:\[(0?\.\d+|\d+(?:\.\d+)?)%?\]|(\d+(?:\.\d+)?))/g;
+
+    const extractInteractiveSeparatorBlocks = (
+      source: string,
+    ): Array<{ tag: string; startIdx: number; raw: string }> => {
+      const blocks: Array<{ tag: string; startIdx: number; raw: string }> = [];
+      const openTagRe = /<([A-Za-z][A-Za-z0-9_.-]*)(?=[\s/>])/g;
+      let match: RegExpExecArray | null;
+      while ((match = openTagRe.exec(source)) !== null) {
+        const tag = match[1];
+        const startIdx = match.index;
+        let index = match.index + match[0].length;
+        let braceDepth = 0;
+        let quote: string | null = null;
+        let openTagEnd = -1;
+
+        while (index < source.length) {
+          const ch = source[index];
+          if (quote) {
+            if (ch === "\\") {
+              index += 2;
+              continue;
+            }
+            if (ch === quote) quote = null;
+            index += 1;
+            continue;
+          }
+          if (ch === '"' || ch === "'" || ch === "`") {
+            quote = ch;
+            index += 1;
+            continue;
+          }
+          if (ch === "{") {
+            braceDepth += 1;
+            index += 1;
+            continue;
+          }
+          if (ch === "}") {
+            if (braceDepth > 0) braceDepth -= 1;
+            index += 1;
+            continue;
+          }
+          if (ch === ">" && braceDepth === 0) {
+            openTagEnd = index + 1;
+            break;
+          }
+          index += 1;
+        }
+
+        if (openTagEnd === -1) continue;
+        const openingTag = source.slice(startIdx, openTagEnd);
+        const isInteractiveSeparator =
+          /\brole\s*=\s*(?:"separator"|'separator'|\{\s*["']separator["']\s*\})/.test(openingTag) &&
+          /\btabIndex\s*=/.test(openingTag);
+        if (!isInteractiveSeparator) continue;
+
+        if (openingTag.endsWith("/>")) {
+          blocks.push({ tag, startIdx, raw: openingTag });
+          continue;
+        }
+
+        // Walk forward to matching closing </tag> so child handle elements are included
+        let depth = 1;
+        let cursor = openTagEnd;
+        let blockEnd = source.length;
+        const nestedTagRe = new RegExp(`<(/?)(${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})(?=[\\s/>])`, "g");
+        nestedTagRe.lastIndex = cursor;
+        let nested: RegExpExecArray | null;
+        while ((nested = nestedTagRe.exec(source)) !== null) {
+          if (nested[1] === "/") {
+            depth -= 1;
+            const closeEnd = source.indexOf(">", nested.index + nested[0].length);
+            if (depth === 0) {
+              blockEnd = closeEnd === -1 ? source.length : closeEnd + 1;
+              break;
+            }
+          } else {
+            // Check whether this nested opening tag is self-closing
+            let scan = nested.index + nested[0].length;
+            let nBrace = 0;
+            let nQuote: string | null = null;
+            let selfClosing = false;
+            while (scan < source.length) {
+              const c = source[scan];
+              if (nQuote) {
+                if (c === "\\") {
+                  scan += 2;
+                  continue;
+                }
+                if (c === nQuote) nQuote = null;
+                scan += 1;
+                continue;
+              }
+              if (c === '"' || c === "'" || c === "`") {
+                nQuote = c;
+                scan += 1;
+                continue;
+              }
+              if (c === "{") {
+                nBrace += 1;
+                scan += 1;
+                continue;
+              }
+              if (c === "}") {
+                if (nBrace > 0) nBrace -= 1;
+                scan += 1;
+                continue;
+              }
+              if (c === ">" && nBrace === 0) {
+                selfClosing = source[scan - 1] === "/";
+                break;
+              }
+              scan += 1;
+            }
+            if (!selfClosing) {
+              depth += 1;
+            }
+            nestedTagRe.lastIndex = scan + 1;
+          }
+        }
+
+        blocks.push({ tag, startIdx, raw: source.slice(startIdx, blockEnd) });
+      }
+      return blocks;
+    };
+
+    const findViolations = (source: string, relPath: string): { scanned: number; violations: string[] } => {
+      const blocks = extractInteractiveSeparatorBlocks(source);
+      const found: string[] = [];
+      for (const { tag, startIdx, raw } of blocks) {
+        for (const match of raw.matchAll(lowAlphaAreiaControlRe)) {
+          const bracketVal = match[1];
+          const numericVal = match[2];
+          const opacityPct = bracketVal
+            ? match[0].includes("%")
+              ? Number.parseFloat(bracketVal)
+              : Number.parseFloat(bracketVal) * 100
+            : Number.parseFloat(numericVal);
+          if (opacityPct < 45) {
+            const matchOffset = startIdx + (match.index ?? 0);
+            const lineNo = source.slice(0, matchOffset).split(/\r?\n/).length;
+            found.push(
+              `${relPath}:${lineNo}: interactive <${tag} role="separator"> uses low-alpha "${match[0]}" (${opacityPct}% < 45%)`,
+            );
+          }
+        }
+      }
+      return { scanned: blocks.length, violations: found };
+    };
+
+    // Guard self-check: catches low-alpha resting utilities (including arbitrary brackets),
+    // skips hover/focus modifiers, and ignores decorative dividers without role="separator".
+    assert.equal(
+      findViolations(
+        '<div role="separator" tabIndex={0}><span className="bg-areia/15" /></div>',
+        "synthetic.tsx",
+      ).violations.length,
+      1,
+    );
+    assert.equal(
+      findViolations(
+        '<div role="separator" tabIndex={0}><span className="bg-areia/[0.15] border-areia/[15%]" /></div>',
+        "synthetic.tsx",
+      ).violations.length,
+      2,
+    );
+    assert.equal(
+      findViolations(
+        '<div role="separator" tabIndex={0} className="hover:bg-areia/15 focus-visible:border-areia/20"><span className="bg-border-control group-hover:bg-areia/15" /></div>',
+        "synthetic.tsx",
+      ).violations.length,
+      0,
+    );
+    assert.equal(
+      findViolations('<div className="hidden h-3.5 w-px bg-areia/15 sm:block" />', "StudioHeader.tsx")
+        .violations.length,
+      0,
+    );
+
+    let totalSeparatorsScanned = 0;
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(componentsRoot)) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const relPath = path.relative(srcRoot, filePath);
+      const source = fs.readFileSync(filePath, "utf8");
+      const result = findViolations(source, relPath);
+      totalSeparatorsScanned += result.scanned;
+      violations.push(...result.violations);
+    }
+
+    assert.ok(
+      totalSeparatorsScanned >= 1,
+      "Expected at least one interactive role=\"separator\" element in components/",
+    );
+    assert.deepEqual(
+      violations,
+      [],
+      `Found interactive role="separator" controls using low-alpha bg-areia/border-areia utilities that violate WCAG 2.2 SC 1.4.11 (>= 3:1):\n${violations.join("\n")}`,
+    );
+  });
 });
 
 function compositeRgbaOverRgb(
