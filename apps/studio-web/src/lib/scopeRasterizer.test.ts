@@ -169,7 +169,7 @@ describe("scopeRasterizer", () => {
     );
   });
 
-  it("regression guard: WebGLProgramStage disables preserveDrawingBuffer and StudioWorkspace gates scope work", () => {
+  it("regression guard: WebGLProgramStage uses async PBO readback by default, disables preserveDrawingBuffer, and StudioWorkspace gates scope work", () => {
     const stageSrc = readFileSync(
       resolve(STUDIO_COMPONENTS_DIR, "WebGLProgramStage.tsx"),
       "utf8",
@@ -178,6 +178,27 @@ describe("scopeRasterizer", () => {
       /preserveDrawingBuffer\s*:\s*true/.test(stageSrc),
       false,
       "WebGLProgramStage.tsx must not set preserveDrawingBuffer: true",
+    );
+    assert.ok(
+      stageSrc.includes("WebGLScopeReadbackController") &&
+        stageSrc.includes("scopeReadback.isSupported()") &&
+        stageSrc.includes("scopeReadback.capture(") &&
+        stageSrc.includes("scopeReadback.poll()"),
+      "WebGLProgramStage.tsx must use WebGLScopeReadbackController async PBO readback by default",
+    );
+    assert.equal(
+      stageSrc.includes("gl.finish("),
+      false,
+      "WebGLProgramStage.tsx must never call blocking gl.finish()",
+    );
+    const drawFrameMatch = stageSrc.match(
+      /const drawCurrentFrame = useCallback\(\(\) => \{[\s\S]*?\n  \}, \[width, height/,
+    );
+    assert.ok(drawFrameMatch, "Expected drawCurrentFrame definition in WebGLProgramStage.tsx");
+    assert.equal(
+      drawFrameMatch[0].includes("getImageData("),
+      false,
+      "drawCurrentFrame must not run unconditional main-thread getImageData; 2D readback belongs only in sampleCanvasFallback",
     );
 
     const workspaceSrc = readFileSync(
