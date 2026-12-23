@@ -13,10 +13,7 @@ use solaris_core_ir::{
     ClipKind, EngineEvent, ExportFormat, ExportJobStatus, ExportRequest, ExportState, LogEntry,
     LogLevel, SavedCodeAsset, TrackKind,
 };
-use solaris_media_engine::{
-    ExportPlanOptions, execute_export_with_progress,
-    render_project_overlays_via_chromium_with_progress,
-};
+use solaris_media_engine::{ExportPlanOptions, execute_export_with_progress};
 
 struct TempDirCleanupGuard(PathBuf);
 
@@ -470,59 +467,57 @@ pub async fn enqueue_export_job(
             let assets_clone = workspace_assets.clone();
             let tmp_clone = overlay_tmp_dir.clone();
             let reporter_ov = reporter.clone();
-            let render_handle = tokio::task::spawn_blocking(move || {
-                let mut last_emit: Option<Instant> = None;
-                let mut next_log_milestone = 25u32;
-                render_project_overlays_via_chromium_with_progress(
-                    &tc,
-                    &proj_clone,
-                    &tokens_clone,
-                    &assets_clone,
-                    &brand_fonts,
-                    &tmp_clone,
-                    |ov_prog| {
-                        let total = ov_prog.total_frames.max(1);
-                        let pct = ((ov_prog.completed_frames * 100) / total) as u32;
-                        if pct >= next_log_milestone && next_log_milestone < 100 {
-                            while pct >= next_log_milestone && next_log_milestone < 100 {
-                                next_log_milestone += 25;
-                            }
-                            reporter_ov.log(
-                                LogLevel::Info,
-                                format!(
-                                    "Overlay render progress: {}/{} frames ({pct}%, {:.1}s elapsed)",
-                                    ov_prog.completed_frames,
-                                    total,
-                                    overlay_started.elapsed().as_secs_f64()
-                                ),
-                                None,
-                            );
+            let pool = std::sync::Arc::clone(&state_bg.inner.cdp_audit_pool);
+            state_bg.ensure_cdp_audit_reaper_started();
+            let mut last_emit: Option<Instant> = None;
+            let mut next_log_milestone = 25u32;
+            let render_fut = pool.render_project_overlays_with_progress(
+                tc,
+                proj_clone,
+                tokens_clone,
+                assets_clone,
+                brand_fonts,
+                tmp_clone,
+                move |ov_prog| {
+                    let total = ov_prog.total_frames.max(1);
+                    let pct = ((ov_prog.completed_frames * 100) / total) as u32;
+                    if pct >= next_log_milestone && next_log_milestone < 100 {
+                        while pct >= next_log_milestone && next_log_milestone < 100 {
+                            next_log_milestone += 25;
                         }
-                        let is_final = ov_prog.completed_frames >= ov_prog.total_frames;
-                        if is_final
-                            || last_emit
-                                .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(250))
-                        {
-                            last_emit = Some(Instant::now());
-                            let frac = (ov_prog.completed_frames as f32 / total as f32)
-                                .clamp(0.0, 1.0);
-                            let scaled = 0.15 + frac * 0.45;
-                            reporter_ov.try_report_progress(
-                                ExportState::RenderingGfx,
-                                scaled,
-                                ov_prog.stage_label,
-                            );
-                        }
-                    },
-                )
-            });
+                        reporter_ov.log(
+                            LogLevel::Info,
+                            format!(
+                                "Overlay render progress: {}/{} frames ({pct}%, {:.1}s elapsed)",
+                                ov_prog.completed_frames,
+                                total,
+                                overlay_started.elapsed().as_secs_f64()
+                            ),
+                            None,
+                        );
+                    }
+                    let is_final = ov_prog.completed_frames >= ov_prog.total_frames;
+                    if is_final
+                        || last_emit.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(250))
+                    {
+                        last_emit = Some(Instant::now());
+                        let frac = (ov_prog.completed_frames as f32 / total as f32).clamp(0.0, 1.0);
+                        let scaled = 0.15 + frac * 0.45;
+                        reporter_ov.try_report_progress(
+                            ExportState::RenderingGfx,
+                            scaled,
+                            ov_prog.stage_label,
+                        );
+                    }
+                },
+            );
             let render_res = tokio::select! {
-                res = render_handle => res,
+                res = render_fut => res,
                 _ = job_cancel.cancelled() => return,
             };
 
             match render_res {
-                Ok(Ok(specs)) => {
+                Ok(specs) => {
                     reporter.log(
                         LogLevel::Info,
                         format!(
@@ -534,26 +529,12 @@ pub async fn enqueue_export_job(
                     );
                     specs
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
                     reporter
                         .report_failed(
                             0.15,
                             "Export failed during overlay rendering",
                             format!("Overlay render failed: {err}"),
-                            format!(
-                                "Export failed during Chromium overlay rendering after {:.1}s",
-                                export_started.elapsed().as_secs_f64()
-                            ),
-                        )
-                        .await;
-                    return;
-                }
-                Err(join_err) => {
-                    reporter
-                        .report_failed(
-                            0.15,
-                            "Export overlay render task panicked",
-                            format!("Overlay render task panicked: {join_err}"),
                             format!(
                                 "Export failed during Chromium overlay rendering after {:.1}s",
                                 export_started.elapsed().as_secs_f64()

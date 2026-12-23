@@ -2318,7 +2318,7 @@ struct OverlayRenderContext<'a> {
 
 fn render_single_overlay_clip<F>(
     ctx: &OverlayRenderContext<'_>,
-    cdp: &mut Option<ChromiumCdpSession>,
+    mut cdp: Option<&mut ChromiumCdpSession>,
     clip_slot: usize,
     clip: &Clip,
     mut on_frame_done: F,
@@ -2758,7 +2758,7 @@ where
         for (clip_slot, (layer_idx, clip)) in overlay_clips.into_iter().enumerate() {
             let is_caption = matches!(clip.payload, ClipKind::Caption { .. });
             let clip_specs =
-                render_single_overlay_clip(&ctx, &mut cdp, clip_slot + 1, clip, || {
+                render_single_overlay_clip(&ctx, cdp.as_mut(), clip_slot + 1, clip, || {
                     completed_frames += 1;
                     on_progress(OverlayRenderProgress {
                         completed_frames,
@@ -2828,7 +2828,7 @@ where
                         break;
                     };
                     let is_caption = matches!(clip.payload, ClipKind::Caption { .. });
-                    match render_single_overlay_clip(ctx_ref, &mut cdp, clip_slot, clip, || {
+                    match render_single_overlay_clip(ctx_ref, cdp.as_mut(), clip_slot, clip, || {
                         let done = counter_ref.fetch_add(1, Ordering::Relaxed) + 1;
                         let _ = tx.send(OverlayRenderProgress {
                             completed_frames: done,
@@ -2902,7 +2902,7 @@ struct BatchOverlayRenderContext<'a> {
 
 fn render_batch_overlay_clip_job(
     ctx: &BatchOverlayRenderContext<'_>,
-    cdp: &mut Option<ChromiumCdpSession>,
+    mut cdp: Option<&mut ChromiumCdpSession>,
     job: &BatchOverlayClipJob<'_>,
 ) -> Result<Vec<(usize, usize, PathBuf)>, MediaError> {
     let mut rendered = Vec::with_capacity(job.samples.len());
@@ -3150,7 +3150,7 @@ pub fn render_batch_frame_overlays_via_chromium(
             }
         };
         for job in &clip_jobs {
-            match render_batch_overlay_clip_job(&ctx, &mut cdp, job) {
+            match render_batch_overlay_clip_job(&ctx, cdp.as_mut(), job) {
                 Ok(rendered) => {
                     for (ts_idx, clip_idx, png_path) in rendered {
                         per_ts_layers[ts_idx].push((clip_idx, png_path));
@@ -3199,7 +3199,7 @@ pub fn render_batch_frame_overlays_via_chromium(
                         let Some(job) = next_job else {
                             break;
                         };
-                        match render_batch_overlay_clip_job(ctx_ref, &mut cdp, &job) {
+                        match render_batch_overlay_clip_job(ctx_ref, cdp.as_mut(), &job) {
                             Ok(rendered) => {
                                 if let Ok(mut guard) = layers_ref.lock() {
                                     guard.extend(rendered);
@@ -4748,22 +4748,27 @@ struct CdpAuditSession {
     _profile_guard: TempDirGuard,
 }
 
-impl PreparedCdpAuditEnv<'_> {
-    fn launch_session(&self) -> Result<CdpAuditSession, MediaError> {
+impl CdpAuditSession {
+    fn launch(chrome: &Path, width: u32, height: u32, dpr: f64) -> Result<Self, MediaError> {
         let profile_root =
             std::env::temp_dir().join(format!("solaris-cdp-audit-{}", Uuid::new_v4()));
         fs::create_dir_all(&profile_root)?;
         let profile_guard = TempDirGuard(profile_root.clone());
 
-        let mut session =
-            ChromiumCdpSession::launch(self.chrome, self.gfx_w, self.gfx_h, &profile_root)?;
-        session.set_viewport(self.gfx_w, self.gfx_h, self.gfx_dpr)?;
+        let mut session = ChromiumCdpSession::launch(chrome, width, height, &profile_root)?;
+        session.set_viewport(width, height, dpr)?;
 
         Ok(CdpAuditSession {
             profile_root,
             session,
             _profile_guard: profile_guard,
         })
+    }
+}
+
+impl PreparedCdpAuditEnv<'_> {
+    fn launch_session(&self) -> Result<CdpAuditSession, MediaError> {
+        CdpAuditSession::launch(self.chrome, self.gfx_w, self.gfx_h, self.gfx_dpr)
     }
 }
 
@@ -4984,28 +4989,99 @@ struct PooledAuditEntry<S> {
     last_used_at: Instant,
 }
 
-struct ActiveSessionGuard<'a, S: PoolableAuditSession> {
-    core: &'a CdpSessionPoolCore<S>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdpPoolLane {
+    Interactive,
+    Export,
 }
 
-impl<'a, S: PoolableAuditSession> ActiveSessionGuard<'a, S> {
-    fn enter(core: &'a CdpSessionPoolCore<S>) -> Self {
-        let current = core.active_sessions.fetch_add(1, Ordering::AcqRel) + 1;
-        core.peak_active_sessions
-            .fetch_max(current, Ordering::AcqRel);
-        Self { core }
+struct PoolPermit {
+    // Drop `_total_permit` before `_export_permit` so waiting interactive callers unblock first.
+    _total_permit: tokio::sync::OwnedSemaphorePermit,
+    _export_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+struct PooledSessionLease<S: PoolableAuditSession> {
+    core: Arc<CdpSessionPoolCore<S>>,
+    chrome_path: PathBuf,
+    reset_w: u32,
+    reset_h: u32,
+    reset_dpr: f64,
+    use_count: u64,
+    session: Option<S>,
+    healthy: bool,
+    // Held until after `Drop::drop` returns the session to `core.idle` or destroys it.
+    _permit: PoolPermit,
+}
+
+impl<S: PoolableAuditSession> PooledSessionLease<S> {
+    fn session(&self) -> &S {
+        self.session
+            .as_ref()
+            .expect("pooled session lease must hold a live session")
+    }
+
+    fn session_mut(&mut self) -> &mut S {
+        self.session
+            .as_mut()
+            .expect("pooled session lease must hold a live session")
+    }
+
+    fn mark_healthy(&mut self) {
+        self.healthy = true;
     }
 }
 
-impl<S: PoolableAuditSession> Drop for ActiveSessionGuard<'_, S> {
+impl<S: PoolableAuditSession> Drop for PooledSessionLease<S> {
     fn drop(&mut self) {
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
         self.core.active_sessions.fetch_sub(1, Ordering::AcqRel);
+        if !self.healthy {
+            drop(session);
+            self.core
+                .unhealthy_evictions
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let next_use_count = self.use_count + 1;
+        if self.core.is_closed() {
+            drop(session);
+            self.core.shutdown_drains.fetch_add(1, Ordering::Relaxed);
+        } else if next_use_count >= self.core.config.max_reuse_count {
+            drop(session);
+            self.core.max_reuse_recycles.fetch_add(1, Ordering::Relaxed);
+        } else if session
+            .reset_for_audit(self.reset_w, self.reset_h, self.reset_dpr)
+            .is_err()
+        {
+            drop(session);
+            self.core
+                .unhealthy_evictions
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            let mut guard = self.core.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if self.core.is_closed() {
+                drop(guard);
+                drop(session);
+                self.core.shutdown_drains.fetch_add(1, Ordering::Relaxed);
+            } else {
+                guard.push_back(PooledAuditEntry {
+                    session,
+                    chrome_path: std::mem::take(&mut self.chrome_path),
+                    use_count: next_use_count,
+                    last_used_at: Instant::now(),
+                });
+            }
+        }
     }
 }
 
 struct CdpSessionPoolCore<S: PoolableAuditSession> {
     config: CdpAuditSessionPoolConfig,
     semaphore: Arc<Semaphore>,
+    export_semaphore: Arc<Semaphore>,
     idle: Mutex<VecDeque<PooledAuditEntry<S>>>,
     shutdown: CancellationToken,
     closed: AtomicBool,
@@ -5026,8 +5102,14 @@ impl<S: PoolableAuditSession> CdpSessionPoolCore<S> {
             idle_ttl: config.idle_ttl,
             max_reuse_count: config.max_reuse_count.max(1),
         };
+        let export_max_sessions = if clamped_config.max_sessions >= 2 {
+            clamped_config.max_sessions - 1
+        } else {
+            1
+        };
         Self {
             semaphore: Arc::new(Semaphore::new(clamped_config.max_sessions)),
+            export_semaphore: Arc::new(Semaphore::new(export_max_sessions)),
             config: clamped_config,
             idle: Mutex::new(VecDeque::new()),
             shutdown,
@@ -5040,6 +5122,19 @@ impl<S: PoolableAuditSession> CdpSessionPoolCore<S> {
             shutdown_drains: AtomicU64::new(0),
             active_sessions: AtomicUsize::new(0),
             peak_active_sessions: AtomicUsize::new(0),
+        }
+    }
+
+    fn lane_cap(&self, lane: CdpPoolLane) -> usize {
+        match lane {
+            CdpPoolLane::Interactive => self.config.max_sessions,
+            CdpPoolLane::Export => {
+                if self.config.max_sessions >= 2 {
+                    self.config.max_sessions - 1
+                } else {
+                    1
+                }
+            }
         }
     }
 
@@ -5062,31 +5157,166 @@ impl<S: PoolableAuditSession> CdpSessionPoolCore<S> {
         }
     }
 
-    async fn acquire_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, MediaError> {
+    async fn acquire_one_permit(&self, lane: CdpPoolLane) -> Result<PoolPermit, MediaError> {
         if self.is_closed() {
             return Err(MediaError::ProcessFailed(
                 "CDP audit session pool is shut down".to_string(),
             ));
         }
-        tokio::select! {
-            biased;
-            _ = self.shutdown.cancelled() => {
-                Err(MediaError::ProcessFailed(
-                    "CDP audit session pool is shut down".to_string(),
-                ))
-            }
-            permit = Arc::clone(&self.semaphore).acquire_owned() => {
-                let permit = permit.map_err(|_| {
-                    MediaError::ProcessFailed("CDP audit session pool is shut down".to_string())
-                })?;
+        let export_permit = match lane {
+            CdpPoolLane::Interactive => None,
+            CdpPoolLane::Export => {
+                let permit = tokio::select! {
+                    biased;
+                    _ = self.shutdown.cancelled() => {
+                        return Err(MediaError::ProcessFailed(
+                            "CDP audit session pool is shut down".to_string(),
+                        ));
+                    }
+                    permit = Arc::clone(&self.export_semaphore).acquire_owned() => {
+                        permit.map_err(|_| {
+                            MediaError::ProcessFailed(
+                                "CDP audit session pool is shut down".to_string(),
+                            )
+                        })?
+                    }
+                };
                 if self.is_closed() {
                     return Err(MediaError::ProcessFailed(
                         "CDP audit session pool is shut down".to_string(),
                     ));
                 }
-                Ok(permit)
+                Some(permit)
+            }
+        };
+        let total_permit = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => {
+                return Err(MediaError::ProcessFailed(
+                    "CDP audit session pool is shut down".to_string(),
+                ));
+            }
+            permit = Arc::clone(&self.semaphore).acquire_owned() => {
+                permit.map_err(|_| {
+                    MediaError::ProcessFailed("CDP audit session pool is shut down".to_string())
+                })?
+            }
+        };
+        if self.is_closed() {
+            return Err(MediaError::ProcessFailed(
+                "CDP audit session pool is shut down".to_string(),
+            ));
+        }
+        Ok(PoolPermit {
+            _total_permit: total_permit,
+            _export_permit: export_permit,
+        })
+    }
+
+    fn try_acquire_one_permit(&self, lane: CdpPoolLane) -> Option<PoolPermit> {
+        if self.is_closed() {
+            return None;
+        }
+        match lane {
+            CdpPoolLane::Interactive => {
+                let total_permit = Arc::clone(&self.semaphore).try_acquire_owned().ok()?;
+                if self.is_closed() {
+                    return None;
+                }
+                Some(PoolPermit {
+                    _total_permit: total_permit,
+                    _export_permit: None,
+                })
+            }
+            CdpPoolLane::Export => {
+                let export_permit = Arc::clone(&self.export_semaphore)
+                    .try_acquire_owned()
+                    .ok()?;
+                let Ok(total_permit) = Arc::clone(&self.semaphore).try_acquire_owned() else {
+                    drop(export_permit);
+                    return None;
+                };
+                if self.is_closed() {
+                    return None;
+                }
+                Some(PoolPermit {
+                    _total_permit: total_permit,
+                    _export_permit: Some(export_permit),
+                })
             }
         }
+    }
+
+    async fn acquire_permits(
+        &self,
+        desired: usize,
+        lane: CdpPoolLane,
+    ) -> Result<Vec<PoolPermit>, MediaError> {
+        let target = desired.clamp(1, self.lane_cap(lane));
+        let mut permits = Vec::with_capacity(target);
+        // Always await at least one permit while holding none to guarantee deadlock freedom.
+        permits.push(self.acquire_one_permit(lane).await?);
+        while permits.len() < target {
+            let Some(extra) = self.try_acquire_one_permit(lane) else {
+                break;
+            };
+            permits.push(extra);
+        }
+        Ok(permits)
+    }
+
+    fn checkout_or_launch_with_permit<FLaunch>(
+        self: &Arc<Self>,
+        permit: PoolPermit,
+        chrome_path: PathBuf,
+        reset_w: u32,
+        reset_h: u32,
+        reset_dpr: f64,
+        launch_fn: FLaunch,
+    ) -> Result<PooledSessionLease<S>, MediaError>
+    where
+        FLaunch: FnOnce() -> Result<S, MediaError>,
+    {
+        if self.is_closed() {
+            return Err(MediaError::ProcessFailed(
+                "CDP audit session pool is shut down".to_string(),
+            ));
+        }
+
+        let (session, use_count) =
+            if let Some(warm) = self.checkout_warm(&chrome_path, reset_w, reset_h, reset_dpr) {
+                warm
+            } else {
+                if self.is_closed() {
+                    return Err(MediaError::ProcessFailed(
+                        "CDP audit session pool is shut down".to_string(),
+                    ));
+                }
+                let mut fresh = launch_fn()?;
+                if let Err(err) = fresh.reset_for_audit(reset_w, reset_h, reset_dpr) {
+                    drop(fresh);
+                    self.unhealthy_evictions.fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
+                self.cold_launches.fetch_add(1, Ordering::Relaxed);
+                (fresh, 0)
+            };
+
+        let current = self.active_sessions.fetch_add(1, Ordering::AcqRel) + 1;
+        self.peak_active_sessions
+            .fetch_max(current, Ordering::AcqRel);
+
+        Ok(PooledSessionLease {
+            core: Arc::clone(self),
+            chrome_path,
+            reset_w,
+            reset_h,
+            reset_dpr,
+            use_count,
+            session: Some(session),
+            healthy: false,
+            _permit: permit,
+        })
     }
 
     fn take_expired_idle(&self) -> Vec<PooledAuditEntry<S>> {
@@ -5131,6 +5361,7 @@ impl<S: PoolableAuditSession> CdpSessionPoolCore<S> {
         let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         self.closed.store(true, Ordering::Release);
         self.semaphore.close();
+        self.export_semaphore.close();
         guard.drain(..).collect()
     }
 
@@ -5203,83 +5434,6 @@ impl<S: PoolableAuditSession> CdpSessionPoolCore<S> {
         }
     }
 
-    fn run_with_session_blocking<R, FLaunch, FWork>(
-        &self,
-        chrome_path: PathBuf,
-        gfx_w: u32,
-        gfx_h: u32,
-        gfx_dpr: f64,
-        launch_fn: FLaunch,
-        work_fn: FWork,
-    ) -> Result<R, MediaError>
-    where
-        FLaunch: FnOnce() -> Result<S, MediaError>,
-        FWork: FnOnce(&mut S) -> Result<R, MediaError>,
-    {
-        if self.is_closed() {
-            return Err(MediaError::ProcessFailed(
-                "CDP audit session pool is shut down".to_string(),
-            ));
-        }
-
-        let (mut session, mut use_count) =
-            if let Some(warm) = self.checkout_warm(&chrome_path, gfx_w, gfx_h, gfx_dpr) {
-                warm
-            } else {
-                if self.is_closed() {
-                    return Err(MediaError::ProcessFailed(
-                        "CDP audit session pool is shut down".to_string(),
-                    ));
-                }
-                let mut fresh = launch_fn()?;
-                if let Err(err) = fresh.reset_for_audit(gfx_w, gfx_h, gfx_dpr) {
-                    drop(fresh);
-                    self.unhealthy_evictions.fetch_add(1, Ordering::Relaxed);
-                    return Err(err);
-                }
-                self.cold_launches.fetch_add(1, Ordering::Relaxed);
-                (fresh, 0)
-            };
-
-        let _active_guard = ActiveSessionGuard::enter(self);
-        let work_res = work_fn(&mut session);
-        match work_res {
-            Err(err) => {
-                drop(session);
-                self.unhealthy_evictions.fetch_add(1, Ordering::Relaxed);
-                Err(err)
-            }
-            Ok(output) => {
-                use_count += 1;
-                if self.is_closed() {
-                    drop(session);
-                    self.shutdown_drains.fetch_add(1, Ordering::Relaxed);
-                } else if use_count >= self.config.max_reuse_count {
-                    drop(session);
-                    self.max_reuse_recycles.fetch_add(1, Ordering::Relaxed);
-                } else if session.reset_for_audit(gfx_w, gfx_h, gfx_dpr).is_err() {
-                    drop(session);
-                    self.unhealthy_evictions.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                    if self.is_closed() {
-                        drop(guard);
-                        drop(session);
-                        self.shutdown_drains.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        guard.push_back(PooledAuditEntry {
-                            session,
-                            chrome_path,
-                            use_count,
-                            last_used_at: Instant::now(),
-                        });
-                    }
-                }
-                Ok(output)
-            }
-        }
-    }
-
     #[cfg(test)]
     async fn execute<R, FLaunch, FWork>(
         self: &Arc<Self>,
@@ -5295,11 +5449,20 @@ impl<S: PoolableAuditSession> CdpSessionPoolCore<S> {
         FLaunch: FnOnce() -> Result<S, MediaError> + Send + 'static,
         FWork: FnOnce(&mut S) -> Result<R, MediaError> + Send + 'static,
     {
-        let permit = self.acquire_permit().await?;
+        let permit = self.acquire_one_permit(CdpPoolLane::Interactive).await?;
         let core = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            core.run_with_session_blocking(chrome_path, gfx_w, gfx_h, gfx_dpr, launch_fn, work_fn)
+            let mut lease = core.checkout_or_launch_with_permit(
+                permit,
+                chrome_path,
+                gfx_w,
+                gfx_h,
+                gfx_dpr,
+                launch_fn,
+            )?;
+            let out = work_fn(lease.session_mut())?;
+            lease.mark_healthy();
+            Ok(out)
         })
         .await
         .map_err(|e| MediaError::ProcessFailed(format!("CDP audit task join error: {e}")))?
@@ -5410,10 +5573,12 @@ impl CdpAuditSessionPool {
         let h = project.canvas.height.max(2);
         let (gfx_w, gfx_h, gfx_dpr) = gfx_design_viewport(w, h);
 
-        let permit = self.core.acquire_permit().await?;
+        let permit = self
+            .core
+            .acquire_one_permit(CdpPoolLane::Interactive)
+            .await?;
         let core = Arc::clone(&self.core);
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
             let env = prepare_cdp_audit_env(&toolchain, &project, &brand_tokens)?;
             let ctx = ClipAuditContext {
                 brand_tokens: &brand_tokens,
@@ -5426,25 +5591,842 @@ impl CdpAuditSessionPool {
                 is_portrait: env.is_portrait,
                 fast_preflight,
             };
-            core.run_with_session_blocking(
+            let mut lease = core.checkout_or_launch_with_permit(
+                permit,
                 chrome_path,
                 gfx_w,
                 gfx_h,
                 gfx_dpr,
                 || env.launch_session(),
-                |worker| {
-                    audit_clip_with_session(
-                        &mut worker.session,
-                        &worker.profile_root,
-                        0,
-                        &clip,
-                        &ctx,
-                    )
-                },
-            )
+            )?;
+            let profile_root = lease.session().profile_root.clone();
+            let audit = audit_clip_with_session(
+                &mut lease.session_mut().session,
+                &profile_root,
+                0,
+                &clip,
+                &ctx,
+            )?;
+            lease.mark_healthy();
+            Ok(audit)
         })
         .await
         .map_err(|e| MediaError::ProcessFailed(format!("CDP audit task join error: {e}")))?
+    }
+
+    /// Runs a project-level deterministic Chromium CDP DOM, Safe-Zone, Craft, Motion & WCAG AA
+    /// Contrast Audit across active `Gfx` clips using 1..=N warm pooled Chromium sessions.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn audit_project_gfx(
+        &self,
+        toolchain: MediaToolchain,
+        project: Project,
+        brand_tokens: BrandTokens,
+        saved_assets: Vec<SavedCodeAsset>,
+        brand_fonts: Vec<BrandFontData>,
+        only_clip_ids: Option<HashSet<String>>,
+    ) -> Result<Vec<ClipGfxDomAudit>, MediaError> {
+        let target_count = collect_audit_target_gfx_clips(&project, only_clip_ids.as_ref()).len();
+        if target_count == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(chrome_path) = toolchain.chromium_path.clone() else {
+            return Err(MediaError::ToolchainUnavailable(
+                "headless Chromium not found; skipping deterministic DOM/contrast audit"
+                    .to_string(),
+            ));
+        };
+
+        let env_workers = std::env::var("SOLARIS_GFX_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let desired_workers = resolve_gfx_audit_worker_count(target_count, env_workers);
+        let permits = self
+            .core
+            .acquire_permits(desired_workers, CdpPoolLane::Interactive)
+            .await?;
+        let core = Arc::clone(&self.core);
+
+        tokio::task::spawn_blocking(move || {
+            let target_clips = collect_audit_target_gfx_clips(&project, only_clip_ids.as_ref());
+            if target_clips.is_empty() {
+                return Ok(Vec::new());
+            }
+            let env = prepare_cdp_audit_env(&toolchain, &project, &brand_tokens)?;
+            let ctx = ClipAuditContext {
+                brand_tokens: &brand_tokens,
+                saved_assets: &saved_assets,
+                brand_fonts: &brand_fonts,
+                brand_bg_rgb: env.brand_bg_rgb,
+                v_clips: &env.v_clips,
+                caption_clips: &env.caption_clips,
+                aspect_str: &env.aspect_str,
+                is_portrait: env.is_portrait,
+                fast_preflight: false,
+            };
+
+            if permits.len() <= 1 {
+                let permit = permits.into_iter().next().expect("at least one permit");
+                let mut lease = core.checkout_or_launch_with_permit(
+                    permit,
+                    chrome_path,
+                    env.gfx_w,
+                    env.gfx_h,
+                    env.gfx_dpr,
+                    || env.launch_session(),
+                )?;
+                let profile_root = lease.session().profile_root.clone();
+                let mut audits = Vec::with_capacity(target_clips.len());
+                for (clip_idx, clip) in target_clips.into_iter().enumerate() {
+                    if let Some(audit) = audit_clip_with_session(
+                        &mut lease.session_mut().session,
+                        &profile_root,
+                        clip_idx,
+                        clip,
+                        &ctx,
+                    )? {
+                        audits.push(audit);
+                    }
+                }
+                lease.mark_healthy();
+                return Ok(audits);
+            }
+
+            let queue: Mutex<VecDeque<(usize, &Clip)>> =
+                Mutex::new(target_clips.into_iter().enumerate().collect());
+            let results: Mutex<Vec<(usize, ClipGfxDomAudit)>> = Mutex::new(Vec::new());
+            let first_error: Mutex<Option<MediaError>> = Mutex::new(None);
+            let abort_flag = AtomicBool::new(false);
+
+            std::thread::scope(|scope| {
+                for permit in permits {
+                    let core_ref = &core;
+                    let env_ref = &env;
+                    let ctx_ref = &ctx;
+                    let chrome_ref = &chrome_path;
+                    let queue_ref = &queue;
+                    let results_ref = &results;
+                    let err_ref = &first_error;
+                    let abort_ref = &abort_flag;
+                    scope.spawn(move || {
+                        let mut permit_opt = Some(permit);
+                        let mut lease_opt: Option<PooledSessionLease<CdpAuditSession>> = None;
+                        let mut worker_failed = false;
+                        loop {
+                            if abort_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let next_item = queue_ref.lock().ok().and_then(|mut q| q.pop_front());
+                            let Some((clip_idx, clip)) = next_item else {
+                                break;
+                            };
+                            if lease_opt.is_none() {
+                                let Some(p) = permit_opt.take() else {
+                                    break;
+                                };
+                                match core_ref.checkout_or_launch_with_permit(
+                                    p,
+                                    chrome_ref.clone(),
+                                    env_ref.gfx_w,
+                                    env_ref.gfx_h,
+                                    env_ref.gfx_dpr,
+                                    || env_ref.launch_session(),
+                                ) {
+                                    Ok(lease) => lease_opt = Some(lease),
+                                    Err(err) => {
+                                        worker_failed = true;
+                                        abort_ref.store(true, Ordering::Release);
+                                        if let Ok(mut guard) = err_ref.lock()
+                                            && guard.is_none()
+                                        {
+                                            *guard = Some(err);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            let lease = lease_opt.as_mut().expect("checked out lease");
+                            let profile_root = lease.session().profile_root.clone();
+                            match audit_clip_with_session(
+                                &mut lease.session_mut().session,
+                                &profile_root,
+                                clip_idx,
+                                clip,
+                                ctx_ref,
+                            ) {
+                                Ok(Some(audit)) => {
+                                    if let Ok(mut guard) = results_ref.lock() {
+                                        guard.push((clip_idx, audit));
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    worker_failed = true;
+                                    abort_ref.store(true, Ordering::Release);
+                                    if let Ok(mut guard) = err_ref.lock()
+                                        && guard.is_none()
+                                    {
+                                        *guard = Some(err);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if !worker_failed && let Some(mut lease) = lease_opt {
+                            lease.mark_healthy();
+                        }
+                    });
+                }
+            });
+
+            if let Some(err) = first_error.into_inner().ok().flatten() {
+                return Err(err);
+            }
+            let mut ordered = results.into_inner().unwrap_or_default();
+            ordered.sort_by_key(|(clip_idx, _)| *clip_idx);
+            Ok(ordered.into_iter().map(|(_, audit)| audit).collect())
+        })
+        .await
+        .map_err(|e| MediaError::ProcessFailed(format!("CDP audit task join error: {e}")))?
+    }
+
+    /// Renders all unmuted active `G1 -> T1 -> T2` clips across a batch of `timestamps_sec` using
+    /// 1..=N warm pooled Chromium CDP sessions (with CLI screenshot fallback if CDP is unavailable).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_batch_frame_overlays(
+        &self,
+        toolchain: MediaToolchain,
+        project: Project,
+        timestamps_sec: Vec<f64>,
+        brand_tokens: BrandTokens,
+        saved_assets: Vec<SavedCodeAsset>,
+        brand_fonts: Vec<BrandFontFace>,
+        temp_dir: PathBuf,
+    ) -> Result<Vec<Result<Vec<PathBuf>, MediaError>>, MediaError> {
+        if timestamps_sec.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let valid_mask: Vec<bool> = timestamps_sec
+            .iter()
+            .map(|t| t.is_finite() && *t >= 0.0)
+            .collect();
+
+        let (job_count, total_renders) = {
+            let overlay_clips = collect_overlay_clips(&project);
+            let mut jobs = 0usize;
+            let mut renders = 0usize;
+            for clip in overlay_clips {
+                if !clip.start_sec.is_finite()
+                    || !clip.duration_sec.is_finite()
+                    || clip.duration_sec <= 0.0
+                {
+                    continue;
+                }
+                if matches!(clip.payload, ClipKind::Gfx { .. })
+                    && resolve_gfx_body_html(clip, &saved_assets).is_none()
+                {
+                    continue;
+                }
+                let sample_count = timestamps_sec
+                    .iter()
+                    .enumerate()
+                    .filter(|&(ts_idx, &time_sec)| {
+                        valid_mask[ts_idx]
+                            && time_sec >= clip.start_sec
+                            && time_sec < clip.start_sec + clip.duration_sec
+                    })
+                    .count();
+                if sample_count > 0 {
+                    jobs += 1;
+                    renders += sample_count;
+                }
+            }
+            (jobs, renders)
+        };
+
+        if job_count == 0 {
+            return Ok(valid_mask
+                .into_iter()
+                .map(|valid| {
+                    if valid {
+                        Ok(Vec::new())
+                    } else {
+                        Err(MediaError::ParseError(
+                            "time_sec must be finite and >= 0".to_string(),
+                        ))
+                    }
+                })
+                .collect());
+        }
+
+        let Some(chrome_path) = toolchain.chromium_path.clone() else {
+            return Err(MediaError::ToolchainUnavailable(
+                "headless Chromium not found; cannot render batch frame overlays".to_string(),
+            ));
+        };
+
+        let env_workers = std::env::var("SOLARIS_GFX_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let desired_workers = resolve_overlay_worker_count(job_count, total_renders, env_workers);
+        let permits = self
+            .core
+            .acquire_permits(desired_workers, CdpPoolLane::Interactive)
+            .await?;
+        let core = Arc::clone(&self.core);
+
+        tokio::task::spawn_blocking(move || {
+            let overlay_clips = collect_overlay_clips(&project);
+            let mut clip_jobs: Vec<BatchOverlayClipJob<'_>> = Vec::new();
+            for (clip_idx, clip) in overlay_clips.into_iter().enumerate() {
+                if !clip.start_sec.is_finite()
+                    || !clip.duration_sec.is_finite()
+                    || clip.duration_sec <= 0.0
+                {
+                    continue;
+                }
+                if matches!(clip.payload, ClipKind::Gfx { .. })
+                    && resolve_gfx_body_html(clip, &saved_assets).is_none()
+                {
+                    continue;
+                }
+                let samples: Vec<(usize, f64, f64)> = timestamps_sec
+                    .iter()
+                    .enumerate()
+                    .filter(|&(ts_idx, &time_sec)| {
+                        valid_mask[ts_idx]
+                            && time_sec >= clip.start_sec
+                            && time_sec < clip.start_sec + clip.duration_sec
+                    })
+                    .map(|(ts_idx, &time_sec)| {
+                        let local_t = (time_sec - clip.start_sec).clamp(0.0, clip.duration_sec);
+                        (ts_idx, time_sec, local_t)
+                    })
+                    .collect();
+                if !samples.is_empty() {
+                    clip_jobs.push(BatchOverlayClipJob {
+                        clip_idx,
+                        clip,
+                        samples,
+                    });
+                }
+            }
+
+            if !temp_dir.as_os_str().is_empty() {
+                fs::create_dir_all(&temp_dir)?;
+            }
+
+            let w = project.canvas.width.max(2);
+            let h = project.canvas.height.max(2);
+            let (gfx_w, gfx_h, gfx_dpr) = gfx_design_viewport(w, h);
+
+            let ctx = BatchOverlayRenderContext {
+                chrome: &chrome_path,
+                brand_tokens: &brand_tokens,
+                saved_assets: &saved_assets,
+                brand_fonts: &brand_fonts,
+                temp_dir: &temp_dir,
+                canvas_w: w,
+                canvas_h: h,
+                gfx_w,
+                gfx_h,
+                gfx_dpr,
+            };
+
+            let mut per_ts_layers: Vec<Vec<(usize, PathBuf)>> =
+                vec![Vec::new(); timestamps_sec.len()];
+            let mut per_ts_errors: Vec<Option<String>> = vec![None; timestamps_sec.len()];
+
+            if permits.len() <= 1 {
+                let permit = permits.into_iter().next().expect("at least one permit");
+                let mut lease_opt = match core.checkout_or_launch_with_permit(
+                    permit,
+                    chrome_path.clone(),
+                    w,
+                    h,
+                    1.0,
+                    || CdpAuditSession::launch(&chrome_path, w, h, 1.0),
+                ) {
+                    Ok(lease) => Some(lease),
+                    Err(err) => {
+                        if core.is_closed() {
+                            return Err(err);
+                        }
+                        tracing::warn!(
+                            error = %err,
+                            "persistent CDP Chromium session unavailable for batch preview; falling back to CLI"
+                        );
+                        None
+                    }
+                };
+                for job in &clip_jobs {
+                    match render_batch_overlay_clip_job(
+                        &ctx,
+                        lease_opt.as_mut().map(|l| &mut l.session_mut().session),
+                        job,
+                    ) {
+                        Ok(rendered) => {
+                            for (ts_idx, clip_idx, png_path) in rendered {
+                                per_ts_layers[ts_idx].push((clip_idx, png_path));
+                            }
+                        }
+                        Err(err) => {
+                            // Evict unhealthy session immediately; remaining jobs fall back to CLI.
+                            lease_opt = None;
+                            let msg = err.to_string();
+                            for &(ts_idx, _, _) in &job.samples {
+                                if per_ts_errors[ts_idx].is_none() {
+                                    per_ts_errors[ts_idx] = Some(msg.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(mut lease) = lease_opt {
+                    lease.mark_healthy();
+                }
+            } else {
+                let queue: Mutex<VecDeque<BatchOverlayClipJob<'_>>> = Mutex::new(clip_jobs.into());
+                let collected_layers: Mutex<Vec<(usize, usize, PathBuf)>> = Mutex::new(Vec::new());
+                let collected_errors: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+                let shutdown_error: Mutex<Option<MediaError>> = Mutex::new(None);
+
+                std::thread::scope(|scope| {
+                    for permit in permits {
+                        let core_ref = &core;
+                        let ctx_ref = &ctx;
+                        let chrome_ref = &chrome_path;
+                        let queue_ref = &queue;
+                        let layers_ref = &collected_layers;
+                        let errors_ref = &collected_errors;
+                        let shutdown_err_ref = &shutdown_error;
+                        scope.spawn(move || {
+                            let mut permit_opt = Some(permit);
+                            let mut lease_opt: Option<PooledSessionLease<CdpAuditSession>> = None;
+                            let mut cdp_failed = false;
+                            loop {
+                                let next_job = queue_ref.lock().ok().and_then(|mut q| q.pop_front());
+                                let Some(job) = next_job else {
+                                    break;
+                                };
+                                if lease_opt.is_none()
+                                    && !cdp_failed
+                                    && let Some(p) = permit_opt.take()
+                                {
+                                    match core_ref.checkout_or_launch_with_permit(
+                                        p,
+                                        chrome_ref.clone(),
+                                        w,
+                                        h,
+                                        1.0,
+                                        || CdpAuditSession::launch(chrome_ref, w, h, 1.0),
+                                    ) {
+                                        Ok(lease) => lease_opt = Some(lease),
+                                        Err(err) => {
+                                            if core_ref.is_closed() {
+                                                if let Ok(mut guard) = shutdown_err_ref.lock()
+                                                    && guard.is_none()
+                                                {
+                                                    *guard = Some(err);
+                                                }
+                                                break;
+                                            }
+                                            tracing::warn!(
+                                                error = %err,
+                                                "persistent CDP Chromium worker unavailable for batch preview; falling back to CLI"
+                                            );
+                                            cdp_failed = true;
+                                        }
+                                    }
+                                }
+                                match render_batch_overlay_clip_job(
+                                    ctx_ref,
+                                    lease_opt.as_mut().map(|l| &mut l.session_mut().session),
+                                    &job,
+                                ) {
+                                    Ok(rendered) => {
+                                        if let Ok(mut guard) = layers_ref.lock() {
+                                            guard.extend(rendered);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        lease_opt = None;
+                                        cdp_failed = true;
+                                        let msg = err.to_string();
+                                        if let Ok(mut guard) = errors_ref.lock() {
+                                            for &(ts_idx, _, _) in &job.samples {
+                                                guard.push((ts_idx, msg.clone()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(mut lease) = lease_opt {
+                                lease.mark_healthy();
+                            }
+                        });
+                    }
+                });
+
+                if let Some(err) = shutdown_error.into_inner().ok().flatten() {
+                    return Err(err);
+                }
+                for (ts_idx, clip_idx, png_path) in
+                    collected_layers.into_inner().unwrap_or_default()
+                {
+                    per_ts_layers[ts_idx].push((clip_idx, png_path));
+                }
+                for (ts_idx, msg) in collected_errors.into_inner().unwrap_or_default() {
+                    if per_ts_errors[ts_idx].is_none() {
+                        per_ts_errors[ts_idx] = Some(msg);
+                    }
+                }
+            }
+
+            let mut out = Vec::with_capacity(timestamps_sec.len());
+            for ((valid, err_opt), mut layers) in
+                valid_mask.into_iter().zip(per_ts_errors).zip(per_ts_layers)
+            {
+                if !valid {
+                    out.push(Err(MediaError::ParseError(
+                        "time_sec must be finite and >= 0".to_string(),
+                    )));
+                } else if let Some(msg) = err_opt {
+                    out.push(Err(MediaError::ProcessFailed(msg)));
+                } else {
+                    layers.sort_by_key(|(clip_idx, _)| *clip_idx);
+                    out.push(Ok(layers.into_iter().map(|(_, p)| p).collect()));
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| MediaError::ProcessFailed(format!("CDP batch overlay task join error: {e}")))?
+    }
+
+    /// Renders unmuted `G1 -> T1 -> T2` export overlays to transparent RGBA PNGs / sequences
+    /// using 1..=N warm pooled Chromium sessions on the `Export` lane (reserving at least 1
+    /// interactive permit when `max_sessions >= 2`). Preserves CLI screenshot fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_project_overlays_with_progress<F>(
+        &self,
+        toolchain: MediaToolchain,
+        project: Project,
+        brand_tokens: BrandTokens,
+        assets: Vec<SavedCodeAsset>,
+        brand_fonts: Vec<BrandFontData>,
+        temp_dir: PathBuf,
+        mut on_progress: F,
+    ) -> Result<Vec<OverlayImageSpec>, MediaError>
+    where
+        F: FnMut(OverlayRenderProgress) + Send + 'static,
+    {
+        let (clip_count, total_frames) = {
+            let overlay_clips = collect_overlay_clips_with_layer(&project);
+            if overlay_clips.is_empty() {
+                return Ok(Vec::new());
+            }
+            let project_fps = (project.canvas.fps_num.max(1) as f64
+                / project.canvas.fps_den.max(1) as f64)
+                .clamp(1.0, 60.0);
+            let max_anim_frames = std::env::var("SOLARIS_GFX_MAX_FRAMES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_MAX_ANIMATED_FRAMES);
+            let overlay_fps = project_fps.min(30.0);
+            let frames = overlay_clips
+                .iter()
+                .filter(|(_, c)| {
+                    c.start_sec.is_finite() && c.duration_sec.is_finite() && c.duration_sec > 0.0
+                })
+                .map(|(_, clip)| match &clip.payload {
+                    ClipKind::Gfx { .. } => {
+                        let Some(body_html) = resolve_gfx_body_html(clip, &assets) else {
+                            return 0;
+                        };
+                        if has_dynamic_gfx_animation(&body_html) && clip.duration_sec > 0.1 {
+                            let raw_frames = (clip.duration_sec * overlay_fps).ceil() as usize;
+                            raw_frames.clamp(2, max_anim_frames)
+                        } else {
+                            1
+                        }
+                    }
+                    ClipKind::Caption { caption } => {
+                        if caption.words.len() > 1 {
+                            compute_caption_word_slices(clip, caption).len()
+                        } else {
+                            1
+                        }
+                    }
+                    _ => 0,
+                })
+                .sum::<usize>()
+                .max(1);
+            (overlay_clips.len(), frames)
+        };
+
+        let Some(chrome_path) = toolchain.chromium_path.clone() else {
+            return Err(MediaError::ToolchainUnavailable(
+                "headless Chromium not found; cannot render G1/T1/T2 overlays".to_string(),
+            ));
+        };
+
+        let env_workers = std::env::var("SOLARIS_GFX_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let desired_workers = resolve_overlay_worker_count(clip_count, total_frames, env_workers);
+        let permits = self
+            .core
+            .acquire_permits(desired_workers, CdpPoolLane::Export)
+            .await?;
+        let core = Arc::clone(&self.core);
+
+        tokio::task::spawn_blocking(move || {
+            let overlay_clips = collect_overlay_clips_with_layer(&project);
+            if overlay_clips.is_empty() {
+                return Ok(Vec::new());
+            }
+            if !temp_dir.as_os_str().is_empty() {
+                fs::create_dir_all(&temp_dir)?;
+            }
+
+            let w = project.canvas.width.max(2);
+            let h = project.canvas.height.max(2);
+            let (gfx_w, gfx_h, gfx_dpr) = gfx_design_viewport(w, h);
+            let project_fps = (project.canvas.fps_num.max(1) as f64
+                / project.canvas.fps_den.max(1) as f64)
+                .clamp(1.0, 60.0);
+            let max_anim_frames = std::env::var("SOLARIS_GFX_MAX_FRAMES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_MAX_ANIMATED_FRAMES);
+            let overlay_fps = project_fps.min(30.0);
+
+            let worker_count = permits.len();
+            on_progress(OverlayRenderProgress {
+                completed_frames: 0,
+                total_frames,
+                stage_label: if worker_count > 1 {
+                    format!(
+                        "Rendering {total_frames} overlay frame(s) with {worker_count} pooled Chromium workers"
+                    )
+                } else {
+                    format!("Rendering {total_frames} overlay frame(s) via pooled Chromium")
+                },
+            });
+
+            let ctx = OverlayRenderContext {
+                chrome: &chrome_path,
+                brand_tokens: &brand_tokens,
+                assets: &assets,
+                brand_fonts: &brand_fonts,
+                temp_dir: &temp_dir,
+                canvas_w: w,
+                canvas_h: h,
+                gfx_w,
+                gfx_h,
+                gfx_dpr,
+                overlay_fps,
+                max_anim_frames,
+            };
+
+            if worker_count <= 1 {
+                let permit = permits.into_iter().next().expect("at least one permit");
+                let mut lease_opt = match core.checkout_or_launch_with_permit(
+                    permit,
+                    chrome_path.clone(),
+                    w,
+                    h,
+                    1.0,
+                    || CdpAuditSession::launch(&chrome_path, w, h, 1.0),
+                ) {
+                    Ok(lease) => Some(lease),
+                    Err(err) => {
+                        if core.is_closed() {
+                            return Err(err);
+                        }
+                        tracing::warn!(
+                            error = %err,
+                            "persistent CDP Chromium session unavailable; falling back to single-shot CLI screenshots"
+                        );
+                        None
+                    }
+                };
+                let mut completed_frames = 0usize;
+                let mut rendered_clips = Vec::with_capacity(overlay_clips.len());
+                for (clip_slot, (layer_idx, clip)) in overlay_clips.into_iter().enumerate() {
+                    let is_caption = matches!(clip.payload, ClipKind::Caption { .. });
+                    let clip_specs = render_single_overlay_clip(
+                        &ctx,
+                        lease_opt.as_mut().map(|l| &mut l.session_mut().session),
+                        clip_slot + 1,
+                        clip,
+                        || {
+                            completed_frames += 1;
+                            on_progress(OverlayRenderProgress {
+                                completed_frames,
+                                total_frames,
+                                stage_label: format!(
+                                    "Rendering GFX & captions ({completed_frames}/{total_frames} frames)"
+                                ),
+                            });
+                        },
+                    )?;
+                    rendered_clips.push((layer_idx, is_caption, clip_specs));
+                }
+                if let Some(mut lease) = lease_opt {
+                    lease.mark_healthy();
+                }
+                return pack_rendered_overlay_runs(rendered_clips, &temp_dir, w, h);
+            }
+
+            let queue: Mutex<VecDeque<(usize, usize, &Clip)>> = Mutex::new(
+                overlay_clips
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (layer_idx, c))| (i + 1, layer_idx, c))
+                    .collect(),
+            );
+            struct RenderedOverlayClip {
+                clip_slot: usize,
+                layer_idx: usize,
+                is_caption: bool,
+                specs: Vec<OverlayImageSpec>,
+            }
+            let results: Mutex<Vec<RenderedOverlayClip>> = Mutex::new(Vec::new());
+            let first_error: Mutex<Option<MediaError>> = Mutex::new(None);
+            let abort_flag = AtomicBool::new(false);
+            let completed_counter = AtomicUsize::new(0);
+            let (prog_tx, prog_rx) = mpsc::channel::<OverlayRenderProgress>();
+
+            std::thread::scope(|scope| {
+                for permit in permits {
+                    let core_ref = &core;
+                    let ctx_ref = &ctx;
+                    let chrome_ref = &chrome_path;
+                    let queue_ref = &queue;
+                    let results_ref = &results;
+                    let err_ref = &first_error;
+                    let abort_ref = &abort_flag;
+                    let counter_ref = &completed_counter;
+                    let tx = prog_tx.clone();
+                    scope.spawn(move || {
+                        let mut permit_opt = Some(permit);
+                        let mut lease_opt: Option<PooledSessionLease<CdpAuditSession>> = None;
+                        let mut cdp_failed = false;
+                        let mut worker_failed = false;
+                        loop {
+                            if abort_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let next_item = queue_ref.lock().ok().and_then(|mut q| q.pop_front());
+                            let Some((clip_slot, layer_idx, clip)) = next_item else {
+                                break;
+                            };
+                            if lease_opt.is_none()
+                                && !cdp_failed
+                                && let Some(p) = permit_opt.take()
+                            {
+                                match core_ref.checkout_or_launch_with_permit(
+                                    p,
+                                    chrome_ref.clone(),
+                                    w,
+                                    h,
+                                    1.0,
+                                    || CdpAuditSession::launch(chrome_ref, w, h, 1.0),
+                                ) {
+                                    Ok(lease) => lease_opt = Some(lease),
+                                    Err(err) => {
+                                        if core_ref.is_closed() {
+                                            worker_failed = true;
+                                            abort_ref.store(true, Ordering::Release);
+                                            if let Ok(mut guard) = err_ref.lock()
+                                                && guard.is_none()
+                                            {
+                                                *guard = Some(err);
+                                            }
+                                            break;
+                                        }
+                                        tracing::warn!(
+                                            error = %err,
+                                            "persistent CDP Chromium worker unavailable; falling back to single-shot CLI screenshots"
+                                        );
+                                        cdp_failed = true;
+                                    }
+                                }
+                            }
+                            let is_caption = matches!(clip.payload, ClipKind::Caption { .. });
+                            match render_single_overlay_clip(
+                                ctx_ref,
+                                lease_opt.as_mut().map(|l| &mut l.session_mut().session),
+                                clip_slot,
+                                clip,
+                                || {
+                                    let done = counter_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let _ = tx.send(OverlayRenderProgress {
+                                        completed_frames: done,
+                                        total_frames,
+                                        stage_label: format!(
+                                            "Rendering GFX & captions ({done}/{total_frames} frames)"
+                                        ),
+                                    });
+                                },
+                            ) {
+                                Ok(clip_specs) => {
+                                    if let Ok(mut guard) = results_ref.lock() {
+                                        guard.push(RenderedOverlayClip {
+                                            clip_slot,
+                                            layer_idx,
+                                            is_caption,
+                                            specs: clip_specs,
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    worker_failed = true;
+                                    abort_ref.store(true, Ordering::Release);
+                                    if let Ok(mut guard) = err_ref.lock()
+                                        && guard.is_none()
+                                    {
+                                        *guard = Some(err);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if !worker_failed
+                            && let Some(mut lease) = lease_opt
+                        {
+                            lease.mark_healthy();
+                        }
+                    });
+                }
+                drop(prog_tx);
+                let mut max_completed = 0usize;
+                for prog in prog_rx {
+                    if prog.completed_frames > max_completed {
+                        max_completed = prog.completed_frames;
+                        on_progress(prog);
+                    }
+                }
+            });
+
+            if let Some(err) = first_error.into_inner().ok().flatten() {
+                return Err(err);
+            }
+            let mut ordered = results.into_inner().unwrap_or_default();
+            ordered.sort_by_key(|item| item.clip_slot);
+            let rendered_clips = ordered
+                .into_iter()
+                .map(|item| (item.layer_idx, item.is_caption, item.specs))
+                .collect();
+            pack_rendered_overlay_runs(rendered_clips, &temp_dir, w, h)
+        })
+        .await
+        .map_err(|e| MediaError::ProcessFailed(format!("CDP export overlay task join error: {e}")))?
     }
 }
 
@@ -9352,5 +10334,294 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             )
             .await;
         assert!(post_shutdown.is_err());
+    }
+
+    #[tokio::test]
+    async fn cdp_session_pool_reserves_interactive_permit_during_export() {
+        for (max_sessions, expected_export_cap) in [(1usize, 1usize), (2, 1), (4, 3)] {
+            let shutdown = CancellationToken::new();
+            let pool = Arc::new(CdpSessionPoolCore::<FakeAuditSession>::new(
+                CdpAuditSessionPoolConfig {
+                    max_sessions,
+                    idle_ttl: Duration::from_secs(60),
+                    max_reuse_count: 100,
+                },
+                shutdown,
+            ));
+
+            let export_permits = pool
+                .acquire_permits(8, CdpPoolLane::Export)
+                .await
+                .expect("export permits");
+            assert_eq!(
+                export_permits.len(),
+                expected_export_cap,
+                "export lane must cap at {expected_export_cap} for max_sessions={max_sessions}"
+            );
+
+            if max_sessions >= 2 {
+                // Interactive request must complete immediately without waiting for export permits.
+                let interactive_res = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    pool.acquire_one_permit(CdpPoolLane::Interactive),
+                )
+                .await
+                .expect("interactive permit must not block behind export")
+                .expect("interactive permit ok");
+                drop(interactive_res);
+            }
+
+            drop(export_permits);
+        }
+    }
+
+    #[tokio::test]
+    async fn cdp_session_pool_concurrent_multi_worker_acquire_never_deadlocks() {
+        let shutdown = CancellationToken::new();
+        let pool = Arc::new(CdpSessionPoolCore::<FakeAuditSession>::new(
+            CdpAuditSessionPoolConfig {
+                max_sessions: 3,
+                idle_ttl: Duration::from_secs(60),
+                max_reuse_count: 100,
+            },
+            shutdown,
+        ));
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let chrome = PathBuf::from("/fake/chrome");
+
+        let work = async {
+            let mut handles = Vec::new();
+            for i in 0..8usize {
+                let pool_c = Arc::clone(&pool);
+                let next_id_c = Arc::clone(&next_id);
+                let dropped_c = Arc::clone(&dropped);
+                let chrome_c = chrome.clone();
+                let lane = if i % 2 == 0 {
+                    CdpPoolLane::Interactive
+                } else {
+                    CdpPoolLane::Export
+                };
+                handles.push(tokio::spawn(async move {
+                    let permits = pool_c
+                        .acquire_permits(3, lane)
+                        .await
+                        .expect("permits acquired");
+                    assert!(!permits.is_empty());
+                    if lane == CdpPoolLane::Export {
+                        assert!(permits.len() <= 2);
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        let mut leases = Vec::with_capacity(permits.len());
+                        for permit in permits {
+                            let next_id_l = Arc::clone(&next_id_c);
+                            let dropped_l = Arc::clone(&dropped_c);
+                            let mut lease = pool_c
+                                .checkout_or_launch_with_permit(
+                                    permit,
+                                    chrome_c.clone(),
+                                    640,
+                                    360,
+                                    1.0,
+                                    move || {
+                                        Ok(FakeAuditSession {
+                                            id: next_id_l.fetch_add(1, Ordering::AcqRel),
+                                            resets: 0,
+                                            fail_next_reset: false,
+                                            dropped_counter: dropped_l,
+                                        })
+                                    },
+                                )
+                                .expect("checkout ok");
+                            lease.mark_healthy();
+                            leases.push(lease);
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                        drop(leases);
+                    })
+                    .await
+                    .expect("blocking join");
+                }));
+            }
+            for h in handles {
+                h.await.expect("task join");
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), work)
+            .await
+            .expect("concurrent multi-worker acquire must not deadlock");
+
+        let stats = pool.stats();
+        assert!(
+            stats.peak_active_sessions <= 3,
+            "peak active sessions exceeded cap of 3: {stats:?}"
+        );
+        assert!(
+            stats.cold_launches <= 3,
+            "cold launches exceeded cap of 3: {stats:?}"
+        );
+        assert!(
+            stats.warm_reuses > 0,
+            "expected warm reuses across concurrent workers: {stats:?}"
+        );
+        assert_eq!(stats.active_sessions, 0);
+        let drained = pool.drain_async().await;
+        assert_eq!(drained, stats.idle_sessions);
+        assert_eq!(dropped.load(Ordering::Acquire) as u64, stats.cold_launches);
+    }
+
+    #[tokio::test]
+    async fn cdp_session_pool_pooled_vs_unpooled_parity_for_qa_preview_and_export() {
+        let toolchain = MediaToolchain::from_env();
+        if toolchain.chromium_path.is_none() {
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "solaris_cdp_pool_parity_{}",
+            Uuid::new_v4().simple()
+        ));
+        let unpooled_prev_dir = tmp.join("unpooled_prev");
+        let pooled_prev_dir = tmp.join("pooled_prev");
+        let unpooled_exp_dir = tmp.join("unpooled_exp");
+        let pooled_exp_dir = tmp.join("pooled_exp");
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut proj = Project::new_default("pool_parity", AspectPreset::Landscape16x9);
+        proj.canvas.width = 640;
+        proj.canvas.height = 360;
+
+        let g1_html = r##"<div class="clip" data-start="0" data-duration="3" style="position:fixed;inset:0;padding:24px;"><div style="background:#1A0E0E;color:#F7F5EF;padding:12px;font-size:20px;">PARITY G1 CARD</div></div>"##;
+        let t2_html = r##"<div class="clip" data-start="0" data-duration="3" style="position:fixed;inset:0;display:flex;align-items:flex-end;justify-content:flex-end;padding:24px;"><div style="background:#F05A00;color:#F7F5EF;padding:8px 12px;font-size:16px;">T2 BADGE</div></div>"##;
+        track_mut(&mut proj, "g1")
+            .clips
+            .push(make_gfx_clip("g1-parity", 0.0, 3.0, g1_html));
+        track_mut(&mut proj, "t1")
+            .clips
+            .push(make_caption_clip("t1-parity", 0.0, 3.0, 0.85));
+        track_mut(&mut proj, "t2")
+            .clips
+            .push(make_gfx_clip("t2-parity", 0.0, 3.0, t2_html));
+
+        let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let shutdown = CancellationToken::new();
+        let pool = CdpAuditSessionPool::new(
+            CdpAuditSessionPoolConfig {
+                max_sessions: 2,
+                idle_ttl: Duration::from_secs(60),
+                max_reuse_count: 100,
+            },
+            shutdown.clone(),
+        );
+
+        // 1. Project QA DOM audit parity
+        let unpooled_audits =
+            audit_project_gfx_via_chromium(&toolchain, &proj, &tokens, &[], &[], None)
+                .expect("unpooled QA audit");
+        let pooled_audits = pool
+            .audit_project_gfx(
+                toolchain.clone(),
+                proj.clone(),
+                tokens.clone(),
+                vec![],
+                vec![],
+                None,
+            )
+            .await
+            .expect("pooled QA audit");
+        assert_eq!(pooled_audits, unpooled_audits);
+
+        // 2. Preview batch overlay parity (including G1 -> T1 -> T2 Z-order)
+        let timestamps = vec![0.5, 1.5, 2.5];
+        let unpooled_batch = render_batch_frame_overlays_via_chromium(
+            &toolchain,
+            &proj,
+            &timestamps,
+            &tokens,
+            &[],
+            &[],
+            &unpooled_prev_dir,
+        )
+        .expect("unpooled batch preview");
+        let pooled_batch = pool
+            .render_batch_frame_overlays(
+                toolchain.clone(),
+                proj.clone(),
+                timestamps.clone(),
+                tokens.clone(),
+                vec![],
+                vec![],
+                pooled_prev_dir.clone(),
+            )
+            .await
+            .expect("pooled batch preview");
+        assert_eq!(pooled_batch.len(), unpooled_batch.len());
+        for (u_res, p_res) in unpooled_batch.iter().zip(pooled_batch.iter()) {
+            let u_paths = u_res.as_ref().expect("unpooled ts ok");
+            let p_paths = p_res.as_ref().expect("pooled ts ok");
+            assert_eq!(p_paths.len(), 3, "must emit G1, T1, T2 layers in Z-order");
+            assert_eq!(p_paths.len(), u_paths.len());
+            for (u_p, p_p) in u_paths.iter().zip(p_paths.iter()) {
+                assert_eq!(
+                    fs::read(p_p).unwrap(),
+                    fs::read(u_p).unwrap(),
+                    "pooled preview PNG {:?} must match unpooled {:?}",
+                    p_p,
+                    u_p
+                );
+            }
+        }
+
+        // 3. Export overlay render parity (including G1 -> T1 -> T2 Z-order)
+        let unpooled_specs = render_project_overlays_via_chromium_with_progress(
+            &toolchain,
+            &proj,
+            &tokens,
+            &[],
+            &[],
+            &unpooled_exp_dir,
+            |_| {},
+        )
+        .expect("unpooled export overlay");
+        let pooled_specs = pool
+            .render_project_overlays_with_progress(
+                toolchain.clone(),
+                proj.clone(),
+                tokens.clone(),
+                vec![],
+                vec![],
+                pooled_exp_dir.clone(),
+                |_| {},
+            )
+            .await
+            .expect("pooled export overlay");
+        assert_eq!(pooled_specs.len(), 3, "must emit G1, T1, T2 export specs");
+        assert_eq!(pooled_specs.len(), unpooled_specs.len());
+        for (u_spec, p_spec) in unpooled_specs.iter().zip(pooled_specs.iter()) {
+            assert!((u_spec.start_sec - p_spec.start_sec).abs() < 1e-6);
+            assert!((u_spec.end_sec - p_spec.end_sec).abs() < 1e-6);
+            assert_eq!(u_spec.is_concat, p_spec.is_concat);
+            assert_eq!(u_spec.is_sequence, p_spec.is_sequence);
+            assert_eq!(
+                fs::read(&p_spec.path).unwrap(),
+                fs::read(&u_spec.path).unwrap(),
+                "pooled export PNG {:?} must match unpooled {:?}",
+                p_spec.path,
+                u_spec.path
+            );
+        }
+
+        let stats = pool.stats();
+        assert!(
+            stats.warm_reuses > 0,
+            "cross-workflow parity test must reuse warm sessions: {stats:?}"
+        );
+        assert!(stats.peak_active_sessions <= 2);
+
+        shutdown.cancel();
+        let _ = pool.drain_async().await;
+        assert_eq!(pool.stats().idle_sessions, 0);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

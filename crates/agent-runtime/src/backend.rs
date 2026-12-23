@@ -229,4 +229,46 @@ pub trait SolarisBackend: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<solaris_media_engine::ClipGfxDomAudit>, AgentError>> {
         Box::pin(async { Ok(None) })
     }
+
+    /// Project-level deterministic Chromium CDP DOM, Safe-Zone, Craft, Motion & WCAG AA contrast
+    /// audit across active GFX clips. Returns `Ok(None)` when headless Chromium is unavailable.
+    ///
+    /// Server backends override this to reuse their shared `CdpAuditSessionPool` and pre-probed
+    /// `MediaToolchain`. The default implementation falls back to the standalone
+    /// `audit_project_gfx_via_chromium` function for in-memory/test backends.
+    fn audit_project_gfx_via_chromium(
+        &self,
+        project: &solaris_core_ir::Project,
+        brand_tokens: &solaris_core_ir::BrandTokens,
+        saved_assets: &[solaris_core_ir::SavedCodeAsset],
+        brand_fonts: &[solaris_media_engine::BrandFontData],
+        only_clip_ids: Option<&std::collections::HashSet<String>>,
+    ) -> BoxFuture<'_, Result<Option<Vec<solaris_media_engine::ClipGfxDomAudit>>, AgentError>> {
+        let proj_clone = project.clone();
+        let tokens_clone = brand_tokens.clone();
+        let assets_clone = saved_assets.to_vec();
+        let fonts_clone = brand_fonts.to_vec();
+        let only_ids_clone = only_clip_ids.cloned();
+        Box::pin(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let toolchain = solaris_media_engine::MediaToolchain::from_env();
+                solaris_media_engine::audit_project_gfx_via_chromium(
+                    &toolchain,
+                    &proj_clone,
+                    &tokens_clone,
+                    &assets_clone,
+                    &fonts_clone,
+                    only_ids_clone.as_ref(),
+                )
+            })
+            .await
+            .map_err(|e| AgentError::Backend(format!("CDP audit task panicked: {e}")))?;
+
+            match res {
+                Ok(audits) => Ok(Some(audits)),
+                Err(solaris_media_engine::MediaError::ToolchainUnavailable(_)) => Ok(None),
+                Err(err) => Err(AgentError::Backend(err.to_string())),
+            }
+        })
+    }
 }
