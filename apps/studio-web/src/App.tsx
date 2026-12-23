@@ -41,6 +41,10 @@ import {
   createStudioEventStore,
   type StudioEventStore,
 } from "./lib/studioEventStore";
+import {
+  formatDocumentTitle,
+  useDocumentTitle,
+} from "./lib/useDocumentTitle";
 import { useViewTransitionFocus } from "./lib/useViewTransitionFocus";
 
 const StudioWorkspace = lazy(() => import("./components/studio/StudioWorkspace"));
@@ -632,6 +636,15 @@ export function App() {
     activeProject ? "studio" : "chat",
     activeProject ? "studio-main-content" : "pre-editor-main-content",
     { disabled: !client || authRequired || brandDrawerOpen || aiSettingsOpen },
+  );
+
+  useDocumentTitle(
+    formatDocumentTitle({
+      authRequired,
+      hasClient: Boolean(client),
+      hasActiveProject: Boolean(activeProject),
+      activeProjectName: activeProject?.name,
+    }),
   );
 
   if (!client) {
