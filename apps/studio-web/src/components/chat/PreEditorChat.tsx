@@ -35,7 +35,7 @@ import type {
   ProjectSummary,
   ProjectTemplateInfo,
 } from "@solaris/engine-client";
-import { isOmniModalModel } from "../AiSettingsModal";
+import { isOmniModalModel } from "../../lib/modelCapabilities";
 import { SolarisWordmark } from "../SolarisBrand";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";

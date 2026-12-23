@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Captions, LoaderCircle, Lock, Plus, RotateCcw, TriangleAlert, Volume2, VolumeX } from "lucide-react";
 import type {
   AudioSettings,
@@ -45,7 +45,6 @@ import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { FluidBar } from "../ui/FluidBar";
-import { BatchInspector } from "./BatchInspector";
 import { ColorWheelControl } from "./ColorWheelControl";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
@@ -55,6 +54,10 @@ import { SolarSelect } from "../ui/SolarSelect";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 import { buildReassignTrackOptions } from "../../lib/targetTracks";
+
+const BatchInspector = lazy(() =>
+  import("./BatchInspector").then((m) => ({ default: m.BatchInspector })),
+);
 
 interface InspectorPanelProps {
   client: SolarisEngineClient;
@@ -924,11 +927,13 @@ export const InspectorPanel = memo(function InspectorPanel({
 
   if (isBatchMode && selectedClips && onApplyBatchCommand) {
     return (
-      <BatchInspector
-        selection={selectedClips}
-        onApplyBatch={onApplyBatchCommand}
-        onClearSelection={handleClearBatchSelection}
-      />
+      <Suspense fallback={null}>
+        <BatchInspector
+          selection={selectedClips}
+          onApplyBatch={onApplyBatchCommand}
+          onClearSelection={handleClearBatchSelection}
+        />
+      </Suspense>
     );
   }
 

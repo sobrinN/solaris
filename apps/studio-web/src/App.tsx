@@ -23,8 +23,6 @@ import {
   type QaReport,
   type SwarmRunStatus,
 } from "@solaris/engine-client";
-import { AiSettingsModal } from "./components/AiSettingsModal";
-import { BrandPlaybookDrawer } from "./components/BrandPlaybookDrawer";
 import { SolarDialog } from "./components/ui/SolarDialog";
 import { inferCanvasFromVideo } from "./lib/canvasMatch";
 import { directorHistoryKey } from "./lib/directorHistory";
@@ -44,6 +42,16 @@ import {
 import { useViewTransitionFocus } from "./lib/useViewTransitionFocus";
 
 const StudioWorkspace = lazy(() => import("./components/studio/StudioWorkspace"));
+const AiSettingsModal = lazy(() =>
+  import("./components/AiSettingsModal").then((m) => ({
+    default: m.AiSettingsModal,
+  })),
+);
+const BrandPlaybookDrawer = lazy(() =>
+  import("./components/BrandPlaybookDrawer").then((m) => ({
+    default: m.BrandPlaybookDrawer,
+  })),
+);
 
 function isUnauthorizedError(err: unknown): boolean {
   return (
@@ -1003,29 +1011,37 @@ export function App() {
         />
       )}
 
-      <BrandPlaybookDrawer
-        open={brandDrawerOpen}
-        client={client}
-        brands={brands}
-        selectedBrandId={selectedBrandId}
-        onSelectBrand={(id) => void handleSelectBrand(id)}
-        onClose={() => setBrandDrawerOpen(false)}
-        onSave={handleSaveBrand}
-        onCreateBrand={handleCreateBrand}
-        onBrandRefreshed={handleBrandRefreshed}
-      />
+      {brandDrawerOpen && (
+        <Suspense fallback={null}>
+          <BrandPlaybookDrawer
+            open={brandDrawerOpen}
+            client={client}
+            brands={brands}
+            selectedBrandId={selectedBrandId}
+            onSelectBrand={(id) => void handleSelectBrand(id)}
+            onClose={() => setBrandDrawerOpen(false)}
+            onSave={handleSaveBrand}
+            onCreateBrand={handleCreateBrand}
+            onBrandRefreshed={handleBrandRefreshed}
+          />
+        </Suspense>
+      )}
 
-      <AiSettingsModal
-        open={aiSettingsOpen}
-        client={client}
-        agentStatus={agentStatus}
-        modelAdvisor={modelAdvisor}
-        selectedModelOverride={selectedModelOverride}
-        onSelectModelOverride={setSelectedModelOverride}
-        onAgentStatusChange={setAgentStatus}
-        onRefreshModels={refreshModelAdvisor}
-        onClose={() => setAiSettingsOpen(false)}
-      />
+      {aiSettingsOpen && (
+        <Suspense fallback={null}>
+          <AiSettingsModal
+            open={aiSettingsOpen}
+            client={client}
+            agentStatus={agentStatus}
+            modelAdvisor={modelAdvisor}
+            selectedModelOverride={selectedModelOverride}
+            onSelectModelOverride={setSelectedModelOverride}
+            onAgentStatusChange={setAgentStatus}
+            onRefreshModels={refreshModelAdvisor}
+            onClose={() => setAiSettingsOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <SolarDialog
         open={authRequired}

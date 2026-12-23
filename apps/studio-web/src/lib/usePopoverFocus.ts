@@ -1,5 +1,71 @@
 import { useEffect, useRef, type RefObject } from "react";
-import { focusFirstInContainer, restoreFocus } from "./focusManagement";
+import { focusFirstInContainer, restoreFocus } from "./focusManagement.ts";
+
+export interface PopoverFocusObserverLike {
+  observe(target: Node, options?: MutationObserverInit): void;
+  disconnect(): void;
+}
+
+export interface ObservePopoverPanelFocusOptions {
+  container: HTMLElement | null;
+  getPanel: () => HTMLElement | null;
+  getInitialFocus?: () => HTMLElement | null;
+  onFocused?: () => void;
+  focusPanel?: (panel: HTMLElement, initialFocus: HTMLElement | null) => void;
+  createObserver?: (callback: () => void) => PopoverFocusObserverLike;
+}
+
+/**
+ * Moves focus into a popover panel immediately if already mounted, or observes
+ * `container` via `MutationObserver` until a `<Suspense>`-deferred panel
+ * attaches, then focuses it and disconnects.
+ */
+export function observeAndFocusPopoverPanel({
+  container,
+  getPanel,
+  getInitialFocus,
+  onFocused,
+  focusPanel = focusFirstInContainer,
+  createObserver,
+}: ObservePopoverPanelFocusOptions): () => void {
+  const tryFocusPanel = (): boolean => {
+    const panel = getPanel();
+    if (!panel) return false;
+    focusPanel(panel, getInitialFocus?.() ?? null);
+    onFocused?.();
+    return true;
+  };
+
+  if (tryFocusPanel()) {
+    return () => {};
+  }
+
+  if (!container) return () => {};
+
+  const makeObserver =
+    createObserver ??
+    (typeof MutationObserver !== "undefined"
+      ? (cb: () => void) => new MutationObserver(cb)
+      : null);
+
+  if (!makeObserver) return () => {};
+
+  let cancelled = false;
+  const observer = makeObserver(() => {
+    if (cancelled) return;
+    if (tryFocusPanel()) {
+      cancelled = true;
+      observer.disconnect();
+    }
+  });
+
+  observer.observe(container, { childList: true, subtree: true });
+
+  return () => {
+    cancelled = true;
+    observer.disconnect();
+  };
+}
 
 export interface UsePopoverFocusOptions {
   open: boolean;
@@ -19,6 +85,7 @@ export function usePopoverFocus({
   initialFocusRef,
 }: UsePopoverFocusOptions): void {
   const wasOpenRef = useRef(false);
+  const hasFocusedPanelRef = useRef(false);
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
   const closedByOutsideInteractionRef = useRef(false);
   const onCloseRef = useRef(onClose);
@@ -27,19 +94,29 @@ export function usePopoverFocus({
   initialFocusRefHolder.current = initialFocusRef;
 
   useEffect(() => {
-    if (open && !wasOpenRef.current) {
-      wasOpenRef.current = true;
-      closedByOutsideInteractionRef.current = false;
-      previousActiveElementRef.current =
-        triggerRef?.current ??
-        (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    if (open) {
+      if (!wasOpenRef.current) {
+        wasOpenRef.current = true;
+        hasFocusedPanelRef.current = false;
+        closedByOutsideInteractionRef.current = false;
+        previousActiveElementRef.current =
+          triggerRef?.current ??
+          (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      }
 
-      const panel = panelRef.current;
-      if (panel) {
-        focusFirstInContainer(panel, initialFocusRefHolder.current?.current ?? null);
+      if (!hasFocusedPanelRef.current) {
+        return observeAndFocusPopoverPanel({
+          container: containerRef.current,
+          getPanel: () => panelRef.current,
+          getInitialFocus: () => initialFocusRefHolder.current?.current ?? null,
+          onFocused: () => {
+            hasFocusedPanelRef.current = true;
+          },
+        });
       }
     } else if (!open && wasOpenRef.current) {
       wasOpenRef.current = false;
+      hasFocusedPanelRef.current = false;
       const shouldRestore = !closedByOutsideInteractionRef.current;
       closedByOutsideInteractionRef.current = false;
       const fallbackTrigger = triggerRef?.current ?? previousActiveElementRef.current;
@@ -49,7 +126,7 @@ export function usePopoverFocus({
         restoreFocus(fallbackTrigger);
       }
     }
-  }, [open, panelRef, triggerRef]);
+  }, [open, containerRef, panelRef, triggerRef]);
 
   useEffect(() => {
     if (!open) return;
