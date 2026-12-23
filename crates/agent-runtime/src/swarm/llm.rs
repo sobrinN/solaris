@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
 use serde_json::json;
 use solaris_core_ir::{
     AgentRole, BrandPlaybook, ClipKind, CommandMeta, LogEntry, LogLevel, Project, SavedCodeAsset,
@@ -14,7 +15,7 @@ use crate::backend::SolarisBackend;
 use crate::error::AgentError;
 use crate::openrouter::{
     ChatCompletionResponse, ChatMessage, ChatRequest, ContentPart, MediaUrlRef, MessageContent,
-    OpenRouterClient, ProviderPreferences, ReasoningConfig, ToolDefinition, truncate_msg,
+    OpenRouterClient, ProviderPreferences, ReasoningConfig, ToolCall, ToolDefinition, truncate_msg,
 };
 use crate::planner::CreativePlan;
 use crate::skills::{get_skill_resource, skill_references_for_role, skills_for_role};
@@ -22,8 +23,8 @@ use crate::swarm::media_prep::{collect_document_excerpts, prepare_director_media
 use crate::swarm::speech::narration_expected;
 use crate::swarm::{DirectorPlan, SceneSpec, SwarmRunMode, has_broll_candidates};
 use crate::tools::{
-    ToolOutput, execute_tool, is_mutating_tool, normalize_tool_name, tools_for_refinement,
-    tools_for_role,
+    ToolOutput, execute_tool, is_mutating_tool, is_read_only_tool, normalize_tool_name,
+    tools_for_refinement, tools_for_role,
 };
 
 const MAX_LLM_VIDEO_PROXY_BYTES: usize = 4 * 1024 * 1024;
@@ -33,6 +34,7 @@ const WORKER_MAX_TOKENS: u32 = 16384;
 const SCENE_WORKER_MAX_TOKENS: u32 = 10240;
 const MAX_RETAINED_IMAGE_TURNS: usize = 2;
 const MAX_RETAINED_IMAGES_TOTAL: usize = 6;
+const DEFAULT_READ_ONLY_TOOL_CONCURRENCY: usize = 4;
 const CAPTURED_FRAMES_PROMPT: &str =
     "Captured frame(s) from your tool call above for visual inspection:";
 const EVICTED_IMAGE_PLACEHOLDER: &str = "[Earlier captured frame omitted to keep context compact]";
@@ -1074,6 +1076,296 @@ impl WorkerPolicy<'_> {
     }
 }
 
+struct ValidatedToolCall {
+    index: usize,
+    id: String,
+    name: String,
+    args: serde_json::Value,
+    anchor: String,
+    read_only: bool,
+}
+
+enum ToolExecutionSegment {
+    ReadOnlyBatch(Vec<ValidatedToolCall>),
+    Sequential(ValidatedToolCall),
+}
+
+struct ToolCallLog {
+    level: LogLevel,
+    message: String,
+    details: Option<String>,
+}
+
+struct ToolCallOutcome {
+    tool_call_id: String,
+    reply_str: String,
+    is_error: bool,
+    log: Option<ToolCallLog>,
+    captured_images: Vec<String>,
+}
+
+fn partition_tool_calls(validated: Vec<ValidatedToolCall>) -> Vec<ToolExecutionSegment> {
+    let mut segments = Vec::new();
+    let mut current_read_batch: Vec<ValidatedToolCall> = Vec::new();
+
+    for call in validated {
+        if call.read_only {
+            current_read_batch.push(call);
+        } else {
+            if !current_read_batch.is_empty() {
+                segments.push(ToolExecutionSegment::ReadOnlyBatch(std::mem::take(
+                    &mut current_read_batch,
+                )));
+            }
+            segments.push(ToolExecutionSegment::Sequential(call));
+        }
+    }
+
+    if !current_read_batch.is_empty() {
+        segments.push(ToolExecutionSegment::ReadOnlyBatch(current_read_batch));
+    }
+
+    segments
+}
+
+fn build_tool_outcome(
+    tool_call_id: String,
+    tool_name: &str,
+    tool_res: Result<ToolOutput, AgentError>,
+    is_specialist: bool,
+) -> ToolCallOutcome {
+    match tool_res {
+        Ok(out) => {
+            let captured_images = if is_specialist {
+                out.all_images_base64()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let log = Some(ToolCallLog {
+                level: LogLevel::Info,
+                message: format!("{tool_name}: {}", out.text),
+                details: None,
+            });
+            let reply_str =
+                json!({ "ok": true, "summary": out.text, "data": out.structured }).to_string();
+            ToolCallOutcome {
+                tool_call_id,
+                reply_str,
+                is_error: false,
+                log,
+                captured_images,
+            }
+        }
+        Err(err) => ToolCallOutcome {
+            tool_call_id,
+            reply_str: json!({ "ok": false, "error": err.to_string() }).to_string(),
+            is_error: true,
+            log: Some(ToolCallLog {
+                level: LogLevel::Warn,
+                message: format!("Tool '{tool_name}' failed: {err}"),
+                details: None,
+            }),
+            captured_images: Vec::new(),
+        },
+    }
+}
+
+async fn execute_worker_tool_calls(
+    cfg: &WorkerLoopConfig<'_>,
+    tool_calls: Vec<ToolCall>,
+    messages: &mut Vec<ChatMessage>,
+    policy: &mut WorkerPolicy<'_>,
+    ops: &mut u32,
+    tool_errors: &mut u32,
+    read_only_concurrency: usize,
+) -> Result<(), AgentError> {
+    if cfg.cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+
+    let is_specialist = matches!(policy, WorkerPolicy::Specialist { .. });
+    let concurrency = read_only_concurrency.max(1);
+    let mut outcomes: Vec<Option<ToolCallOutcome>> = (0..tool_calls.len()).map(|_| None).collect();
+    let mut validated_calls: Vec<ValidatedToolCall> = Vec::with_capacity(tool_calls.len());
+
+    // Pre-validate every tool call in original order before dispatching any backend work.
+    for (index, tc) in tool_calls.into_iter().enumerate() {
+        let raw_args = tc.function.arguments.trim();
+        let parsed: Result<serde_json::Value, _> = if raw_args.is_empty() {
+            Ok(json!({}))
+        } else {
+            serde_json::from_str(raw_args)
+        };
+        let mut args = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                let log = is_specialist.then(|| ToolCallLog {
+                    level: LogLevel::Warn,
+                    message: format!(
+                        "Tool '{}' received malformed JSON args: {e}",
+                        tc.function.name
+                    ),
+                    details: Some(truncate_msg(raw_args)),
+                });
+                let reply =
+                    json!({ "ok": false, "error": format!("invalid tool JSON arguments: {e}") })
+                        .to_string();
+                outcomes[index] = Some(ToolCallOutcome {
+                    tool_call_id: tc.id,
+                    reply_str: reply,
+                    is_error: true,
+                    log,
+                    captured_images: Vec::new(),
+                });
+                continue;
+            }
+        };
+
+        if let WorkerPolicy::Scene { clip_id, scene, .. } = policy {
+            let norm = normalize_tool_name(tc.function.name.trim());
+            if !ALLOWED_SCENE_TOOLS.contains(&norm) {
+                let err = format!(
+                    "scene micro-agent '{}' is not permitted to invoke tool '{norm}'",
+                    cfg.agent_id
+                );
+                outcomes[index] = Some(ToolCallOutcome {
+                    tool_call_id: tc.id,
+                    reply_str: json!({ "ok": false, "error": err }).to_string(),
+                    is_error: true,
+                    log: None,
+                    captured_images: Vec::new(),
+                });
+                continue;
+            }
+            if matches!(norm, "gfx.place" | "gfx.update_clip") {
+                normalize_programmatic_gfx_place_args(&mut args, clip_id, scene);
+            }
+        }
+
+        if let Err(e) = validate_worker_tool_scope(
+            cfg.role,
+            &tc.function.name,
+            &args,
+            cfg.allowed_tracks,
+            cfg.mode,
+        ) {
+            let log = is_specialist.then(|| ToolCallLog {
+                level: LogLevel::Warn,
+                message: format!("Blocked out-of-scope tool '{}': {e}", tc.function.name),
+                details: None,
+            });
+            outcomes[index] = Some(ToolCallOutcome {
+                tool_call_id: tc.id,
+                reply_str: json!({ "ok": false, "error": e }).to_string(),
+                is_error: true,
+                log,
+                captured_images: Vec::new(),
+            });
+            continue;
+        }
+
+        let anchor = anchor_for_tool_call(cfg.role, &tc.function.name, &args, &cfg.base_anchor);
+        let read_only = is_read_only_tool(&tc.function.name);
+        validated_calls.push(ValidatedToolCall {
+            index,
+            id: tc.id,
+            name: tc.function.name,
+            args,
+            anchor,
+            read_only,
+        });
+    }
+
+    // Partition valid calls into contiguous read-only batches separated by sequential barriers.
+    let segments = partition_tool_calls(validated_calls);
+
+    for segment in segments {
+        if cfg.cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        match segment {
+            ToolExecutionSegment::ReadOnlyBatch(batch) => {
+                let batch_stream = stream::iter(batch.into_iter().map(|call| {
+                    let backend = cfg.backend.as_ref();
+                    let meta = cfg.meta.clone();
+                    async move {
+                        let res = execute_tool(backend, &call.name, call.args, meta).await;
+                        (call.index, call.id, call.name, res)
+                    }
+                }))
+                .buffered(concurrency);
+
+                let batch_results = tokio::select! {
+                    biased;
+                    _ = cfg.cancel.cancelled() => return Err(AgentError::Cancelled),
+                    results = batch_stream.collect::<Vec<_>>() => results,
+                };
+
+                for (index, id, name, res) in batch_results {
+                    outcomes[index] = Some(build_tool_outcome(id, &name, res, is_specialist));
+                }
+            }
+            ToolExecutionSegment::Sequential(call) => {
+                let tool_res = tokio::select! {
+                    biased;
+                    _ = cfg.cancel.cancelled() => return Err(AgentError::Cancelled),
+                    r = execute_tool(cfg.backend.as_ref(), &call.name, call.args, cfg.meta.clone()) => r,
+                };
+                if let Ok(ref out) = tool_res
+                    && is_mutating_tool(&call.name)
+                {
+                    *ops += 1;
+                    cfg.ops_counter.fetch_add(1, Ordering::Relaxed);
+                    policy
+                        .on_mutating_tool_success(cfg, &call.name, &call.anchor, out)
+                        .await;
+                }
+                outcomes[call.index] = Some(build_tool_outcome(
+                    call.id,
+                    &call.name,
+                    tool_res,
+                    is_specialist,
+                ));
+            }
+        }
+    }
+
+    // Commit tool results, error counts, swarm logs, and captured images in exact original order.
+    let mut captured_images: Vec<String> = Vec::new();
+    for outcome in outcomes.into_iter().flatten() {
+        if outcome.is_error {
+            *tool_errors += 1;
+        }
+        if let Some(entry) = outcome.log {
+            emit_swarm_log(
+                cfg.backend.as_ref(),
+                entry.level,
+                "tool",
+                cfg.project_id,
+                cfg.run_id,
+                Some(cfg.agent_id),
+                entry.message,
+                entry.details,
+            );
+        }
+        captured_images.extend(outcome.captured_images);
+        messages.push(ChatMessage::tool_result(
+            outcome.tool_call_id,
+            outcome.reply_str,
+        ));
+    }
+
+    if !captured_images.is_empty() {
+        messages.push(captured_images_user_message(captured_images));
+        prune_captured_images(messages);
+    }
+
+    Ok(())
+}
+
 async fn run_worker_turn_loop(
     cfg: &WorkerLoopConfig<'_>,
     messages: &mut Vec<ChatMessage>,
@@ -1240,118 +1532,16 @@ async fn run_worker_turn_loop(
             break;
         }
 
-        let mut captured_images: Vec<String> = Vec::new();
-        for tc in tool_calls {
-            if cfg.cancel.is_cancelled() {
-                return Err(AgentError::Cancelled);
-            }
-            let raw_args = tc.function.arguments.trim();
-            let parsed: Result<serde_json::Value, _> = if raw_args.is_empty() {
-                Ok(json!({}))
-            } else {
-                serde_json::from_str(raw_args)
-            };
-            let mut args = match parsed {
-                Ok(v) => v,
-                Err(e) => {
-                    tool_errors += 1;
-                    if is_specialist {
-                        let msg = format!(
-                            "Tool '{}' received malformed JSON args: {e}",
-                            tc.function.name
-                        );
-                        log(LogLevel::Warn, "tool", msg, Some(truncate_msg(raw_args)));
-                    }
-                    let reply = json!({ "ok": false, "error": format!("invalid tool JSON arguments: {e}") }).to_string();
-                    messages.push(ChatMessage::tool_result(tc.id, reply));
-                    continue;
-                }
-            };
-            if let WorkerPolicy::Scene { clip_id, scene, .. } = policy {
-                let norm = normalize_tool_name(tc.function.name.trim());
-                if !ALLOWED_SCENE_TOOLS.contains(&norm) {
-                    tool_errors += 1;
-                    let err = format!(
-                        "scene micro-agent '{}' is not permitted to invoke tool '{norm}'",
-                        cfg.agent_id
-                    );
-                    messages.push(ChatMessage::tool_result(
-                        tc.id,
-                        json!({ "ok": false, "error": err }).to_string(),
-                    ));
-                    continue;
-                }
-                if matches!(norm, "gfx.place" | "gfx.update_clip") {
-                    normalize_programmatic_gfx_place_args(&mut args, clip_id, scene);
-                }
-            }
-            if let Err(e) = validate_worker_tool_scope(
-                cfg.role,
-                &tc.function.name,
-                &args,
-                cfg.allowed_tracks,
-                cfg.mode,
-            ) {
-                tool_errors += 1;
-                if is_specialist {
-                    log(
-                        LogLevel::Warn,
-                        "tool",
-                        format!("Blocked out-of-scope tool '{}': {e}", tc.function.name),
-                        None,
-                    );
-                }
-                messages.push(ChatMessage::tool_result(
-                    tc.id,
-                    json!({ "ok": false, "error": e }).to_string(),
-                ));
-                continue;
-            }
-
-            let anchor = anchor_for_tool_call(cfg.role, &tc.function.name, &args, &cfg.base_anchor);
-            let tool_res = tokio::select! {
-                _ = cfg.cancel.cancelled() => return Err(AgentError::Cancelled),
-                r = execute_tool(cfg.backend.as_ref(), &tc.function.name, args, cfg.meta.clone()) => r,
-            };
-            let reply_str = match tool_res {
-                Ok(out) => {
-                    if is_mutating_tool(&tc.function.name) {
-                        ops += 1;
-                        cfg.ops_counter.fetch_add(1, Ordering::Relaxed);
-                        policy
-                            .on_mutating_tool_success(cfg, &tc.function.name, &anchor, &out)
-                            .await;
-                    }
-                    log(
-                        LogLevel::Info,
-                        "tool",
-                        format!("{}: {}", tc.function.name, out.text),
-                        None,
-                    );
-                    if is_specialist {
-                        captured_images
-                            .extend(out.all_images_base64().into_iter().map(str::to_string));
-                    }
-                    json!({ "ok": true, "summary": out.text, "data": out.structured }).to_string()
-                }
-                Err(err) => {
-                    tool_errors += 1;
-                    log(
-                        LogLevel::Warn,
-                        "tool",
-                        format!("Tool '{}' failed: {err}", tc.function.name),
-                        None,
-                    );
-                    json!({ "ok": false, "error": err.to_string() }).to_string()
-                }
-            };
-            messages.push(ChatMessage::tool_result(tc.id, reply_str));
-        }
-
-        if !captured_images.is_empty() {
-            messages.push(captured_images_user_message(captured_images));
-            prune_captured_images(messages);
-        }
+        execute_worker_tool_calls(
+            cfg,
+            tool_calls,
+            messages,
+            policy,
+            &mut ops,
+            &mut tool_errors,
+            DEFAULT_READ_ONLY_TOOL_CONCURRENCY,
+        )
+        .await?;
 
         if matches!(
             policy,
@@ -2566,5 +2756,851 @@ mod tests {
                 Some(format!("call_{turn}").as_str())
             );
         }
+    }
+
+    struct ParallelToolMockBackend {
+        default_read_delay: std::time::Duration,
+        per_ms_read_delay: std::collections::HashMap<u64, std::time::Duration>,
+        fail_read_ms: std::collections::HashSet<u64>,
+        mutate_delay: std::time::Duration,
+        active_reads: std::sync::atomic::AtomicUsize,
+        max_concurrent_reads: std::sync::atomic::AtomicUsize,
+        mutation_active: std::sync::atomic::AtomicBool,
+        overlap_with_mutation: std::sync::atomic::AtomicBool,
+        events: std::sync::Mutex<Vec<String>>,
+        logs: std::sync::Mutex<Vec<LogEntry>>,
+    }
+
+    impl ParallelToolMockBackend {
+        fn new(default_read_delay: std::time::Duration) -> Self {
+            Self {
+                default_read_delay,
+                per_ms_read_delay: std::collections::HashMap::new(),
+                fail_read_ms: std::collections::HashSet::new(),
+                mutate_delay: std::time::Duration::from_millis(20),
+                active_reads: std::sync::atomic::AtomicUsize::new(0),
+                max_concurrent_reads: std::sync::atomic::AtomicUsize::new(0),
+                mutation_active: std::sync::atomic::AtomicBool::new(false),
+                overlap_with_mutation: std::sync::atomic::AtomicBool::new(false),
+                events: std::sync::Mutex::new(Vec::new()),
+                logs: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::test_support::TestBackendDelegate for ParallelToolMockBackend {
+        fn get_project(
+            &self,
+            _project_id: &str,
+        ) -> crate::backend::BoxFuture<'_, Result<Project, AgentError>> {
+            Box::pin(async {
+                Ok(Project::new_default(
+                    "parallel-test",
+                    solaris_core_ir::AspectPreset::Landscape16x9,
+                ))
+            })
+        }
+
+        fn apply_op(
+            &self,
+            _project_id: &str,
+            _command: solaris_core_ir::TimelineCommand,
+            _meta: CommandMeta,
+        ) -> crate::backend::BoxFuture<'_, Result<(solaris_core_ir::OpResult, Project), AgentError>>
+        {
+            Box::pin(async move {
+                if self.active_reads.load(Ordering::SeqCst) > 0 {
+                    self.overlap_with_mutation.store(true, Ordering::SeqCst);
+                }
+                self.mutation_active.store(true, Ordering::SeqCst);
+                self.events.lock().unwrap().push("mutate_start".to_string());
+                tokio::time::sleep(self.mutate_delay).await;
+                if self.active_reads.load(Ordering::SeqCst) > 0 {
+                    self.overlap_with_mutation.store(true, Ordering::SeqCst);
+                }
+                self.events.lock().unwrap().push("mutate_end".to_string());
+                self.mutation_active.store(false, Ordering::SeqCst);
+                Ok((
+                    solaris_core_ir::OpResult {
+                        revision: 1,
+                        summary: "Updated color grade".to_string(),
+                        ui_anchor: "color.inspector".to_string(),
+                    },
+                    Project::new_default(
+                        "parallel-test",
+                        solaris_core_ir::AspectPreset::Landscape16x9,
+                    ),
+                ))
+            })
+        }
+
+        fn capture_preview_frame(
+            &self,
+            _project_id: &str,
+            time_sec: f64,
+        ) -> crate::backend::BoxFuture<'_, Result<crate::backend::CapturedFrame, AgentError>>
+        {
+            let ms = (time_sec * 1000.0).round() as u64;
+            let delay = self
+                .per_ms_read_delay
+                .get(&ms)
+                .copied()
+                .unwrap_or(self.default_read_delay);
+            let should_fail = self.fail_read_ms.contains(&ms);
+            Box::pin(async move {
+                if self.mutation_active.load(Ordering::SeqCst) {
+                    self.overlap_with_mutation.store(true, Ordering::SeqCst);
+                }
+                let in_flight = self.active_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_concurrent_reads
+                    .fetch_max(in_flight, Ordering::SeqCst);
+                self.events.lock().unwrap().push(format!("read_start:{ms}"));
+
+                tokio::time::sleep(delay).await;
+
+                if self.mutation_active.load(Ordering::SeqCst) {
+                    self.overlap_with_mutation.store(true, Ordering::SeqCst);
+                }
+                self.events.lock().unwrap().push(format!("read_end:{ms}"));
+                self.active_reads.fetch_sub(1, Ordering::SeqCst);
+
+                if should_fail {
+                    return Err(AgentError::Backend(format!(
+                        "frame failed at {time_sec:.2}s"
+                    )));
+                }
+                Ok(crate::backend::CapturedFrame {
+                    time_sec,
+                    width: 1280,
+                    height: 720,
+                    png_base64: format!("frame_{ms}"),
+                    note: format!("t={time_sec:.2}s"),
+                })
+            })
+        }
+
+        fn emit_log(&self, entry: LogEntry) {
+            self.logs.lock().unwrap().push(entry);
+        }
+    }
+
+    fn make_tool_call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            kind: "function".to_string(),
+            function: crate::openrouter::ToolCallFunction {
+                name: name.to_string(),
+                arguments: args.to_string(),
+            },
+        }
+    }
+
+    fn make_raw_tool_call(id: &str, name: &str, raw_args: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            kind: "function".to_string(),
+            function: crate::openrouter::ToolCallFunction {
+                name: name.to_string(),
+                arguments: raw_args.to_string(),
+            },
+        }
+    }
+
+    fn extract_image_urls(msg: &ChatMessage) -> Vec<String> {
+        match &msg.content {
+            Some(MessageContent::Parts(parts)) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    ContentPart::ImageUrl { image_url } => Some(image_url.url.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn make_test_worker_cfg<'a>(
+        backend: &'a Arc<dyn SolarisBackend>,
+        openrouter: &'a OpenRouterClient,
+        cancel: &'a CancellationToken,
+        ops_counter: &'a Arc<AtomicU32>,
+        role: AgentRole,
+        allowed_tracks: &'a [&'a str],
+    ) -> WorkerLoopConfig<'a> {
+        WorkerLoopConfig {
+            backend,
+            openrouter,
+            model: "test/model",
+            fallbacks: &[],
+            low_reasoning: false,
+            run_id: "run-1",
+            project_id: "p1",
+            agent_id: "grade-01",
+            role,
+            allowed_tracks,
+            mode: SwarmRunMode::Generate,
+            base_anchor: "color.inspector".to_string(),
+            max_turns: 4,
+            tools: Vec::new(),
+            meta: CommandMeta {
+                agent_id: "grade-01".to_string(),
+                role,
+                reason: Some("test".to_string()),
+            },
+            cancel,
+            ops_counter,
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_read_only_batch_runs_four_calls_concurrently_under_sequential_sum() {
+        let mock = Arc::new(crate::test_support::TestBackendAdapter::new(
+            ParallelToolMockBackend::new(std::time::Duration::from_millis(80)),
+        ));
+        let backend: Arc<dyn SolarisBackend> = mock.clone();
+        let openrouter = OpenRouterClient::new(crate::openrouter::OpenRouterConfig::default());
+        let cancel = CancellationToken::new();
+        let ops_counter = Arc::new(AtomicU32::new(0));
+        let cfg = make_test_worker_cfg(
+            &backend,
+            &openrouter,
+            &cancel,
+            &ops_counter,
+            AgentRole::Grade,
+            &["fx"],
+        );
+        let mut policy = WorkerPolicy::Specialist {
+            programmatic_visuals: false,
+            target_duration_sec: 10.0,
+            coverage_nudges: 0,
+        };
+        let mut messages = vec![
+            ChatMessage::system_cached("sys"),
+            ChatMessage::user_text_cached("usr"),
+        ];
+        let mut ops = 0u32;
+        let mut tool_errors = 0u32;
+        let tool_calls = vec![
+            make_tool_call(
+                "c1",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 1.0}),
+            ),
+            make_tool_call(
+                "c2",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 2.0}),
+            ),
+            make_tool_call(
+                "c3",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 3.0}),
+            ),
+            make_tool_call(
+                "c4",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 4.0}),
+            ),
+        ];
+
+        let started = std::time::Instant::now();
+        execute_worker_tool_calls(
+            &cfg,
+            tool_calls,
+            &mut messages,
+            &mut policy,
+            &mut ops,
+            &mut tool_errors,
+            DEFAULT_READ_ONLY_TOOL_CONCURRENCY,
+        )
+        .await
+        .expect("parallel read-only batch should succeed");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(180),
+            "expected 4x 80ms read-only calls to finish under 180ms concurrently, took {elapsed:?}"
+        );
+        assert_eq!(mock.max_concurrent_reads.load(Ordering::SeqCst), 4);
+        assert_eq!(ops, 0);
+        assert_eq!(tool_errors, 0);
+        assert_eq!(messages.len(), 2 + 4 + 1);
+    }
+
+    #[tokio::test]
+    async fn parallel_read_only_batch_preserves_order_when_later_calls_finish_first() {
+        let mut inner = ParallelToolMockBackend::new(std::time::Duration::from_millis(10));
+        inner
+            .per_ms_read_delay
+            .insert(1000, std::time::Duration::from_millis(100));
+        inner
+            .per_ms_read_delay
+            .insert(2000, std::time::Duration::from_millis(70));
+        inner
+            .per_ms_read_delay
+            .insert(3000, std::time::Duration::from_millis(35));
+        inner
+            .per_ms_read_delay
+            .insert(4000, std::time::Duration::from_millis(5));
+        let mock = Arc::new(crate::test_support::TestBackendAdapter::new(inner));
+        let backend: Arc<dyn SolarisBackend> = mock.clone();
+        let openrouter = OpenRouterClient::new(crate::openrouter::OpenRouterConfig::default());
+        let cancel = CancellationToken::new();
+        let ops_counter = Arc::new(AtomicU32::new(0));
+        let cfg = make_test_worker_cfg(
+            &backend,
+            &openrouter,
+            &cancel,
+            &ops_counter,
+            AgentRole::Grade,
+            &["fx"],
+        );
+        let mut policy = WorkerPolicy::Specialist {
+            programmatic_visuals: false,
+            target_duration_sec: 10.0,
+            coverage_nudges: 0,
+        };
+        let mut messages = vec![
+            ChatMessage::system_cached("sys"),
+            ChatMessage::user_text_cached("usr"),
+        ];
+        let mut ops = 0u32;
+        let mut tool_errors = 0u32;
+        let tool_calls = vec![
+            make_tool_call(
+                "call_1",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 1.0}),
+            ),
+            make_tool_call(
+                "call_2",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 2.0}),
+            ),
+            make_tool_call(
+                "call_3",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 3.0}),
+            ),
+            make_tool_call(
+                "call_4",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 4.0}),
+            ),
+        ];
+
+        execute_worker_tool_calls(
+            &cfg,
+            tool_calls,
+            &mut messages,
+            &mut policy,
+            &mut ops,
+            &mut tool_errors,
+            DEFAULT_READ_ONLY_TOOL_CONCURRENCY,
+        )
+        .await
+        .expect("out-of-order completion batch should succeed");
+
+        let tool_msgs = &messages[2..6];
+        let ids: Vec<&str> = tool_msgs
+            .iter()
+            .map(|m| m.tool_call_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["call_1", "call_2", "call_3", "call_4"]);
+
+        let times: Vec<f64> = tool_msgs
+            .iter()
+            .map(|m| {
+                let text = m.content.as_ref().unwrap().as_text();
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(v["ok"], true);
+                v["data"]["time_sec"].as_f64().unwrap()
+            })
+            .collect();
+        assert_eq!(times, vec![1.0, 2.0, 3.0, 4.0]);
+
+        let img_urls = extract_image_urls(&messages[6]);
+        assert_eq!(
+            img_urls,
+            vec![
+                "data:image/png;base64,frame_1000",
+                "data:image/png;base64,frame_2000",
+                "data:image/png;base64,frame_3000",
+                "data:image/png;base64,frame_4000",
+            ]
+        );
+
+        let log_msgs: Vec<String> = mock
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| l.message.clone())
+            .collect();
+        assert_eq!(log_msgs.len(), 4);
+        assert!(log_msgs[0].contains("1.00s"));
+        assert!(log_msgs[1].contains("2.00s"));
+        assert!(log_msgs[2].contains("3.00s"));
+        assert!(log_msgs[3].contains("4.00s"));
+    }
+
+    #[tokio::test]
+    async fn mixed_read_mutate_read_enforces_strict_mutation_barrier() {
+        let mut inner = ParallelToolMockBackend::new(std::time::Duration::from_millis(50));
+        inner.mutate_delay = std::time::Duration::from_millis(30);
+        let mock = Arc::new(crate::test_support::TestBackendAdapter::new(inner));
+        let backend: Arc<dyn SolarisBackend> = mock.clone();
+        let openrouter = OpenRouterClient::new(crate::openrouter::OpenRouterConfig::default());
+        let cancel = CancellationToken::new();
+        let ops_counter = Arc::new(AtomicU32::new(0));
+        let cfg = make_test_worker_cfg(
+            &backend,
+            &openrouter,
+            &cancel,
+            &ops_counter,
+            AgentRole::Grade,
+            &["fx"],
+        );
+        let mut policy = WorkerPolicy::Specialist {
+            programmatic_visuals: false,
+            target_duration_sec: 10.0,
+            coverage_nudges: 0,
+        };
+        let mut messages = vec![
+            ChatMessage::system_cached("sys"),
+            ChatMessage::user_text_cached("usr"),
+        ];
+        let mut ops = 0u32;
+        let mut tool_errors = 0u32;
+        let tool_calls = vec![
+            make_tool_call(
+                "r1",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 1.0}),
+            ),
+            make_tool_call(
+                "r2",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 2.0}),
+            ),
+            make_tool_call(
+                "m1",
+                "color_set_grade",
+                json!({"project_id": "p1", "contrast": 1.1}),
+            ),
+            make_tool_call(
+                "r3",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 3.0}),
+            ),
+            make_tool_call(
+                "r4",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 4.0}),
+            ),
+        ];
+
+        execute_worker_tool_calls(
+            &cfg,
+            tool_calls,
+            &mut messages,
+            &mut policy,
+            &mut ops,
+            &mut tool_errors,
+            DEFAULT_READ_ONLY_TOOL_CONCURRENCY,
+        )
+        .await
+        .expect("mixed read-mutate-read turn should succeed");
+
+        assert!(
+            !mock.overlap_with_mutation.load(Ordering::SeqCst),
+            "read-only tool overlapped with mutating tool"
+        );
+        assert_eq!(mock.max_concurrent_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(ops, 1);
+        assert_eq!(ops_counter.load(Ordering::SeqCst), 1);
+        assert_eq!(tool_errors, 0);
+
+        let events = mock.events.lock().unwrap().clone();
+        let pos = |needle: &str| {
+            events
+                .iter()
+                .position(|e| e == needle)
+                .unwrap_or_else(|| panic!("missing event {needle} in {events:?}"))
+        };
+        assert!(pos("read_end:1000") < pos("mutate_start"));
+        assert!(pos("read_end:2000") < pos("mutate_start"));
+        assert!(pos("mutate_end") < pos("read_start:3000"));
+        assert!(pos("mutate_end") < pos("read_start:4000"));
+
+        let ids: Vec<&str> = messages[2..7]
+            .iter()
+            .map(|m| m.tool_call_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["r1", "r2", "m1", "r3", "r4"]);
+        assert_eq!(
+            extract_image_urls(&messages[7]),
+            vec![
+                "data:image/png;base64,frame_1000",
+                "data:image/png;base64,frame_2000",
+                "data:image/png;base64,frame_3000",
+                "data:image/png;base64,frame_4000",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn validation_and_runtime_errors_preserve_payloads_without_blocking_siblings() {
+        let mut inner = ParallelToolMockBackend::new(std::time::Duration::from_millis(60));
+        inner.fail_read_ms.insert(2000);
+        let mock = Arc::new(crate::test_support::TestBackendAdapter::new(inner));
+        let backend: Arc<dyn SolarisBackend> = mock.clone();
+        let openrouter = OpenRouterClient::new(crate::openrouter::OpenRouterConfig::default());
+        let cancel = CancellationToken::new();
+        let ops_counter = Arc::new(AtomicU32::new(0));
+        let cfg = make_test_worker_cfg(
+            &backend,
+            &openrouter,
+            &cancel,
+            &ops_counter,
+            AgentRole::Grade,
+            &["fx"],
+        );
+        let mut policy = WorkerPolicy::Specialist {
+            programmatic_visuals: false,
+            target_duration_sec: 10.0,
+            coverage_nudges: 0,
+        };
+        let mut messages = vec![
+            ChatMessage::system_cached("sys"),
+            ChatMessage::user_text_cached("usr"),
+        ];
+        let mut ops = 0u32;
+        let mut tool_errors = 0u32;
+        let tool_calls = vec![
+            make_tool_call(
+                "c0",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 1.0}),
+            ),
+            make_raw_tool_call("c1", "preview_capture_frame", "{malformed"),
+            make_tool_call(
+                "c2",
+                "timeline_place_clip",
+                json!({"project_id": "p1", "track_id": "v1"}),
+            ),
+            make_tool_call(
+                "c3",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 2.0}),
+            ),
+            make_tool_call(
+                "c4",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 3.0}),
+            ),
+        ];
+
+        execute_worker_tool_calls(
+            &cfg,
+            tool_calls,
+            &mut messages,
+            &mut policy,
+            &mut ops,
+            &mut tool_errors,
+            DEFAULT_READ_ONLY_TOOL_CONCURRENCY,
+        )
+        .await
+        .expect("errors in individual calls should not fail the turn");
+
+        assert_eq!(tool_errors, 3);
+        assert_eq!(ops, 0);
+        assert!(
+            mock.max_concurrent_reads.load(Ordering::SeqCst) >= 2,
+            "pre-validation errors must not block sibling read-only calls from running concurrently"
+        );
+
+        let parse_reply = |idx: usize| -> serde_json::Value {
+            let text = messages[2 + idx].content.as_ref().unwrap().as_text();
+            serde_json::from_str(&text).unwrap()
+        };
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("c0"));
+        assert_eq!(parse_reply(0)["ok"], true);
+
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(parse_reply(1)["ok"], false);
+        assert!(
+            parse_reply(1)["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("invalid tool JSON arguments:")
+        );
+
+        assert_eq!(messages[4].tool_call_id.as_deref(), Some("c2"));
+        assert_eq!(parse_reply(2)["ok"], false);
+        assert_eq!(
+            parse_reply(2)["error"].as_str().unwrap(),
+            "role Grade is not permitted to invoke tool 'timeline.place_clip'"
+        );
+
+        assert_eq!(messages[5].tool_call_id.as_deref(), Some("c3"));
+        assert_eq!(parse_reply(3)["ok"], false);
+        assert!(
+            parse_reply(3)["error"]
+                .as_str()
+                .unwrap()
+                .contains("frame failed at 2.00s")
+        );
+
+        assert_eq!(messages[6].tool_call_id.as_deref(), Some("c4"));
+        assert_eq!(parse_reply(4)["ok"], true);
+
+        assert_eq!(
+            extract_image_urls(&messages[7]),
+            vec![
+                "data:image/png;base64,frame_1000",
+                "data:image/png;base64,frame_3000",
+            ]
+        );
+
+        // Also verify WorkerPolicy::Scene allowlist pre-validation produces exact error payload.
+        let scene = SceneSpec {
+            scene_index: 1,
+            title: "Intro".into(),
+            start_sec: 0.0,
+            duration_sec: 3.0,
+            ..SceneSpec::default()
+        };
+        let scene_cfg = make_test_worker_cfg(
+            &backend,
+            &openrouter,
+            &cancel,
+            &ops_counter,
+            AgentRole::Gfx,
+            &["g1"],
+        );
+        let mut scene_policy = WorkerPolicy::Scene {
+            clip_id: "gfx-s01".to_string(),
+            scene: &scene,
+            placed_scene: false,
+            preflight_needs_fix: false,
+            preflight_fixes_attempted: 0,
+        };
+        let mut scene_msgs = Vec::new();
+        let mut scene_ops = 0u32;
+        let mut scene_errs = 0u32;
+        execute_worker_tool_calls(
+            &scene_cfg,
+            vec![make_tool_call(
+                "sc1",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 1.0}),
+            )],
+            &mut scene_msgs,
+            &mut scene_policy,
+            &mut scene_ops,
+            &mut scene_errs,
+            DEFAULT_READ_ONLY_TOOL_CONCURRENCY,
+        )
+        .await
+        .expect("scene disallowed tool should record error without aborting");
+        assert_eq!(scene_errs, 1);
+        let scene_reply: serde_json::Value =
+            serde_json::from_str(&scene_msgs[0].content.as_ref().unwrap().as_text()).unwrap();
+        assert_eq!(scene_reply["ok"], false);
+        assert_eq!(
+            scene_reply["error"].as_str().unwrap(),
+            "scene micro-agent 'grade-01' is not permitted to invoke tool 'preview.capture_frame'"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_token_interrupts_inflight_read_only_batch() {
+        let mock = Arc::new(crate::test_support::TestBackendAdapter::new(
+            ParallelToolMockBackend::new(std::time::Duration::from_millis(500)),
+        ));
+        let backend: Arc<dyn SolarisBackend> = mock.clone();
+        let openrouter = OpenRouterClient::new(crate::openrouter::OpenRouterConfig::default());
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let ops_counter = Arc::new(AtomicU32::new(0));
+        let cfg = make_test_worker_cfg(
+            &backend,
+            &openrouter,
+            &cancel,
+            &ops_counter,
+            AgentRole::Grade,
+            &["fx"],
+        );
+        let mut policy = WorkerPolicy::Specialist {
+            programmatic_visuals: false,
+            target_duration_sec: 10.0,
+            coverage_nudges: 0,
+        };
+        let mut messages = Vec::new();
+        let mut ops = 0u32;
+        let mut tool_errors = 0u32;
+        let tool_calls = vec![
+            make_tool_call(
+                "c1",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 1.0}),
+            ),
+            make_tool_call(
+                "c2",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 2.0}),
+            ),
+            make_tool_call(
+                "c3",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 3.0}),
+            ),
+            make_tool_call(
+                "c4",
+                "preview_capture_frame",
+                json!({"project_id": "p1", "time_sec": 4.0}),
+            ),
+        ];
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+            cancel_clone.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let err = execute_worker_tool_calls(
+            &cfg,
+            tool_calls,
+            &mut messages,
+            &mut policy,
+            &mut ops,
+            &mut tool_errors,
+            DEFAULT_READ_ONLY_TOOL_CONCURRENCY,
+        )
+        .await
+        .expect_err("cancelled read-only batch must return AgentError::Cancelled");
+        let elapsed = started.elapsed();
+
+        assert!(matches!(err, AgentError::Cancelled), "got {err:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "cancellation should abort promptly, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn benchmark_read_only_batch_k4_achieves_at_least_2_5x_speedup_over_sequential() {
+        let per_call_delay = std::time::Duration::from_millis(80);
+        let openrouter = OpenRouterClient::new(crate::openrouter::OpenRouterConfig::default());
+        let cancel = CancellationToken::new();
+        let make_calls = || {
+            vec![
+                make_tool_call(
+                    "k1",
+                    "preview_capture_frame",
+                    json!({"project_id": "p1", "time_sec": 1.0}),
+                ),
+                make_tool_call(
+                    "k2",
+                    "preview_capture_frame",
+                    json!({"project_id": "p1", "time_sec": 2.0}),
+                ),
+                make_tool_call(
+                    "k3",
+                    "preview_capture_frame",
+                    json!({"project_id": "p1", "time_sec": 3.0}),
+                ),
+                make_tool_call(
+                    "k4",
+                    "preview_capture_frame",
+                    json!({"project_id": "p1", "time_sec": 4.0}),
+                ),
+            ]
+        };
+
+        // Before: sequential execution (concurrency = 1).
+        let seq_backend: Arc<dyn SolarisBackend> =
+            Arc::new(crate::test_support::TestBackendAdapter::new(
+                ParallelToolMockBackend::new(per_call_delay),
+            ));
+        let seq_ops_counter = Arc::new(AtomicU32::new(0));
+        let seq_cfg = make_test_worker_cfg(
+            &seq_backend,
+            &openrouter,
+            &cancel,
+            &seq_ops_counter,
+            AgentRole::Grade,
+            &["fx"],
+        );
+        let mut seq_policy = WorkerPolicy::Specialist {
+            programmatic_visuals: false,
+            target_duration_sec: 10.0,
+            coverage_nudges: 0,
+        };
+        let mut seq_messages = Vec::new();
+        let (mut seq_ops, mut seq_errs) = (0u32, 0u32);
+        let seq_start = std::time::Instant::now();
+        execute_worker_tool_calls(
+            &seq_cfg,
+            make_calls(),
+            &mut seq_messages,
+            &mut seq_policy,
+            &mut seq_ops,
+            &mut seq_errs,
+            1,
+        )
+        .await
+        .unwrap();
+        let seq_elapsed = seq_start.elapsed();
+
+        // After: parallel bounded read-only batch execution (concurrency = 4).
+        let par_backend: Arc<dyn SolarisBackend> =
+            Arc::new(crate::test_support::TestBackendAdapter::new(
+                ParallelToolMockBackend::new(per_call_delay),
+            ));
+        let par_ops_counter = Arc::new(AtomicU32::new(0));
+        let par_cfg = make_test_worker_cfg(
+            &par_backend,
+            &openrouter,
+            &cancel,
+            &par_ops_counter,
+            AgentRole::Grade,
+            &["fx"],
+        );
+        let mut par_policy = WorkerPolicy::Specialist {
+            programmatic_visuals: false,
+            target_duration_sec: 10.0,
+            coverage_nudges: 0,
+        };
+        let mut par_messages = Vec::new();
+        let (mut par_ops, mut par_errs) = (0u32, 0u32);
+        let par_start = std::time::Instant::now();
+        execute_worker_tool_calls(
+            &par_cfg,
+            make_calls(),
+            &mut par_messages,
+            &mut par_policy,
+            &mut par_ops,
+            &mut par_errs,
+            DEFAULT_READ_ONLY_TOOL_CONCURRENCY,
+        )
+        .await
+        .unwrap();
+        let par_elapsed = par_start.elapsed();
+
+        let speedup = seq_elapsed.as_secs_f64() / par_elapsed.as_secs_f64().max(1e-6);
+        eprintln!(
+            "BENCH_READ_ONLY_BATCH (K=4, delay=80ms): sequential={:.1}ms, parallel={:.1}ms, speedup={speedup:.2}x",
+            seq_elapsed.as_secs_f64() * 1000.0,
+            par_elapsed.as_secs_f64() * 1000.0,
+        );
+        assert_eq!(seq_messages.len(), par_messages.len());
+        assert_eq!(seq_errs, 0);
+        assert_eq!(par_errs, 0);
+        assert!(
+            speedup >= 2.5,
+            "expected >= 2.5x speedup for K=4 read-only calls, got {speedup:.2}x (seq={seq_elapsed:?}, par={par_elapsed:?})"
+        );
     }
 }
