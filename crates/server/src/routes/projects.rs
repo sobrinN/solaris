@@ -124,7 +124,7 @@ pub async fn update_project_metadata(
     Json(req): Json<UpdateProjectMetadataRequest>,
 ) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let (project, persist_lock) = {
+    let (project, persist_lock, event, emit_ticket) = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
@@ -136,9 +136,10 @@ pub async fn update_project_metadata(
             .project_snapshot()
             .expect("update_metadata emits ProjectReset with project snapshot");
         let persist_lock = state.project_persist_lock(&id);
-        state.emit(event);
-        (project, persist_lock)
+        let emit_ticket = state.reserve_project_emit(&id);
+        (project, persist_lock, event, emit_ticket)
     };
+    emit_ticket.emit(event);
     state
         .persist_project_with_lock(persist_lock, Arc::clone(&project))
         .await;
@@ -255,7 +256,7 @@ pub async fn apply_op(
     validate_safe_id(&id)?;
     state.validate_timeline_command(&req.command).await?;
 
-    let (result, project, persist_lock) = {
+    let (result, project, persist_lock, event, emit_ticket) = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
@@ -267,10 +268,11 @@ pub async fn apply_op(
 
         let project = engine.project_arc();
         let persist_lock = state.project_persist_lock(&id);
-        state.emit(event);
-        (result, project, persist_lock)
+        let emit_ticket = state.reserve_project_emit(&id);
+        (result, project, persist_lock, event, emit_ticket)
     };
 
+    emit_ticket.emit(event);
     state
         .enqueue_project_persist(persist_lock, Arc::clone(&project))
         .await;
@@ -282,7 +284,7 @@ pub async fn undo_project(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let (project, persist_lock) = {
+    let (project, persist_lock, event, emit_ticket) = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
@@ -293,10 +295,11 @@ pub async fn undo_project(
             .project_snapshot()
             .expect("undo emits ProjectReset with project snapshot");
         let persist_lock = state.project_persist_lock(&id);
-        state.emit(event);
-        (project, persist_lock)
+        let emit_ticket = state.reserve_project_emit(&id);
+        (project, persist_lock, event, emit_ticket)
     };
 
+    emit_ticket.emit(event);
     state
         .enqueue_project_persist(persist_lock, Arc::clone(&project))
         .await;
@@ -308,7 +311,7 @@ pub async fn redo_project(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let (project, persist_lock) = {
+    let (project, persist_lock, event, emit_ticket) = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
@@ -319,10 +322,11 @@ pub async fn redo_project(
             .project_snapshot()
             .expect("redo emits ProjectReset with project snapshot");
         let persist_lock = state.project_persist_lock(&id);
-        state.emit(event);
-        (project, persist_lock)
+        let emit_ticket = state.reserve_project_emit(&id);
+        (project, persist_lock, event, emit_ticket)
     };
 
+    emit_ticket.emit(event);
     state
         .enqueue_project_persist(persist_lock, Arc::clone(&project))
         .await;
@@ -341,15 +345,18 @@ pub async fn acquire_track_lock(
     Json(req): Json<TrackLockRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let mut guard = state.inner.projects.write().await;
-    let engine = guard
-        .get_mut(&id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-    let event = engine
-        .acquire_track_lock(&track_id, req.agent_id, req.role)
-        .map_err(map_core_error)?;
-    state.emit(event);
-    drop(guard);
+    let (event, emit_ticket) = {
+        let mut guard = state.inner.projects.write().await;
+        let engine = guard
+            .get_mut(&id)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
+        let event = engine
+            .acquire_track_lock(&track_id, req.agent_id, req.role)
+            .map_err(map_core_error)?;
+        let emit_ticket = state.reserve_project_emit(&id);
+        (event, emit_ticket)
+    };
+    emit_ticket.emit(event);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -364,14 +371,17 @@ pub async fn release_track_lock(
     Query(query): Query<ReleaseLockQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let mut guard = state.inner.projects.write().await;
-    let engine = guard
-        .get_mut(&id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-    let event = engine
-        .release_track_lock(&track_id, &query.agent_id)
-        .map_err(map_core_error)?;
-    state.emit(event);
-    drop(guard);
+    let (event, emit_ticket) = {
+        let mut guard = state.inner.projects.write().await;
+        let engine = guard
+            .get_mut(&id)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
+        let event = engine
+            .release_track_lock(&track_id, &query.agent_id)
+            .map_err(map_core_error)?;
+        let emit_ticket = state.reserve_project_emit(&id);
+        (event, emit_ticket)
+    };
+    emit_ticket.emit(event);
     Ok(StatusCode::NO_CONTENT)
 }
