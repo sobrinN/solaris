@@ -1055,14 +1055,42 @@ pub(super) fn check_gfx_lint(
     }
 }
 
+#[cfg(test)]
+pub(super) type DomAuditTestHook = std::sync::Arc<
+    dyn Fn(
+            &Project,
+            Option<&HashSet<String>>,
+        ) -> Result<Vec<solaris_media_engine::ClipGfxDomAudit>, MediaError>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    static DOM_AUDIT_TEST_HOOK: DomAuditTestHook;
+}
+
+#[cfg(test)]
+pub(super) async fn with_dom_audit_test_hook<F, T>(hook: DomAuditTestHook, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    DOM_AUDIT_TEST_HOOK.scope(hook, fut).await
+}
+
 pub(super) async fn check_gfx_dom_and_contrast(
     backend: &dyn SolarisBackend,
     project: &Project,
     brand: Option<&BrandPlaybook>,
     assets: &[SavedCodeAsset],
     only_clip_ids: Option<&HashSet<String>>,
+    cancel: &CancellationToken,
     checks: &mut Vec<QaCheckItem>,
 ) -> Vec<VisionClipFix> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
+
     let has_gfx = project
         .tracks
         .iter()
@@ -1074,7 +1102,7 @@ pub(super) async fn check_gfx_dom_and_contrast(
                 && c.duration_sec > 0.05
                 && only_clip_ids.is_none_or(|ids| ids.contains(&c.id))
         });
-    if !has_gfx {
+    if !has_gfx || cancel.is_cancelled() {
         return Vec::new();
     }
 
@@ -1087,10 +1115,20 @@ pub(super) async fn check_gfx_dom_and_contrast(
     } else {
         Vec::new()
     };
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
     let assets_clone = assets.to_vec();
     let only_ids_clone = only_clip_ids.cloned();
 
+    #[cfg(test)]
+    let test_hook = DOM_AUDIT_TEST_HOOK.try_with(std::sync::Arc::clone).ok();
+
     let audit_res = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = test_hook {
+            return hook(&proj_clone, only_ids_clone.as_ref());
+        }
         let toolchain = MediaToolchain::from_env();
         audit_project_gfx_via_chromium(
             &toolchain,
