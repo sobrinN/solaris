@@ -14,6 +14,7 @@ import {
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarNumericInput } from "../ui/SolarNumericInput";
+import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 
 interface ColorWheelControlProps {
   label: string;
@@ -37,6 +38,7 @@ export function ColorWheelControl({
   const idPrefix = useId();
   const hintId = `${idPrefix}-hint`;
   const { announce } = useLiveAnnouncer();
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const wheelRef = useRef<HTMLDivElement | null>(null);
   const latestRef = useRef<RgbTriplet>(value);
   const onChangeRef = useRef(onChange);
@@ -156,7 +158,13 @@ export function ColorWheelControl({
         <CompactTabButton
           shape="rounded"
           disabled={!isOffset}
-          onClick={resetWheel}
+          onClick={(e) => {
+            scheduleFocusHandoff([() => wheelRef.current], {
+              removedControl: e.currentTarget,
+              deferUntilRemoved: true,
+            });
+            resetWheel();
+          }}
           aria-label={`Reset ${label} color wheel`}
           className="px-1 text-4xs font-medium text-areia/65 hover:bg-areia/10 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
         >

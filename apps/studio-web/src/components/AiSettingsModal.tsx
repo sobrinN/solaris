@@ -1,4 +1,4 @@
-import { useEffect, useState, type SyntheticEvent } from "react";
+import { useEffect, useRef, useState, type SyntheticEvent } from "react";
 import {
   Check,
   Copy,
@@ -32,6 +32,7 @@ import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSelect } from "./ui/SolarSelect";
 import { SolarToggleButton, SolarToggleGroup } from "./ui/SolarToggleGroup";
+import { useRemovalFocusHandoff } from "../lib/useRemovalFocusHandoff";
 
 interface AiSettingsModalProps {
   open: boolean;
@@ -92,16 +93,22 @@ export function AiSettingsModal({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const { announce } = useLiveAnnouncer();
+  const refreshModelsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const doneButtonRef = useRef<HTMLButtonElement | null>(null);
+  const { scheduleFocusHandoff, cancelFocusHandoff } = useRemovalFocusHandoff();
 
   const desktopKeychain = isDesktopTauri();
   const mcpEndpoint = `${client.getBaseUrl()}${agentStatus?.mcp_http_path ?? "/mcp"}`;
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      cancelFocusHandoff();
+      return;
+    }
     setErrorMsg(null);
     setApiKeyError(null);
     setSuccessMsg(null);
-  }, [open]);
+  }, [cancelFocusHandoff, open]);
 
   const copyText = (id: string, text: string, label?: string) => {
     const announcement = label ? `${label} copied to clipboard` : "Copied to clipboard";
@@ -381,6 +388,7 @@ export function AiSettingsModal({
                 </p>
               </div>
               <button
+                ref={refreshModelsButtonRef}
                 type="button"
                 disabled={refreshingModels}
                 onClick={async () => {
@@ -410,7 +418,16 @@ export function AiSettingsModal({
                 <button
                   type="button"
                   disabled={savingModel}
-                  onClick={() => void handlePickModel("")}
+                  onClick={(e) => {
+                    scheduleFocusHandoff(
+                      [() => refreshModelsButtonRef.current, () => doneButtonRef.current],
+                      {
+                        removedControl: e.currentTarget,
+                        deferUntilRemoved: true,
+                      },
+                    );
+                    void handlePickModel("");
+                  }}
                   className="rounded-full border border-border-control bg-carbono px-2.5 py-0.5 text-2xs text-amarelo-ideias hover:border-amarelo-ideias/45 disabled:opacity-45"
                 >
                   Reset to Auto
@@ -544,6 +561,7 @@ export function AiSettingsModal({
 
         <SolarDialogFooter>
           <button
+            ref={doneButtonRef}
             type="button"
             onClick={onClose}
             className="solaris-target-24 min-h-8 rounded-full border border-border-control px-4 py-1.5 text-xs leading-tight text-areia/85 hover:bg-accent"

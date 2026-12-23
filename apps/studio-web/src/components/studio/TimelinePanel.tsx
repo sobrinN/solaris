@@ -467,6 +467,7 @@ export const TimelinePanel = memo(function TimelinePanel({
   const [marquee, setMarquee] = useState<MarqueeDraft | null>(null);
   const lastMarqueeSelectionRef = useRef<string[]>(selectedClipIds);
   const tracksContainerRef = useRef<HTMLDivElement | null>(null);
+  const multiSelectButtonRef = useRef<HTMLButtonElement | null>(null);
   const snapButtonRef = useRef<HTMLButtonElement | null>(null);
   const zoomOutButtonRef = useRef<HTMLButtonElement | null>(null);
   const zoomInButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -1089,7 +1090,14 @@ export const TimelinePanel = memo(function TimelinePanel({
                 </button>
               )}
               <SolarButton
-                onClick={() => {
+                onClick={(e) => {
+                  scheduleFocusHandoff(
+                    [() => multiSelectButtonRef.current, () => snapButtonRef.current],
+                    {
+                      removedControl: e.currentTarget,
+                      deferUntilRemoved: true,
+                    },
+                  );
                   onSelectionChange([], null);
                   announce("Selection cleared.");
                 }}
@@ -1105,6 +1113,7 @@ export const TimelinePanel = memo(function TimelinePanel({
 
         <StudioToolbarGroup className="gap-x-2 gap-y-1.5 text-caption text-areia/60">
           <SolarToggleButton
+            ref={multiSelectButtonRef}
             mode="pressed"
             outlined
             active={multiSelectMode}

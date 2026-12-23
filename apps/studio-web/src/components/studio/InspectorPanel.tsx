@@ -343,6 +343,8 @@ function ColorGradeSliderRow({
   const isChanged = Math.abs(val - neutral) > 0.005;
   const trackBg = sliderTrackGradient(val, min, max, neutral);
   const sliderId = `${idPrefix}-color-${field}`;
+  const sliderRef = useRef<HTMLInputElement | null>(null);
+  const { scheduleFocusHandoff } = useRemovalFocusHandoff();
   const handleReset = () => {
     const next = { ...grade, [field]: neutral };
     onPreviewGrade(next);
@@ -359,6 +361,7 @@ function ColorGradeSliderRow({
         {label}
       </label>
       <input
+        ref={sliderRef}
         id={sliderId}
         type="range"
         min={min}
@@ -400,7 +403,13 @@ function ColorGradeSliderRow({
         aria-label={`Reset ${label}`}
         title={`Reset ${label}`}
         disabled={!isChanged}
-        onClick={handleReset}
+        onClick={(e) => {
+          scheduleFocusHandoff([() => sliderRef.current], {
+            removedControl: e.currentTarget,
+            deferUntilRemoved: true,
+          });
+          handleReset();
+        }}
         className="bg-carbono/80 text-areia/60 hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
       >
         <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
