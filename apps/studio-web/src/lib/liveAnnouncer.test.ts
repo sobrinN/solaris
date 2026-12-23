@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_DEBOUNCE_MS,
+  FILTER_DEBOUNCE_MS,
+  FilterAnnouncementTracker,
   LiveAnnouncerController,
   LiveSinkRegistry,
+  formatFilterResultsAnnouncement,
   type DebounceTimerAdapter,
   type LiveAnnouncementEvent,
   type LiveAnnouncementSink,
@@ -333,5 +336,233 @@ test("LiveAnnouncerController debounces independent keys separately and supports
   assert.equal(timers.pendingCount(), 0);
   timers.advance(500);
   assert.equal(emitted.length, 2);
+});
+
+test("formatFilterResultsAnnouncement formats singular, plural, empty, and invalid counts", () => {
+  assert.equal(
+    formatFilterResultsAnnouncement({
+      count: 1,
+      singularLabel: "project",
+      pluralLabel: "projects",
+      emptyMessage: "No matching projects.",
+    }),
+    "Showing 1 project.",
+  );
+  assert.equal(
+    formatFilterResultsAnnouncement({
+      count: 4,
+      singularLabel: "project",
+      pluralLabel: "projects",
+      emptyMessage: "No matching projects.",
+    }),
+    "Showing 4 projects.",
+  );
+  assert.equal(
+    formatFilterResultsAnnouncement({
+      count: 0,
+      singularLabel: "project",
+      pluralLabel: "projects",
+      emptyMessage: "No matching projects.",
+    }),
+    "No matching projects.",
+  );
+  assert.equal(
+    formatFilterResultsAnnouncement({
+      count: 0,
+      singularLabel: "diagnostic log",
+      pluralLabel: "diagnostic logs",
+      emptyMessage: "No diagnostic logs match the current filter.",
+    }),
+    "No diagnostic logs match the current filter.",
+  );
+  assert.equal(
+    formatFilterResultsAnnouncement({
+      count: 0,
+      singularLabel: "clip",
+    }),
+    "No matching clips.",
+  );
+  // Negative, NaN, and fractional counts are clamped safely
+  assert.equal(
+    formatFilterResultsAnnouncement({ count: -3, singularLabel: "project" }),
+    "No matching projects.",
+  );
+  assert.equal(
+    formatFilterResultsAnnouncement({ count: Number.NaN, singularLabel: "project" }),
+    "No matching projects.",
+  );
+  assert.equal(
+    formatFilterResultsAnnouncement({ count: 2.9, singularLabel: "project" }),
+    "Showing 2 projects.",
+  );
+});
+
+test("FilterAnnouncementTracker suppresses initial mount, debounces query edits by 300ms, announces toggles immediately, and resets on close", () => {
+  assert.equal(FILTER_DEBOUNCE_MS, 300);
+  const tracker = new FilterAnnouncementTracker();
+
+  // Initial mount / open must produce zero announcements
+  assert.equal(
+    tracker.evaluate({
+      active: true,
+      query: "",
+      filterKey: "all",
+      count: 6,
+      singularLabel: "diagnostic log",
+      pluralLabel: "diagnostic logs",
+      emptyMessage: "No diagnostic logs match the current filter.",
+    }),
+    null,
+  );
+
+  // Unrelated list count change (e.g. background log arrival) without filter change is ignored
+  assert.equal(
+    tracker.evaluate({
+      active: true,
+      query: "",
+      filterKey: "all",
+      count: 7,
+      singularLabel: "diagnostic log",
+      pluralLabel: "diagnostic logs",
+      emptyMessage: "No diagnostic logs match the current filter.",
+    }),
+    null,
+  );
+
+  // Discrete severity toggle change announces immediately (delayMs = 0)
+  assert.deepEqual(
+    tracker.evaluate({
+      active: true,
+      query: "",
+      filterKey: "error",
+      count: 2,
+      singularLabel: "diagnostic log",
+      pluralLabel: "diagnostic logs",
+      emptyMessage: "No diagnostic logs match the current filter.",
+    }),
+    {
+      message: "Showing 2 diagnostic logs.",
+      delayMs: 0,
+    },
+  );
+
+  // Text query change uses 300ms trailing debounce
+  assert.deepEqual(
+    tracker.evaluate({
+      active: true,
+      query: "timeout",
+      filterKey: "error",
+      count: 0,
+      singularLabel: "diagnostic log",
+      pluralLabel: "diagnostic logs",
+      emptyMessage: "No diagnostic logs match the current filter.",
+    }),
+    {
+      message: "No diagnostic logs match the current filter.",
+      delayMs: 300,
+    },
+  );
+
+  // Closing the panel resets state so reopening does not announce
+  assert.equal(
+    tracker.evaluate({
+      active: false,
+      query: "",
+      filterKey: "all",
+      count: 7,
+      singularLabel: "diagnostic log",
+      pluralLabel: "diagnostic logs",
+      emptyMessage: "No diagnostic logs match the current filter.",
+    }),
+    null,
+  );
+  assert.equal(
+    tracker.evaluate({
+      active: true,
+      query: "",
+      filterKey: "all",
+      count: 7,
+      singularLabel: "diagnostic log",
+      pluralLabel: "diagnostic logs",
+      emptyMessage: "No diagnostic logs match the current filter.",
+    }),
+    null,
+  );
+});
+
+test("FilterAnnouncementTracker with LiveAnnouncerController debounces typing by 300ms and cancels on unmount", () => {
+  const timers = createFakeTimers();
+  const controller = new LiveAnnouncerController(timers.adapter);
+  const tracker = new FilterAnnouncementTracker();
+  const emitted: LiveAnnouncementEvent[] = [];
+
+  const runFilterEval = (query: string, count: number) => {
+    const decision = tracker.evaluate({
+      active: true,
+      query,
+      count,
+      singularLabel: "project",
+      pluralLabel: "projects",
+      emptyMessage: "No matching projects.",
+    });
+    if (decision) {
+      controller.announceDebounced(
+        "project-manager-filter",
+        decision.message,
+        (event) => emitted.push(event),
+        { politeness: "polite", delayMs: decision.delayMs },
+      );
+    }
+  };
+
+  // Mount: suppressed
+  runFilterEval("", 5);
+  assert.equal(timers.pendingCount(), 0);
+  assert.equal(emitted.length, 0);
+
+  // Rapid typing settles on empty state after 300ms
+  runFilterEval("z", 2);
+  timers.advance(100);
+  runFilterEval("zz", 0);
+  timers.advance(299);
+  assert.equal(emitted.length, 0);
+
+  timers.advance(1);
+  assert.deepEqual(emitted, [
+    { politeness: "polite", message: "No matching projects.", sequence: 1 },
+  ]);
+
+  // Typing then unmounting cancels the pending debounce timer
+  runFilterEval("a", 3);
+  assert.equal(timers.pendingCount(), 1);
+  controller.cancelDebounced("project-manager-filter");
+  assert.equal(timers.pendingCount(), 0);
+  timers.advance(500);
+  assert.equal(emitted.length, 1);
+});
+
+test("LiveSinkRegistry.resolveSink supports root scope so closing-dialog announcements survive DialogLiveRegions cleanup", () => {
+  const registry = new LiveSinkRegistry();
+  const root = createMockSink();
+  const brandDrawer = createMockSink();
+
+  registry.register("brand-drawer", brandDrawer.sink);
+
+  // Active scope routes to the open drawer
+  registry.resolveSink(root.sink, "active").commit("polite", 'Created brand playbook "New Brand (2)"');
+  assert.deepEqual(brandDrawer.commits, [
+    { politeness: "polite", message: 'Created brand playbook "New Brand (2)"' },
+  ]);
+  assert.deepEqual(root.commits, []);
+
+  // Root scope bypasses the open drawer so closing immediately afterward preserves the announcement
+  registry.resolveSink(root.sink, "root").commit("polite", 'Saved brand playbook "Solaris"');
+  registry.unregister("brand-drawer");
+  brandDrawer.sink.clear();
+
+  assert.equal(brandDrawer.clearCount, 1);
+  assert.deepEqual(root.commits, [
+    { politeness: "polite", message: 'Saved brand playbook "Solaris"' },
+  ]);
 });
 

@@ -1142,19 +1142,25 @@ export function StudioWorkspace({
 
   const handleUpdateMediaRole = useCallback(
     async (mediaId: string, roleHint: string) => {
+      const mediaName =
+        project.media_pool.find((m) => m.id === mediaId)?.name ?? "media";
       try {
         await client.updateMediaRole(project.id, mediaId, roleHint);
         const updated = await client.getProject(project.id);
         onProjectUpdate(updated);
+        const roleLabel = roleHint.trim() || "auto";
+        showStatusToast(`Updated role for ${mediaName} to ${roleLabel}`);
       } catch (err) {
         showErrorToast(err, "Failed to update media role");
       }
     },
-    [client, project.id, onProjectUpdate, showErrorToast],
+    [client, project.id, project.media_pool, onProjectUpdate, showStatusToast, showErrorToast],
   );
 
   const handleDeleteMedia = useCallback(
     async (mediaId: string): Promise<boolean> => {
+      const mediaName =
+        project.media_pool.find((m) => m.id === mediaId)?.name ?? "media";
       try {
         const updated = await client.deleteMedia(project.id, mediaId);
         onProjectUpdate(updated);
@@ -1162,13 +1168,14 @@ export function StudioWorkspace({
           setSelectedMediaId(null);
           setViewerMode("program");
         }
+        showStatusToast(`Removed ${mediaName}`);
         return true;
       } catch (err) {
         showErrorToast(err, "Failed to remove media");
         return false;
       }
     },
-    [client, project.id, onProjectUpdate, selectedMediaId, showErrorToast],
+    [client, project.id, project.media_pool, onProjectUpdate, selectedMediaId, showStatusToast, showErrorToast],
   );
 
   const handleTranscribeMedia = useCallback(

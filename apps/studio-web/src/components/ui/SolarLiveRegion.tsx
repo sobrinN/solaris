@@ -12,16 +12,25 @@ import {
   type ReactNode,
 } from "react";
 import {
+  FILTER_DEBOUNCE_MS,
+  FilterAnnouncementTracker,
   LiveAnnouncerController,
   LiveSinkRegistry,
+  type AnnounceOptions,
   type DebouncedAnnouncementOptions,
+  type FilterResultsMessageOptions,
   type LiveAnnouncementSink,
+  type LiveAnnouncementTargetScope,
   type LivePoliteness,
   type ProgressAnnouncementOptions,
 } from "../../lib/liveAnnouncer";
 
 export interface LiveAnnouncerContextValue {
-  announce: (message: string, politeness?: LivePoliteness) => void;
+  announce: (
+    message: string,
+    politenessOrOptions?: LivePoliteness | AnnounceOptions,
+    options?: { scope?: LiveAnnouncementTargetScope },
+  ) => void;
   announceDebounced: (
     key: string,
     message: string,
@@ -209,18 +218,35 @@ export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const commitAnnouncement = useCallback(
-    (politeness: LivePoliteness, message: string) => {
-      const targetSink = sinkRegistryRef.current?.getActiveSink(rootSink) ?? rootSink;
+    (
+      politeness: LivePoliteness,
+      message: string,
+      scope: LiveAnnouncementTargetScope = "active",
+    ) => {
+      const targetSink =
+        sinkRegistryRef.current?.resolveSink(rootSink, scope) ?? rootSink;
       targetSink.commit(politeness, message);
     },
     [rootSink],
   );
 
   const announce = useCallback(
-    (message: string, politeness: LivePoliteness = "polite") => {
+    (
+      message: string,
+      politenessOrOptions: LivePoliteness | AnnounceOptions = "polite",
+      options?: { scope?: LiveAnnouncementTargetScope },
+    ) => {
+      const politeness: LivePoliteness =
+        typeof politenessOrOptions === "string"
+          ? politenessOrOptions
+          : (politenessOrOptions.politeness ?? "polite");
+      const scope: LiveAnnouncementTargetScope =
+        typeof politenessOrOptions === "string"
+          ? (options?.scope ?? "active")
+          : (politenessOrOptions.scope ?? options?.scope ?? "active");
       const event = controllerRef.current?.announce(message, politeness);
       if (event) {
-        commitAnnouncement(event.politeness, event.message);
+        commitAnnouncement(event.politeness, event.message, scope);
       }
     },
     [commitAnnouncement],
@@ -228,11 +254,12 @@ export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
 
   const announceDebounced = useCallback(
     (key: string, message: string, options?: DebouncedAnnouncementOptions) => {
+      const scope = options?.scope ?? "active";
       controllerRef.current?.announceDebounced(
         key,
         message,
         (event) => {
-          commitAnnouncement(event.politeness, event.message);
+          commitAnnouncement(event.politeness, event.message, scope);
         },
         options,
       );
@@ -296,6 +323,87 @@ export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
 
 export function useLiveAnnouncer(): LiveAnnouncerContextValue {
   return useContext(LiveAnnouncerContext);
+}
+
+export interface UseFilterResultsAnnouncementOptions extends FilterResultsMessageOptions {
+  /** Stable debounce key identifying this filter surface. */
+  key: string;
+  /** Whether the filtered surface is currently open/active. Defaults to true. */
+  active?: boolean;
+  /** Current text search query (debounced with 300ms trailing delay). */
+  query?: string;
+  /** Current discrete filter state such as a severity toggle (announced immediately). */
+  filterKey?: string;
+  /** Trailing debounce delay in ms for text query changes. Defaults to 300ms. */
+  debounceMs?: number;
+}
+
+/**
+ * Announces dynamic filter result counts and empty states to screen readers
+ * without shifting focus. Suppresses announcements on initial mount/open,
+ * debounces text search updates by 300ms, announces discrete filter toggle
+ * changes immediately, and cancels pending timers on close or unmount.
+ */
+export function useFilterResultsAnnouncement({
+  key,
+  active = true,
+  query = "",
+  filterKey = "",
+  count,
+  singularLabel,
+  pluralLabel,
+  emptyMessage,
+  debounceMs = FILTER_DEBOUNCE_MS,
+}: UseFilterResultsAnnouncementOptions): void {
+  const { announceDebounced, cancelDebounced } = useLiveAnnouncer();
+  const trackerRef = useRef<FilterAnnouncementTracker | null>(null);
+  if (!trackerRef.current) {
+    trackerRef.current = new FilterAnnouncementTracker();
+  }
+
+  useEffect(() => {
+    if (!active) {
+      trackerRef.current?.reset();
+      cancelDebounced(key);
+      return;
+    }
+
+    const decision = trackerRef.current?.evaluate({
+      active,
+      query,
+      filterKey,
+      count,
+      singularLabel,
+      pluralLabel,
+      emptyMessage,
+      debounceMs,
+    });
+
+    if (decision) {
+      announceDebounced(key, decision.message, {
+        politeness: "polite",
+        delayMs: decision.delayMs,
+      });
+    }
+  }, [
+    key,
+    active,
+    query,
+    filterKey,
+    count,
+    singularLabel,
+    pluralLabel,
+    emptyMessage,
+    debounceMs,
+    announceDebounced,
+    cancelDebounced,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      cancelDebounced(key);
+    };
+  }, [key, cancelDebounced]);
 }
 
 export type SolarLiveRegionVariant = "status" | "alert" | "log";

@@ -1,12 +1,23 @@
 export type LivePoliteness = "polite" | "assertive";
+export type LiveAnnouncementTargetScope = "active" | "root";
 
 export const DEFAULT_DEBOUNCE_MS = 150;
+export const FILTER_DEBOUNCE_MS = 300;
+
+export interface AnnounceOptions {
+  /** Politeness level for the announcement. Defaults to "polite". */
+  politeness?: LivePoliteness;
+  /** Target live region sink scope. Defaults to "active" (topmost open dialog or root). */
+  scope?: LiveAnnouncementTargetScope;
+}
 
 export interface DebouncedAnnouncementOptions {
   /** Politeness level for the announcement. Defaults to "polite". */
   politeness?: LivePoliteness;
   /** Trailing debounce delay in milliseconds. Defaults to 150ms. */
   delayMs?: number;
+  /** Target live region sink scope. Defaults to "active". */
+  scope?: LiveAnnouncementTargetScope;
 }
 
 export interface DebounceTimerAdapter {
@@ -251,11 +262,132 @@ export class LiveSinkRegistry {
     return this.stack[this.stack.length - 1].sink;
   }
 
+  /**
+   * Resolves the target sink for an announcement. When `scope` is `"root"`,
+   * bypasses active dialog sinks so announcements triggered immediately before
+   * closing a modal/drawer survive `DialogLiveRegions` cleanup.
+   */
+  resolveSink(
+    fallback: LiveAnnouncementSink,
+    scope: LiveAnnouncementTargetScope = "active",
+  ): LiveAnnouncementSink {
+    if (scope === "root") {
+      return fallback;
+    }
+    return this.getActiveSink(fallback);
+  }
+
   has(id: string): boolean {
     return this.stack.some((entry) => entry.id === id);
   }
 
   size(): number {
     return this.stack.length;
+  }
+}
+
+export interface FilterResultsMessageOptions {
+  /** Number of items matching the current filter state. */
+  count: number;
+  /** Singular noun for the filtered items (e.g. "project", "diagnostic log"). */
+  singularLabel: string;
+  /** Optional plural noun (defaults to `${singularLabel}s`). */
+  pluralLabel?: string;
+  /** Message announced when `count === 0`. Defaults to `No matching ${pluralLabel}.`. */
+  emptyMessage?: string;
+}
+
+/**
+ * Formats a concise, screen-reader-friendly status message for dynamic filter
+ * results and empty states (WCAG 2.2 SC 4.1.3 / Technique ARIA22).
+ */
+export function formatFilterResultsAnnouncement({
+  count,
+  singularLabel,
+  pluralLabel,
+  emptyMessage,
+}: FilterResultsMessageOptions): string {
+  const safeCount =
+    Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  const singular = singularLabel.trim() || "item";
+  const plural = pluralLabel?.trim() || `${singular}s`;
+
+  if (safeCount === 0) {
+    return emptyMessage?.trim() || `No matching ${plural}.`;
+  }
+
+  return `Showing ${safeCount} ${safeCount === 1 ? singular : plural}.`;
+}
+
+export interface FilterAnnouncementEvaluationInput extends FilterResultsMessageOptions {
+  /** Whether the filtered surface is currently mounted/open. */
+  active?: boolean;
+  /** Current text search query. Changes use the trailing debounce delay. */
+  query?: string;
+  /** Current discrete filter state (e.g. severity toggle). Changes announce immediately. */
+  filterKey?: string;
+  /** Debounce delay in ms for text query changes. Defaults to FILTER_DEBOUNCE_MS (300ms). */
+  debounceMs?: number;
+}
+
+export interface FilterAnnouncementDecision {
+  message: string;
+  delayMs: number;
+}
+
+/**
+ * Tracks filter-input transitions so initial mount / panel open never triggers a
+ * live-region announcement, text search changes use a trailing debounce (300ms),
+ * discrete filter toggles announce immediately (0ms), and unrelated list updates
+ * (such as background logs or CRUD mutations) do not emit duplicate filter chatter.
+ */
+export class FilterAnnouncementTracker {
+  private initialized = false;
+  private lastQuery = "";
+  private lastFilterKey = "";
+
+  reset(): void {
+    this.initialized = false;
+    this.lastQuery = "";
+    this.lastFilterKey = "";
+  }
+
+  evaluate(
+    input: FilterAnnouncementEvaluationInput,
+  ): FilterAnnouncementDecision | null {
+    if (input.active === false) {
+      this.reset();
+      return null;
+    }
+
+    const query = input.query ?? "";
+    const filterKey = input.filterKey ?? "";
+
+    if (!this.initialized) {
+      this.initialized = true;
+      this.lastQuery = query;
+      this.lastFilterKey = filterKey;
+      return null;
+    }
+
+    const queryChanged = query !== this.lastQuery;
+    const filterChanged = filterKey !== this.lastFilterKey;
+
+    if (!queryChanged && !filterChanged) {
+      return null;
+    }
+
+    this.lastQuery = query;
+    this.lastFilterKey = filterKey;
+
+    const debounceMs =
+      input.debounceMs !== undefined && Number.isFinite(input.debounceMs)
+        ? Math.max(0, input.debounceMs)
+        : FILTER_DEBOUNCE_MS;
+
+    return {
+      message: formatFilterResultsAnnouncement(input),
+      delayMs: queryChanged ? debounceMs : 0,
+    };
   }
 }
