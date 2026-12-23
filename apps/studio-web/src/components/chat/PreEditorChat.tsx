@@ -42,6 +42,7 @@ import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarSelect } from "../ui/SolarSelect";
+import { SolarSkipLink } from "../ui/SolarSkipLink";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 interface PreEditorChatProps {
@@ -322,6 +323,8 @@ export function PreEditorChat({
 
   return (
     <div className="relative flex min-h-dvh flex-col overflow-y-auto bg-void text-areia">
+      <SolarSkipLink targetId="pre-editor-main-content" />
+
       {/* Ambient bottom-right solar ember bloom that recedes as media attaches */}
       <div
         aria-hidden="true"
