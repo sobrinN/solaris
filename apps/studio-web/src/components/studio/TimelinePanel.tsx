@@ -64,6 +64,10 @@ import {
   formatClipAriaLabel,
 } from "../../lib/timelineKeyboard";
 import {
+  SINGLE_KEY_SPLIT_VISIBLE_LABEL,
+  formatSingleKeySplitAriaLabel,
+} from "../../lib/studioAccessibility";
+import {
   computeNextMarqueeSelection,
   countOf,
   resolveClipClickSelection,
@@ -1246,11 +1250,7 @@ export const TimelinePanel = memo(function TimelinePanel({
               outlined
               accentTone="gold"
               onClick={onToggleSingleKeyShortcuts}
-              aria-label={
-                singleKeyShortcuts
-                  ? "Single-key S split shortcut enabled (off by default); Ctrl/Cmd+Shift+S also splits"
-                  : "Single-key S split shortcut off (default); use Ctrl/Cmd+Shift+S to split"
-              }
+              aria-label={formatSingleKeySplitAriaLabel()}
               title={
                 singleKeyShortcuts
                   ? "Single-key S split enabled (off by default). Ctrl/Cmd+Shift+S also splits. Click to disable single-key S."
@@ -1262,8 +1262,8 @@ export const TimelinePanel = memo(function TimelinePanel({
                   : "bg-void/65 text-areia/70 hover:bg-accent hover:text-areia"
               }`}
             >
-              <Keyboard className="h-3 w-3 shrink-0" />
-              <span className="hidden md:inline">{singleKeyShortcuts ? "S" : "⌘⇧S"}</span>
+              <Keyboard className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span className="hidden md:inline">{SINGLE_KEY_SPLIT_VISIBLE_LABEL}</span>
             </SolarToggleButton>
           )}
         </StudioToolbarGroup>
