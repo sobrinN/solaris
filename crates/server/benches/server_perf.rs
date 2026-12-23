@@ -282,6 +282,108 @@ fn main() {
             warm_bytes as f64 / (1024.0 * 1024.0)
         );
 
+        // 4. Ephemeral auth token verification & revocation at full map caps
+        //    (256 sessions, 256 media tickets, 512 GFX sandbox tokens)
+        const FULL_SESSIONS: usize = 256;
+        const FULL_MEDIA_TICKETS: usize = 256;
+        const FULL_GFX_TOKENS: usize = 512;
+        const AUTH_ITERS: usize = 500;
+
+        let mut sessions = Vec::with_capacity(FULL_SESSIONS);
+        for _ in 0..FULL_SESSIONS {
+            sessions.push(state.issue_session_id().await);
+        }
+        let mut media_tickets = Vec::with_capacity(FULL_MEDIA_TICKETS);
+        for i in 0..FULL_MEDIA_TICKETS {
+            media_tickets.push(
+                state
+                    .issue_media_ticket(Some(sessions[i % FULL_SESSIONS].clone()))
+                    .await,
+            );
+        }
+        let mut gfx_tokens = Vec::with_capacity(FULL_GFX_TOKENS);
+        for i in 0..FULL_GFX_TOKENS {
+            let (tok, _) = state
+                .issue_gfx_sandbox_token("bench-sandbox", Some(sessions[i % FULL_SESSIONS].clone()))
+                .await;
+            gfx_tokens.push(tok);
+        }
+
+        let hit_session = sessions[FULL_SESSIONS / 2].clone();
+        let hit_ticket = media_tickets[FULL_MEDIA_TICKETS / 2].clone();
+        let hit_gfx = gfx_tokens[FULL_GFX_TOKENS / 2].clone();
+        let miss_token = "nonexistent-ephemeral-token-value-for-benchmark";
+
+        reset_counters();
+        let t_sess_hit = Instant::now();
+        for _ in 0..AUTH_ITERS {
+            assert!(state.verify_session_id(&hit_session).await);
+        }
+        let sess_hit_us = t_sess_hit.elapsed().as_secs_f64() * 1_000_000.0 / AUTH_ITERS as f64;
+
+        let t_sess_miss = Instant::now();
+        for _ in 0..AUTH_ITERS {
+            assert!(!state.verify_session_id(miss_token).await);
+        }
+        let sess_miss_us = t_sess_miss.elapsed().as_secs_f64() * 1_000_000.0 / AUTH_ITERS as f64;
+
+        let t_ticket_hit = Instant::now();
+        for _ in 0..AUTH_ITERS {
+            assert!(state.verify_media_ticket(&hit_ticket).await);
+        }
+        let ticket_hit_us =
+            t_ticket_hit.elapsed().as_secs_f64() * 1_000_000.0 / AUTH_ITERS as f64;
+
+        let t_ticket_miss = Instant::now();
+        for _ in 0..AUTH_ITERS {
+            assert!(!state.verify_media_ticket(miss_token).await);
+        }
+        let ticket_miss_us =
+            t_ticket_miss.elapsed().as_secs_f64() * 1_000_000.0 / AUTH_ITERS as f64;
+
+        let t_gfx_hit = Instant::now();
+        for _ in 0..AUTH_ITERS {
+            assert!(state.verify_gfx_sandbox_token("bench-sandbox", &hit_gfx).await);
+        }
+        let gfx_hit_us = t_gfx_hit.elapsed().as_secs_f64() * 1_000_000.0 / AUTH_ITERS as f64;
+
+        let t_gfx_miss = Instant::now();
+        for _ in 0..AUTH_ITERS {
+            assert!(!state.verify_gfx_sandbox_token("bench-sandbox", miss_token).await);
+        }
+        let gfx_miss_us = t_gfx_miss.elapsed().as_secs_f64() * 1_000_000.0 / AUTH_ITERS as f64;
+
+        let t_revoke_miss = Instant::now();
+        for _ in 0..50 {
+            state.revoke_session_id(miss_token).await;
+        }
+        let revoke_miss_us = t_revoke_miss.elapsed().as_secs_f64() * 1_000_000.0 / 50.0;
+
+        let mut revoke_hit_total_us = 0.0;
+        for sid in sessions.iter().take(50) {
+            let t0 = Instant::now();
+            state.revoke_session_id(sid).await;
+            revoke_hit_total_us += t0.elapsed().as_secs_f64() * 1_000_000.0;
+            // Re-populate one session, one ticket, and two gfx tokens to keep maps near full cap
+            let replacement = state.issue_session_id().await;
+            let _ = state.issue_media_ticket(Some(replacement.clone())).await;
+            let _ = state
+                .issue_gfx_sandbox_token("bench-sandbox", Some(replacement.clone()))
+                .await;
+            let _ = state
+                .issue_gfx_sandbox_token("bench-sandbox", Some(replacement))
+                .await;
+        }
+        let revoke_hit_us = revoke_hit_total_us / 50.0;
+
+        println!(
+            "[server] auth tokens @ full cap (256 sess / 256 ticket / 512 gfx): \
+             sess_hit={sess_hit_us:.2} us | sess_miss={sess_miss_us:.2} us | \
+             ticket_hit={ticket_hit_us:.2} us | ticket_miss={ticket_miss_us:.2} us | \
+             gfx_hit={gfx_hit_us:.2} us | gfx_miss={gfx_miss_us:.2} us | \
+             revoke_hit={revoke_hit_us:.2} us | revoke_miss={revoke_miss_us:.2} us"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
