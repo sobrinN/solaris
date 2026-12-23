@@ -30,6 +30,7 @@ import {
 } from "./ui/SolarDialog";
 import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
+import { SolarSection } from "./ui/SolarPane";
 import { SolarSelect } from "./ui/SolarSelect";
 import { SolarToggleButton, SolarToggleGroup } from "./ui/SolarToggleGroup";
 
@@ -279,14 +280,17 @@ export function AiSettingsModal({
           </SolarLiveRegion>
 
           {/* Section 1: BYOK OpenRouter Key */}
-          <section className="space-y-3 rounded-2xl border border-areia/12 bg-void/60 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-laranja-criacao" />
-                <span className="text-xs font-semibold text-areia">
-                  OpenRouter API Key (BYOK)
-                </span>
-              </div>
+          <SolarSection
+            headingLevel="h3"
+            title={
+              <>
+                <KeyRound className="h-4 w-4 shrink-0 text-laranja-criacao" aria-hidden="true" />
+                OpenRouter API Key (BYOK)
+              </>
+            }
+            headerClassName="flex flex-wrap items-center justify-between gap-2"
+            titleClassName="flex items-center gap-2 text-xs font-semibold text-areia"
+            actions={
               <div className="flex flex-wrap items-center gap-1.5">
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs font-medium ${
@@ -318,7 +322,9 @@ export function AiSettingsModal({
                         : "STT · Configure OpenRouter or Whisper"}
                 </span>
               </div>
-            </div>
+            }
+            className="space-y-3 rounded-2xl border border-areia/12 bg-void/60 p-4"
+          >
 
             <p className="text-caption leading-relaxed text-areia/65">
               Bring your own OpenRouter key so Solaris can route multimodal video/audio Director
@@ -366,20 +372,25 @@ export function AiSettingsModal({
                 )}
               </SolarField>
             </form>
-          </section>
+          </SolarSection>
 
           {/* Section 2: Model Advisor */}
-          <section className="space-y-3 rounded-2xl border border-areia/12 bg-void/60 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 font-semibold text-areia">
-                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-amarelo-ideias" />
-                  <span>OpenRouter Model Advisor</span>
-                </div>
-                <p className="mt-0.5 text-2xs text-areia/55">
-                  Curated top models: native Omni-Modal (video + audio + tools) and fast, low-cost Programmatic editors.
-                </p>
-              </div>
+          <SolarSection
+            headingLevel="h3"
+            title={
+              <>
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-amarelo-ideias" aria-hidden="true" />
+                OpenRouter Model Advisor
+              </>
+            }
+            subtitle={
+              <p className="mt-0.5 text-2xs text-areia/55">
+                Curated top models: native Omni-Modal (video + audio + tools) and fast, low-cost Programmatic editors.
+              </p>
+            }
+            headerClassName="flex flex-wrap items-center justify-between gap-2"
+            titleClassName="flex items-center gap-1.5 font-semibold text-areia"
+            actions={
               <button
                 type="button"
                 disabled={refreshingModels}
@@ -400,7 +411,9 @@ export function AiSettingsModal({
                 />
                 <span>Refresh</span>
               </button>
-            </div>
+            }
+            className="space-y-3 rounded-2xl border border-areia/12 bg-void/60 p-4"
+          >
 
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-2xs font-medium uppercase tracking-[0.14em] text-areia/55">
@@ -486,14 +499,20 @@ export function AiSettingsModal({
                 })}
               </SolarSelect>
             )}
-          </section>
+          </SolarSection>
 
           {/* Section 3: External MCP Agent Mode */}
-          <section className="space-y-2.5 rounded-2xl border border-areia/12 bg-void/60 p-4">
-            <div className="flex items-center gap-2 font-semibold text-areia">
-              <Terminal className="h-4 w-4 text-laranja-criacao" />
-              <span>External MCP Agent Mode (Codex · Antigravity · Claude Code)</span>
-            </div>
+          <SolarSection
+            headingLevel="h3"
+            title={
+              <>
+                <Terminal className="h-4 w-4 shrink-0 text-laranja-criacao" aria-hidden="true" />
+                External MCP Agent Mode (Codex · Antigravity · Claude Code)
+              </>
+            }
+            titleClassName="flex items-center gap-2 font-semibold text-areia"
+            className="space-y-2.5 rounded-2xl border border-areia/12 bg-void/60 p-4"
+          >
             <p className="text-caption text-areia/65">
               Connect any external MCP client directly to Solaris&apos;s Streamable HTTP endpoint or
               install all 6 bundled directing skills locally:
@@ -539,7 +558,7 @@ export function AiSettingsModal({
                 </div>
               ))}
             </div>
-          </section>
+          </SolarSection>
         </SolarDialogBody>
 
         <SolarDialogFooter>

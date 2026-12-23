@@ -26,6 +26,7 @@ import {
 } from "./ui/SolarDialog";
 import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
+import { SolarSection } from "./ui/SolarPane";
 import { SolarSelect } from "./ui/SolarSelect";
 import { useRemovalFocusHandoff } from "../lib/useRemovalFocusHandoff";
 
@@ -267,17 +268,17 @@ export function BrandPlaybookDrawer({
           </SolarField>
 
           {/* Brand Reference Media & Visual Identity */}
-          <div className="space-y-2.5 rounded-2xl border border-areia/12 bg-void/50 p-3.5">
-            <div className="flex items-center justify-between">
-              <div>
-                <span className="block text-caption font-medium uppercase tracking-[0.14em] text-amarelo-ideias">
-                  Reference Media &amp; Brand Kit
-                </span>
-                <span className="text-2xs text-areia/55">
-                  Attach reference reels, style frames, logos, .cube LUTs, fonts, or audio beds so the LLM learns your exact look &amp; pacing.
-                </span>
-              </div>
-            </div>
+          <SolarSection
+            headingLevel="h3"
+            title="Reference Media & Brand Kit"
+            titleClassName="block text-caption font-medium uppercase tracking-[0.14em] text-amarelo-ideias"
+            subtitle={
+              <span className="text-2xs text-areia/55">
+                Attach reference reels, style frames, logos, .cube LUTs, fonts, or audio beds so the LLM learns your exact look &amp; pacing.
+              </span>
+            }
+            className="space-y-2.5 rounded-2xl border border-areia/12 bg-void/50 p-3.5"
+          >
 
             <input
               ref={fileInputRef}
@@ -409,7 +410,7 @@ export function BrandPlaybookDrawer({
                 })}
               </div>
             )}
-          </div>
+          </SolarSection>
 
           <SolarField label="BRAND.md Directing Rules">
             {(field) => (
@@ -434,10 +435,11 @@ export function BrandPlaybookDrawer({
             )}
           </SolarField>
 
-          <div>
-            <span className="mb-2 block text-caption font-medium uppercase tracking-[0.14em] text-areia/60">
-              Injected CSS Design Tokens
-            </span>
+          <SolarSection
+            headingLevel="h3"
+            title="Injected CSS Design Tokens"
+            titleClassName="mb-2 block text-caption font-medium uppercase tracking-[0.14em] text-areia/60"
+          >
             <div className="grid grid-cols-1 gap-2.5 @[24rem]:grid-cols-2">
               {(
                 [
@@ -592,7 +594,7 @@ export function BrandPlaybookDrawer({
                 </div>
               );
             })()}
-          </div>
+          </SolarSection>
         </SolarDialogBody>
 
         <SolarDialogFooter className="gap-2.5 py-4">
