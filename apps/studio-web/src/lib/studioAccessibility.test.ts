@@ -673,4 +673,36 @@ describe("semantic border tokens and WCAG 2.2 SC 1.4.11 non-text contrast", () =
       );
     }
   });
+
+  it("ensures TimelinePanel track lock button swaps Lock/LockOpen icons and applies gold contrast border (WCAG 1.4.1 / 1.4.11)", () => {
+    const timelinePath = path.join(srcRoot, "components", "studio", "TimelinePanel.tsx");
+    const source = fs.readFileSync(timelinePath, "utf8");
+
+    assert.match(
+      source,
+      /import\s*\{[\s\S]*\bLock\b[\s\S]*\bLockOpen\b[\s\S]*\}\s*from\s*"lucide-react"/,
+      "Expected TimelinePanel.tsx to import both Lock and LockOpen from lucide-react",
+    );
+
+    const toggleButtonBlocks = Array.from(
+      source.matchAll(/<SolarToggleButton\b(?:(?!<SolarToggleButton\b)[\s\S])*?<\/SolarToggleButton>/g),
+      (match) => match[0],
+    );
+    const lockButtonMarkup = toggleButtonBlocks.find((block) =>
+      block.includes("aria-label={`Lock ${track.code}`}"),
+    );
+    assert.ok(
+      lockButtonMarkup,
+      "Expected track header Lock control in TimelinePanel.tsx to render with SolarToggleButton",
+    );
+    assert.match(lockButtonMarkup, /\bmode="pressed"/, "Expected Lock button to set mode=\"pressed\"");
+    assert.match(lockButtonMarkup, /\bactive=\{track\.locked\}/, "Expected Lock button to bind active={track.locked}");
+    assert.match(lockButtonMarkup, /\baccentTone="gold"/, "Expected Lock button to use accentTone=\"gold\"");
+    assert.match(lockButtonMarkup, /\bsolaris-target-24\b/, "Expected Lock button to retain solaris-target-24");
+    assert.match(
+      lockButtonMarkup,
+      /track\.locked\s*\?\s*<Lock\b[\s\S]*?:\s*<LockOpen\b/,
+      "Expected Lock button to render <Lock /> when locked and <LockOpen /> when unlocked",
+    );
+  });
 });

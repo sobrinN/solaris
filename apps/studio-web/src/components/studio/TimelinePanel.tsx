@@ -16,6 +16,7 @@ import {
   Keyboard,
   ListChecks,
   Lock,
+  LockOpen,
   Magnet,
   Pause,
   Play,
@@ -1532,19 +1533,21 @@ export const TimelinePanel = memo(function TimelinePanel({
                         >
                           {track.muted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
                         </CompactIconButton>
-                        <CompactIconButton
+                        <SolarToggleButton
+                          mode="pressed"
+                          active={track.locked}
+                          accentTone="gold"
                           onClick={() => onToggleTrackFlag(track.id, "locked", !track.locked)}
-                          aria-pressed={track.locked}
-                          className={
+                          className={`solaris-target-24 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors focus-visible:outline-offset-0 disabled:opacity-40 motion-reduce:transition-none ${
                             track.locked
                               ? "bg-amarelo-ideias/15 text-amarelo-ideias"
                               : "text-icon-muted hover:bg-accent hover:text-areia"
-                          }
+                          }`}
                           aria-label={`Lock ${track.code}`}
                           title={`Lock ${track.code}`}
                         >
-                          <Lock className="h-3 w-3" />
-                        </CompactIconButton>
+                          {track.locked ? <Lock className="h-3 w-3" /> : <LockOpen className="h-3 w-3" />}
+                        </SolarToggleButton>
                       </div>
                     </div>
 
