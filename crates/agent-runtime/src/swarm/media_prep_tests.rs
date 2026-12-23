@@ -93,21 +93,23 @@ fn make_asset(
         role_hint: role_hint.to_string(),
         path: format!("/media/{id}"),
         added_at: Utc::now(),
-        intelligence: MediaIntelligenceManifest {
+        intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
             analyzed: true,
             duration_sec: 8.0,
             has_audio,
             ..MediaIntelligenceManifest::default()
-        },
+        }),
     }
 }
 
 fn add_v1_clip(project: &mut Project, media_id: &str) {
-    let track = project
-        .tracks
-        .iter_mut()
-        .find(|t| t.id == "v1")
-        .expect("v1 track");
+    let track = std::sync::Arc::make_mut(
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == "v1")
+            .expect("v1 track"),
+    );
     track.clips.push(Clip {
         id: format!("clip-{media_id}"),
         label: media_id.to_string(),
@@ -146,7 +148,7 @@ fn multi_asset_director_project() -> (Project, Arc<InMemBackend>) {
             if i == 0 { "a_roll" } else { "b_roll" },
             true,
         );
-        v.intelligence.transcript = sample_words(&format!("vid{i}"));
+        std::sync::Arc::make_mut(&mut v.intelligence).transcript = sample_words(&format!("vid{i}"));
         media.push(v);
     }
     for i in 0..4 {
@@ -159,7 +161,7 @@ fn multi_asset_director_project() -> (Project, Arc<InMemBackend>) {
         ));
     }
     let mut vo = make_asset("vo-0", "voiceover.wav", MediaKind::Audio, "voiceover", true);
-    vo.intelligence.transcript = sample_words("vo");
+    std::sync::Arc::make_mut(&mut vo.intelligence).transcript = sample_words("vo");
     media.push(vo);
     project.media_pool = media;
 

@@ -1801,6 +1801,7 @@ fn resolve_gfx_body_html(clip: &Clip, assets: &[SavedCodeAsset]) -> Option<Strin
     let raw_html = gfx
         .inline_html
         .as_deref()
+        .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| saved.map(|a| a.html_source.as_str()));
     let merged_props = match saved {
@@ -6130,11 +6131,13 @@ mod tests {
     };
 
     fn track_mut<'a>(project: &'a mut Project, id: &str) -> &'a mut Track {
-        project
-            .tracks
-            .iter_mut()
-            .find(|t| t.id == id)
-            .unwrap_or_else(|| panic!("missing track '{id}'"))
+        std::sync::Arc::make_mut(
+            project
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .unwrap_or_else(|| panic!("missing track '{id}'")),
+        )
     }
 
     fn test_file_uri(path: &Path) -> String {
@@ -6283,7 +6286,7 @@ mod tests {
         );
 
         let cap = CaptionBlock {
-            words: vec![
+            words: std::sync::Arc::new(vec![
                 CaptionWord {
                     text: "SHIP".into(),
                     start_sec: 0.0,
@@ -6294,7 +6297,7 @@ mod tests {
                     start_sec: 0.5,
                     end_sec: 1.0,
                 },
-            ],
+            ]),
             preset: CaptionPreset::Karaoke,
             font_family: "Sora".into(),
             highlight_color: "#F7B733".into(),
@@ -6336,7 +6339,7 @@ mod tests {
     #[test]
     fn caption_word_slicing_never_panics_on_near_end_words_or_missing_chromium() {
         let cap = CaptionBlock {
-            words: vec![
+            words: std::sync::Arc::new(vec![
                 CaptionWord {
                     text: "A".into(),
                     start_sec: 0.995,
@@ -6347,7 +6350,7 @@ mod tests {
                     start_sec: 0.999,
                     end_sec: 1.0,
                 },
-            ],
+            ]),
             preset: CaptionPreset::Minimal,
             font_family: "Sora".into(),
             highlight_color: "#F7B733".into(),
@@ -6438,11 +6441,11 @@ mod tests {
     fn caption_css_sanitization_prevents_quote_attribute_breakout_and_allows_landscape_lower_third()
     {
         let cap = CaptionBlock {
-            words: vec![CaptionWord {
+            words: std::sync::Arc::new(vec![CaptionWord {
                 text: "HELLO".into(),
                 start_sec: 0.0,
                 end_sec: 1.0,
-            }],
+            }]),
             preset: CaptionPreset::NeonGlow,
             font_family: "Sora'\" onclick=\"alert(1)".into(),
             highlight_color: "#F7B733\" onmouseover=\"alert(1)'".into(),
@@ -6484,7 +6487,7 @@ mod tests {
     #[test]
     fn editorial_serif_caption_renders_pill_italic_active_and_instrument_serif_fallback() {
         let make_cap = |font_family: &str| CaptionBlock {
-            words: vec![
+            words: std::sync::Arc::new(vec![
                 CaptionWord {
                     text: "Slow".into(),
                     start_sec: 0.0,
@@ -6500,7 +6503,7 @@ mod tests {
                     start_sec: 0.8,
                     end_sec: 1.2,
                 },
-            ],
+            ]),
             preset: CaptionPreset::EditorialSerif,
             font_family: font_family.into(),
             highlight_color: "#F7B733".into(),
@@ -6846,7 +6849,7 @@ try {{ window["location"] = "{secret_uri}"; }} catch (_) {{}}
                 gfx: GfxInstance {
                     asset_id: None,
                     props: serde_json::json!({}),
-                    inline_html: Some("<div class=\"clip\">Hi</div>".into()),
+                    inline_html: Some("<div class=\"clip\">Hi</div>".to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -6881,7 +6884,7 @@ try {{ window["location"] = "{secret_uri}"; }} catch (_) {{}}
                 gfx: GfxInstance {
                     asset_id: None,
                     props: serde_json::json!({}),
-                    inline_html: Some(html.into()),
+                    inline_html: Some(html.to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -6907,7 +6910,7 @@ try {{ window["location"] = "{secret_uri}"; }} catch (_) {{}}
             audio: AudioSettings::default(),
             payload: ClipKind::Caption {
                 caption: CaptionBlock {
-                    words: vec![],
+                    words: std::sync::Arc::new(vec![]),
                     preset: CaptionPreset::Minimal,
                     font_family: "Sora".into(),
                     highlight_color: "#F7B733".into(),
@@ -7048,7 +7051,7 @@ try {{ window["location"] = "{secret_uri}"; }} catch (_) {{}}
                 gfx: GfxInstance {
                     asset_id: None,
                     props: serde_json::json!({}),
-                    inline_html: Some(html.into()),
+                    inline_html: Some(html.to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -7297,11 +7300,12 @@ try {{ window["location"] = "{secret_uri}"; }} catch (_) {{}}
         p.canvas.fps_num = 30;
         p.canvas.fps_den = 1;
 
-        let gfx_track = p
-            .tracks
-            .iter_mut()
-            .find(|t| t.kind == TrackKind::Gfx)
-            .unwrap();
+        let gfx_track = std::sync::Arc::make_mut(
+            p.tracks
+                .iter_mut()
+                .find(|t| t.kind == TrackKind::Gfx)
+                .unwrap(),
+        );
         gfx_track.clips.push(Clip {
             id: "gfx_hold".into(),
             label: "HoldTest".into(),
@@ -7314,12 +7318,12 @@ try {{ window["location"] = "{secret_uri}"; }} catch (_) {{}}
                 gfx: solaris_core_ir::GfxInstance {
                     asset_id: None,
                     inline_html: Some(
-                        r##"<div id="badge" style="width:120px;height:40px;background:#f7b733;opacity:0;transform:translateY(24px);">HOLD</div>
+                        std::sync::Arc::new(r##"<div id="badge" style="width:120px;height:40px;background:#f7b733;opacity:0;transform:translateY(24px);">HOLD</div>
 <script>
 const tl = gsap.timeline();
 tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
 </script>"##
-                            .to_string(),
+                            .to_string()),
                     ),
                     props: serde_json::json!({}),
                     motion_assertions: Vec::new(),
@@ -7600,7 +7604,7 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                           const tl = gsap.timeline({ paused: true });
                           tl.fromTo('#headline', { y: 12 }, { y: 48, duration: 4.2, ease: 'none' }, 0);
                         </script>"##
-                            .into(),
+                            .to_string().into(),
                     ),
                     motion_assertions: Vec::new(),
                 },
@@ -7639,7 +7643,7 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                 gfx: GfxInstance {
                     asset_id: None,
                     props: serde_json::json!({}),
-                    inline_html: Some(html.into()),
+                    inline_html: Some(html.to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -7663,7 +7667,7 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             audio: AudioSettings::default(),
             payload: ClipKind::Caption {
                 caption: CaptionBlock {
-                    words: vec![],
+                    words: std::sync::Arc::new(vec![]),
                     preset: CaptionPreset::Minimal,
                     font_family: "Sora".into(),
                     highlight_color: "#F7B733".into(),
@@ -8125,7 +8129,7 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             audio: AudioSettings::default(),
             payload: ClipKind::Caption {
                 caption: CaptionBlock {
-                    words: vec![
+                    words: std::sync::Arc::new(vec![
                         CaptionWord {
                             text: "HELLO".into(),
                             start_sec: 0.0,
@@ -8136,7 +8140,7 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                             start_sec: 1.5,
                             end_sec: 3.0,
                         },
-                    ],
+                    ]),
                     preset: CaptionPreset::Minimal,
                     font_family: "Sora".into(),
                     highlight_color: "#F7B733".into(),
@@ -8540,7 +8544,7 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                 gfx: GfxInstance {
                     asset_id: None,
                     props: serde_json::json!({}),
-                    inline_html: Some(html.into()),
+                    inline_html: Some(html.to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -8912,11 +8916,13 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         };
         let mut cap1 = make_caption_clip("t1-cap-1", 0.5, 1.6, 0.8);
         if let ClipKind::Caption { caption } = &mut cap1.payload {
-            caption.words = mk_words(0.5, &["Solaris", "packs", "word", "captions"]);
+            caption.words =
+                std::sync::Arc::new(mk_words(0.5, &["Solaris", "packs", "word", "captions"]));
         }
         let mut cap2 = make_caption_clip("t1-cap-2", 2.6, 1.6, 0.8);
         if let ClipKind::Caption { caption } = &mut cap2.payload {
-            caption.words = mk_words(2.6, &["into", "one", "concat", "stream"]);
+            caption.words =
+                std::sync::Arc::new(mk_words(2.6, &["into", "one", "concat", "stream"]));
         }
         track_mut(&mut proj, "t1").clips.push(cap1);
         track_mut(&mut proj, "t1").clips.push(cap2);

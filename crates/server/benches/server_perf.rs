@@ -65,7 +65,7 @@ fn build_analyzed_asset(idx: usize) -> MediaAsset {
         role_hint: "a_roll".to_string(),
         path: format!("/tmp/clip_{idx:03}.mp4"),
         added_at: Utc::now(),
-        intelligence: MediaIntelligenceManifest {
+        intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
             analyzed: true,
             duration_sec: 250.0,
             width: Some(1920),
@@ -76,7 +76,7 @@ fn build_analyzed_asset(idx: usize) -> MediaAsset {
             transcript,
             has_audio: true,
             ..Default::default()
-        },
+        }),
     }
 }
 

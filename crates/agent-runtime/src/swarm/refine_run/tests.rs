@@ -13,11 +13,13 @@ const GRADE_PLAN: &str = r#"{"summary":"Lift the contrast on the grade.","target
 
 fn cut_project() -> Project {
     let mut project = Project::new_default("refine", AspectPreset::Vertical9x16);
-    let track = project
-        .tracks
-        .iter_mut()
-        .find(|t| t.id == "v1")
-        .expect("v1 track");
+    let track = std::sync::Arc::make_mut(
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == "v1")
+            .expect("v1 track"),
+    );
     track.clips.push(Clip {
         id: "hook-1".to_string(),
         label: "Hook".to_string(),
@@ -221,12 +223,14 @@ async fn empty_target_roles_finish_as_no_change_without_dispatch_or_qa() {
 #[tokio::test]
 async fn locked_target_tracks_are_reported_and_never_dispatched() {
     let mut project = cut_project();
-    project
-        .tracks
-        .iter_mut()
-        .find(|t| t.id == "fx")
-        .expect("fx track")
-        .locked = true;
+    std::sync::Arc::make_mut(
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == "fx")
+            .expect("fx track"),
+    )
+    .locked = true;
     let backend = InMemBackend::new(project, Vec::new());
     let base = spawn_openrouter_stub(vec![chat_reply(GRADE_PLAN)]).await;
     let status = run_refine(
@@ -340,7 +344,7 @@ fn refine_programmatic_visuals_is_true_without_video_or_image_media() {
         kind: MediaKind::Audio,
         role_hint: "voiceover".to_string(),
         added_at: project.created_at,
-        intelligence: MediaIntelligenceManifest::default(),
+        intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
     });
     assert!(is_programmatic_visuals(&project));
 
@@ -351,7 +355,7 @@ fn refine_programmatic_visuals_is_true_without_video_or_image_media() {
         kind: MediaKind::Video,
         role_hint: "aroll".to_string(),
         added_at: project.created_at,
-        intelligence: MediaIntelligenceManifest::default(),
+        intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
     });
     assert!(!is_programmatic_visuals(&project));
 }

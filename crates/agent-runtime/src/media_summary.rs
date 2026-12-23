@@ -160,7 +160,7 @@ mod tests {
             kind: MediaKind::Video,
             role_hint: "a_roll".to_string(),
             added_at: chrono::Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 width: Some(1920),
                 height: Some(1080),
                 fps: Some(30.0),
@@ -191,7 +191,7 @@ mod tests {
                     })
                     .collect(),
                 ..Default::default()
-            },
+            }),
         }
     }
 

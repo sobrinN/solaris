@@ -43,7 +43,7 @@ fn build_heavy_media_project(name: &str) -> Project {
         role_hint: "voiceover".to_string(),
         path: "/tmp/voiceover_heavy.wav".to_string(),
         added_at: Utc::now(),
-        intelligence: MediaIntelligenceManifest {
+        intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
             analyzed: true,
             duration_sec: 22.0,
             waveform_peaks: waveform_peaks.clone(),
@@ -51,7 +51,7 @@ fn build_heavy_media_project(name: &str) -> Project {
             transcript: transcript.clone(),
             has_audio: true,
             ..MediaIntelligenceManifest::default()
-        },
+        }),
     });
 
     project.media_pool.push(MediaAsset {
@@ -61,7 +61,7 @@ fn build_heavy_media_project(name: &str) -> Project {
         role_hint: "a_roll".to_string(),
         path: "/tmp/aroll_heavy.mp4".to_string(),
         added_at: Utc::now(),
-        intelligence: MediaIntelligenceManifest {
+        intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
             analyzed: true,
             duration_sec: 22.0,
             width: Some(1080),
@@ -72,7 +72,7 @@ fn build_heavy_media_project(name: &str) -> Project {
             transcript,
             has_audio: true,
             ..MediaIntelligenceManifest::default()
-        },
+        }),
     });
 
     project

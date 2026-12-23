@@ -107,7 +107,7 @@ impl SolarisBackend for AppState {
             let mut guard = self.inner.projects.write().await;
             guard.insert(
                 project_arc.id.clone(),
-                ProjectEngine::new((*project_arc).clone()),
+                ProjectEngine::from_arc(Arc::clone(&project_arc)),
             );
             let project = Arc::try_unwrap(project_arc).unwrap_or_else(|arc| (*arc).clone());
             Ok(project)
@@ -304,7 +304,7 @@ impl SolarisBackend for AppState {
                     }),
                     path: resolved.to_string_lossy().to_string(),
                     added_at: Utc::now(),
-                    intelligence: MediaIntelligenceManifest::default(),
+                    intelligence: Arc::new(MediaIntelligenceManifest::default()),
                 };
                 assets.push(asset.clone());
                 resolved_pairs.push((asset, resolved));
@@ -493,7 +493,7 @@ impl SolarisBackend for AppState {
                         .media_pool
                         .iter()
                         .find(|m| m.id == mid)
-                        .map(|m| m.intelligence.clone())
+                        .map(|m| (*m.intelligence).clone())
                 {
                     let mut updated_intel = latest;
                     updated_intel.transcript = words.clone();
@@ -1796,11 +1796,11 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/clip.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 10.0,
                 ..Default::default()
-            },
+            }),
         });
         project.media_pool.push(MediaAsset {
             id: "m_img".into(),
@@ -1809,14 +1809,16 @@ mod tests {
             role_hint: "b_roll".into(),
             path: "/tmp/still.png".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
 
-        let v1 = project
-            .tracks
-            .iter_mut()
-            .find(|t| t.kind == TrackKind::ARoll)
-            .unwrap();
+        let v1 = std::sync::Arc::make_mut(
+            project
+                .tracks
+                .iter_mut()
+                .find(|t| t.kind == TrackKind::ARoll)
+                .unwrap(),
+        );
         v1.clips.push(Clip {
             id: "c_vid".into(),
             label: "V1".into(),
@@ -1843,11 +1845,13 @@ mod tests {
         assert!((src_t_eof - 9.96).abs() < 1e-9);
 
         // B-Roll still image always seeks to 0.0 regardless of clip timing/rate
-        let v2 = project
-            .tracks
-            .iter_mut()
-            .find(|t| t.kind == TrackKind::BRoll)
-            .unwrap();
+        let v2 = std::sync::Arc::make_mut(
+            project
+                .tracks
+                .iter_mut()
+                .find(|t| t.kind == TrackKind::BRoll)
+                .unwrap(),
+        );
         v2.clips.push(Clip {
             id: "c_img".into(),
             label: "Img".into(),
@@ -1869,12 +1873,14 @@ mod tests {
         assert_eq!(src_t_img, 0.0);
 
         // Soloing V1 ignores V2 and resolves V1 video clip
-        project
-            .tracks
-            .iter_mut()
-            .find(|t| t.kind == TrackKind::ARoll)
-            .unwrap()
-            .solo = true;
+        std::sync::Arc::make_mut(
+            project
+                .tracks
+                .iter_mut()
+                .find(|t| t.kind == TrackKind::ARoll)
+                .unwrap(),
+        )
+        .solo = true;
         let (_, src_t_solo, name_solo, _) = resolve_preview_frame_target(&project, 2.5).unwrap();
         assert_eq!(name_solo, "clip.mp4");
         assert!((src_t_solo - 4.0).abs() < 1e-9);
@@ -2061,7 +2067,7 @@ mod tests {
                         props: serde_json::json!({}),
                         inline_html: Some(
                             r#"<div class="clip" data-start="0" data-duration="3.0" style="width:100%;height:100%;display:grid;place-items:center;"><div id="box" style="padding:18px 26px;background:#1A0E0E;color:#F7F5EF;font-size:28px;border-radius:12px;">BATCH</div></div><script>window.__solarisOnSeek=function(t){const el=document.getElementById('box');if(el){el.style.opacity=String((0.5+t*0.15).toFixed(3));}};</script>"#
-                                .into(),
+                                .to_string().into(),
                         ),
                         motion_assertions: Vec::new(),
                     },
@@ -2193,10 +2199,10 @@ mod tests {
                         gfx: GfxInstance {
                             asset_id: None,
                             props: serde_json::json!({}),
-                            inline_html: Some(format!(
+                            inline_html: Some(std::sync::Arc::new(format!(
                                 r#"<div class="clip" data-start="0" data-duration="3.0" style="width:100%;height:100%;display:grid;place-items:center;"><div id="card" style="padding:20px 28px;border-radius:16px;background:#1A0E0E;color:#F7F5EF;font-size:28px;font-weight:700;">SCENE {}</div></div><script>window.__solarisOnSeek=function(t){{const el=document.getElementById('card');if(el){{el.style.transform='translateY('+Math.round(t*12)+'px)';}}}};</script>"#,
                                 i + 1
-                            )),
+                            ))),
                             motion_assertions: Vec::new(),
                         },
                     },
@@ -2369,7 +2375,7 @@ mod tests {
                 gfx: solaris_core_ir::GfxInstance {
                     asset_id: None,
                     props: serde_json::json!({}),
-                    inline_html: Some(format!(
+                    inline_html: Some(std::sync::Arc::new(format!(
                         r##"<div class="clip" data-start="0" data-duration="3.5" style="position:fixed;inset:0;width:100vw;height:100vh;padding:10vh 8vw;background:#080404;">
   <h1 id="headline" style="font-size:32px;font-weight:700;color:{text_color};">{headline}</h1>
 </div>
@@ -2379,7 +2385,7 @@ mod tests {
   tl.fromTo('#headline', {{ y: 12 }}, {{ y: 40, duration: 3.2, ease: 'none' }}, 0);
   window.__timelines.main = tl;
 </script>"##
-                    )),
+                    ))),
                     motion_assertions: Vec::new(),
                 },
             },

@@ -346,7 +346,7 @@ pub async fn import_media(
                 role_hint,
                 path: item.stored_path,
                 added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest::default(),
+                intelligence: Arc::new(MediaIntelligenceManifest::default()),
             };
             (asset, item.local_path)
         })
@@ -609,10 +609,10 @@ pub fn spawn_media_analysis_task(
             {
                 let mut merged = fast_intel.clone();
                 if merged.transcript.is_empty() && !existing.transcript.is_empty() {
-                    merged.transcript = existing.transcript;
+                    merged.transcript = existing.transcript.clone();
                 }
                 if merged.proxy_path.is_none() && existing.proxy_path.is_some() {
-                    merged.proxy_path = existing.proxy_path;
+                    merged.proxy_path = existing.proxy_path.clone();
                 }
                 if let Ok((_, op_event)) = engine.apply(
                     TimelineCommand::UpdateMediaIntelligence {
@@ -684,7 +684,7 @@ pub fn spawn_media_analysis_task(
                             .media_pool
                             .iter()
                             .find(|m| m.id == media_id)
-                            .map(|m| m.intelligence.clone())
+                            .map(|m| (*m.intelligence).clone())
                     {
                         merged.proxy_path = Some(proxy_path_str);
                         if let Ok((_, op_event)) = engine.apply(
@@ -1094,7 +1094,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: media_path.to_string_lossy().to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         };
         project.media_pool.push(asset.clone());
         state
@@ -1191,7 +1191,7 @@ mod tests {
             role_hint: "b_roll".to_string(),
             path: file_a.to_string_lossy().to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         };
         proj_b.media_pool.push(shared_asset_in_b);
 
@@ -1209,7 +1209,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: file_b.to_string_lossy().to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         };
         remove_unreferenced_media_files(&state, &pid_a, &foreign_asset).await;
         assert!(
@@ -1225,7 +1225,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: file_a.to_string_lossy().to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         };
         remove_unreferenced_media_files(&state, &pid_a, &own_shared_asset).await;
         assert!(
@@ -1275,7 +1275,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: file_path.to_string_lossy().to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         };
         project.media_pool.push(asset);
         state
@@ -1691,7 +1691,7 @@ exit 0
                 role_hint: "voice".to_string(),
                 path: p.to_string_lossy().to_string(),
                 added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest::default(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
             };
             proj2.media_pool.push(asset.clone());
             assets2.push((asset, p));

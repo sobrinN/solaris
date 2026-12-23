@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -56,9 +58,9 @@ pub fn get_template(id: &str) -> Option<ProjectTemplateInfo> {
     builtin_templates().into_iter().find(|t| t.id == id)
 }
 
-fn find_asset_html(assets: &[SavedCodeAsset], asset_id: &str) -> Option<String> {
+fn find_asset_html(assets: &[SavedCodeAsset], asset_id: &str) -> Option<Arc<String>> {
     if let Some(found) = assets.iter().find(|a| a.id == asset_id) {
-        return Some(found.html_source.clone());
+        return Some(Arc::new(found.html_source.clone()));
     }
     let fallback = match asset_id {
         "chapter-title-solar" => {
@@ -75,7 +77,7 @@ fn find_asset_html(assets: &[SavedCodeAsset], asset_id: &str) -> Option<String> 
         }
         _ => return None,
     };
-    Some(fallback.to_string())
+    Some(Arc::new(fallback.to_string()))
 }
 
 pub fn instantiate_template(

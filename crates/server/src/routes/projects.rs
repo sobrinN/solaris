@@ -94,20 +94,23 @@ pub async fn create_project(
     let project = Arc::new(project);
     state.persist_project_locked(Arc::clone(&project)).await;
     let mut guard = state.inner.projects.write().await;
-    guard.insert(project.id.clone(), ProjectEngine::new((*project).clone()));
+    guard.insert(
+        project.id.clone(),
+        ProjectEngine::from_arc(Arc::clone(&project)),
+    );
     Ok((StatusCode::CREATED, Json(project)))
 }
 
 pub async fn get_project(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<Project>, (StatusCode, String)> {
+) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
     let guard = state.inner.projects.read().await;
     let engine = guard
         .get(&id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-    Ok(Json(engine.project().clone()))
+    Ok(Json(engine.project_arc()))
 }
 
 #[derive(Deserialize)]

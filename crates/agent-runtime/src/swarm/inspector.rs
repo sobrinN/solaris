@@ -727,10 +727,7 @@ mod tests {
     #[test]
     fn maps_remaining_qa_checks_to_owning_specialists_and_respects_locked_tracks() {
         let mut proj = Project::new_default("inspector_map", AspectPreset::Vertical9x16);
-        proj.tracks
-            .iter_mut()
-            .find(|t| t.id == "g1")
-            .unwrap()
+        std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap())
             .clips
             .push(Clip {
                 id: "g-1".into(),
@@ -744,7 +741,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: json!({}),
-                        inline_html: Some("<div/>".into()),
+                        inline_html: Some("<div/>".to_string().into()),
                         motion_assertions: Vec::new(),
                     },
                 },
@@ -753,11 +750,8 @@ mod tests {
                 speed_ramp: None,
             });
         // Lock t1 so Caps is skipped while Gfx and Mix remain targetable
-        proj.tracks
-            .iter_mut()
-            .find(|t| t.id == "t1")
-            .unwrap()
-            .locked = true;
+        std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "t1").unwrap()).locked =
+            true;
 
         let report = QaReport {
             passed: false,
@@ -917,10 +911,7 @@ mod tests {
         use solaris_core_ir::{CaptionBlock, CaptionPreset, ColorGrade};
 
         let mut proj = Project::new_default("routing_test", AspectPreset::Vertical9x16);
-        proj.tracks
-            .iter_mut()
-            .find(|t| t.id == "v1")
-            .unwrap()
+        std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "v1").unwrap())
             .clips
             .push(Clip {
                 id: "v1-main".into(),
@@ -938,10 +929,7 @@ mod tests {
                 playback_rate: None,
                 speed_ramp: None,
             });
-        proj.tracks
-            .iter_mut()
-            .find(|t| t.id == "t1")
-            .unwrap()
+        std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "t1").unwrap())
             .clips
             .push(Clip {
                 id: "cap-t1".into(),
@@ -953,7 +941,7 @@ mod tests {
                 audio: AudioSettings::default(),
                 payload: ClipKind::Caption {
                     caption: CaptionBlock {
-                        words: vec![],
+                        words: std::sync::Arc::new(vec![]),
                         preset: CaptionPreset::Minimal,
                         font_family: "Sora".into(),
                         highlight_color: "#F7B733".into(),
@@ -963,10 +951,7 @@ mod tests {
                 playback_rate: None,
                 speed_ramp: None,
             });
-        proj.tracks
-            .iter_mut()
-            .find(|t| t.id == "fx")
-            .unwrap()
+        std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "fx").unwrap())
             .clips
             .push(Clip {
                 id: "fx-1".into(),
@@ -999,10 +984,7 @@ mod tests {
 
         // 2. Now add G1 & T2 GFX clips and verify exact track + keyword routing
         for (tid, cid) in [("g1", "gfx-g1"), ("t2", "title-t2")] {
-            proj.tracks
-                .iter_mut()
-                .find(|t| t.id == tid)
-                .unwrap()
+            std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == tid).unwrap())
                 .clips
                 .push(Clip {
                     id: cid.into(),
@@ -1016,7 +998,7 @@ mod tests {
                         gfx: GfxInstance {
                             asset_id: None,
                             props: json!({}),
-                            inline_html: Some("<div/>".into()),
+                            inline_html: Some("<div/>".to_string().into()),
                             motion_assertions: Vec::new(),
                         },
                     },
@@ -1167,7 +1149,7 @@ mod tests {
             kind: MediaKind::Audio,
             role_hint: "voiceover".to_string(),
             added_at: proj.created_at,
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         proj.media_pool.push(MediaAsset {
             id: "d1".to_string(),
@@ -1176,7 +1158,7 @@ mod tests {
             kind: MediaKind::Document,
             role_hint: "reference".to_string(),
             added_at: proj.created_at,
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         assert!(
             is_programmatic_visuals(&proj),
@@ -1190,7 +1172,7 @@ mod tests {
             kind: MediaKind::Image,
             role_hint: "broll".to_string(),
             added_at: proj.created_at,
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         assert!(
             !is_programmatic_visuals(&proj),
@@ -1205,7 +1187,7 @@ mod tests {
             kind: MediaKind::Video,
             role_hint: "aroll".to_string(),
             added_at: proj.created_at,
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         assert!(
             !is_programmatic_visuals(&proj),

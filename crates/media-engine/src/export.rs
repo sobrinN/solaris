@@ -1773,11 +1773,13 @@ mod tests {
     };
 
     fn track_mut<'a>(project: &'a mut Project, id: &str) -> &'a mut solaris_core_ir::Track {
-        project
-            .tracks
-            .iter_mut()
-            .find(|t| t.id == id)
-            .unwrap_or_else(|| panic!("missing track '{id}'"))
+        std::sync::Arc::make_mut(
+            project
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .unwrap_or_else(|| panic!("missing track '{id}'")),
+        )
     }
 
     fn seeded_project() -> Project {
@@ -1789,7 +1791,7 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/aroll.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         p.media_pool.push(MediaAsset {
             id: "m_voice".into(),
@@ -1798,7 +1800,7 @@ mod tests {
             role_hint: "voice".into(),
             path: "/tmp/voice.wav".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         p.media_pool.push(MediaAsset {
             id: "m_music".into(),
@@ -1807,7 +1809,7 @@ mod tests {
             role_hint: "music".into(),
             path: "/tmp/beat.wav".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
 
         track_mut(&mut p, "v1").clips.push(Clip {
@@ -1914,7 +1916,7 @@ mod tests {
             role_hint: "b_roll".into(),
             path: "/tmp/still.png".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         track_mut(&mut p, "v2").clips.push(Clip {
             id: "c_v2_img".into(),
@@ -2022,7 +2024,7 @@ mod tests {
     #[test]
     fn partitions_ducked_music_and_unducked_sfx_and_respects_a1_mute() {
         let mut p = seeded_project();
-        p.media_pool[0].intelligence.has_audio = true;
+        std::sync::Arc::make_mut(&mut p.media_pool[0].intelligence).has_audio = true;
         p.media_pool.push(MediaAsset {
             id: "m_sfx".into(),
             name: "whoosh.wav".into(),
@@ -2030,7 +2032,7 @@ mod tests {
             role_hint: "sfx".into(),
             path: "/tmp/whoosh.wav".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         track_mut(&mut p, "a2").clips.push(Clip {
             id: "c_sfx".into(),
@@ -2284,12 +2286,12 @@ mod tests {
             role_hint: "a_roll".into(),
             path: src_vid.to_string_lossy().to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 1.0,
                 has_audio: true,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         track_mut(&mut p, "v1").clips.push(Clip {
             id: "c1".into(),
@@ -2339,11 +2341,11 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/v1.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 has_audio: true,
                 duration_sec: 10.0,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         p.media_pool.push(MediaAsset {
             id: "m_v2_sound".into(),
@@ -2352,11 +2354,11 @@ mod tests {
             role_hint: "b_roll".into(),
             path: "/tmp/v2_sound.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 has_audio: true,
                 duration_sec: 3.0,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         p.media_pool.push(MediaAsset {
             id: "m_v2_muted".into(),
@@ -2365,11 +2367,11 @@ mod tests {
             role_hint: "b_roll".into(),
             path: "/tmp/v2_muted.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 has_audio: true,
                 duration_sec: 2.0,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         p.media_pool.push(MediaAsset {
             id: "m_vo".into(),
@@ -2378,7 +2380,7 @@ mod tests {
             role_hint: "voice".into(),
             path: "/tmp/vo.wav".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
 
         // Two V1 clips: 0..4s (no A1 overlap) and 4..8s (overlapped by A1 4..8s)
@@ -2508,7 +2510,7 @@ mod tests {
             role_hint: "voice".into(),
             path: vo_path.to_string_lossy().to_string(),
             added_at: chrono::Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         p.media_pool.push(MediaAsset {
             id: "m_music".into(),
@@ -2517,7 +2519,7 @@ mod tests {
             role_hint: "music".into(),
             path: music_path.to_string_lossy().to_string(),
             added_at: chrono::Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
 
         track_mut(&mut p, "a1").clips.push(Clip {
@@ -2621,7 +2623,7 @@ mod tests {
             role_hint: "a_roll".into(),
             path: v1_path.to_string_lossy().to_string(),
             added_at: Utc::now(),
-            intelligence: intel,
+            intelligence: std::sync::Arc::new(intel),
         });
         track_mut(&mut p, "v1").clips.push(Clip {
             id: "c1".into(),
@@ -2718,7 +2720,7 @@ mod tests {
             role_hint: "a_roll".into(),
             path: v1_path.to_string_lossy().to_string(),
             added_at: Utc::now(),
-            intelligence: intel,
+            intelligence: std::sync::Arc::new(intel),
         });
         track_mut(&mut p, "v1").clips.push(Clip {
             id: "c1".into(),
@@ -2818,10 +2820,10 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/v1.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 has_audio: true,
                 ..Default::default()
-            },
+            }),
         });
         for (id, start, dur, trans) in [
             ("c1", 0.0, 4.0, None),
@@ -2903,10 +2905,10 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/v1.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 has_audio: true,
                 ..Default::default()
-            },
+            }),
         });
         p.media_pool.push(MediaAsset {
             id: "m_img".into(),
@@ -2915,7 +2917,7 @@ mod tests {
             role_hint: "b_roll".into(),
             path: "/tmp/still.png".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         track_mut(&mut p, "v1").clips.push(Clip {
             id: "c1".into(),
@@ -3040,7 +3042,7 @@ mod tests {
             role_hint: "voice".into(),
             path: "/tmp/vo.wav".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         track_mut(&mut p, "a1").clips.push(Clip {
             id: "vo_1".into(),
@@ -3122,12 +3124,12 @@ mod tests {
                 role_hint: "a_roll".into(),
                 path: src_vid.to_string_lossy().to_string(),
                 added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest {
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                     analyzed: true,
                     duration_sec: 10.0,
                     has_audio: true,
                     ..Default::default()
-                },
+                }),
             });
             track_mut(&mut lp, "v1").clips.push(Clip {
                 id: "c1".into(),
@@ -3281,12 +3283,12 @@ mod tests {
                 role_hint: "a_roll".into(),
                 path: src_vid.to_string_lossy().to_string(),
                 added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest {
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                     analyzed: true,
                     duration_sec: 6.0,
                     has_audio: true,
                     ..Default::default()
-                },
+                }),
             });
             track_mut(&mut lp, "v1").clips.push(Clip {
                 id: "c1".into(),
@@ -3404,7 +3406,7 @@ mod tests {
     #[test]
     fn audio_solo_on_b_roll_mutes_voice_aroll_and_music() {
         let mut p = seeded_project();
-        p.media_pool[0].intelligence.has_audio = true;
+        std::sync::Arc::make_mut(&mut p.media_pool[0].intelligence).has_audio = true;
         p.media_pool.push(MediaAsset {
             id: "m_broll".into(),
             name: "broll.mp4".into(),
@@ -3412,10 +3414,10 @@ mod tests {
             role_hint: "b_roll".into(),
             path: "/tmp/broll.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 has_audio: true,
                 ..Default::default()
-            },
+            }),
         });
         track_mut(&mut p, "v2").clips.push(Clip {
             id: "c_broll".into(),
@@ -3540,7 +3542,7 @@ mod tests {
             role_hint: "a_roll".into(),
             path: img_path.to_string_lossy().into_owned(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         for (id, name, path) in [("m_v2", "c2.mp4", &v2_path), ("m_v3", "c3.mp4", &v3_path)] {
             p.media_pool.push(MediaAsset {
@@ -3550,18 +3552,19 @@ mod tests {
                 role_hint: "a_roll".into(),
                 path: path.to_string_lossy().into_owned(),
                 added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest {
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                     has_audio: true,
                     ..Default::default()
-                },
+                }),
             });
         }
 
-        let v1 = p
-            .tracks
-            .iter_mut()
-            .find(|t| t.kind == TrackKind::ARoll)
-            .unwrap();
+        let v1 = std::sync::Arc::make_mut(
+            p.tracks
+                .iter_mut()
+                .find(|t| t.kind == TrackKind::ARoll)
+                .unwrap(),
+        );
         v1.clips.push(Clip {
             id: "c1".into(),
             label: "Still".into(),
@@ -3855,12 +3858,12 @@ mod tests {
             role_hint: "a_roll".into(),
             path: src_vid.to_string_lossy().to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 3.0,
                 has_audio: true,
                 ..Default::default()
-            },
+            }),
         });
         track_mut(&mut p, "v1").clips.push(Clip {
             id: "c1".into(),
@@ -3935,12 +3938,12 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/a.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 10.0,
                 has_audio: false,
                 ..Default::default()
-            },
+            }),
         });
 
         let make_clip = |id: &str, start_sec: f64, trans: bool| Clip {
@@ -4028,12 +4031,12 @@ mod tests {
             role_hint: "b_roll".into(),
             path: "/tmp/a.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 10.0,
                 has_audio: false,
                 ..Default::default()
-            },
+            }),
         });
 
         let v2 = track_mut(&mut p, "v2");
@@ -4130,12 +4133,12 @@ mod tests {
                 role_hint: "a_roll".into(),
                 path: "/tmp/cam.mp4".into(),
                 added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest {
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                     analyzed: true,
                     duration_sec: 4.0,
                     has_audio: true,
                     ..Default::default()
-                },
+                }),
             });
             p.media_pool.push(MediaAsset {
                 id: "a_src".into(),
@@ -4144,12 +4147,12 @@ mod tests {
                 role_hint: "voice".into(),
                 path: "/tmp/vo.wav".into(),
                 added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest {
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                     analyzed: true,
                     duration_sec: 4.0,
                     has_audio: true,
                     ..Default::default()
-                },
+                }),
             });
             {
                 let v1 = track_mut(&mut p, "v1");
@@ -4277,7 +4280,7 @@ mod tests {
             audio: AudioSettings::default(),
             payload: ClipKind::Caption {
                 caption: solaris_core_ir::CaptionBlock {
-                    words,
+                    words: std::sync::Arc::new(words),
                     preset: solaris_core_ir::CaptionPreset::Minimal,
                     font_family: "Sora".into(),
                     highlight_color: "#F7B733".into(),

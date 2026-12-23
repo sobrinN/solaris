@@ -990,7 +990,7 @@ mod tests {
     #[test]
     fn compute_clip_sample_timestamps_samples_only_requested_clips_in_order() {
         let mut proj = Project::new_default("targeted_sample", AspectPreset::Vertical9x16);
-        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         for (id, start) in [("c3", 8.0), ("c1", 0.0), ("c2", 4.0)] {
             g1.clips.push(Clip {
                 id: id.into(),
@@ -1004,7 +1004,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: json!({}),
-                        inline_html: Some("<div/>".into()),
+                        inline_html: Some("<div/>".to_string().into()),
                         motion_assertions: Vec::new(),
                     },
                 },
@@ -1020,7 +1020,7 @@ mod tests {
         assert!((times[0] - 2.72).abs() < 1e-6, "got {}", times[0]);
         assert!((times[1] - 10.72).abs() < 1e-6, "got {}", times[1]);
 
-        let t2 = proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap();
+        let t2 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap());
         t2.clips.push(Clip {
             id: "t2-title".into(),
             label: "t2-title".into(),
@@ -1033,7 +1033,7 @@ mod tests {
                 gfx: GfxInstance {
                     asset_id: None,
                     props: json!({}),
-                    inline_html: Some("<div/>".into()),
+                    inline_html: Some("<div/>".to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -1068,16 +1068,13 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/talk.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 20.0,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
-        proj.tracks
-            .iter_mut()
-            .find(|t| t.id == "v1")
-            .unwrap()
+        std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "v1").unwrap())
             .clips
             .push(Clip {
                 id: "v1-c1".into(),
@@ -1095,10 +1092,7 @@ mod tests {
                 playback_rate: None,
                 speed_ramp: None,
             });
-        proj.tracks
-            .iter_mut()
-            .find(|t| t.id == "g1")
-            .unwrap()
+        std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap())
             .clips
             .push(Clip {
                 id: "g1-card".into(),
@@ -1112,7 +1106,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: json!({}),
-                        inline_html: Some("<div/>".into()),
+                        inline_html: Some("<div/>".to_string().into()),
                         motion_assertions: Vec::new(),
                     },
                 },
@@ -1120,10 +1114,7 @@ mod tests {
                 playback_rate: None,
                 speed_ramp: None,
             });
-        proj.tracks
-            .iter_mut()
-            .find(|t| t.id == "t2")
-            .unwrap()
+        std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap())
             .clips
             .push(Clip {
                 id: "t2-title".into(),
@@ -1137,7 +1128,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: json!({}),
-                        inline_html: Some("<div/>".into()),
+                        inline_html: Some("<div/>".to_string().into()),
                         motion_assertions: Vec::new(),
                     },
                 },
@@ -1192,15 +1183,15 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/clip.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 24.0,
                 // Source cut at 11.0s; with source_in=2.0s & rate=1.5 -> timeline cut at 6.0s inside v1-a
                 scene_cuts: vec![11.0],
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
-        let v1 = proj.tracks.iter_mut().find(|t| t.id == "v1").unwrap();
+        let v1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "v1").unwrap());
         v1.clips.push(Clip {
             id: "v1-a".into(),
             label: "A1".into(),
@@ -1234,7 +1225,7 @@ mod tests {
             speed_ramp: None,
         });
 
-        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         // Floating pill (duration 3.0s < 6.0s) spanning mapped scene cut at 6.0s -> expects seam sample at ~6.15s
         g1.clips.push(Clip {
             id: "g1-pill".into(),
@@ -1248,7 +1239,7 @@ mod tests {
                 gfx: GfxInstance {
                     asset_id: None,
                     props: json!({}),
-                    inline_html: Some("<div class=\"clip\">Pill</div>".into()),
+                    inline_html: Some("<div class=\"clip\">Pill</div>".to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -1270,7 +1261,7 @@ mod tests {
                 gfx: GfxInstance {
                     asset_id: None,
                     props: json!({}),
-                    inline_html: Some("<div class=\"clip\">Border</div>".into()),
+                    inline_html: Some("<div class=\"clip\">Border</div>".to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -1279,7 +1270,7 @@ mod tests {
             speed_ramp: None,
         });
 
-        let t2 = proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap();
+        let t2 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap());
         // Floating title spanning V1 boundary at 10.0s, ending at 10.4s -> seam sample clamped inside 10.35s
         t2.clips.push(Clip {
             id: "t2-title".into(),
@@ -1293,7 +1284,7 @@ mod tests {
                 gfx: GfxInstance {
                     asset_id: None,
                     props: json!({}),
-                    inline_html: Some("<div class=\"clip\">Title</div>".into()),
+                    inline_html: Some("<div class=\"clip\">Title</div>".to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -1370,7 +1361,7 @@ mod tests {
         let png_base64 = BASE64_STANDARD.encode(&png);
 
         let mut proj = Project::new_default("vision_nonblocking", AspectPreset::Vertical9x16);
-        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         for idx in 0..4 {
             g1.clips.push(Clip {
                 id: format!("g1-c{idx}"),
@@ -1384,7 +1375,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: json!({}),
-                        inline_html: Some("<div>Scene</div>".into()),
+                        inline_html: Some("<div>Scene</div>".to_string().into()),
                         motion_assertions: Vec::new(),
                     },
                 },

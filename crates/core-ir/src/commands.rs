@@ -220,7 +220,7 @@ pub struct ProjectDelta {
     pub updated_at: DateTime<Utc>,
     pub activity_entry: OpLogEntry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub updated_tracks: Vec<Track>,
+    pub updated_tracks: Vec<Arc<Track>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upserted_media: Vec<MediaAsset>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

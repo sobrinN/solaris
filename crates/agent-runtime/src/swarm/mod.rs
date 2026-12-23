@@ -2755,7 +2755,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/a.mp4".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 6.0,
                 is_log_footage: true,
@@ -2783,7 +2783,7 @@ mod tests {
                     },
                 ],
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         proj.media_pool.push(MediaAsset {
             id: "m2".to_string(),
@@ -2792,7 +2792,7 @@ mod tests {
             role_hint: "b_roll".to_string(),
             path: "/tmp/b.png".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         proj.media_pool.push(MediaAsset {
             id: "m3".to_string(),
@@ -2801,12 +2801,12 @@ mod tests {
             role_hint: "music".to_string(),
             path: "/tmp/beat.wav".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 12.0,
                 has_audio: true,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
 
         let asset = SavedCodeAsset {
@@ -2907,7 +2907,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/scene.mp4".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 10.0,
                 has_audio: true,
@@ -2928,7 +2928,7 @@ mod tests {
                     },
                 ],
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
 
         let backend = InMemBackend::new(proj, Vec::new());
@@ -3438,12 +3438,12 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/talk.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 12.0,
                 has_audio: true,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         assert!(!has_broll_candidates(&single_aroll));
 
@@ -3455,12 +3455,12 @@ mod tests {
             role_hint: "music".into(),
             path: "/tmp/bg.wav".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 20.0,
                 has_audio: true,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         assert!(!has_broll_candidates(&single_aroll));
 
@@ -3515,7 +3515,7 @@ mod tests {
             role_hint: "still".into(),
             path: "/tmp/diagram.png".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         assert!(has_broll_candidates(&with_image));
 
@@ -3528,7 +3528,7 @@ mod tests {
             role_hint: "b_roll".into(),
             path: "/tmp/broll.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         assert!(has_broll_candidates(&with_second_video));
 

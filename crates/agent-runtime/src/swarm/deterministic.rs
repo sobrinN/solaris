@@ -714,7 +714,7 @@ pub(crate) async fn execute_deterministic_specialist(
                         gfx: GfxInstance {
                             asset_id: None,
                             props: json!({}),
-                            inline_html: Some(html),
+                            inline_html: Some(std::sync::Arc::new(html)),
                             motion_assertions: Vec::new(),
                         },
                     });
@@ -1217,11 +1217,11 @@ mod tests {
                         audio: AudioSettings::default(),
                         payload: ClipKind::Caption {
                             caption: CaptionBlock {
-                                words: vec![CaptionWord {
+                                words: std::sync::Arc::new(vec![CaptionWord {
                                     text: "Existing".to_string(),
                                     start_sec: 0.0,
                                     end_sec: 2.0,
-                                }],
+                                }]),
                                 preset: CaptionPreset::NeonGlow,
                                 font_family: "Sora".to_string(),
                                 highlight_color: "#F7B733".to_string(),
@@ -1276,11 +1276,11 @@ mod tests {
             role_hint: "voiceover".to_string(),
             path: "/tmp/voice.wav".to_string(),
             added_at: vo_proj.created_at,
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 9.0,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         let mut vo_engine = ProjectEngine::new(vo_proj);
         vo_engine
@@ -1529,12 +1529,12 @@ mod tests {
             role_hint: "voiceover".to_string(),
             path: "/tmp/voice.wav".to_string(),
             added_at: proj.created_at,
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 10.0,
                 silences: silences.clone(),
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         proj.media_pool.push(MediaAsset {
             id: "vid-1".to_string(),
@@ -1543,12 +1543,12 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/aroll.mp4".to_string(),
             added_at: proj.created_at,
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 10.0,
                 silences,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         let snapshot = proj.clone();
         let recorder = Arc::new(RecordingDetMockBackend {
@@ -1589,7 +1589,7 @@ mod tests {
                 role_hint: "b_roll".to_string(),
                 path: format!("/tmp/still_{i}.png"),
                 added_at: img_proj.created_at,
-                intelligence: MediaIntelligenceManifest::default(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
             });
         }
         let img_snap = img_proj.clone();

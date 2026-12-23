@@ -133,6 +133,7 @@ fn group_actionable_fixes(
         let Some(html) = gfx
             .inline_html
             .as_deref()
+            .map(String::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
@@ -533,7 +534,7 @@ pub(super) async fn repair_gfx_clips_from_vision(
         let ClipKind::Gfx { mut gfx } = plan.clip.payload.clone() else {
             continue;
         };
-        gfx.inline_html = Some(new_html);
+        gfx.inline_html = Some(std::sync::Arc::new(new_html));
 
         batch_commands.push(TimelineCommand::DeleteClip {
             track_id: plan.track_id.clone(),
@@ -677,7 +678,7 @@ mod tests {
     #[test]
     fn group_actionable_fixes_prioritizes_issues_and_ignores_unknown_clips() {
         let mut proj = Project::new_default("repair_group", AspectPreset::Vertical9x16);
-        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         for (id, start) in [("s1", 0.0), ("s2", 4.0)] {
             g1.clips.push(Clip {
                 id: id.into(),
@@ -693,6 +694,7 @@ mod tests {
                         props: json!({}),
                         inline_html: Some(
                             r#"<div class="clip" data-start="0" data-duration="4">Scene</div>"#
+                                .to_string()
                                 .into(),
                         ),
                         motion_assertions: Vec::new(),
@@ -743,7 +745,7 @@ mod tests {
     #[test]
     fn group_actionable_fixes_collects_gfx_clips_across_g1_and_t2_respecting_locks() {
         let mut proj = Project::new_default("repair_t2", AspectPreset::Vertical9x16);
-        let t2 = proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap();
+        let t2 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap());
         t2.clips.push(Clip {
             id: "t2-title".into(),
             label: "Kinetic Title".into(),
@@ -757,7 +759,9 @@ mod tests {
                     asset_id: None,
                     props: json!({}),
                     inline_html: Some(
-                        r#"<div class="clip" data-start="0" data-duration="3">Title</div>"#.into(),
+                        r#"<div class="clip" data-start="0" data-duration="3">Title</div>"#
+                            .to_string()
+                            .into(),
                     ),
                     motion_assertions: Vec::new(),
                 },
@@ -780,11 +784,8 @@ mod tests {
         assert_eq!(plans[0].clip.id, "t2-title");
 
         // Locking T2 skips T2 repair cleanly
-        proj.tracks
-            .iter_mut()
-            .find(|t| t.id == "t2")
-            .unwrap()
-            .locked = true;
+        std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap()).locked =
+            true;
         assert!(group_actionable_fixes(&proj, &fixes, &HashMap::new()).is_empty());
     }
 
@@ -835,7 +836,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: json!({}),
-                        inline_html: Some(r#"<div class="clip">Hi</div>"#.into()),
+                        inline_html: Some(r#"<div class="clip">Hi</div>"#.to_string().into()),
                         motion_assertions: Vec::new(),
                     },
                 },
@@ -882,7 +883,7 @@ mod tests {
                 gfx: GfxInstance {
                     asset_id: None,
                     props: json!({}),
-                    inline_html: Some(r#"<div>Hi</div>"#.into()),
+                    inline_html: Some(r#"<div>Hi</div>"#.to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },

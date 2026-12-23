@@ -604,18 +604,20 @@ fn build_caption_clips_from_bursts(
             .map(|w| w.word.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let words = chunk
-            .iter()
-            .map(|w| {
-                let ws = w.start_sec.clamp(start_sec, clip_end);
-                let we = w.end_sec.clamp(ws, clip_end);
-                CaptionWord {
-                    text: w.word.clone(),
-                    start_sec: ws,
-                    end_sec: we,
-                }
-            })
-            .collect();
+        let words = std::sync::Arc::new(
+            chunk
+                .iter()
+                .map(|w| {
+                    let ws = w.start_sec.clamp(start_sec, clip_end);
+                    let we = w.end_sec.clamp(ws, clip_end);
+                    CaptionWord {
+                        text: w.word.clone(),
+                        start_sec: ws,
+                        end_sec: we,
+                    }
+                })
+                .collect(),
+        );
         clips.push(Clip {
             id: format!("{id_prefix}-{idx}-{}", uuid::Uuid::new_v4().simple()),
             label,
@@ -2094,6 +2096,7 @@ pub async fn execute_tool(
                 let mut overlay_tracks: Vec<&Track> = proj
                     .tracks
                     .iter()
+                    .map(std::sync::Arc::as_ref)
                     .filter(|t| matches!(t.kind, TrackKind::Gfx | TrackKind::Text))
                     .collect();
                 overlay_tracks.sort_by_key(|t| match t.id.as_str() {
@@ -2159,7 +2162,7 @@ pub async fn execute_tool(
             let mut lint_advisory_warnings = Vec::new();
             if let Some(html) = inline_html {
                 lint_advisory_warnings = validate_gfx_html_for_tool(&html)?;
-                next_gfx.inline_html = Some(html);
+                next_gfx.inline_html = Some(std::sync::Arc::new(html));
             }
             match args.get("props") {
                 None | Some(Value::Null) => {}
@@ -2257,7 +2260,7 @@ pub async fn execute_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                next.words = retime_caption_words(&caption.words, text, clip);
+                next.words = std::sync::Arc::new(retime_caption_words(&caption.words, text, clip));
             }
             let preset = parse_optional_enum::<CaptionPreset>(&args, "preset")?;
             let font_arg = optional_non_empty_str(&args, "font_family")?;
@@ -2336,7 +2339,7 @@ pub async fn execute_tool(
                         gfx: GfxInstance {
                             asset_id,
                             props,
-                            inline_html,
+                            inline_html: inline_html.map(std::sync::Arc::new),
                             motion_assertions,
                         },
                     },
@@ -3243,12 +3246,12 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/talk.mp4".to_string(),
             added_at: proj.created_at,
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 4.0,
                 waveform_peaks: vec![0.1, 0.5, 0.8, 0.3],
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         let backend = TestBackendAdapter(ExecMockBackend {
             engine: RwLock::new(ProjectEngine::new(proj)),
@@ -3305,7 +3308,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/p1.mp4".to_string(),
             added_at: proj.created_at,
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 3.0,
                 transcript: vec![TranscriptWord {
@@ -3314,7 +3317,7 @@ mod tests {
                     end_sec: 0.6,
                 }],
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         proj.media_pool.push(MediaAsset {
             id: "m2".to_string(),
@@ -3323,7 +3326,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/p2.mp4".to_string(),
             added_at: proj.created_at,
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 3.0,
                 transcript: vec![TranscriptWord {
@@ -3332,7 +3335,7 @@ mod tests {
                     end_sec: 0.8,
                 }],
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
 
         let mut engine = ProjectEngine::new(proj);
@@ -3537,7 +3540,7 @@ mod tests {
             for clip in &t1.clips {
                 let clip_end = clip.start_sec + clip.duration_sec;
                 if let ClipKind::Caption { caption } = &clip.payload {
-                    for w in &caption.words {
+                    for w in caption.words.iter() {
                         assert!(
                             w.start_sec >= clip.start_sec - 1e-9 && w.end_sec <= clip_end + 1e-9,
                             "word {:?} [{}, {}] escaped clip [{}, {}]",
@@ -3770,7 +3773,7 @@ mod tests {
             audio: AudioSettings::default(),
             payload: ClipKind::Caption {
                 caption: CaptionBlock {
-                    words: Vec::new(),
+                    words: std::sync::Arc::new(Vec::new()),
                     preset: CaptionPreset::Minimal,
                     font_family: "Sora".to_string(),
                     highlight_color: "#F7B733".to_string(),
@@ -3857,7 +3860,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: json!({ "title": "Old", "theme": { "bg": "#080404", "ink": "#F7F5EF" } }),
-                        inline_html: Some(original_html.into()),
+                        inline_html: Some(original_html.to_string().into()),
                         motion_assertions: Vec::new(),
                     },
                 },
@@ -3974,7 +3977,7 @@ mod tests {
             audio: AudioSettings::default(),
             payload: ClipKind::Caption {
                 caption: CaptionBlock {
-                    words: vec![
+                    words: std::sync::Arc::new(vec![
                         CaptionWord {
                             text: "Hello".into(),
                             start_sec: 1.0,
@@ -3985,7 +3988,7 @@ mod tests {
                             start_sec: 1.7,
                             end_sec: 2.8,
                         },
-                    ],
+                    ]),
                     preset: CaptionPreset::Minimal,
                     font_family: "Sora".into(),
                     highlight_color: "#F7B733".into(),
@@ -4117,7 +4120,9 @@ mod tests {
                                 asset_id: None,
                                 props: json!({}),
                                 inline_html: Some(
-                                    "<div data-start='0' data-duration='2'>Ok</div>".into(),
+                                    "<div data-start='0' data-duration='2'>Ok</div>"
+                                        .to_string()
+                                        .into(),
                                 ),
                                 motion_assertions: Vec::new(),
                             },
@@ -4287,7 +4292,8 @@ mod tests {
     async fn timeline_inspect_clip_reports_lock_and_overlaps() {
         let mut project = Project::new_default("inspect_clip_test", AspectPreset::Vertical9x16);
         let pid = project.id.clone();
-        let g1 = project.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 =
+            std::sync::Arc::make_mut(project.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         g1.locked = true;
         g1.clips.push(Clip {
             id: "c1".into(),
@@ -4299,7 +4305,7 @@ mod tests {
                 gfx: GfxInstance {
                     asset_id: None,
                     props: json!({}),
-                    inline_html: Some("<div>1</div>".into()),
+                    inline_html: Some("<div>1</div>".to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -4322,7 +4328,7 @@ mod tests {
                 gfx: GfxInstance {
                     asset_id: None,
                     props: json!({}),
-                    inline_html: Some("<div>2</div>".into()),
+                    inline_html: Some("<div>2</div>".to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -4380,7 +4386,7 @@ mod tests {
             kind: MediaKind::Image,
             role_hint: String::new(),
             added_at: chrono::Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
 
         let backend = TestBackendAdapter(ExecMockBackend {
@@ -4619,7 +4625,7 @@ mod tests {
             kind: MediaKind::Image,
             role_hint: String::new(),
             added_at: chrono::Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
 
         let mut brand = BrandPlaybook::solaris_default();
@@ -4774,7 +4780,7 @@ mod tests {
             kind: MediaKind::Image,
             role_hint: String::new(),
             added_at: chrono::Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
 
         let backend = TestBackendAdapter(FullFrameBackend {
@@ -5208,7 +5214,7 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/talk.mp4".into(),
             added_at: project.created_at,
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 4.0,
                 has_audio: true,
@@ -5225,7 +5231,7 @@ mod tests {
                     },
                 ],
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         let mut engine = ProjectEngine::new(project);
         let meta = CommandMeta::default();
@@ -5409,7 +5415,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: json!({}),
-                        inline_html: Some(r#"<div class="clip">Pill</div>"#.into()),
+                        inline_html: Some(r#"<div class="clip">Pill</div>"#.to_string().into()),
                         motion_assertions: Vec::new(),
                     },
                 },
@@ -5523,7 +5529,9 @@ mod tests {
                         gfx: GfxInstance {
                             asset_id: None,
                             props: json!({}),
-                            inline_html: Some(format!(r#"<div class="clip">Scene {idx}</div>"#)),
+                            inline_html: Some(std::sync::Arc::new(format!(
+                                r#"<div class="clip">Scene {idx}</div>"#
+                            ))),
                             motion_assertions: Vec::new(),
                         },
                     },
@@ -5721,7 +5729,7 @@ mod tests {
         let mut proj = Project::new_default("script_batch", AspectPreset::Vertical9x16);
         let pid = proj.id.clone();
         // Seed an existing caption clip on T1
-        let t1 = proj.tracks.iter_mut().find(|t| t.id == "t1").unwrap();
+        let t1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "t1").unwrap());
         t1.clips.push(Clip {
             id: "old-cap-1".to_string(),
             label: "Old".to_string(),
@@ -5732,7 +5740,7 @@ mod tests {
             audio: AudioSettings::default(),
             payload: ClipKind::Caption {
                 caption: CaptionBlock {
-                    words: Vec::new(),
+                    words: std::sync::Arc::new(Vec::new()),
                     preset: CaptionPreset::NeonGlow,
                     font_family: "Inter".to_string(),
                     highlight_color: "#F7B733".to_string(),
@@ -5792,7 +5800,7 @@ mod tests {
             fade_in_sec: 0.25,
             ..AudioSettings::default()
         };
-        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         g1.clips.push(Clip {
             id: "gfx-meta-1".to_string(),
             label: "Card".to_string(),
@@ -5808,7 +5816,9 @@ mod tests {
                 gfx: GfxInstance {
                     asset_id: None,
                     props: json!({ "title": "Before" }),
-                    inline_html: Some(r#"<div id="card">Before</div>"#.to_string()),
+                    inline_html: Some(std::sync::Arc::new(
+                        r#"<div id="card">Before</div>"#.to_string(),
+                    )),
                     motion_assertions: Vec::new(),
                 },
             },

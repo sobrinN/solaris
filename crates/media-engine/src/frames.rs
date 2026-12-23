@@ -1970,11 +1970,13 @@ mod tests {
     use solaris_core_ir::SmartReframeBox;
 
     fn track_mut<'a>(project: &'a mut Project, id: &str) -> &'a mut solaris_core_ir::Track {
-        project
-            .tracks
-            .iter_mut()
-            .find(|t| t.id == id)
-            .unwrap_or_else(|| panic!("missing track '{id}'"))
+        std::sync::Arc::make_mut(
+            project
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .unwrap_or_else(|| panic!("missing track '{id}'")),
+        )
     }
 
     #[test]
@@ -2365,7 +2367,7 @@ mod tests {
     fn cut_seam_and_beat_planners_produce_clamped_offsets_around_boundaries() {
         use solaris_core_ir::{AspectPreset, AudioSettings, Clip, ClipKind, GfxInstance};
         let mut proj = Project::new_default("planner_test", AspectPreset::Vertical9x16);
-        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         for (id, start, dur) in [("s1", 0.0, 2.5), ("s2", 2.5, 3.0), ("s3", 5.5, 2.5)] {
             g1.clips.push(Clip {
                 id: id.into(),
@@ -2379,7 +2381,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: serde_json::json!({}),
-                        inline_html: Some("<div/>".into()),
+                        inline_html: Some(std::sync::Arc::new("<div/>".to_string())),
                         motion_assertions: Vec::new(),
                     },
                 },
@@ -2478,7 +2480,7 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/v1.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         p.media_pool.push(MediaAsset {
             id: "m_v2".into(),
@@ -2487,7 +2489,7 @@ mod tests {
             role_hint: "b_roll".into(),
             path: "/tmp/v2.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         p.media_pool.push(MediaAsset {
             id: "m_img".into(),
@@ -2496,7 +2498,7 @@ mod tests {
             role_hint: "b_roll".into(),
             path: "/tmp/img.png".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
 
         // V1 clip: start=1.0, dur=4.0, src_in=3.0, rate=2.0 -> at t=2.5, local_t = 3.0 + 1.5*2.0 = 6.0
@@ -2795,7 +2797,7 @@ mod tests {
                 role_hint: "a_roll".into(),
                 path: "/tmp/clip.mp4".into(),
                 added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest::default(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
             });
             track_mut(&mut project, "v1").clips.push(Clip {
                 id: "c1".into(),
@@ -2861,7 +2863,7 @@ mod tests {
             .iter_mut()
             .find(|t| !matches!(t.kind, TrackKind::ARoll | TrackKind::BRoll))
         {
-            music.solo = true;
+            std::sync::Arc::make_mut(music).solo = true;
         }
         assert!(!has_any_visual_solo(&project));
 
@@ -2883,11 +2885,11 @@ mod tests {
                 role_hint: "a_roll".into(),
                 path: path.into(),
                 added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest {
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                     analyzed: true,
                     duration_sec: 5.0,
                     ..Default::default()
-                },
+                }),
             });
         }
         let v1 = track_mut(&mut project, "v1");

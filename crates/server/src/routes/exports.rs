@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -280,7 +281,17 @@ pub async fn enqueue_export_job(
         if track.muted {
             continue;
         }
-        for clip in &mut track.clips {
+        let has_clip_lut = track.clips.iter().any(|clip| {
+            matches!(
+                &clip.payload,
+                ClipKind::Grade { grade }
+                    if grade.lut_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+            )
+        });
+        if !has_clip_lut {
+            continue;
+        }
+        for clip in &mut Arc::make_mut(track).clips {
             if let ClipKind::Grade { grade } = &mut clip.payload
                 && let Some(raw_clip_lut) = grade.lut_path.clone().filter(|s| !s.trim().is_empty())
             {
