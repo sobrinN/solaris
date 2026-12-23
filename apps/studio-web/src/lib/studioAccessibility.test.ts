@@ -7,12 +7,20 @@ import {
   COLOR_WHEEL_MAX,
   COLOR_WHEEL_MIN,
   clampRgbChannel,
+  formatAssetNotesAriaLabel,
+  formatBrandFontRoleAriaLabel,
   formatColorWheelAnnouncement,
   formatColorWheelValueText,
+  formatCopyActionAriaLabel,
   formatDiagnosticLogsAriaLabel,
   formatGfxOverlayTitle,
   formatLoudnessMeterText,
+  formatMediaCaptionsAriaLabel,
+  formatMediaInspectAriaLabel,
+  formatMediaTimelineAriaLabel,
+  formatMediaTranscribeAriaLabel,
   formatProgramStageAriaLabel,
+  formatSectionResetAriaLabel,
   formatSourceMediaAriaLabel,
   formatVectorscopeAriaLabel,
   formatWaveformAriaLabel,
@@ -216,6 +224,82 @@ describe("accessible label formatters", () => {
     for (const count of [1, 2, 15]) {
       const label = formatDiagnosticLogsAriaLabel(count);
       assert.match(label, new RegExp(`Logs,\\s*${count}\\b`));
+    }
+  });
+
+  it("formats contextual action and input labels with safe fallbacks and WCAG 2.5.3 visible prefixes", () => {
+    // MCP Copy / Copied buttons
+    assert.equal(
+      formatCopyActionAriaLabel(false, "Streamable HTTP Endpoint"),
+      "Copy Streamable HTTP Endpoint",
+    );
+    assert.equal(
+      formatCopyActionAriaLabel(true, "Streamable HTTP Endpoint"),
+      "Copied Streamable HTTP Endpoint",
+    );
+    assert.equal(formatCopyActionAriaLabel(false, "   "), "Copy");
+    assert.equal(formatCopyActionAriaLabel(true, undefined), "Copied");
+
+    // Brand Playbook Asset Notes & font role buttons
+    assert.equal(
+      formatAssetNotesAriaLabel("hero-cut.mp4"),
+      "Asset Notes for hero-cut.mp4",
+    );
+    assert.equal(formatAssetNotesAriaLabel("  "), "Asset Notes");
+    assert.equal(formatAssetNotesAriaLabel(null), "Asset Notes");
+    assert.equal(formatBrandFontRoleAriaLabel("Display", "Sora"), "Display font: Sora");
+    assert.equal(formatBrandFontRoleAriaLabel("Body", "Inter"), "Body font: Inter");
+    assert.equal(formatBrandFontRoleAriaLabel("Display", ""), "Display font");
+    assert.equal(formatBrandFontRoleAriaLabel("Body", undefined), "Body font");
+
+    // MediaBinPanel per-asset action buttons
+    assert.equal(formatMediaInspectAriaLabel("hero.mp4"), "Inspect hero.mp4");
+    assert.equal(formatMediaInspectAriaLabel("   "), "Inspect");
+    assert.equal(formatMediaTimelineAriaLabel("hero.mp4"), "Timeline: add hero.mp4");
+    assert.equal(formatMediaTimelineAriaLabel(undefined), "Timeline");
+    assert.equal(formatMediaTranscribeAriaLabel(0, "hero.mp4"), "Transcribe hero.mp4");
+    assert.equal(formatMediaTranscribeAriaLabel(42, "hero.mp4"), "42w transcript for hero.mp4");
+    assert.equal(formatMediaTranscribeAriaLabel(42, ""), "42w transcript");
+    assert.equal(formatMediaTranscribeAriaLabel(0, "  "), "Transcribe");
+    assert.equal(formatMediaTranscribeAriaLabel(-3, "hero.mp4"), "Transcribe hero.mp4");
+    assert.equal(formatMediaTranscribeAriaLabel(1.5, "hero.mp4"), "Transcribe hero.mp4");
+    assert.equal(formatMediaTranscribeAriaLabel(Number.NaN, "hero.mp4"), "Transcribe hero.mp4");
+    assert.equal(formatMediaCaptionsAriaLabel("hero.mp4"), "Captions for hero.mp4");
+    assert.equal(formatMediaCaptionsAriaLabel(null), "Captions");
+
+    // InspectorPanel section Reset buttons
+    assert.equal(
+      formatSectionResetAriaLabel("Transform", "Intro Shot"),
+      "Reset Transform for Intro Shot",
+    );
+    assert.equal(formatSectionResetAriaLabel("Transform", "  "), "Reset Transform");
+    assert.equal(formatSectionResetAriaLabel("Speed & Ramp"), "Reset Speed & Ramp");
+    assert.equal(formatSectionResetAriaLabel("Master Wheels"), "Reset Master Wheels");
+    assert.equal(formatSectionResetAriaLabel("   ", "Clip A"), "Reset Clip A");
+    assert.equal(formatSectionResetAriaLabel("   "), "Reset");
+
+    // WCAG 2.5.3 Label in Name: every formatted label starts with its exact visible label prefix
+    const prefixChecks: Array<[string, string]> = [
+      ["Copy", formatCopyActionAriaLabel(false, "Install Skills (Antigravity)")],
+      ["Copied", formatCopyActionAriaLabel(true, "Install Skills (Codex / Claude)")],
+      ["Asset Notes", formatAssetNotesAriaLabel("brand-ref.png")],
+      ["Display", formatBrandFontRoleAriaLabel("Display", "Sora")],
+      ["Body", formatBrandFontRoleAriaLabel("Body", "Inter")],
+      ["Inspect", formatMediaInspectAriaLabel("clip.mp4")],
+      ["Timeline", formatMediaTimelineAriaLabel("clip.mp4")],
+      ["Transcribe", formatMediaTranscribeAriaLabel(0, "clip.mp4")],
+      ["18w", formatMediaTranscribeAriaLabel(18, "clip.mp4")],
+      ["Captions", formatMediaCaptionsAriaLabel("clip.mp4")],
+      ["Reset", formatSectionResetAriaLabel("Transform", "Hero")],
+      ["Reset", formatSectionResetAriaLabel("Speed & Ramp")],
+      ["Reset", formatSectionResetAriaLabel("Master Wheels")],
+    ];
+    for (const [visibleLabel, ariaLabel] of prefixChecks) {
+      assert.equal(
+        ariaLabel.startsWith(visibleLabel),
+        true,
+        `Expected "${ariaLabel}" to start with visible label "${visibleLabel}" (WCAG 2.5.3)`,
+      );
     }
   });
 });
@@ -672,5 +756,74 @@ describe("semantic border tokens and WCAG 2.2 SC 1.4.11 non-text contrast", () =
         `Expected ${hoverToken} luminance (${hoverLum.toFixed(4)}) > ${restingToken} luminance (${restingLum.toFixed(4)})`,
       );
     }
+  });
+});
+
+describe("contextual aria-label static naming guard (WCAG 2.4.6, 2.5.3, 4.1.2)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+  it("forbids bare repeated Copy, Reset, Inspect, Timeline, Captions, Display, and Body buttons without aria-label or aria-labelledby", () => {
+    const componentsRoot = path.join(srcRoot, "components");
+    const interactiveButtonTags = [
+      "button",
+      "CompactIconButton",
+      "CompactTabButton",
+      "SolarButton",
+      "SolarToggleButton",
+    ] as const;
+    const trackedLabels = [
+      "Copy",
+      "Reset",
+      "Inspect",
+      "Timeline",
+      "Captions",
+      "Display",
+      "Body",
+    ] as const;
+    const trackedLabelSet = new Set<string>(trackedLabels);
+    const trackedLiteralRe = new RegExp(`["'\`](${trackedLabels.join("|")})["'\`]`);
+    const ariaNameAttrRe = /\baria-(?:label|labelledby)\s*=/;
+
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(componentsRoot)) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const relPath = path.relative(srcRoot, filePath);
+      const source = fs.readFileSync(filePath, "utf8");
+      for (const { tag, startIdx, raw } of extractJsxOpeningTags(source, interactiveButtonTags)) {
+        if (raw.endsWith("/>")) continue;
+        const bodyStart = startIdx + raw.length;
+        const closeIdx = source.indexOf(`</${tag}>`, bodyStart);
+        if (closeIdx === -1) continue;
+
+        const inner = source.slice(bodyStart, closeIdx);
+        const visibleText = inner
+          .replace(/<[^>]+>/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+
+        let matchedLabel: string | null = null;
+        if (trackedLabelSet.has(visibleText)) {
+          matchedLabel = visibleText;
+        } else {
+          const literalMatch = visibleText.match(trackedLiteralRe);
+          if (literalMatch) {
+            matchedLabel = literalMatch[1];
+          }
+        }
+
+        if (matchedLabel && !ariaNameAttrRe.test(raw)) {
+          const lineNo = source.slice(0, startIdx).split(/\r?\n/).length;
+          violations.push(
+            `${relPath}:${lineNo}: <${tag}> renders bare "${matchedLabel}" without aria-label or aria-labelledby`,
+          );
+        }
+      }
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Found repeated action buttons without contextual aria-label or aria-labelledby:\n${violations.join("\n")}`,
+    );
   });
 });

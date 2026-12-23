@@ -208,3 +208,71 @@ export function formatDiagnosticLogsAriaLabel(errorCount: number): string {
     ? "Diagnostic Logs, 1 error"
     : `Diagnostic Logs, ${count} errors`;
 }
+
+export function formatCopyActionAriaLabel(
+  copied: boolean,
+  target?: string | null,
+): string {
+  const verb = copied ? "Copied" : "Copy";
+  const trimmed = target?.trim();
+  return trimmed ? `${verb} ${trimmed}` : verb;
+}
+
+export function formatAssetNotesAriaLabel(assetName?: string | null): string {
+  const trimmed = assetName?.trim();
+  return trimmed ? `Asset Notes for ${trimmed}` : "Asset Notes";
+}
+
+export function formatBrandFontRoleAriaLabel(
+  role: "Display" | "Body",
+  family?: string | null,
+): string {
+  const trimmed = family?.trim();
+  return trimmed ? `${role} font: ${trimmed}` : `${role} font`;
+}
+
+export function formatMediaInspectAriaLabel(mediaName?: string | null): string {
+  const trimmed = mediaName?.trim();
+  return trimmed ? `Inspect ${trimmed}` : "Inspect";
+}
+
+export function formatMediaTimelineAriaLabel(mediaName?: string | null): string {
+  const trimmed = mediaName?.trim();
+  return trimmed ? `Timeline: add ${trimmed}` : "Timeline";
+}
+
+export function formatMediaTranscribeAriaLabel(
+  wordCount: number,
+  mediaName?: string | null,
+): string {
+  const count =
+    Number.isFinite(wordCount) && Number.isInteger(wordCount) && wordCount > 0
+      ? wordCount
+      : 0;
+  const trimmed = mediaName?.trim();
+  if (count > 0) {
+    return trimmed
+      ? `${count}w transcript for ${trimmed}`
+      : `${count}w transcript`;
+  }
+  return trimmed ? `Transcribe ${trimmed}` : "Transcribe";
+}
+
+export function formatMediaCaptionsAriaLabel(mediaName?: string | null): string {
+  const trimmed = mediaName?.trim();
+  return trimmed ? `Captions for ${trimmed}` : "Captions";
+}
+
+export function formatSectionResetAriaLabel(
+  section: string,
+  subject?: string | null,
+): string {
+  const trimmedSection = section.trim();
+  const trimmedSubject = subject?.trim();
+  if (!trimmedSection) {
+    return trimmedSubject ? `Reset ${trimmedSubject}` : "Reset";
+  }
+  return trimmedSubject
+    ? `Reset ${trimmedSection} for ${trimmedSubject}`
+    : `Reset ${trimmedSection}`;
+}
