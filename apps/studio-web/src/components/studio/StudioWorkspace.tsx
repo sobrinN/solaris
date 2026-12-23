@@ -2571,6 +2571,10 @@ export function StudioWorkspace({
                 targetTracks={targetTracks}
                 onTargetTrackChange={handleTargetTrackChange}
                 onInsertRange={handleInsertSourceRange}
+                onTranscribe={handleTranscribeMedia}
+                isTranscribing={
+                  selectedMedia ? transcribingMediaIds.has(selectedMedia.id) : false
+                }
               />
             </div>
           )}

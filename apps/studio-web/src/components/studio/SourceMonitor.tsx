@@ -1,6 +1,12 @@
-import { useEffect, useRef, useState } from "react";
-import { Music, Plus } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { ChevronDown, LoaderCircle, Music, Plus, Sparkles } from "lucide-react";
 import type { MediaAsset, Track } from "@solaris/engine-client";
+import {
+  buildWebVttFromCues,
+  findActiveCueIndex,
+  formatCueTimestamp,
+  groupTranscriptWordsToCues,
+} from "../../lib/sourceTranscript";
 import { formatSourceMediaAriaLabel } from "../../lib/studioAccessibility";
 import {
   DEFAULT_TARGET_TRACKS,
@@ -33,6 +39,8 @@ interface SourceMonitorProps {
     duration: number,
     targetTrackId?: string,
   ) => void;
+  onTranscribe?: (mediaId: string) => void | Promise<void>;
+  isTranscribing?: boolean;
 }
 
 /**
@@ -49,12 +57,42 @@ export function SourceMonitor({
   targetTracks = DEFAULT_TARGET_TRACKS,
   onTargetTrackChange,
   onInsertRange,
+  onTranscribe,
+  isTranscribing = false,
 }: SourceMonitorProps) {
   const [inSec, setInSec] = useState(0);
   const [outSec, setOutSec] = useState<number | null>(null);
   const [loadedDurationSec, setLoadedDurationSec] = useState<number | null>(null);
   const [loadedAspect, setLoadedAspect] = useState<number | null>(null);
+  const [currentTimeSec, setCurrentTimeSec] = useState(0);
+  const [transcriptOpen, setTranscriptOpen] = useState(true);
+  const [vttUrl, setVttUrl] = useState<string | null>(null);
   const mediaElRef = useRef<HTMLMediaElement | null>(null);
+  const transcriptBodyId = useId();
+
+  const transcriptWords = media?.intelligence.transcript;
+  const cues = useMemo(
+    () => (transcriptWords && transcriptWords.length > 0 ? groupTranscriptWordsToCues(transcriptWords) : []),
+    [transcriptWords],
+  );
+  const vttContent = useMemo(() => buildWebVttFromCues(cues), [cues]);
+  const activeCueIndex = useMemo(
+    () => findActiveCueIndex(cues, currentTimeSec),
+    [cues, currentTimeSec],
+  );
+
+  useEffect(() => {
+    if (media?.kind !== "video" || !vttContent) {
+      setVttUrl(null);
+      return;
+    }
+    const blob = new Blob([vttContent], { type: "text/vtt" });
+    const objectUrl = URL.createObjectURL(blob);
+    setVttUrl(objectUrl);
+    return () => {
+      URL.revokeObjectURL(objectUrl);
+    };
+  }, [media?.kind, vttContent]);
 
   useEffect(() => {
     return () => {
@@ -124,7 +162,19 @@ export function SourceMonitor({
     setOutSec(clamped);
   };
 
+  const handleSeekToCue = (startSec: number) => {
+    const el = mediaElRef.current;
+    if (el) {
+      el.currentTime = startSec;
+    }
+    setCurrentTimeSec(startSec);
+  };
+
   const mediaGroup = getMediaTargetGroup(media?.kind);
+  const showTranscriptPanel = media?.kind === "audio" || media?.kind === "video";
+  const isSilentVideo =
+    media?.kind === "video" && media.intelligence.has_audio === false;
+  const wordCount = transcriptWords?.length ?? 0;
 
   const handleInsert = () => {
     if (!media) return;
@@ -161,9 +211,25 @@ export function SourceMonitor({
                 setLoadedAspect(el.videoWidth / el.videoHeight);
               }
             }}
+            onTimeUpdate={(e) => {
+              setCurrentTimeSec(e.currentTarget.currentTime);
+            }}
+            onSeeked={(e) => {
+              setCurrentTimeSec(e.currentTarget.currentTime);
+            }}
             className="h-full w-full object-contain"
             controls
-          />
+          >
+            {vttUrl && (
+              <track
+                kind="captions"
+                src={vttUrl}
+                srcLang="en"
+                label="Captions"
+                default
+              />
+            )}
+          </video>
         ) : media?.kind === "image" && streamUrl ? (
           <img
             src={streamUrl}
@@ -193,6 +259,12 @@ export function SourceMonitor({
                     setLoadedDurationSec(el.duration);
                   }
                 }}
+                onTimeUpdate={(e) => {
+                  setCurrentTimeSec(e.currentTarget.currentTime);
+                }}
+                onSeeked={(e) => {
+                  setCurrentTimeSec(e.currentTarget.currentTime);
+                }}
                 controls
                 className="h-8 w-full max-w-[260px]"
               />
@@ -216,6 +288,102 @@ export function SourceMonitor({
           </div>
         )}
       </div>
+
+      {showTranscriptPanel && media && (
+        <section
+          aria-label="Clip transcript"
+          className="shrink-0 overflow-hidden rounded-lg border border-areia/12 bg-carbono/60"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-areia/[0.08] bg-carbono/90 px-2.5 py-1.5">
+            <button
+              type="button"
+              aria-expanded={transcriptOpen}
+              aria-controls={transcriptBodyId}
+              onClick={() => setTranscriptOpen((open) => !open)}
+              className="flex items-center gap-1.5 rounded text-caption font-medium text-areia transition-colors hover:text-amarelo-ideias motion-reduce:transition-none"
+            >
+              <ChevronDown
+                aria-hidden="true"
+                className={`h-3 w-3 text-text-muted transition-transform motion-reduce:transition-none ${
+                  transcriptOpen ? "rotate-0" : "-rotate-90"
+                }`}
+              />
+              <span>Transcript</span>
+            </button>
+            <span className="text-2xs text-text-muted tabular-nums">
+              {cues.length > 0
+                ? `${wordCount} ${wordCount === 1 ? "word" : "words"} · Click cue to seek`
+                : isSilentVideo
+                  ? "No audio track"
+                  : "Not transcribed"}
+            </span>
+          </div>
+
+          {transcriptOpen && (
+            <div id={transcriptBodyId}>
+              {cues.length > 0 ? (
+                <div className="max-h-28 overflow-y-auto divide-y divide-areia/[0.06]">
+                  {cues.map((cue, index) => {
+                    const isActive = index === activeCueIndex;
+                    return (
+                      <button
+                        key={cue.id}
+                        type="button"
+                        aria-current={isActive ? "true" : undefined}
+                        onClick={() => handleSeekToCue(cue.startSec)}
+                        className={`flex w-full items-start gap-3 border-l-2 px-2.5 py-1.5 text-left transition-colors motion-reduce:transition-none ${
+                          isActive
+                            ? "border-amarelo-ideias bg-amarelo-ideias/10 hover:bg-amarelo-ideias/15"
+                            : "border-transparent hover:bg-void/60"
+                        }`}
+                      >
+                        <span
+                          className={`shrink-0 text-caption tabular-nums ${
+                            isActive ? "text-amarelo-ideias" : "text-text-muted"
+                          }`}
+                        >
+                          {formatCueTimestamp(cue.startSec)}
+                        </span>
+                        <span
+                          className={`text-caption leading-snug ${
+                            isActive ? "text-areia" : "text-areia/80"
+                          }`}
+                        >
+                          {cue.text}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : isSilentVideo ? (
+                <p className="px-2.5 py-2 text-2xs text-text-muted">
+                  This video clip has no audio track.
+                </p>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2">
+                  <p className="text-2xs text-text-muted">
+                    No transcript available for this clip yet.
+                  </p>
+                  {onTranscribe && (
+                    <SolarButton
+                      onClick={() => void onTranscribe(media.id)}
+                      disabled={isTranscribing}
+                      className="flex h-6 items-center gap-1 rounded-full bg-laranja-criacao/15 px-2.5 text-2xs font-medium text-areia hover:border-laranja-criacao hover:bg-laranja-criacao/25 disabled:opacity-60"
+                    >
+                      {isTranscribing ? (
+                        <LoaderCircle className="h-3 w-3 animate-spin text-amarelo-ideias" />
+                      ) : (
+                        <Sparkles className="h-3 w-3 text-amarelo-ideias" />
+                      )}
+                      <span>{isTranscribing ? "Transcribing…" : "Transcribe clip"}</span>
+                    </SolarButton>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {media && media.kind !== "document" && (
         <div className="flex flex-wrap items-center justify-between gap-1.5 text-2xs">
