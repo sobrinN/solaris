@@ -110,14 +110,14 @@ struct PersistedAgentCredentials {
 #[derive(Clone)]
 pub struct MediaTicketEntry {
     pub expires_at: DateTime<Utc>,
-    pub session_id: Option<String>,
+    pub session_id_digest: Option<[u8; 32]>,
 }
 
 #[derive(Clone)]
 pub struct GfxSandboxTokenEntry {
     pub sandbox_id: String,
     pub expires_at: DateTime<Utc>,
-    pub session_id: Option<String>,
+    pub session_id_digest: Option<[u8; 32]>,
 }
 
 #[derive(Clone)]
@@ -453,9 +453,9 @@ pub struct AppStateInner {
     pub swarm_cancels: RwLock<HashMap<String, CancellationToken>>,
     pub background_tasks: std::sync::Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>,
     pub bg_task_seq: AtomicU64,
-    pub media_tickets: RwLock<HashMap<String, MediaTicketEntry>>,
-    pub gfx_sandbox_tokens: RwLock<HashMap<String, GfxSandboxTokenEntry>>,
-    pub sessions: RwLock<HashMap<String, DateTime<Utc>>>,
+    pub media_tickets: RwLock<HashMap<[u8; 32], MediaTicketEntry>>,
+    pub gfx_sandbox_tokens: RwLock<HashMap<[u8; 32], GfxSandboxTokenEntry>>,
+    pub sessions: RwLock<HashMap<[u8; 32], DateTime<Utc>>>,
     pub gfx_sandboxes: RwLock<VecDeque<(String, String)>>,
     pub logs: std::sync::RwLock<VecDeque<LogEntry>>,
     pub project_persist_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<ProjectPersistState>>>>,
@@ -2499,6 +2499,11 @@ impl AppState {
     ) -> (String, u64) {
         let now = Utc::now();
         let token = generate_opaque_token();
+        let digest = token_digest(&token);
+        let session_id_digest = session_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(token_digest);
         let expires_at = now + Duration::seconds(GFX_SANDBOX_TOKEN_TTL_SECS as i64);
         let mut guard = self.inner.gfx_sandbox_tokens.write().await;
         guard.retain(|_, entry| entry.expires_at > now);
@@ -2506,7 +2511,7 @@ impl AppState {
             if let Some(oldest) = guard
                 .iter()
                 .min_by_key(|(_, entry)| entry.expires_at)
-                .map(|(k, _)| k.clone())
+                .map(|(k, _)| *k)
             {
                 guard.remove(&oldest);
             } else {
@@ -2514,11 +2519,11 @@ impl AppState {
             }
         }
         guard.insert(
-            token.clone(),
+            digest,
             GfxSandboxTokenEntry {
                 sandbox_id: sandbox_id.to_string(),
                 expires_at,
-                session_id,
+                session_id_digest,
             },
         );
         (token, GFX_SANDBOX_TOKEN_TTL_SECS)
@@ -2528,23 +2533,22 @@ impl AppState {
         if sandbox_id.is_empty() || candidate.is_empty() {
             return false;
         }
+        let digest = token_digest(candidate);
         let now = Utc::now();
         let guard = self.inner.gfx_sandbox_tokens.read().await;
-        let mut matched = false;
-        for (token, entry) in guard.iter() {
-            if entry.expires_at > now
-                && entry.sandbox_id == sandbox_id
-                && constant_time_eq(token.as_bytes(), candidate.as_bytes())
-            {
-                matched = true;
-            }
-        }
-        matched
+        guard
+            .get(&digest)
+            .is_some_and(|entry| entry.expires_at > now && entry.sandbox_id == sandbox_id)
     }
 
     pub async fn issue_media_ticket(&self, session_id: Option<String>) -> String {
         let now = Utc::now();
         let token = generate_opaque_token();
+        let digest = token_digest(&token);
+        let session_id_digest = session_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(token_digest);
         let expires_at = now + Duration::minutes(30);
         let mut guard = self.inner.media_tickets.write().await;
         guard.retain(|_, entry| entry.expires_at > now);
@@ -2552,7 +2556,7 @@ impl AppState {
             if let Some(oldest) = guard
                 .iter()
                 .min_by_key(|(_, entry)| entry.expires_at)
-                .map(|(k, _)| k.clone())
+                .map(|(k, _)| *k)
             {
                 guard.remove(&oldest);
             } else {
@@ -2560,10 +2564,10 @@ impl AppState {
             }
         }
         guard.insert(
-            token.clone(),
+            digest,
             MediaTicketEntry {
                 expires_at,
-                session_id,
+                session_id_digest,
             },
         );
         token
@@ -2573,15 +2577,12 @@ impl AppState {
         if candidate.is_empty() {
             return false;
         }
+        let digest = token_digest(candidate);
         let now = Utc::now();
         let guard = self.inner.media_tickets.read().await;
-        let mut matched = false;
-        for (token, entry) in guard.iter() {
-            if entry.expires_at > now && constant_time_eq(token.as_bytes(), candidate.as_bytes()) {
-                matched = true;
-            }
-        }
-        matched
+        guard
+            .get(&digest)
+            .is_some_and(|entry| entry.expires_at > now)
     }
 
     pub async fn issue_session_id(&self) -> String {
@@ -2650,31 +2651,19 @@ impl AppState {
     }
 
     pub async fn revoke_session_id(&self, candidate: &str) {
+        if candidate.is_empty() {
+            return;
+        }
+        let digest = token_digest(candidate);
         {
             let mut guard = self.inner.sessions.write().await;
-            let to_remove: Option<String> = guard
-                .keys()
-                .find(|k| constant_time_eq(k.as_bytes(), candidate.as_bytes()))
-                .cloned();
-            if let Some(key) = to_remove {
-                guard.remove(&key);
-            }
+            guard.remove(&digest);
         }
         let mut tickets = self.inner.media_tickets.write().await;
-        tickets.retain(|_, entry| {
-            !entry
-                .session_id
-                .as_deref()
-                .is_some_and(|sid| constant_time_eq(sid.as_bytes(), candidate.as_bytes()))
-        });
+        tickets.retain(|_, entry| entry.session_id_digest != Some(digest));
         drop(tickets);
         let mut sandbox_tokens = self.inner.gfx_sandbox_tokens.write().await;
-        sandbox_tokens.retain(|_, entry| {
-            !entry
-                .session_id
-                .as_deref()
-                .is_some_and(|sid| constant_time_eq(sid.as_bytes(), candidate.as_bytes()))
-        });
+        sandbox_tokens.retain(|_, entry| entry.session_id_digest != Some(digest));
     }
 }
 
@@ -2904,45 +2893,37 @@ fn generate_opaque_token() -> String {
 }
 
 async fn issue_bounded_token(
-    store: &RwLock<HashMap<String, DateTime<Utc>>>,
+    store: &RwLock<HashMap<[u8; 32], DateTime<Utc>>>,
     ttl: Duration,
 ) -> String {
     let now = Utc::now();
     let token = generate_opaque_token();
+    let digest = token_digest(&token);
     let expires = now + ttl;
     let mut guard = store.write().await;
     guard.retain(|_, exp| *exp > now);
     while guard.len() >= MAX_EPHEMERAL_TOKENS {
-        if let Some(oldest) = guard
-            .iter()
-            .min_by_key(|(_, exp)| **exp)
-            .map(|(k, _)| k.clone())
-        {
+        if let Some(oldest) = guard.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| *k) {
             guard.remove(&oldest);
         } else {
             break;
         }
     }
-    guard.insert(token.clone(), expires);
+    guard.insert(digest, expires);
     token
 }
 
 async fn verify_bounded_token(
-    store: &RwLock<HashMap<String, DateTime<Utc>>>,
+    store: &RwLock<HashMap<[u8; 32], DateTime<Utc>>>,
     candidate: &str,
 ) -> bool {
     if candidate.is_empty() {
         return false;
     }
+    let digest = token_digest(candidate);
     let now = Utc::now();
     let guard = store.read().await;
-    let mut matched = false;
-    for (token, exp) in guard.iter() {
-        if *exp > now && constant_time_eq(token.as_bytes(), candidate.as_bytes()) {
-            matched = true;
-        }
-    }
-    matched
+    guard.get(&digest).is_some_and(|exp| *exp > now)
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -2968,13 +2949,21 @@ pub fn validate_bind_auth(host: &str, auth_token: Option<&str>) -> Result<(), st
     Ok(())
 }
 
+static CT_KEY: LazyLock<ring::hmac::Key> = LazyLock::new(|| {
+    let rng = SystemRandom::new();
+    ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &rng).unwrap_or_else(|_| {
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"solaris-constant-time-key")
+    })
+});
+
+fn token_digest(token: &str) -> [u8; 32] {
+    let tag = ring::hmac::sign(&CT_KEY, token.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    static CT_KEY: LazyLock<ring::hmac::Key> = LazyLock::new(|| {
-        let rng = SystemRandom::new();
-        ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &rng).unwrap_or_else(|_| {
-            ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"solaris-constant-time-key")
-        })
-    });
     let tag_a = ring::hmac::sign(&CT_KEY, a);
     ring::hmac::verify(&CT_KEY, b, tag_a.as_ref()).is_ok()
 }
@@ -4441,6 +4430,188 @@ mod tests {
             &state.inner.proxy_semaphore,
             &state.inner.export_semaphore
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_auth_tokens_verify_expire_evict_and_revoke_by_digest() {
+        let dir = std::env::temp_dir().join(format!("solaris_auth_digest_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        // 1. Valid, invalid, and empty token checks across all three maps
+        let session_a = state.issue_session_id().await;
+        let session_b = state.issue_session_id().await;
+        let ticket_a = state.issue_media_ticket(Some(session_a.clone())).await;
+        let ticket_b = state.issue_media_ticket(Some(session_b.clone())).await;
+        let ticket_anon = state.issue_media_ticket(None).await;
+        let (gfx_a, _) = state
+            .issue_gfx_sandbox_token("sb-1", Some(session_a.clone()))
+            .await;
+        let (gfx_b, _) = state
+            .issue_gfx_sandbox_token("sb-1", Some(session_b.clone()))
+            .await;
+        let (gfx_anon, _) = state.issue_gfx_sandbox_token("sb-2", None).await;
+
+        assert!(state.verify_session_id(&session_a).await);
+        assert!(state.verify_session_id(&session_b).await);
+        assert!(!state.verify_session_id("invalid-session").await);
+        assert!(!state.verify_session_id("").await);
+
+        assert!(state.verify_media_ticket(&ticket_a).await);
+        assert!(state.verify_media_ticket(&ticket_b).await);
+        assert!(state.verify_media_ticket(&ticket_anon).await);
+        assert!(!state.verify_media_ticket("invalid-ticket").await);
+        assert!(!state.verify_media_ticket("").await);
+
+        assert!(state.verify_gfx_sandbox_token("sb-1", &gfx_a).await);
+        assert!(state.verify_gfx_sandbox_token("sb-1", &gfx_b).await);
+        assert!(state.verify_gfx_sandbox_token("sb-2", &gfx_anon).await);
+        // Wrong sandbox_id and empty inputs must fail
+        assert!(!state.verify_gfx_sandbox_token("sb-2", &gfx_a).await);
+        assert!(!state.verify_gfx_sandbox_token("", &gfx_a).await);
+        assert!(!state.verify_gfx_sandbox_token("sb-1", "").await);
+        assert!(!state.verify_gfx_sandbox_token("sb-1", "invalid-gfx").await);
+
+        // Verify keys are stored as 32-byte HMAC digests
+        assert!(
+            state
+                .inner
+                .sessions
+                .read()
+                .await
+                .contains_key(&token_digest(&session_a))
+        );
+        assert!(
+            state
+                .inner
+                .media_tickets
+                .read()
+                .await
+                .contains_key(&token_digest(&ticket_a))
+        );
+        assert!(
+            state
+                .inner
+                .gfx_sandbox_tokens
+                .read()
+                .await
+                .contains_key(&token_digest(&gfx_a))
+        );
+
+        // 2. Expired entries must fail verification across all three maps
+        let expired_time = Utc::now() - Duration::seconds(10);
+        let expired_session = "expired-session-token";
+        state
+            .inner
+            .sessions
+            .write()
+            .await
+            .insert(token_digest(expired_session), expired_time);
+        assert!(!state.verify_session_id(expired_session).await);
+
+        let expired_ticket = "expired-media-ticket";
+        state.inner.media_tickets.write().await.insert(
+            token_digest(expired_ticket),
+            MediaTicketEntry {
+                expires_at: expired_time,
+                session_id_digest: None,
+            },
+        );
+        assert!(!state.verify_media_ticket(expired_ticket).await);
+
+        let expired_gfx = "expired-gfx-token";
+        state.inner.gfx_sandbox_tokens.write().await.insert(
+            token_digest(expired_gfx),
+            GfxSandboxTokenEntry {
+                sandbox_id: "sb-1".to_string(),
+                expires_at: expired_time,
+                session_id_digest: None,
+            },
+        );
+        assert!(!state.verify_gfx_sandbox_token("sb-1", expired_gfx).await);
+
+        // 3. Revocation removes session_a and its associated tickets/GFX tokens only
+        state.revoke_session_id("").await; // empty candidate is a no-op
+        assert!(state.verify_session_id(&session_a).await);
+
+        state.revoke_session_id(&session_a).await;
+        assert!(!state.verify_session_id(&session_a).await);
+        assert!(!state.verify_media_ticket(&ticket_a).await);
+        assert!(!state.verify_gfx_sandbox_token("sb-1", &gfx_a).await);
+
+        // Unrelated session_b and unassociated tokens remain valid
+        assert!(state.verify_session_id(&session_b).await);
+        assert!(state.verify_media_ticket(&ticket_b).await);
+        assert!(state.verify_media_ticket(&ticket_anon).await);
+        assert!(state.verify_gfx_sandbox_token("sb-1", &gfx_b).await);
+        assert!(state.verify_gfx_sandbox_token("sb-2", &gfx_anon).await);
+
+        // 4. Capacity eviction keeps oldest-entry eviction working for all three maps
+        let oldest_session = "oldest-session-for-eviction";
+        {
+            let mut guard = state.inner.sessions.write().await;
+            guard.clear();
+            guard.insert(
+                token_digest(oldest_session),
+                Utc::now() + Duration::seconds(5),
+            );
+        }
+        for _ in 0..MAX_EPHEMERAL_TOKENS {
+            let _ = state.issue_session_id().await;
+        }
+        assert_eq!(
+            state.inner.sessions.read().await.len(),
+            MAX_EPHEMERAL_TOKENS
+        );
+        assert!(!state.verify_session_id(oldest_session).await);
+
+        let oldest_ticket = "oldest-ticket-for-eviction";
+        {
+            let mut guard = state.inner.media_tickets.write().await;
+            guard.clear();
+            guard.insert(
+                token_digest(oldest_ticket),
+                MediaTicketEntry {
+                    expires_at: Utc::now() + Duration::seconds(5),
+                    session_id_digest: None,
+                },
+            );
+        }
+        for _ in 0..MAX_EPHEMERAL_TOKENS {
+            let _ = state.issue_media_ticket(None).await;
+        }
+        assert_eq!(
+            state.inner.media_tickets.read().await.len(),
+            MAX_EPHEMERAL_TOKENS
+        );
+        assert!(!state.verify_media_ticket(oldest_ticket).await);
+
+        let oldest_gfx = "oldest-gfx-for-eviction";
+        {
+            let mut guard = state.inner.gfx_sandbox_tokens.write().await;
+            guard.clear();
+            guard.insert(
+                token_digest(oldest_gfx),
+                GfxSandboxTokenEntry {
+                    sandbox_id: "sb-evict".to_string(),
+                    expires_at: Utc::now() + Duration::seconds(5),
+                    session_id_digest: None,
+                },
+            );
+        }
+        for _ in 0..MAX_GFX_SANDBOX_TOKENS {
+            let _ = state.issue_gfx_sandbox_token("sb-evict", None).await;
+        }
+        assert_eq!(
+            state.inner.gfx_sandbox_tokens.read().await.len(),
+            MAX_GFX_SANDBOX_TOKENS
+        );
+        assert!(!state.verify_gfx_sandbox_token("sb-evict", oldest_gfx).await);
 
         let _ = fs::remove_dir_all(&dir);
     }
