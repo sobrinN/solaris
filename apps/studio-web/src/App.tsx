@@ -32,11 +32,19 @@ import { PreEditorChat } from "./components/chat/PreEditorChat";
 import { SolarisWordmark } from "./components/SolarisBrand";
 import { SolarField } from "./components/ui/SolarField";
 import { createEngineClient } from "./lib/engineBridge";
+import {
+  createLaunchReadinessCoordinator,
+  type LaunchReadinessCoordinator,
+} from "./lib/launchReadiness";
 import { createLogStore, type LogStore } from "./lib/logStore";
 import {
   applyProjectDelta,
   toLightweightStudioEvent,
 } from "./lib/projectDelta";
+import {
+  createProjectListRefresher,
+  type ProjectListRefresher,
+} from "./lib/projectListRefresher";
 import {
   createStudioEventStore,
   type StudioEventStore,
@@ -100,6 +108,16 @@ export function App() {
     logStoreRef.current = createLogStore();
   }
   const logStore = logStoreRef.current;
+  const projectListRefresherRef = useRef<ProjectListRefresher<ProjectSummary> | null>(null);
+  if (!projectListRefresherRef.current) {
+    projectListRefresherRef.current = createProjectListRefresher<ProjectSummary>();
+  }
+  const projectListRefresher = projectListRefresherRef.current;
+  const launchCoordinatorRef = useRef<LaunchReadinessCoordinator | null>(null);
+  if (!launchCoordinatorRef.current) {
+    launchCoordinatorRef.current = createLaunchReadinessCoordinator();
+  }
+  const launchCoordinator = launchCoordinatorRef.current;
   const [wsConnected, setWsConnected] = useState(false);
   const [brandDrawerOpen, setBrandDrawerOpen] = useState(false);
   const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
@@ -131,8 +149,7 @@ export function App() {
   const activeProjectIdRef = useRef<string | null>(null);
   activeProjectIdRef.current = activeProject?.id ?? null;
   const projectSwitchSeqRef = useRef(0);
-  const wsConnectedRef = useRef(false);
-  wsConnectedRef.current = wsConnected;
+  const authReadyRef = useRef(false);
   const authTokenInputRef = useRef<HTMLInputElement | null>(null);
 
   const applyExportJobIfNewer = useCallback((next: ExportJobStatus | null) => {
@@ -190,23 +207,48 @@ export function App() {
     return client.onTicketChange(() => setTicketVersion((v) => v + 1));
   }, [client]);
 
-  const applyProjectIfNewer = useCallback((next: Project) => {
-    if (activeProjectIdRef.current !== next.id) return;
-    const current = activeProjectRef.current;
-    if (current && current.id === next.id && next.revision >= current.revision) {
-      activeProjectRef.current = next;
-    }
-    setActiveProject((prev) => {
-      if (!prev || prev.id !== next.id) {
-        return prev;
+  useEffect(() => {
+    return () => {
+      launchCoordinator.dispose();
+    };
+  }, [launchCoordinator]);
+
+  const applyProjectIfNewer = useCallback(
+    (next: Project) => {
+      if (activeProjectIdRef.current !== next.id) return;
+      const current = activeProjectRef.current;
+      if (current && current.id === next.id && next.revision >= current.revision) {
+        activeProjectRef.current = next;
+        launchCoordinator.notifyProjectUpdated(next.id);
       }
-      if (next.revision < prev.revision) {
-        return prev;
+      setActiveProject((prev) => {
+        if (!prev || prev.id !== next.id) {
+          return prev;
+        }
+        if (next.revision < prev.revision) {
+          return prev;
+        }
+        activeProjectRef.current = next;
+        return next;
+      });
+    },
+    [launchCoordinator],
+  );
+
+  const refreshRecentProjects = useCallback(
+    (options?: { force?: boolean }) => {
+      if (!client || !authReadyRef.current) {
+        return Promise.resolve<ProjectSummary[] | null>(null);
       }
-      activeProjectRef.current = next;
-      return next;
-    });
-  }, []);
+      return projectListRefresher
+        .fetch(() => client.listProjects(), {
+          force: options?.force,
+          onSuccess: (projects) => setRecentProjects(projects),
+        })
+        .catch(() => null);
+    },
+    [client, projectListRefresher],
+  );
 
   const refreshModelAdvisor = useCallback(async () => {
     if (!client) return;
@@ -227,18 +269,22 @@ export function App() {
       });
 
     const loadAuthed = async () => {
+      authReadyRef.current = false;
+      projectListRefresher.reset();
       try {
         await client.establishSession(true).catch((err) => {
           if (isUnauthorizedError(err)) throw err;
         });
+        if (cancelled) return;
         const [brandList, status, tplList, projectList] =
           await Promise.all([
             client.listBrands(),
             client.getAgentStatus(),
             client.listTemplates(),
-            client.listProjects(),
+            projectListRefresher.fetch(() => client.listProjects()),
           ]);
         if (cancelled) return;
+        authReadyRef.current = true;
         setAuthRequired(false);
         setBrands(brandList);
         if (brandList.length > 0) {
@@ -251,7 +297,9 @@ export function App() {
           setSelectedModelOverride(status.default_model);
         }
         setTemplates(tplList);
-        setRecentProjects(projectList);
+        if (projectList !== null) {
+          setRecentProjects(projectList);
+        }
 
         void client
           .getRecommendedModels()
@@ -262,6 +310,8 @@ export function App() {
       } catch (err) {
         if (cancelled) return;
         if (isUnauthorizedError(err)) {
+          authReadyRef.current = false;
+          projectListRefresher.reset();
           setAuthRequired(true);
         }
       }
@@ -270,13 +320,9 @@ export function App() {
     void loadAuthed();
     return () => {
       cancelled = true;
+      projectListRefresher.reset();
     };
-  }, [client, authSeq]);
-
-  useEffect(() => {
-    if (!client || authRequired) return;
-    void client.listProjects().then(setRecentProjects).catch(() => {});
-  }, [client, activeProject?.id, authRequired]);
+  }, [client, authSeq, projectListRefresher]);
 
   // Subscribe to background media analysis updates while user is still in PreEditorChat
   useEffect(() => {
@@ -438,6 +484,7 @@ export function App() {
             };
             activeProjectRef.current = updated;
             setActiveProject(updated);
+            launchCoordinator.notifyProjectUpdated(pid);
           }
         } else if (envelope.payload.event === "export_progress") {
           applyExportJobIfNewer(envelope.payload.job);
@@ -457,7 +504,10 @@ export function App() {
         }
       },
       (connected) => {
-        if (active) setWsConnected(connected);
+        if (active) {
+          setWsConnected(connected);
+          launchCoordinator.setWsConnected(pid, connected);
+        }
       },
       () => {
         if (!active) return;
@@ -510,9 +560,11 @@ export function App() {
     );
     return () => {
       active = false;
+      setWsConnected(false);
+      launchCoordinator.setWsConnected(pid, false);
       unsubscribe();
     };
-  }, [client, activeProject?.id, applyProjectIfNewer, applyExportJobIfNewer, applySwarmRunIfNewer, logStore, studioEventStore]);
+  }, [client, activeProject?.id, applyProjectIfNewer, applyExportJobIfNewer, applySwarmRunIfNewer, launchCoordinator, logStore, studioEventStore]);
 
   const clearDraftState = useCallback(() => {
     setDraftProject(null);
@@ -540,9 +592,10 @@ export function App() {
       }
       activeProjectIdRef.current = project.id;
       activeProjectRef.current = project;
+      launchCoordinator.setActiveProject(project.id);
       setActiveProject(project);
     },
-    [resetProjectSessionState, clearDraftState],
+    [resetProjectSessionState, clearDraftState, launchCoordinator],
   );
 
   const handleOpenExistingProject = useCallback(async (projectId: string) => {
@@ -559,8 +612,8 @@ export function App() {
     const created = await client.createProject(name.trim(), aspect, selectedBrandId);
     if (projectSwitchSeqRef.current !== seq) return;
     activateProject(created);
-    void client.listProjects().then(setRecentProjects).catch(() => {});
-  }, [client, selectedBrandId, activateProject]);
+    void refreshRecentProjects({ force: true });
+  }, [client, selectedBrandId, activateProject, refreshRecentProjects]);
 
   const handleRenameActiveProject = useCallback(async (name: string) => {
     const current = activeProjectRef.current;
@@ -572,8 +625,8 @@ export function App() {
     if (activeProjectIdRef.current === targetPid) {
       applyProjectIfNewer(updated);
     }
-    void client.listProjects().then(setRecentProjects).catch(() => {});
-  }, [client, applyProjectIfNewer]);
+    void refreshRecentProjects({ force: true });
+  }, [client, applyProjectIfNewer, refreshRecentProjects]);
 
   const handleDeleteProject = useCallback(async (projectId: string) => {
     if (!client) return;
@@ -590,12 +643,13 @@ export function App() {
       projectSwitchSeqRef.current += 1;
       activeProjectIdRef.current = null;
       activeProjectRef.current = null;
+      launchCoordinator.setActiveProject(null);
       setActiveProject(null);
       resetProjectSessionState();
     }
     setRecentProjects((prev) => prev.filter((p) => p.id !== projectId));
-    void client.listProjects().then(setRecentProjects).catch(() => {});
-  }, [client, clearDraftState, resetProjectSessionState]);
+    void refreshRecentProjects({ force: true });
+  }, [client, clearDraftState, resetProjectSessionState, launchCoordinator, refreshRecentProjects]);
 
   const handleClearLogs = useCallback(async () => {
     const pid = activeProjectIdRef.current;
@@ -612,13 +666,15 @@ export function App() {
     projectSwitchSeqRef.current += 1;
     activeProjectIdRef.current = null;
     activeProjectRef.current = null;
+    launchCoordinator.setActiveProject(null);
     studioEventStore.clear();
     setActiveProject(null);
     setExportJob(null);
     setActiveSwarmRun(null);
     setQaReport(null);
     setSwarmStartError(null);
-  }, [studioEventStore]);
+    void refreshRecentProjects();
+  }, [launchCoordinator, studioEventStore, refreshRecentProjects]);
 
   const handleOpenBrandDrawer = useCallback(() => {
     setBrandDrawerOpen(true);
@@ -884,6 +940,7 @@ export function App() {
 
     if (projectSwitchSeqRef.current !== seq) return;
     activateProject(project);
+    void refreshRecentProjects({ force: true });
 
     // Auto-start Swarm whenever the user provided a directing prompt (including zero-asset programmatic videos!)
     const shouldAutoRunSwarm =
@@ -892,32 +949,14 @@ export function App() {
     if (shouldAutoRunSwarm) {
       const targetPid = project.id;
       void (async () => {
-        // Readiness barrier: wait briefly for WebSocket subscription (up to 1.5s)
-        const wsDeadline = Date.now() + 1500;
-        while (!wsConnectedRef.current && Date.now() < wsDeadline) {
-          if (activeProjectIdRef.current !== targetPid) return;
-          await new Promise((r) => setTimeout(r, 120));
-        }
-        if (activeProjectIdRef.current !== targetPid) return;
-
-        // Wait briefly for Stage-1 media analysis before launching Swarm
-        const deadline = Date.now() + 3500;
-        let current = project;
-        while (
-          current.media_pool.some((m) => !m.intelligence.analyzed && m.kind !== "document") &&
-          Date.now() < deadline
-        ) {
-          await new Promise((r) => setTimeout(r, 350));
-          if (activeProjectIdRef.current !== targetPid) return;
-          try {
-            current = await client.getProject(targetPid);
-            if (activeProjectIdRef.current !== targetPid) return;
-            applyProjectIfNewer(current);
-          } catch {
-            break;
-          }
-        }
-        if (activeProjectIdRef.current !== targetPid) return;
+        const readiness = await launchCoordinator.waitForLaunchReadiness({
+          projectId: targetPid,
+          getProject: () => activeProjectRef.current,
+          fetchProject: (id) => client.getProject(id),
+          onProjectFetched: applyProjectIfNewer,
+          isProjectActive: () => activeProjectIdRef.current === targetPid,
+        });
+        if (!readiness.ready || activeProjectIdRef.current !== targetPid) return;
 
         try {
           const run = await client.startSwarmRun(targetPid, {
