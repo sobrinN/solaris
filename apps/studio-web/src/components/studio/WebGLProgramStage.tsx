@@ -28,6 +28,7 @@ import {
   formatGfxOverlayTitle,
   formatProgramStageAriaLabel,
 } from "../../lib/studioAccessibility";
+import { WebGLScopeReadbackController } from "../../lib/webglScopeReadback";
 import { WebGLTexturePool } from "../../lib/webglTexturePool";
 import type { SampledPixelFrame } from "./BroadcastScopes";
 import { SandboxedGfxFrame } from "./SandboxedGfxFrame";
@@ -230,6 +231,7 @@ interface CachedGL {
   gl: WebGL2RenderingContext;
   prog: WebGLProgram;
   texturePool: WebGLTexturePool;
+  scopeReadback: WebGLScopeReadbackController;
   lutTex: WebGLTexture;
   hasLut: boolean;
   lutSize: number;
@@ -237,6 +239,22 @@ interface CachedGL {
   domainMax: [number, number, number];
   uniforms: Record<string, WebGLUniformLocation | null>;
 }
+
+interface DrawnLayerCall {
+  texture: WebGLTexture;
+  tx: number;
+  ty: number;
+  scale: number;
+  rotation: number;
+  opacity: number;
+  rx: number;
+  ry: number;
+  rw: number;
+  rh: number;
+  srcAspect: number;
+}
+
+const MAX_PAUSED_DRAIN_FRAMES = 16;
 
 export const WebGLProgramStage = memo(function WebGLProgramStage({
   client,
@@ -265,6 +283,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
   const glStateRef = useRef<CachedGL | null>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastSampleTimeRef = useRef<number>(0);
+  const pausedDrainRafRef = useRef<number>(0);
   const playheadRef = useRef<number>(playheadStore.getTime());
   playheadRef.current = playheadStore.getTime();
   const normalizedGfxClips = useMemo<StageOverlayClip[]>(
@@ -301,12 +320,43 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
   const onPixelFrameRef = useRef<typeof onPixelFrame>(onPixelFrame);
   onPixelFrameRef.current = onPixelFrame;
 
+  const cancelPausedDrain = useCallback(() => {
+    if (pausedDrainRafRef.current) {
+      cancelAnimationFrame(pausedDrainRafRef.current);
+      pausedDrainRafRef.current = 0;
+    }
+  }, []);
+
+  const sampleCanvasFallback = useCallback(
+    (
+      canvas: HTMLCanvasElement,
+      pixelHandler: (frame: SampledPixelFrame | null) => void,
+    ) => {
+      if (!sampleCanvasRef.current) {
+        sampleCanvasRef.current = document.createElement("canvas");
+        sampleCanvasRef.current.width = 160;
+        sampleCanvasRef.current.height = 90;
+      }
+      const sCtx = sampleCanvasRef.current.getContext("2d", {
+        willReadFrequently: true,
+      });
+      if (sCtx) {
+        sCtx.drawImage(canvas, 0, 0, 160, 90);
+        const imgData = sCtx.getImageData(0, 0, 160, 90);
+        pixelHandler({ width: 160, height: 90, data: imgData.data });
+      }
+    },
+    [],
+  );
+
   // Handle WebGL context loss / restoration cleanly
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onLost = (e: Event) => {
       e.preventDefault();
+      cancelPausedDrain();
+      glStateRef.current?.scopeReadback.resetOnContextLost();
       glStateRef.current?.texturePool.resetOnContextLost();
       glStateRef.current = null;
     };
@@ -319,7 +369,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
       canvas.removeEventListener("webglcontextlost", onLost);
       canvas.removeEventListener("webglcontextrestored", onRestored);
     };
-  }, []);
+  }, [cancelPausedDrain]);
 
   // Initialize WebGL2 pipeline once (and re-init on context restore)
   useEffect(() => {
@@ -376,6 +426,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
     const texturePool = new WebGLTexturePool(gl);
+    const scopeReadback = new WebGLScopeReadbackController(gl);
 
     const lutTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_3D, lutTex);
@@ -434,6 +485,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
       gl,
       prog,
       texturePool,
+      scopeReadback,
       lutTex,
       hasLut: false,
       lutSize: 1,
@@ -443,15 +495,53 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
     };
 
     return () => {
+      cancelPausedDrain();
       if (buf) gl.deleteBuffer(buf);
       gl.deleteProgram(prog);
       gl.deleteShader(vs);
       gl.deleteShader(fs);
+      scopeReadback.dispose();
       texturePool.dispose();
       gl.deleteTexture(lutTex);
       glStateRef.current = null;
     };
-  }, [glRestoreSeq]);
+  }, [glRestoreSeq, cancelPausedDrain]);
+
+  const drawCurrentFrameRef = useRef<() => void>(() => {});
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const hasVisualMediaRef = useRef<boolean>(hasVisualMedia);
+  hasVisualMediaRef.current = hasVisualMedia;
+
+  const schedulePausedDrain = useCallback(() => {
+    if (pausedDrainRafRef.current || isPlayingRef.current) return;
+    let drainFrames = 0;
+    const step = () => {
+      pausedDrainRafRef.current = 0;
+      if (isPlayingRef.current || !hasVisualMediaRef.current) return;
+      const st = glStateRef.current;
+      const pixelHandler = onPixelFrameRef.current;
+      if (!st || !pixelHandler) return;
+
+      const completed = st.scopeReadback.poll();
+      if (completed) {
+        pixelHandler(completed);
+      }
+
+      if (!st.scopeReadback.isSupported()) {
+        // Async readback fell back mid-drain; redraw once to populate via 2D fallback
+        lastSampleTimeRef.current = 0;
+        drawCurrentFrameRef.current();
+        return;
+      }
+
+      if (st.scopeReadback.hasPending() && drainFrames < MAX_PAUSED_DRAIN_FRAMES) {
+        drainFrames += 1;
+        pausedDrainRafRef.current = requestAnimationFrame(step);
+      }
+    };
+    pausedDrainRafRef.current = requestAnimationFrame(step);
+  }, []);
 
   const drawCurrentFrame = useCallback(() => {
     const state = glStateRef.current;
@@ -461,6 +551,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
       gl,
       prog,
       texturePool,
+      scopeReadback,
       lutTex,
       hasLut,
       lutSize,
@@ -469,12 +560,21 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
       uniforms,
     } = state;
 
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.clearColor(0.031, 0.016, 0.016, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     const currentLayers = playableLayersRef.current;
     if (currentLayers.length === 0) return;
+
+    const pixelHandler = onPixelFrameRef.current;
+    if (pixelHandler && scopeReadback.hasPending()) {
+      const completedFrame = scopeReadback.poll();
+      if (completedFrame) {
+        pixelHandler(completedFrame);
+      }
+    }
 
     const rawGrade = gradeRef.current;
     const currentGrade = resolveEffectiveColorGrade(rawGrade);
@@ -507,7 +607,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
     gl.uniform1f(uniforms.u_time, playheadRef.current);
     gl.uniform1f(uniforms.u_dstAspect, width / Math.max(1, height));
 
-    let drewAny = false;
+    const drawnLayers: DrawnLayerCall[] = [];
     const nowSec = playheadRef.current;
 
     for (const layer of currentLayers) {
@@ -577,41 +677,66 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
       const ry = reframe ? Math.max(0, Math.min(1, reframe.y)) : 0;
       const rw = reframe ? Math.max(0.05, Math.min(1 - rx, reframe.width)) : 1;
       const rh = reframe ? Math.max(0.05, Math.min(1 - ry, reframe.height)) : 1;
+      const effScale = Math.max(0.05, tr.scale) * kbZoom;
+      const effRotation = (tr.rotation_deg * Math.PI) / 180;
+      const effOpacity = Math.max(0, Math.min(1, tr.opacity));
 
       gl.uniform2f(uniforms.u_translate, tr.x, tr.y);
-      gl.uniform1f(uniforms.u_scale, Math.max(0.05, tr.scale) * kbZoom);
-      gl.uniform1f(uniforms.u_rotation, (tr.rotation_deg * Math.PI) / 180);
-      gl.uniform1f(uniforms.u_opacity, Math.max(0, Math.min(1, tr.opacity)));
+      gl.uniform1f(uniforms.u_scale, effScale);
+      gl.uniform1f(uniforms.u_rotation, effRotation);
+      gl.uniform1f(uniforms.u_opacity, effOpacity);
       gl.uniform4f(uniforms.u_reframe, rx, ry, rw, rh);
       gl.uniform1f(uniforms.u_srcAspect, srcAspect);
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      drewAny = true;
+      drawnLayers.push({
+        texture: uploadResult.texture,
+        tx: tr.x,
+        ty: tr.y,
+        scale: effScale,
+        rotation: effRotation,
+        opacity: effOpacity,
+        rx,
+        ry,
+        rw,
+        rh,
+        srcAspect,
+      });
     }
 
-    const pixelHandler = onPixelFrameRef.current;
-    if (drewAny && pixelHandler) {
+    if (drawnLayers.length > 0 && pixelHandler) {
       const now = performance.now();
       if (now - lastSampleTimeRef.current > 66) {
         lastSampleTimeRef.current = now;
-        if (!sampleCanvasRef.current) {
-          sampleCanvasRef.current = document.createElement("canvas");
-          sampleCanvasRef.current.width = 160;
-          sampleCanvasRef.current.height = 90;
-        }
-        const sCtx = sampleCanvasRef.current.getContext("2d", {
-          willReadFrequently: true,
-        });
-        if (sCtx) {
-          sCtx.drawImage(canvas, 0, 0, 160, 90);
-          const imgData = sCtx.getImageData(0, 0, 160, 90);
-          pixelHandler({ width: 160, height: 90, data: imgData.data });
+        if (scopeReadback.isSupported()) {
+          const queued = scopeReadback.capture(
+            () => {
+              for (const call of drawnLayers) {
+                gl.activeTexture(gl.TEXTURE0);
+                gl.bindTexture(gl.TEXTURE_2D, call.texture);
+                gl.uniform2f(uniforms.u_translate, call.tx, call.ty);
+                gl.uniform1f(uniforms.u_scale, call.scale);
+                gl.uniform1f(uniforms.u_rotation, call.rotation);
+                gl.uniform1f(uniforms.u_opacity, call.opacity);
+                gl.uniform4f(uniforms.u_reframe, call.rx, call.ry, call.rw, call.rh);
+                gl.uniform1f(uniforms.u_srcAspect, call.srcAspect);
+                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+              }
+            },
+            { width: canvas.width, height: canvas.height },
+          );
+          if (queued && !isPlayingRef.current) {
+            schedulePausedDrain();
+          } else if (!scopeReadback.isSupported()) {
+            sampleCanvasFallback(canvas, pixelHandler);
+          }
+        } else {
+          sampleCanvasFallback(canvas, pixelHandler);
         }
       }
     }
-  }, [width, height]);
+  }, [width, height, schedulePausedDrain, sampleCanvasFallback]);
 
-  const drawCurrentFrameRef = useRef(drawCurrentFrame);
   drawCurrentFrameRef.current = drawCurrentFrame;
 
   const markLayerDirty = useCallback((key: string) => {
@@ -717,11 +842,6 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
     state.domainMax = brandLut.domain_max;
     drawCurrentFrameRef.current();
   }, [brandLut, glRestoreSeq]);
-
-  const isPlayingRef = useRef<boolean>(isPlaying);
-  isPlayingRef.current = isPlaying;
-  const hasVisualMediaRef = useRef<boolean>(hasVisualMedia);
-  hasVisualMediaRef.current = hasVisualMedia;
 
   const syncVideosAt = useCallback((sec: number) => {
     const playing = isPlayingRef.current;
@@ -883,6 +1003,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
   // Stable rAF redraw loop ONLY during active playback
   useEffect(() => {
     if (!isPlaying || !hasVisualMedia) return;
+    cancelPausedDrain();
     let rafId = 0;
     const loop = () => {
       drawCurrentFrameRef.current();
@@ -890,7 +1011,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
     };
     rafId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, hasVisualMedia]);
+  }, [isPlaying, hasVisualMedia, cancelPausedDrain]);
 
   // Listen for `solaris:gfx-ready` handshake from sandboxed GFX iframes
   useEffect(() => {

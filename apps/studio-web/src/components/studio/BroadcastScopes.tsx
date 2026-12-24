@@ -19,6 +19,10 @@ import {
   rasterizeWaveformFrame,
   type SampledPixelFrame,
 } from "../../lib/scopeRasterizer";
+import {
+  ScopeRasterizerWorkerClient,
+  type ScopeWorkerRenderedFrame,
+} from "../../lib/scopeRasterizerWorkerCore";
 import { SolarPane, SolarSection } from "../ui/SolarPane";
 
 export type { SampledPixelFrame };
@@ -161,6 +165,29 @@ function buildVectorscopeCache(size: number): ScopeRenderCache | null {
   return { width: size, height: size, graticuleCanvas, basePixels32, imageData, frame32 };
 }
 
+function paintScopePixels(
+  canvas: HTMLCanvasElement | null,
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number,
+): void {
+  if (!canvas || canvas.width !== width || canvas.height !== height) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  let imageData: ImageData;
+  if (typeof ImageData === "function") {
+    imageData = new ImageData(
+      pixels as Uint8ClampedArray<ArrayBuffer>,
+      width,
+      height,
+    );
+  } else {
+    imageData = ctx.createImageData(width, height);
+    imageData.data.set(pixels);
+  }
+  ctx.putImageData(imageData, 0, 0);
+}
+
 export interface BroadcastScopesHandle {
   drawPixelFrame: (frame: SampledPixelFrame | null) => void;
   setLiveMeters: (levels: LiveAudioLevels | null) => void;
@@ -187,11 +214,48 @@ export const BroadcastScopes = memo(function BroadcastScopes({
   const vecRef = useRef<HTMLCanvasElement | null>(null);
   const waveCacheRef = useRef<ScopeRenderCache | null>(null);
   const vecCacheRef = useRef<ScopeRenderCache | null>(null);
-  const lastFrameRef = useRef<SampledPixelFrame | null>(null);
+  const hasLiveFrameRef = useRef<boolean>(false);
+  const workerClientRef = useRef<ScopeRasterizerWorkerClient | null>(null);
   const gradeRef = useRef<ColorGrade>(grade);
   gradeRef.current = grade;
   const [hasLiveFrame, setHasLiveFrame] = useState(false);
   const [liveMeters, setLiveMeters] = useState<LiveAudioLevels | null>(null);
+
+  const getOrCreateWorkerClient = useCallback(() => {
+    if (workerClientRef.current) return workerClientRef.current;
+    const client = new ScopeRasterizerWorkerClient({
+      createWorker: () => {
+        if (typeof Worker === "undefined") return null;
+        return new Worker(
+          new URL("../../lib/scopeRasterizer.worker.ts", import.meta.url),
+          { type: "module" },
+        );
+      },
+      onRendered: (rendered: ScopeWorkerRenderedFrame) => {
+        paintScopePixels(
+          waveRef.current,
+          rendered.waveformPixels,
+          rendered.waveformWidth,
+          rendered.waveformHeight,
+        );
+        paintScopePixels(
+          vecRef.current,
+          rendered.vectorscopePixels,
+          rendered.vectorscopeSize,
+          rendered.vectorscopeSize,
+        );
+      },
+    });
+    workerClientRef.current = client;
+    return client;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      workerClientRef.current?.dispose();
+      workerClientRef.current = null;
+    };
+  }, []);
 
   const drawWaveform = useCallback((frame: SampledPixelFrame | null) => {
     const canvas = waveRef.current;
@@ -255,9 +319,53 @@ export const BroadcastScopes = memo(function BroadcastScopes({
     scopesRef,
     () => ({
       drawPixelFrame: (frame: SampledPixelFrame | null) => {
-        lastFrameRef.current = frame;
         const live = Boolean(frame && frame.data.length > 0);
+        hasLiveFrameRef.current = live;
         setHasLiveFrame((prev) => (prev === live ? prev : live));
+
+        if (!live || !frame) {
+          workerClientRef.current?.invalidatePending();
+          drawWaveform(null);
+          drawVectorscope(null);
+          return;
+        }
+
+        const waveCanvas = waveRef.current;
+        const vecCanvas = vecRef.current;
+        if (waveCanvas && vecCanvas) {
+          const w = waveCanvas.width;
+          const h = waveCanvas.height;
+          let waveCache = waveCacheRef.current;
+          if (!waveCache || waveCache.width !== w || waveCache.height !== h) {
+            waveCache = buildWaveformCache(w, h);
+            waveCacheRef.current = waveCache;
+          }
+          const size = vecCanvas.width;
+          let vecCache = vecCacheRef.current;
+          if (!vecCache || vecCache.width !== size || vecCache.height !== size) {
+            vecCache = buildVectorscopeCache(size);
+            vecCacheRef.current = vecCache;
+          }
+          if (waveCache && vecCache) {
+            const workerClient = getOrCreateWorkerClient();
+            if (
+              workerClient.isAvailable() &&
+              workerClient.configureGraticules(
+                w,
+                h,
+                waveCache.basePixels32,
+                size,
+                vecCache.basePixels32,
+              )
+            ) {
+              const status = workerClient.submitFrame(frame);
+              if (status === "queued" || status === "dropped") {
+                return;
+              }
+            }
+          }
+        }
+
         drawWaveform(frame);
         drawVectorscope(frame);
       },
@@ -276,11 +384,11 @@ export const BroadcastScopes = memo(function BroadcastScopes({
         });
       },
     }),
-    [drawWaveform, drawVectorscope],
+    [drawWaveform, drawVectorscope, getOrCreateWorkerClient],
   );
 
   useEffect(() => {
-    if (lastFrameRef.current && lastFrameRef.current.data.length > 0) return;
+    if (hasLiveFrameRef.current) return;
     drawWaveform(null);
     drawVectorscope(null);
   }, [grade, drawWaveform, drawVectorscope]);
