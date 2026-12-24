@@ -1012,7 +1012,6 @@ describe("SolarSkipLink bypass blocks contract (WCAG 2.4.1)", () => {
   const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const readSrc = (...segments: string[]) =>
     fs.readFileSync(path.join(srcRoot, ...segments), "utf8");
-
   it("defines SolarSkipLink with sr-only, focus:not-sr-only, high-contrast focus styles, and default label", () => {
     const source = readSrc("components", "ui", "SolarSkipLink.tsx");
     assert.match(source, /export function SolarSkipLink\b/);
@@ -1071,3 +1070,101 @@ describe("SolarSkipLink bypass blocks contract (WCAG 2.4.1)", () => {
   });
 });
 
+describe("SolarStatusDot finite entrance animation guard (WCAG 2.2 SC 2.2.2 / G11 / F112)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const readSrc = (...segments: string[]) =>
+    fs.readFileSync(path.join(srcRoot, ...segments), "utf8");
+  it("defines shared SolarStatusDot primitive as decorative with semantic tones and finite entrance class", () => {
+    const source = readSrc("components", "ui", "SolarStatusDot.tsx");
+    assert.match(source, /export function SolarStatusDot\b/);
+    assert.match(source, /aria-hidden="true"/);
+    assert.match(source, /\bready\b[\s\S]*?\bactive\b[\s\S]*?\bwarning\b[\s\S]*?\berror\b/);
+    assert.match(source, /\bcolorClass\b/);
+    assert.match(source, /\bsolar-status-dot-enter\b/);
+  });
+
+  it("replaces infinite pulse-dot with a finite < 5s entrance animation and preserves prefers-reduced-motion", () => {
+    const css = readSrc("styles", "globals.css");
+    assert.doesNotMatch(css, /@keyframes\s+pulse-dot\b/);
+    assert.doesNotMatch(css, /\.solar-pulse-dot\b/);
+
+    const enterRuleMatch = css.match(/\.solar-status-dot-enter\s*\{([\s\S]*?)\}/);
+    assert.ok(enterRuleMatch, "Expected .solar-status-dot-enter rule in globals.css");
+    const enterRuleBody = enterRuleMatch[1];
+    assert.doesNotMatch(
+      enterRuleBody,
+      /\binfinite\b/i,
+      "Status dot entrance animation must not use infinite iterations",
+    );
+
+    const animMatch = enterRuleBody.match(
+      /animation\s*:\s*[\w-]+\s+(\d+(?:\.\d+)?)(m?s)\s+[^;]*?\b(\d+)\s*;/,
+    );
+    assert.ok(
+      animMatch,
+      `Expected finite animation shorthand with duration and iteration count in .solar-status-dot-enter, got:\n${enterRuleBody}`,
+    );
+    const rawDuration = Number(animMatch[1]);
+    const unit = animMatch[2];
+    const iterations = Number(animMatch[3]);
+    const durationSec = unit === "ms" ? rawDuration / 1000 : rawDuration;
+    const totalDurationSec = durationSec * iterations;
+    assert.ok(
+      totalDurationSec > 0 && totalDurationSec < 5,
+      `Expected .solar-status-dot-enter total duration strictly < 5s (WCAG G11), got ${totalDurationSec}s`,
+    );
+
+    const reducedMotionMatch = css.match(
+      /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{([\s\S]*?)\n\}/,
+    );
+    assert.ok(reducedMotionMatch, "Expected @media (prefers-reduced-motion: reduce) block in globals.css");
+    assert.match(
+      reducedMotionMatch[1],
+      /\.solar-status-dot-enter\s*\{[\s\S]*?animation\s*:\s*none\s*;/,
+      "Expected .solar-status-dot-enter { animation: none; } inside prefers-reduced-motion: reduce",
+    );
+  });
+
+  it("forbids infinite pulse-dot animations anywhere in apps/studio-web/src", () => {
+    const forbiddenPatterns: Array<{ label: string; re: RegExp }> = [
+      { label: "solar-pulse-dot class", re: /\bsolar-pulse-dot\b/g },
+      { label: "pulse-dot keyframe", re: /\bpulse-dot\b/g },
+      { label: "infinite Tailwind animate-pulse", re: /\banimate-pulse\b/g },
+      { label: "infinite status-dot CSS animation", re: /animation\s*:[^;]*status-dot[^;]*\binfinite\b/gi },
+    ];
+
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(srcRoot)) {
+      const relPath = path.relative(srcRoot, filePath);
+      const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+      lines.forEach((line, index) => {
+        const lineNo = index + 1;
+        for (const { label, re } of forbiddenPatterns) {
+          for (const match of line.matchAll(re)) {
+            violations.push(`${relPath}:${lineNo}: ${label} ("${match[0]}")`);
+          }
+        }
+      });
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Found infinite status-dot animation references that violate WCAG 2.2 SC 2.2.2 / F112:\n${violations.join("\n")}`,
+    );
+  });
+
+  it("uses SolarStatusDot across PreEditorChat, StudioHeader, and SwarmActivityPanel", () => {
+    const preEditorSrc = readSrc("components", "chat", "PreEditorChat.tsx");
+    const headerSrc = readSrc("components", "studio", "StudioHeader.tsx");
+    const swarmSrc = readSrc("components", "studio", "SwarmActivityPanel.tsx");
+
+    assert.match(preEditorSrc, /<SolarStatusDot\b/);
+    assert.match(swarmSrc, /<SolarStatusDot\b/);
+    const headerMatches = headerSrc.match(/<SolarStatusDot\b/g) ?? [];
+    assert.ok(
+      headerMatches.length >= 2,
+      `Expected StudioHeader to render SolarStatusDot for both WebSocket and presence dots, found ${headerMatches.length}`,
+    );
+  });
+});

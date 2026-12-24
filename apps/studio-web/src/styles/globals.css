@@ -178,19 +178,20 @@ samp {
   transform: scale(0.98);
 }
 
-@keyframes pulse-dot {
+@keyframes status-dot-enter {
   0%, 100% {
     transform: scale(1);
-    opacity: 0.85;
+    opacity: 1;
   }
   50% {
     transform: scale(1.25);
-    opacity: 1;
+    opacity: 0.85;
   }
 }
 
-.solar-pulse-dot {
-  animation: pulse-dot 2.2s ease-in-out infinite;
+/* Finite 2.4s (2-cycle) entrance pulse compliant with WCAG 2.2 SC 2.2.2 / G11 (< 5s) */
+.solar-status-dot-enter {
+  animation: status-dot-enter 1.2s ease-in-out 2;
 }
 
 .swarm-cursor {
@@ -369,7 +370,7 @@ samp {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .solar-pulse-dot {
+  .solar-status-dot-enter {
     animation: none;
   }
   .swarm-cursor,

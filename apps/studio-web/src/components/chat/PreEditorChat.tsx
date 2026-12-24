@@ -44,6 +44,7 @@ import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarSection } from "../ui/SolarPane";
 import { SolarSelect } from "../ui/SolarSelect";
 import { SolarSkipLink } from "../ui/SolarSkipLink";
+import { SolarStatusDot } from "../ui/SolarStatusDot";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 interface PreEditorChatProps {
@@ -356,14 +357,16 @@ export function PreEditorChat({
             }
             className="hidden h-8 items-center gap-2 whitespace-nowrap rounded-full border border-areia/10 bg-carbono/65 px-3 text-caption text-areia/75 lg:flex"
           >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
+            <SolarStatusDot
+              tone={
                 health?.toolchain.ffmpeg_available
-                  ? "bg-amarelo-ideias solar-pulse-dot"
+                  ? "ready"
                   : health
-                    ? "bg-laranja-criacao"
-                    : "bg-vermelho-foco"
-              }`}
+                    ? "warning"
+                    : "error"
+              }
+              pulseOnEnter={Boolean(health?.toolchain.ffmpeg_available)}
+              halo={Boolean(health?.toolchain.ffmpeg_available)}
             />
             <span>
               {health

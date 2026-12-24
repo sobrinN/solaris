@@ -35,6 +35,7 @@ import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarPane } from "../ui/SolarPane";
 import { SolarProgressBar } from "../ui/SolarProgressBar";
+import { SolarStatusDot } from "../ui/SolarStatusDot";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 
 export interface ActivityEntry {
@@ -380,9 +381,10 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
           <SolarLiveRegion variant="status" className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-1.5">
               {isRunning && (
-                <span
-                  aria-hidden="true"
-                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-laranja-criacao solar-pulse-dot"
+                <SolarStatusDot
+                  tone="active"
+                  pulseOnEnter
+                  halo
                 />
               )}
               <span

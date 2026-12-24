@@ -20,6 +20,7 @@ import type {
 import { useLogErrorCount, type LogStore } from "../../lib/logStore";
 import { formatDiagnosticLogsAriaLabel } from "../../lib/studioAccessibility";
 import { SolarisWordmark } from "../SolarisBrand";
+import { SolarStatusDot } from "../ui/SolarStatusDot";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { StudioToolbar, StudioToolbarGroup } from "../ui/StudioToolbar";
 import { ProjectManagerPopover } from "./ProjectManagerPopover";
@@ -192,22 +193,23 @@ export const StudioHeader = memo(function StudioHeader({
               : "border-border-control bg-void/70 text-areia/75 hover:bg-accent hover:text-areia"
           }`}
         >
-          <span
-            aria-hidden="true"
-            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-              wsConnected ? "bg-amarelo-ideias solar-pulse-dot" : "bg-vermelho-foco"
-            }`}
+          <SolarStatusDot
+            tone={wsConnected ? "ready" : "error"}
+            pulseOnEnter={wsConnected}
+            halo={wsConnected}
           />
           {swarmCursorsEnabled ? (
             <span className="flex shrink-0 items-center -space-x-1" aria-hidden="true">
               {PRESENCE_DOTS.map((dot) => {
                 const active = isSwarmActive && activeRoleSet.has(dot.role);
                 return (
-                  <span
+                  <SolarStatusDot
                     key={dot.role}
-                    className={`h-2 w-2 rounded-full ring-1 ring-void ${dot.colorClass} ${
-                      active ? "solar-pulse-dot" : "opacity-85"
-                    }`}
+                    size="md"
+                    colorClass={dot.colorClass}
+                    pulseOnEnter={active}
+                    halo={active}
+                    className={`ring-1 ring-void ${active ? "" : "opacity-85"}`}
                   />
                 );
               })}
