@@ -1590,7 +1590,11 @@ mod tests {
                 gfx: solaris_core_ir::GfxInstance {
                     asset_id: None,
                     props: serde_json::json!({}),
-                    inline_html: Some("<script src=\"https://evil.test/x.js\"></script>".into()),
+                    inline_html: Some(
+                        "<script src=\"https://evil.test/x.js\"></script>"
+                            .to_string()
+                            .into(),
+                    ),
                     motion_assertions: Vec::new(),
                 },
             }],
@@ -1648,7 +1652,7 @@ mod tests {
                     role_hint: "a_roll".into(),
                     path: "http://169.254.169.254/latest/meta-data/".into(),
                     added_at: Utc::now(),
-                    intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+                    intelligence: std::sync::Arc::new(solaris_core_ir::MediaIntelligenceManifest::default()),
                 }
             },
             "meta": { "agent_id": "user", "role": "user" }
@@ -1683,7 +1687,9 @@ mod tests {
                             role_hint: "a_roll".into(),
                             path: "/etc/hosts".into(),
                             added_at: Utc::now(),
-                            intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+                            intelligence: std::sync::Arc::new(
+                                solaris_core_ir::MediaIntelligenceManifest::default(),
+                            ),
                         },
                     },
                     solaris_core_ir::CommandMeta::default(),
@@ -1761,7 +1767,9 @@ mod tests {
                             role_hint: "a_roll".into(),
                             path: safe_rel,
                             added_at: Utc::now(),
-                            intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+                            intelligence: std::sync::Arc::new(
+                                solaris_core_ir::MediaIntelligenceManifest::default(),
+                            ),
                         },
                     },
                     solaris_core_ir::CommandMeta::default(),
@@ -3703,7 +3711,7 @@ mod tests {
                     payload: ClipKind::Gfx {
                         gfx: solaris_core_ir::GfxInstance {
                             asset_id: None,
-                            inline_html: Some(probe_html.to_string()),
+                            inline_html: Some(std::sync::Arc::new(probe_html.to_string())),
                             props: serde_json::json!({}),
                             motion_assertions: Vec::new(),
                         },
@@ -4217,7 +4225,7 @@ mod tests {
         let mut project = Project::new_default("s3_compare_ref", AspectPreset::Vertical9x16);
         project.brand_playbook_id = "s3-brand".to_string();
         if let Some(g1) = project.tracks.iter_mut().find(|t| t.id == "g1") {
-            g1.clips.push(Clip {
+            std::sync::Arc::make_mut(g1).clips.push(Clip {
                 id: "c_gfx".to_string(),
                 label: "Preview Frame".to_string(),
                 start_sec: 0.0,
@@ -4229,8 +4237,8 @@ mod tests {
                     gfx: solaris_core_ir::GfxInstance {
                         asset_id: None,
                         inline_html: Some(
-                            "<!doctype html><html><body style=\"margin:0;background:#111;\"></body></html>"
-                                .to_string(),
+                            std::sync::Arc::new("<!doctype html><html><body style=\"margin:0;background:#111;\"></body></html>"
+                                .to_string()),
                         ),
                         props: serde_json::json!({}),
                         motion_assertions: Vec::new(),
@@ -4248,7 +4256,7 @@ mod tests {
             kind: MediaKind::Image,
             role_hint: String::new(),
             added_at: chrono::Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
         });
         for i in 0..8 {
             let path = if i % 2 == 0 {
@@ -4263,7 +4271,7 @@ mod tests {
                 kind: MediaKind::Image,
                 role_hint: String::new(),
                 added_at: chrono::Utc::now(),
-                intelligence: MediaIntelligenceManifest::default(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
             });
         }
         std::fs::write(
@@ -4582,32 +4590,34 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: media_path.to_string_lossy().to_string(),
             added_at: Utc::now(),
-            intelligence: solaris_core_ir::MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(solaris_core_ir::MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 10.0,
                 width: Some(1920),
                 height: Some(1080),
                 fps: Some(30.0),
                 ..Default::default()
-            },
+            }),
         });
         if let Some(v1) = project.tracks.iter_mut().find(|t| t.id == "v1") {
-            v1.clips.push(solaris_core_ir::Clip {
-                id: "c1".to_string(),
-                label: "Main video".to_string(),
-                start_sec: 0.0,
-                duration_sec: 5.0,
-                source_in_sec: 0.0,
-                transform: solaris_core_ir::Transform2D::default(),
-                audio: solaris_core_ir::AudioSettings::default(),
-                payload: solaris_core_ir::ClipKind::Media {
-                    media_id: "m1".to_string(),
-                    ken_burns: false,
-                },
-                transition_in: None,
-                playback_rate: None,
-                speed_ramp: None,
-            });
+            std::sync::Arc::make_mut(v1)
+                .clips
+                .push(solaris_core_ir::Clip {
+                    id: "c1".to_string(),
+                    label: "Main video".to_string(),
+                    start_sec: 0.0,
+                    duration_sec: 5.0,
+                    source_in_sec: 0.0,
+                    transform: solaris_core_ir::Transform2D::default(),
+                    audio: solaris_core_ir::AudioSettings::default(),
+                    payload: solaris_core_ir::ClipKind::Media {
+                        media_id: "m1".to_string(),
+                        ken_burns: false,
+                    },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
+                });
         }
         let pid = project.id.clone();
         state
@@ -5144,7 +5154,7 @@ mod tests {
                         role_hint: "a_roll".into(),
                         path: path.to_string(),
                         added_at: Utc::now(),
-                        intelligence: MediaIntelligenceManifest::default(),
+                        intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
                     }
                 },
                 "meta": { "agent_id": "user", "role": "user" }
@@ -5241,7 +5251,9 @@ mod tests {
                         asset_id: None,
                         props: serde_json::json!({}),
                         inline_html: Some(
-                            "<script src=\"https://evil.test/a.js\"></script>".into(),
+                            "<script src=\"https://evil.test/a.js\"></script>"
+                                .to_string()
+                                .into(),
                         ),
                         motion_assertions: Vec::new(),
                     },
@@ -5282,7 +5294,7 @@ mod tests {
                         role_hint: "a_roll".into(),
                         path: "agent_credentials.json".into(),
                         added_at: Utc::now(),
-                        intelligence: MediaIntelligenceManifest::default(),
+                        intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
                     },
                 },
                 CommandMeta::default(),
@@ -5302,7 +5314,7 @@ mod tests {
                         role_hint: "a_roll".into(),
                         path: "uploads/ok.mp4".into(),
                         added_at: Utc::now(),
-                        intelligence: MediaIntelligenceManifest::default(),
+                        intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
                     },
                 },
                 CommandMeta::default(),
@@ -5477,7 +5489,7 @@ mod tests {
                         role_hint: "a_roll".into(),
                         path: "s3://solaris-media/studio/uploads/clip.mp4".into(),
                         added_at: Utc::now(),
-                        intelligence: intel_with_proxy.clone(),
+                        intelligence: std::sync::Arc::new(intel_with_proxy.clone()),
                     },
                 },
                 TimelineCommand::PlaceClip {
@@ -5580,7 +5592,7 @@ mod tests {
                         role_hint: "b_roll".into(),
                         path: "s3://solaris-media/studio/uploads/clip2.mp4".into(),
                         added_at: Utc::now(),
-                        intelligence: MediaIntelligenceManifest::default(),
+                        intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
                     },
                 },
                 CommandMeta::default(),

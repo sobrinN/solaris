@@ -1,12 +1,13 @@
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use chrono::Utc;
 use solaris_core_ir::{
-    AspectPreset, AudioSettings, Clip, ClipKind, CommandMeta, MediaAsset,
-    MediaIntelligenceManifest, MediaKind, Project, ProjectEngine, TimelineCommand, TranscriptWord,
-    Transform2D,
+    AspectPreset, AudioSettings, CaptionBlock, CaptionPreset, CaptionWord, Clip, ClipKind,
+    CommandMeta, GfxInstance, MediaAsset, MediaIntelligenceManifest, MediaKind, Project,
+    ProjectEngine, TimelineCommand, TranscriptWord, Transform2D,
 };
 
 struct CountingAlloc;
@@ -63,7 +64,7 @@ fn build_analyzed_asset(idx: usize) -> MediaAsset {
         role_hint: "a_roll".to_string(),
         path: format!("/tmp/clip_{idx:03}.mp4"),
         added_at: Utc::now(),
-        intelligence: MediaIntelligenceManifest {
+        intelligence: Arc::new(MediaIntelligenceManifest {
             analyzed: true,
             duration_sec: 250.0,
             width: Some(1920),
@@ -74,7 +75,7 @@ fn build_analyzed_asset(idx: usize) -> MediaAsset {
             transcript,
             has_audio: true,
             ..Default::default()
-        },
+        }),
     }
 }
 
@@ -176,7 +177,7 @@ fn bench_50_file_bulk_import() {
                 role_hint: "b_roll".to_string(),
                 path: format!("/tmp/bulk_{i:03}.mp4"),
                 added_at: Utc::now(),
-                intelligence: MediaIntelligenceManifest::default(),
+                intelligence: Arc::new(MediaIntelligenceManifest::default()),
             },
         })
         .collect();
@@ -203,7 +204,147 @@ fn bench_50_file_bulk_import() {
     );
 }
 
+fn bench_multitrack_gfx_and_caption_edits() {
+    let project = build_rich_project(20);
+    let mut engine = ProjectEngine::new(project);
+    let meta = CommandMeta::default();
+
+    // Populate G1 with 5 inline-HTML GFX clips (~120 KiB each)
+    let large_html_template = format!(
+        "<div class=\"clip\">{}</div>",
+        "<span>overlay</span>".repeat(6_000)
+    );
+    for idx in 0..5 {
+        engine
+            .apply(
+                TimelineCommand::PlaceGfx {
+                    track_id: "g1".to_string(),
+                    clip_id: format!("gfx_{idx}"),
+                    label: format!("Overlay {idx}"),
+                    start_sec: idx as f64 * 4.0,
+                    duration_sec: 3.5,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: serde_json::json!({ "index": idx }),
+                        inline_html: Some(Arc::new(large_html_template.clone())),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("seed gfx");
+    }
+
+    // Populate T1 with 10 caption clips (200 words each)
+    for idx in 0..10 {
+        let words: Vec<CaptionWord> = (0..200)
+            .map(|w| CaptionWord {
+                text: format!("cap_{idx}_{w}"),
+                start_sec: idx as f64 * 5.0 + w as f64 * 0.02,
+                end_sec: idx as f64 * 5.0 + w as f64 * 0.02 + 0.015,
+            })
+            .collect();
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "t1".to_string(),
+                    clip: Clip {
+                        id: format!("cap_{idx}"),
+                        label: format!("Caption {idx}"),
+                        start_sec: idx as f64 * 5.0,
+                        duration_sec: 4.5,
+                        source_in_sec: 0.0,
+                        transform: Transform2D::default(),
+                        audio: AudioSettings::default(),
+                        payload: ClipKind::Caption {
+                            caption: CaptionBlock {
+                                words: Arc::new(words),
+                                preset: CaptionPreset::NeonGlow,
+                                font_family: "Sora".to_string(),
+                                highlight_color: "#F7B733".to_string(),
+                            },
+                        },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("seed caption");
+    }
+
+    // Seed V1 clip to trim while G1 and T1 carry heavy payloads
+    engine
+        .apply(
+            TimelineCommand::PlaceClip {
+                track_id: "v1".to_string(),
+                clip: Clip {
+                    id: "v1_main".to_string(),
+                    label: "Main A-Roll".to_string(),
+                    start_sec: 0.0,
+                    duration_sec: 20.0,
+                    source_in_sec: 0.0,
+                    transform: Transform2D::default(),
+                    audio: AudioSettings::default(),
+                    payload: ClipKind::Media {
+                        media_id: "media-000".to_string(),
+                        ken_burns: false,
+                    },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
+                },
+            },
+            meta.clone(),
+        )
+        .expect("seed v1");
+
+    reset_counters();
+    let start = Instant::now();
+    for i in 0..50 {
+        engine
+            .apply(
+                TimelineCommand::TrimClip {
+                    track_id: "v1".to_string(),
+                    clip_id: "v1_main".to_string(),
+                    new_start_sec: Some((i % 4) as f64 * 0.1),
+                    new_duration_sec: Some(12.0 + (i % 5) as f64 * 0.2),
+                    new_source_in_sec: None,
+                },
+                meta.clone(),
+            )
+            .expect("trim v1");
+        engine
+            .apply(
+                TimelineCommand::UpdateGfxProps {
+                    track_id: "g1".to_string(),
+                    clip_id: "gfx_0".to_string(),
+                    props: serde_json::json!({ "index": i }),
+                },
+                meta.clone(),
+            )
+            .expect("update gfx props");
+    }
+    for _ in 0..20 {
+        engine.undo().expect("undo");
+    }
+    for _ in 0..20 {
+        engine.redo().expect("redo");
+    }
+    let elapsed = start.elapsed();
+    let (allocs, bytes) = read_counters();
+
+    println!(
+        "[core-ir] multi-track GFX (5x120KiB HTML) + captions (10x200 words) 100 edits + 20 undo/redo: {:.2} ms | allocs={} | bytes={:.2} MiB",
+        elapsed.as_secs_f64() * 1000.0,
+        allocs,
+        bytes as f64 / (1024.0 * 1024.0)
+    );
+}
+
 fn main() {
     bench_100_edits_on_rich_project();
     bench_50_file_bulk_import();
+    bench_multitrack_gfx_and_caption_edits();
 }

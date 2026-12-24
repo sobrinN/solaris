@@ -139,13 +139,13 @@ mod tests {
             role_hint: role.to_string(),
             path: format!("/media/{id}"),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 6.0,
                 has_audio: true,
                 transcript: words(transcript),
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         }
     }
 
@@ -156,11 +156,13 @@ mod tests {
     }
 
     fn place(project: &mut Project, track_id: &str, media_id: &str) {
-        let track = project
-            .tracks
-            .iter_mut()
-            .find(|t| t.id == track_id)
-            .expect("track exists");
+        let track = std::sync::Arc::make_mut(
+            project
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .expect("track exists"),
+        );
         track.clips.push(Clip {
             id: format!("clip-{media_id}"),
             label: media_id.to_string(),

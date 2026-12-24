@@ -542,11 +542,11 @@ mod tests {
             kind: MediaKind::Video,
             role_hint: "a_roll".to_string(),
             added_at: chrono::Utc::now(),
-            intelligence: solaris_core_ir::MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(solaris_core_ir::MediaIntelligenceManifest {
                 duration_sec: 14.0,
                 is_log_footage: true,
                 ..Default::default()
-            },
+            }),
         };
         let footage_input = CreativePlanInput {
             prompt: "Make a calm documentary teaser with atmospheric pacing",

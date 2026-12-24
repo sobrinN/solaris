@@ -876,7 +876,7 @@ mod tests {
                 .iter_mut()
                 .find(|t| t.id == "v1")
                 .expect("v1 track");
-            track.clips.push(Clip {
+            std::sync::Arc::make_mut(track).clips.push(Clip {
                 id: "hook-1".to_string(),
                 label: "Hook".to_string(),
                 start_sec: 0.0,

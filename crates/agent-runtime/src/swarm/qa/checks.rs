@@ -968,6 +968,7 @@ pub(super) fn check_gfx_lint(
         let html = gfx
             .inline_html
             .as_deref()
+            .map(String::as_str)
             .or_else(|| saved_asset.map(|a| a.html_source.as_str()));
         if let Some(source) = html {
             let report = lint_gfx_html(source);
@@ -1249,7 +1250,7 @@ pub(super) fn is_full_canvas_gfx(clip: &Clip, assets: &[SavedCodeAsset]) -> bool
     let ClipKind::Gfx { gfx } = &clip.payload else {
         return false;
     };
-    let Some(html) = gfx.inline_html.as_deref().or_else(|| {
+    let Some(html) = gfx.inline_html.as_deref().map(String::as_str).or_else(|| {
         gfx.asset_id
             .as_deref()
             .and_then(|aid| assets.iter().find(|a| a.id == aid))
@@ -1475,7 +1476,7 @@ mod tests {
                 gfx: GfxInstance {
                     asset_id: None,
                     props: json!({}),
-                    inline_html: Some(html.into()),
+                    inline_html: Some(html.to_string().into()),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -1495,22 +1496,22 @@ mod tests {
             role_hint: "a_roll".into(),
             path: "/tmp/a.mp4".into(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 20.0,
                 // Source cut at 6.0s; with source_in=2.0s & rate=2.0 -> timeline cut at 2.0s inside v1-a (0..4)
                 // Source cut at 18.0s; inside v1-b (4..12, source_in=10.0, rate=1.0) -> timeline cut at 12.0s (out of v1-b? 4 + 8 = 12, let's use 16.0 -> timeline 10.0s)
                 scene_cuts: vec![6.0, 16.0],
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
-        let v1 = proj.tracks.iter_mut().find(|t| t.id == "v1").unwrap();
+        let v1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "v1").unwrap());
         v1.clips
             .push(make_media_clip("v1-a", "m1", 0.0, 4.0, 2.0, Some(2.0)));
         v1.clips
             .push(make_media_clip("v1-b", "m1", 4.0, 8.0, 10.0, None));
 
-        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         // 1. Lingers 0.60s past mapped scene_cut at 2.0s -> SHOULD flag
         g1.clips.push(make_gfx_clip(
             "pill-lingering-scene",
@@ -1540,7 +1541,7 @@ mod tests {
             r#"<div class="clip" data-start="0" data-duration="3.5">Banner</div>"#,
         ));
 
-        let t2 = proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap();
+        let t2 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "t2").unwrap());
         // 5. T2 title lingering 0.50s past V1 boundary at 4.0s -> SHOULD flag
         t2.clips.push(make_gfx_clip(
             "t2-lingering",

@@ -3704,7 +3704,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/a_roll.mp4".to_string(),
             added_at: Utc::now(),
-            intelligence: heavy_intel,
+            intelligence: std::sync::Arc::new(heavy_intel),
         });
         let mut engine = ProjectEngine::new(project);
 
@@ -3819,7 +3819,7 @@ mod tests {
                 role_hint: "a_roll".to_string(),
                 path: format!("/tmp/clip_{i}.mp4"),
                 added_at: Utc::now(),
-                intelligence: intel,
+                intelligence: std::sync::Arc::new(intel),
             });
         }
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -173,7 +175,7 @@ pub struct CaptionWord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptionBlock {
-    pub words: Vec<CaptionWord>,
+    pub words: Arc<Vec<CaptionWord>>,
     pub preset: CaptionPreset,
     pub font_family: String,
     pub highlight_color: String,
@@ -196,7 +198,7 @@ pub struct GfxInstance {
     pub asset_id: Option<String>,
     pub props: serde_json::Value,
     #[serde(default)]
-    pub inline_html: Option<String>,
+    pub inline_html: Option<Arc<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub motion_assertions: Vec<MotionAssertion>,
 }
@@ -383,7 +385,7 @@ pub struct MediaAsset {
     pub role_hint: String,
     pub path: String,
     pub added_at: DateTime<Utc>,
-    pub intelligence: MediaIntelligenceManifest,
+    pub intelligence: Arc<MediaIntelligenceManifest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -662,7 +664,7 @@ pub struct Project {
     pub canvas: CanvasConfig,
     pub brand_playbook_id: String,
     pub media_pool: Vec<MediaAsset>,
-    pub tracks: Vec<Track>,
+    pub tracks: Vec<Arc<Track>>,
     pub active_grade: ColorGrade,
     #[serde(default)]
     pub activity_log: Vec<OpLogEntry>,
@@ -700,7 +702,8 @@ impl Project {
             return false;
         }
         let insert_idx = self.tracks.iter().position(|t| t.id == "t1").unwrap_or(0);
-        self.tracks.insert(insert_idx, canonical_t2_track());
+        self.tracks
+            .insert(insert_idx, Arc::new(canonical_t2_track()));
         true
     }
 }
@@ -719,10 +722,10 @@ pub fn canonical_t2_track() -> Track {
     }
 }
 
-pub fn default_tracks() -> Vec<Track> {
+pub fn default_tracks() -> Vec<Arc<Track>> {
     vec![
-        canonical_t2_track(),
-        Track {
+        Arc::new(canonical_t2_track()),
+        Arc::new(Track {
             id: "t1".to_string(),
             code: "T1".to_string(),
             name: "TEXT".to_string(),
@@ -732,8 +735,8 @@ pub fn default_tracks() -> Vec<Track> {
             solo: false,
             locked: false,
             clips: Vec::new(),
-        },
-        Track {
+        }),
+        Arc::new(Track {
             id: "g1".to_string(),
             code: "G1".to_string(),
             name: "GFX".to_string(),
@@ -743,8 +746,8 @@ pub fn default_tracks() -> Vec<Track> {
             solo: false,
             locked: false,
             clips: Vec::new(),
-        },
-        Track {
+        }),
+        Arc::new(Track {
             id: "v2".to_string(),
             code: "V2".to_string(),
             name: "B-ROLL".to_string(),
@@ -754,8 +757,8 @@ pub fn default_tracks() -> Vec<Track> {
             solo: false,
             locked: false,
             clips: Vec::new(),
-        },
-        Track {
+        }),
+        Arc::new(Track {
             id: "v1".to_string(),
             code: "V1".to_string(),
             name: "A-ROLL".to_string(),
@@ -765,8 +768,8 @@ pub fn default_tracks() -> Vec<Track> {
             solo: false,
             locked: false,
             clips: Vec::new(),
-        },
-        Track {
+        }),
+        Arc::new(Track {
             id: "fx".to_string(),
             code: "FX".to_string(),
             name: "GRADE".to_string(),
@@ -776,8 +779,8 @@ pub fn default_tracks() -> Vec<Track> {
             solo: false,
             locked: false,
             clips: Vec::new(),
-        },
-        Track {
+        }),
+        Arc::new(Track {
             id: "a1".to_string(),
             code: "A1".to_string(),
             name: "VOICE".to_string(),
@@ -787,8 +790,8 @@ pub fn default_tracks() -> Vec<Track> {
             solo: false,
             locked: false,
             clips: Vec::new(),
-        },
-        Track {
+        }),
+        Arc::new(Track {
             id: "a2".to_string(),
             code: "A2".to_string(),
             name: "MUSIC".to_string(),
@@ -798,7 +801,7 @@ pub fn default_tracks() -> Vec<Track> {
             solo: false,
             locked: false,
             clips: Vec::new(),
-        },
+        }),
     ]
 }
 

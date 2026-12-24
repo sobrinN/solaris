@@ -8,11 +8,13 @@ use crate::swarm::request::SwarmChatRole;
 use crate::tools::tools_for_refinement;
 
 fn push_clip(project: &mut Project, track_id: &str, id: &str, payload: ClipKind) {
-    let track = project
-        .tracks
-        .iter_mut()
-        .find(|t| t.id == track_id)
-        .expect("track exists");
+    let track = std::sync::Arc::make_mut(
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == track_id)
+            .expect("track exists"),
+    );
     track.clips.push(Clip {
         id: id.to_string(),
         label: format!("{id} label"),
@@ -37,7 +39,7 @@ fn cut_project() -> Project {
         role_hint: "a_roll".to_string(),
         path: "/media/talk.mp4".to_string(),
         added_at: chrono::Utc::now(),
-        intelligence: MediaIntelligenceManifest::default(),
+        intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
     });
     push_clip(
         &mut project,
@@ -48,7 +50,7 @@ fn cut_project() -> Project {
             ken_burns: false,
         },
     );
-    let words = (1..=10)
+    let words: Vec<CaptionWord> = (1..=10)
         .map(|i| CaptionWord {
             text: format!("w{i}"),
             start_sec: i as f64 * 0.2,
@@ -61,7 +63,7 @@ fn cut_project() -> Project {
         "cap-1",
         ClipKind::Caption {
             caption: CaptionBlock {
-                words,
+                words: std::sync::Arc::new(words),
                 preset: CaptionPreset::NeonGlow,
                 font_family: "Sora".to_string(),
                 highlight_color: "#F7B733".to_string(),
@@ -341,7 +343,9 @@ fn t2_clips_appear_before_t1_in_snapshot_and_gfx_owns_g1_t2_disjoint_from_caps()
             gfx: GfxInstance {
                 asset_id: None,
                 props: json!({}),
-                inline_html: Some("<div class=\"clip\">Title</div>".to_string()),
+                inline_html: Some(std::sync::Arc::new(
+                    "<div class=\"clip\">Title</div>".to_string(),
+                )),
                 motion_assertions: Vec::new(),
             },
         },

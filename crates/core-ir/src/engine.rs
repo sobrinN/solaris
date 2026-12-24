@@ -456,7 +456,7 @@ impl HistoryMediaAsset {
         }
     }
 
-    fn into_asset(self, intelligence: MediaIntelligenceManifest) -> MediaAsset {
+    fn into_asset(self, intelligence: Arc<MediaIntelligenceManifest>) -> MediaAsset {
         MediaAsset {
             id: self.id,
             name: self.name,
@@ -478,7 +478,7 @@ struct HistorySnapshot {
     canvas: CanvasConfig,
     brand_playbook_id: String,
     media_pool: Vec<HistoryMediaAsset>,
-    tracks: Vec<Track>,
+    tracks: Vec<Arc<Track>>,
     active_grade: ColorGrade,
 }
 
@@ -506,8 +506,8 @@ impl HistorySnapshot {
         name: String,
         prompt: String,
         activity_log: Vec<OpLogEntry>,
-        live_intel: &mut HashMap<String, MediaIntelligenceManifest>,
-        removed_intel: &mut HashMap<String, MediaIntelligenceManifest>,
+        live_intel: &mut HashMap<String, Arc<MediaIntelligenceManifest>>,
+        removed_intel: &mut HashMap<String, Arc<MediaIntelligenceManifest>>,
     ) -> Project {
         let media_pool = self
             .media_pool
@@ -516,7 +516,7 @@ impl HistorySnapshot {
                 let intelligence = live_intel
                     .remove(&asset.id)
                     .or_else(|| removed_intel.remove(&asset.id))
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| Arc::new(MediaIntelligenceManifest::default()));
                 asset.into_asset(intelligence)
             })
             .collect();
@@ -545,15 +545,19 @@ struct HistoryEntry {
 
 #[derive(Debug, Clone)]
 pub struct ProjectEngine {
-    project: Project,
+    project: Arc<Project>,
     undo_stack: VecDeque<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
-    removed_media_intel: HashMap<String, MediaIntelligenceManifest>,
+    removed_media_intel: HashMap<String, Arc<MediaIntelligenceManifest>>,
     track_locks: HashMap<String, TrackLock>,
 }
 
 impl ProjectEngine {
     pub fn new(project: Project) -> Self {
+        Self::from_arc(Arc::new(project))
+    }
+
+    pub fn from_arc(project: Arc<Project>) -> Self {
         Self {
             project,
             undo_stack: VecDeque::new(),
@@ -579,38 +583,53 @@ impl ProjectEngine {
     }
 
     fn push_activity_entry(&mut self, entry: OpLogEntry) {
-        self.project.activity_log.push(entry);
-        if self.project.activity_log.len() > MAX_ACTIVITY_LOG_ENTRIES {
-            let overflow = self.project.activity_log.len() - MAX_ACTIVITY_LOG_ENTRIES;
-            self.project.activity_log.drain(0..overflow);
+        let project = Arc::make_mut(&mut self.project);
+        project.activity_log.push(entry);
+        if project.activity_log.len() > MAX_ACTIVITY_LOG_ENTRIES {
+            let overflow = project.activity_log.len() - MAX_ACTIVITY_LOG_ENTRIES;
+            project.activity_log.drain(0..overflow);
         }
     }
 
     fn restore_snapshot(
         &mut self,
         snapshot: HistorySnapshot,
-        displaced_intel: HashMap<String, MediaIntelligenceManifest>,
+        displaced_intel: HashMap<String, Arc<MediaIntelligenceManifest>>,
         retain_unused_intel: bool,
     ) {
-        let name = std::mem::take(&mut self.project.name);
-        let prompt = std::mem::take(&mut self.project.prompt);
-        let log = std::mem::take(&mut self.project.activity_log);
-        let mut live_intel: HashMap<String, MediaIntelligenceManifest> = self
-            .project
-            .media_pool
-            .drain(..)
-            .map(|m| (m.id, m.intelligence))
-            .collect();
+        let (name, prompt, log, mut live_intel) =
+            if let Some(proj) = Arc::get_mut(&mut self.project) {
+                let name = std::mem::take(&mut proj.name);
+                let prompt = std::mem::take(&mut proj.prompt);
+                let log = std::mem::take(&mut proj.activity_log);
+                let live_intel: HashMap<String, Arc<MediaIntelligenceManifest>> = proj
+                    .media_pool
+                    .drain(..)
+                    .map(|m| (m.id, m.intelligence))
+                    .collect();
+                (name, prompt, log, live_intel)
+            } else {
+                let name = self.project.name.clone();
+                let prompt = self.project.prompt.clone();
+                let log = self.project.activity_log.clone();
+                let live_intel: HashMap<String, Arc<MediaIntelligenceManifest>> = self
+                    .project
+                    .media_pool
+                    .iter()
+                    .map(|m| (m.id.clone(), Arc::clone(&m.intelligence)))
+                    .collect();
+                (name, prompt, log, live_intel)
+            };
         for (id, intel) in displaced_intel {
             live_intel.insert(id, intel);
         }
-        self.project = snapshot.into_project(
+        self.project = Arc::new(snapshot.into_project(
             name,
             prompt,
             log,
             &mut live_intel,
             &mut self.removed_media_intel,
-        );
+        ));
         if retain_unused_intel {
             for (id, intel) in live_intel {
                 self.removed_media_intel.insert(id, intel);
@@ -629,8 +648,12 @@ impl ProjectEngine {
         if prune_removed_intel {
             self.prune_removed_media_intel();
         }
-        self.project.revision = next_rev;
-        self.project.updated_at = Utc::now();
+        let now = Utc::now();
+        {
+            let project = Arc::make_mut(&mut self.project);
+            project.revision = next_rev;
+            project.updated_at = now;
+        }
         let reason = format!("{direction}: {}", entry.summary);
         self.push_activity_entry(OpLogEntry {
             revision: self.project.revision,
@@ -646,7 +669,7 @@ impl ProjectEngine {
             project_id: self.project.id.clone(),
             revision: self.project.revision,
             reason,
-            project: Arc::new(self.project.clone()),
+            project: Arc::clone(&self.project),
         }
     }
 
@@ -655,7 +678,7 @@ impl ProjectEngine {
     }
 
     pub fn project_arc(&self) -> Arc<Project> {
-        Arc::new(self.project.clone())
+        Arc::clone(&self.project)
     }
 
     pub fn track_locks(&self) -> &HashMap<String, TrackLock> {
@@ -675,7 +698,7 @@ impl ProjectEngine {
         name: Option<String>,
         prompt: Option<String>,
     ) -> Result<EngineEvent, CoreError> {
-        if let Some(raw_name) = name {
+        let validated_name = if let Some(raw_name) = name {
             let trimmed = raw_name.trim();
             if trimmed.is_empty() {
                 return Err(CoreError::InvalidOperation(
@@ -687,18 +710,26 @@ impl ProjectEngine {
                     "project name exceeds 160 characters".to_string(),
                 ));
             }
-            self.project.name = trimmed.to_string();
+            Some(trimmed.to_string())
+        } else {
+            None
+        };
+        {
+            let project = Arc::make_mut(&mut self.project);
+            if let Some(trimmed) = validated_name {
+                project.name = trimmed;
+            }
+            if let Some(raw_prompt) = prompt {
+                project.prompt = raw_prompt;
+            }
+            project.revision = project.revision.saturating_add(1);
+            project.updated_at = Utc::now();
         }
-        if let Some(raw_prompt) = prompt {
-            self.project.prompt = raw_prompt;
-        }
-        self.project.revision = self.project.revision.saturating_add(1);
-        self.project.updated_at = Utc::now();
         Ok(EngineEvent::ProjectReset {
             project_id: self.project.id.clone(),
             revision: self.project.revision,
             reason: "metadata_updated".to_string(),
-            project: Arc::new(self.project.clone()),
+            project: Arc::clone(&self.project),
         })
     }
 
@@ -875,7 +906,7 @@ impl ProjectEngine {
         } else {
             None
         };
-        let mut displaced_intel: HashMap<String, MediaIntelligenceManifest> = HashMap::new();
+        let mut displaced_intel: HashMap<String, Arc<MediaIntelligenceManifest>> = HashMap::new();
         let mut tracker = DeltaTracker::default();
         let (summary, ui_anchor) =
             match self.apply_inner(command, &mut displaced_intel, &mut tracker) {
@@ -901,8 +932,12 @@ impl ProjectEngine {
             }
         }
 
-        self.project.revision += 1;
-        self.project.updated_at = Utc::now();
+        let now = Utc::now();
+        {
+            let project = Arc::make_mut(&mut self.project);
+            project.revision += 1;
+            project.updated_at = now;
+        }
 
         let activity_entry = OpLogEntry {
             revision: self.project.revision,
@@ -983,7 +1018,7 @@ impl ProjectEngine {
     fn apply_inner(
         &mut self,
         command: TimelineCommand,
-        displaced_intel: &mut HashMap<String, MediaIntelligenceManifest>,
+        displaced_intel: &mut HashMap<String, Arc<MediaIntelligenceManifest>>,
         tracker: &mut DeltaTracker,
     ) -> Result<(String, String), CoreError> {
         match command {
@@ -996,16 +1031,12 @@ impl ProjectEngine {
                 validate_intelligence(&asset.intelligence)?;
                 let label = asset.name.clone();
                 let media_id = asset.id.clone();
-                if let Some(existing) = self
-                    .project
-                    .media_pool
-                    .iter_mut()
-                    .find(|m| m.id == asset.id)
-                {
+                let project = Arc::make_mut(&mut self.project);
+                if let Some(existing) = project.media_pool.iter_mut().find(|m| m.id == asset.id) {
                     let prev = std::mem::replace(existing, asset);
                     displaced_intel.entry(prev.id).or_insert(prev.intelligence);
                 } else {
-                    self.project.media_pool.push(asset);
+                    project.media_pool.push(asset);
                 }
                 tracker.upsert_media(&media_id);
                 Ok((format!("added media '{label}'"), "media.pool".to_string()))
@@ -1022,13 +1053,24 @@ impl ProjectEngine {
                     .iter()
                     .position(|m| m.id == media_id)
                     .ok_or_else(|| CoreError::MediaNotFound(media_id.clone()))?;
-                let removed = self.project.media_pool.remove(idx);
+                let project = Arc::make_mut(&mut self.project);
+                let removed = project.media_pool.remove(idx);
                 displaced_intel
                     .entry(removed.id.clone())
                     .or_insert(removed.intelligence);
                 tracker.remove_media(&media_id);
                 let mut removed_clips = 0usize;
-                for track in &mut self.project.tracks {
+                for track_arc in &mut project.tracks {
+                    let has_matching = track_arc.clips.iter().any(|c| {
+                        matches!(
+                            &c.payload,
+                            ClipKind::Media { media_id: mid, .. } if mid == &media_id
+                        )
+                    });
+                    if !has_matching {
+                        continue;
+                    }
+                    let track = Arc::make_mut(track_arc);
                     let before = track.clips.len();
                     track.clips.retain(|c| {
                         !matches!(
@@ -1057,16 +1099,19 @@ impl ProjectEngine {
                 intelligence,
             } => {
                 validate_intelligence(&intelligence)?;
-                let asset = self
+                let idx = self
                     .project
                     .media_pool
-                    .iter_mut()
-                    .find(|m| m.id == media_id)
+                    .iter()
+                    .position(|m| m.id == media_id)
                     .ok_or_else(|| CoreError::MediaNotFound(media_id.clone()))?;
-                asset.intelligence = intelligence;
+                let project = Arc::make_mut(&mut self.project);
+                let asset = &mut project.media_pool[idx];
+                asset.intelligence = Arc::new(intelligence);
+                let asset_name = asset.name.clone();
                 tracker.upsert_media(&media_id);
                 Ok((
-                    format!("analyzed '{}'", asset.name),
+                    format!("analyzed '{asset_name}'"),
                     format!("media.pool.{media_id}"),
                 ))
             }
@@ -1098,18 +1143,24 @@ impl ProjectEngine {
                             .to_string(),
                     ));
                 }
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                if track.clips.iter().any(|c| c.id == clip.id) {
+                if self.project.tracks[track_idx]
+                    .clips
+                    .iter()
+                    .any(|c| c.id == clip.id)
+                {
                     return Err(CoreError::InvalidOperation(format!(
                         "duplicate clip id '{}'",
                         clip.id
                     )));
                 }
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
                 let label = clip.label.clone();
                 track.clips.push(clip);
                 track
@@ -1134,35 +1185,50 @@ impl ProjectEngine {
                         "right_clip_id must be non-empty and distinct from clip_id".to_string(),
                     ));
                 }
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                if track.clips.iter().any(|c| c.id == right_clip_id) {
+                if self.project.tracks[track_idx]
+                    .clips
+                    .iter()
+                    .any(|c| c.id == right_clip_id)
+                {
                     return Err(CoreError::InvalidOperation(format!(
                         "duplicate right_clip_id '{right_clip_id}'"
                     )));
                 }
-                let idx = track
+                let idx = self.project.tracks[track_idx]
                     .clips
                     .iter()
                     .position(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
-                let left = &mut track.clips[idx];
-                ensure_finite_span(left.start_sec, left.duration_sec, left.source_in_sec)?;
-                let clip_end = left.start_sec + left.duration_sec;
-                if !(split_at_timeline_sec > left.start_sec && split_at_timeline_sec < clip_end) {
-                    return Err(CoreError::InvalidOperation(
-                        "split point must lie strictly inside clip bounds".to_string(),
-                    ));
+                {
+                    let left = &self.project.tracks[track_idx].clips[idx];
+                    ensure_finite_span(left.start_sec, left.duration_sec, left.source_in_sec)?;
+                    let clip_end = left.start_sec + left.duration_sec;
+                    if !(split_at_timeline_sec > left.start_sec && split_at_timeline_sec < clip_end)
+                    {
+                        return Err(CoreError::InvalidOperation(
+                            "split point must lie strictly inside clip bounds".to_string(),
+                        ));
+                    }
+                    let left_duration = split_at_timeline_sec - left.start_sec;
+                    let right_duration = clip_end - split_at_timeline_sec;
+                    let rate = left.playback_rate.unwrap_or(1.0);
+                    let right_source_in = left.source_in_sec + left_duration * rate;
+                    ensure_finite_span(split_at_timeline_sec, right_duration, right_source_in)?;
                 }
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let left = &mut track.clips[idx];
+                let clip_end = left.start_sec + left.duration_sec;
                 let left_duration = split_at_timeline_sec - left.start_sec;
                 let right_duration = clip_end - split_at_timeline_sec;
                 let rate = left.playback_rate.unwrap_or(1.0);
                 let right_source_in = left.source_in_sec + left_duration * rate;
-                ensure_finite_span(split_at_timeline_sec, right_duration, right_source_in)?;
                 let mut right = left.clone();
                 right.id = right_clip_id;
                 right.start_sec = split_at_timeline_sec;
@@ -1176,26 +1242,30 @@ impl ProjectEngine {
                     ClipKind::Caption { caption: right_cap },
                 ) = (&mut left.payload, &mut right.payload)
                 {
-                    left_cap.words = left_cap
-                        .words
-                        .iter()
-                        .filter(|w| w.start_sec < split_at_timeline_sec)
-                        .cloned()
-                        .map(|mut w| {
-                            w.end_sec = w.end_sec.min(split_at_timeline_sec);
-                            w
-                        })
-                        .collect();
-                    right_cap.words = right_cap
-                        .words
-                        .iter()
-                        .filter(|w| w.end_sec > split_at_timeline_sec)
-                        .cloned()
-                        .map(|mut w| {
-                            w.start_sec = w.start_sec.max(split_at_timeline_sec);
-                            w
-                        })
-                        .collect();
+                    left_cap.words = Arc::new(
+                        left_cap
+                            .words
+                            .iter()
+                            .filter(|w| w.start_sec < split_at_timeline_sec)
+                            .cloned()
+                            .map(|mut w| {
+                                w.end_sec = w.end_sec.min(split_at_timeline_sec);
+                                w
+                            })
+                            .collect(),
+                    );
+                    right_cap.words = Arc::new(
+                        right_cap
+                            .words
+                            .iter()
+                            .filter(|w| w.end_sec > split_at_timeline_sec)
+                            .cloned()
+                            .map(|mut w| {
+                                w.start_sec = w.start_sec.max(split_at_timeline_sec);
+                                w
+                            })
+                            .collect(),
+                    );
                 }
 
                 let label = left.label.clone();
@@ -1236,22 +1306,29 @@ impl ProjectEngine {
                         return Err(CoreError::InvalidOperation("source_in_sec < 0".to_string()));
                     }
                 }
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip = track
+                let clip_idx = self.project.tracks[track_idx]
                     .clips
-                    .iter_mut()
-                    .find(|c| c.id == clip_id)
+                    .iter()
+                    .position(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
-                let old_start = clip.start_sec;
-                let eff_start = new_start_sec.unwrap_or(old_start);
-                let eff_dur = new_duration_sec.unwrap_or(clip.duration_sec);
-                let eff_src_in = new_source_in_sec.unwrap_or(clip.source_in_sec);
-                ensure_finite_span(eff_start, eff_dur, eff_src_in)?;
+                let (old_start, eff_start, eff_dur, eff_src_in) = {
+                    let clip = &self.project.tracks[track_idx].clips[clip_idx];
+                    let old_start = clip.start_sec;
+                    let eff_start = new_start_sec.unwrap_or(old_start);
+                    let eff_dur = new_duration_sec.unwrap_or(clip.duration_sec);
+                    let eff_src_in = new_source_in_sec.unwrap_or(clip.source_in_sec);
+                    ensure_finite_span(eff_start, eff_dur, eff_src_in)?;
+                    (old_start, eff_start, eff_dur, eff_src_in)
+                };
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let clip = &mut track.clips[clip_idx];
                 clip.start_sec = eff_start;
                 clip.duration_sec = eff_dur;
                 clip.source_in_sec = eff_src_in;
@@ -1259,7 +1336,7 @@ impl ProjectEngine {
                 if delta.abs() > 1e-9
                     && let ClipKind::Caption { caption } = &mut clip.payload
                 {
-                    for w in &mut caption.words {
+                    for w in Arc::make_mut(&mut caption.words) {
                         w.start_sec = (w.start_sec + delta).max(0.0);
                         w.end_sec = (w.end_sec + delta).max(w.start_sec);
                     }
@@ -1275,17 +1352,19 @@ impl ProjectEngine {
                 ))
             }
             TimelineCommand::DeleteClip { track_id, clip_id } => {
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let idx = track
+                let idx = self.project.tracks[track_idx]
                     .clips
                     .iter()
                     .position(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
                 let removed = track.clips.remove(idx);
                 let track_code = track.code.clone();
                 tracker.touch_track(&track_id);
@@ -1300,17 +1379,20 @@ impl ProjectEngine {
                 transform,
             } => {
                 validate_transform(&transform)?;
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip = track
+                let clip_idx = self.project.tracks[track_idx]
                     .clips
-                    .iter_mut()
-                    .find(|c| c.id == clip_id)
+                    .iter()
+                    .position(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let clip = &mut track.clips[clip_idx];
                 clip.transform = transform;
                 let clip_label = clip.label.clone();
                 tracker.touch_track(&track_id);
@@ -1327,17 +1409,20 @@ impl ProjectEngine {
                 if let Some(ref spec) = transition_in {
                     validate_transition(spec)?;
                 }
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip = track
+                let clip_idx = self.project.tracks[track_idx]
                     .clips
-                    .iter_mut()
-                    .find(|c| c.id == clip_id)
+                    .iter()
+                    .position(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let clip = &mut track.clips[clip_idx];
                 clip.transition_in = transition_in.clone();
                 let summary = match transition_in {
                     Some(spec) => format!(
@@ -1358,17 +1443,20 @@ impl ProjectEngine {
                 if let Some(rate) = playback_rate {
                     validate_playback_rate(rate)?;
                 }
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip = track
+                let clip_idx = self.project.tracks[track_idx]
                     .clips
-                    .iter_mut()
-                    .find(|c| c.id == clip_id)
+                    .iter()
+                    .position(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let clip = &mut track.clips[clip_idx];
                 clip.playback_rate = playback_rate;
                 clip.speed_ramp = speed_ramp;
                 let summary = format!(
@@ -1388,27 +1476,33 @@ impl ProjectEngine {
                 validate_color_grade(&grade)?;
                 match (track_id, clip_id) {
                     (Some(tid), Some(cid)) => {
-                        let track = self
+                        let track_idx = self
                             .project
                             .tracks
-                            .iter_mut()
-                            .find(|t| t.id == tid)
+                            .iter()
+                            .position(|t| t.id == tid)
                             .ok_or_else(|| CoreError::TrackNotFound(tid.clone()))?;
-                        let clip = track
+                        let clip_idx = self.project.tracks[track_idx]
                             .clips
-                            .iter_mut()
-                            .find(|c| c.id == cid)
+                            .iter()
+                            .position(|c| c.id == cid)
                             .ok_or_else(|| CoreError::ClipNotFound(cid.clone()))?;
-                        if !matches!(clip.payload, ClipKind::Grade { .. }) {
+                        if !matches!(
+                            self.project.tracks[track_idx].clips[clip_idx].payload,
+                            ClipKind::Grade { .. }
+                        ) {
                             return Err(CoreError::InvalidOperation(format!(
                                 "clip '{cid}' is not a Grade clip"
                             )));
                         }
-                        clip.payload = ClipKind::Grade { grade };
+                        let project = Arc::make_mut(&mut self.project);
+                        let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                        track.clips[clip_idx].payload = ClipKind::Grade { grade };
                         tracker.touch_track(&tid);
                     }
                     (None, None) => {
-                        self.project.active_grade = grade;
+                        let project = Arc::make_mut(&mut self.project);
+                        project.active_grade = grade;
                         tracker.active_grade_changed = true;
                     }
                     _ => {
@@ -1429,22 +1523,28 @@ impl ProjectEngine {
                 caption,
             } => {
                 validate_caption_block(&caption)?;
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip = track
+                let clip_idx = self.project.tracks[track_idx]
                     .clips
-                    .iter_mut()
-                    .find(|c| c.id == clip_id)
+                    .iter()
+                    .position(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
-                if !matches!(clip.payload, ClipKind::Caption { .. }) {
+                if !matches!(
+                    self.project.tracks[track_idx].clips[clip_idx].payload,
+                    ClipKind::Caption { .. }
+                ) {
                     return Err(CoreError::InvalidOperation(format!(
                         "clip '{clip_id}' is not a Caption clip"
                     )));
                 }
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let clip = &mut track.clips[clip_idx];
                 if !caption.words.is_empty() {
                     let preview: String = caption
                         .words
@@ -1482,17 +1582,23 @@ impl ProjectEngine {
                             .to_string(),
                     ));
                 }
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                if track.clips.iter().any(|c| c.id == clip_id) {
+                if self.project.tracks[track_idx]
+                    .clips
+                    .iter()
+                    .any(|c| c.id == clip_id)
+                {
                     return Err(CoreError::InvalidOperation(format!(
                         "duplicate clip id '{clip_id}'"
                     )));
                 }
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
                 track.clips.push(Clip {
                     id: clip_id,
                     label: label.clone(),
@@ -1521,26 +1627,30 @@ impl ProjectEngine {
                 clip_id,
                 props,
             } => {
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip = track
+                let clip_idx = self.project.tracks[track_idx]
                     .clips
-                    .iter_mut()
-                    .find(|c| c.id == clip_id)
+                    .iter()
+                    .position(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
-                match &mut clip.payload {
-                    ClipKind::Gfx { gfx } => {
-                        gfx.props = props;
-                    }
-                    _ => {
-                        return Err(CoreError::InvalidOperation(format!(
-                            "clip '{clip_id}' is not a GFX clip"
-                        )));
-                    }
+                if !matches!(
+                    self.project.tracks[track_idx].clips[clip_idx].payload,
+                    ClipKind::Gfx { .. }
+                ) {
+                    return Err(CoreError::InvalidOperation(format!(
+                        "clip '{clip_id}' is not a GFX clip"
+                    )));
+                }
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let clip = &mut track.clips[clip_idx];
+                if let ClipKind::Gfx { gfx } = &mut clip.payload {
+                    gfx.props = props;
                 }
                 let clip_label = clip.label.clone();
                 tracker.touch_track(&track_id);
@@ -1555,17 +1665,20 @@ impl ProjectEngine {
                 audio,
             } => {
                 validate_audio_settings(&audio)?;
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip = track
+                let clip_idx = self.project.tracks[track_idx]
                     .clips
-                    .iter_mut()
-                    .find(|c| c.id == clip_id)
+                    .iter()
+                    .position(|c| c.id == clip_id)
                     .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let clip = &mut track.clips[clip_idx];
                 clip.audio = audio;
                 let clip_label = clip.label.clone();
                 tracker.touch_track(&track_id);
@@ -1580,12 +1693,14 @@ impl ProjectEngine {
                 solo,
                 locked,
             } => {
-                let track = self
+                let track_idx = self
                     .project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.id == track_id)
+                    .iter()
+                    .position(|t| t.id == track_id)
                     .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
+                let project = Arc::make_mut(&mut self.project);
+                let track = Arc::make_mut(&mut project.tracks[track_idx]);
                 if let Some(m) = muted {
                     track.muted = m;
                 }
@@ -1608,7 +1723,8 @@ impl ProjectEngine {
                         "brand_playbook_id must not be empty".to_string(),
                     ));
                 }
-                self.project.brand_playbook_id = brand_playbook_id.clone();
+                let project = Arc::make_mut(&mut self.project);
+                project.brand_playbook_id = brand_playbook_id.clone();
                 tracker.brand_playbook_changed = true;
                 Ok((
                     format!("switched brand playbook to '{brand_playbook_id}'"),
@@ -1630,7 +1746,8 @@ impl ProjectEngine {
                     "updated canvas to {}x{} ({:?})",
                     canvas.width, canvas.height, canvas.aspect_preset
                 );
-                self.project.canvas = canvas;
+                let project = Arc::make_mut(&mut self.project);
+                project.canvas = canvas;
                 tracker.canvas_changed = true;
                 Ok((summary, "program.stage".to_string()))
             }
@@ -1644,12 +1761,14 @@ impl ProjectEngine {
                         "role_hint must not be empty".to_string(),
                     ));
                 }
-                let asset = self
+                let idx = self
                     .project
                     .media_pool
-                    .iter_mut()
-                    .find(|m| m.id == media_id)
+                    .iter()
+                    .position(|m| m.id == media_id)
                     .ok_or_else(|| CoreError::MediaNotFound(media_id.clone()))?;
+                let project = Arc::make_mut(&mut self.project);
+                let asset = &mut project.media_pool[idx];
                 asset.role_hint = cleaned.clone();
                 let asset_name = asset.name.clone();
                 tracker.upsert_media(&media_id);
@@ -1967,7 +2086,7 @@ mod tests {
                         role_hint: "a_roll".into(),
                         path: "/tmp/clip.mp4".into(),
                         added_at: Utc::now(),
-                        intelligence: crate::model::MediaIntelligenceManifest::default(),
+                        intelligence: Arc::new(crate::model::MediaIntelligenceManifest::default()),
                     },
                 },
                 CommandMeta::default(),
@@ -2128,7 +2247,7 @@ mod tests {
             audio: AudioSettings::default(),
             payload: ClipKind::Caption {
                 caption: crate::model::CaptionBlock {
-                    words: vec![
+                    words: Arc::new(vec![
                         crate::model::CaptionWord {
                             text: "One".into(),
                             start_sec: 0.2,
@@ -2139,7 +2258,7 @@ mod tests {
                             start_sec: 2.5,
                             end_sec: 3.5,
                         },
-                    ],
+                    ]),
                     preset: crate::model::CaptionPreset::NeonGlow,
                     font_family: "Sora".into(),
                     highlight_color: "#F7B733".into(),
@@ -2314,7 +2433,7 @@ mod tests {
                         gfx: GfxInstance {
                             asset_id: None,
                             props: serde_json::json!({}),
-                            inline_html: Some(oversized.clone()),
+                            inline_html: Some(Arc::new(oversized.clone())),
                             motion_assertions: Vec::new(),
                         },
                     },
@@ -2334,7 +2453,7 @@ mod tests {
                 gfx: GfxInstance {
                     asset_id: None,
                     props: serde_json::json!({}),
-                    inline_html: Some(oversized),
+                    inline_html: Some(Arc::new(oversized)),
                     motion_assertions: Vec::new(),
                 },
             },
@@ -2366,7 +2485,7 @@ mod tests {
                             role_hint: "a_roll".into(),
                             path: "/tmp/bad.mp4".into(),
                             added_at: Utc::now(),
-                            intelligence: MediaIntelligenceManifest::default(),
+                            intelligence: Arc::new(MediaIntelligenceManifest::default()),
                         },
                     },
                     meta.clone(),
@@ -2441,7 +2560,7 @@ mod tests {
                         role_hint: "a_roll".into(),
                         path: "/tmp/draft.mp4".into(),
                         added_at: Utc::now(),
-                        intelligence: MediaIntelligenceManifest::default(),
+                        intelligence: Arc::new(MediaIntelligenceManifest::default()),
                     },
                 },
                 meta.clone(),
@@ -2742,7 +2861,7 @@ mod tests {
             audio: AudioSettings::default(),
             payload: ClipKind::Caption {
                 caption: crate::model::CaptionBlock {
-                    words: vec![
+                    words: Arc::new(vec![
                         crate::model::CaptionWord {
                             text: "Hello".into(),
                             start_sec: 1.1,
@@ -2753,7 +2872,7 @@ mod tests {
                             start_sec: 1.6,
                             end_sec: 2.2,
                         },
-                    ],
+                    ]),
                     preset: crate::model::CaptionPreset::NeonGlow,
                     font_family: "Sora".into(),
                     highlight_color: "#F7B733".into(),
@@ -3043,7 +3162,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: serde_json::json!({}),
-                        inline_html: Some("<div class=\"clip\"></div>".to_string()),
+                        inline_html: Some(Arc::new("<div class=\"clip\"></div>".to_string())),
                         motion_assertions: vec![assertion],
                     },
                 },
@@ -3063,7 +3182,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: serde_json::json!({}),
-                        inline_html: Some("<div class=\"clip\"></div>".to_string()),
+                        inline_html: Some(Arc::new("<div class=\"clip\"></div>".to_string())),
                         motion_assertions: vec![MotionAssertion {
                             selector: ".headline".to_string(),
                             min_opacity: Some(0.95),
@@ -3229,7 +3348,7 @@ mod tests {
             audio: AudioSettings::default(),
             payload: ClipKind::Caption {
                 caption: crate::model::CaptionBlock {
-                    words: vec![
+                    words: Arc::new(vec![
                         crate::model::CaptionWord {
                             text: "One".to_string(),
                             start_sec: 0.2,
@@ -3240,7 +3359,7 @@ mod tests {
                             start_sec: 2.5,
                             end_sec: 3.5,
                         },
-                    ],
+                    ]),
                     preset: crate::model::CaptionPreset::NeonGlow,
                     font_family: "Sora".to_string(),
                     highlight_color: "#F7B733".to_string(),
@@ -3278,11 +3397,11 @@ mod tests {
                     track_id: "t2".to_string(),
                     clip_id: "t2_cap2".to_string(),
                     caption: crate::model::CaptionBlock {
-                        words: vec![crate::model::CaptionWord {
+                        words: Arc::new(vec![crate::model::CaptionWord {
                             text: "Updated".to_string(),
                             start_sec: 2.2,
                             end_sec: 3.6,
-                        }],
+                        }]),
                         preset: crate::model::CaptionPreset::Minimal,
                         font_family: "Sora".to_string(),
                         highlight_color: "#F05A00".to_string(),
@@ -3303,9 +3422,9 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: serde_json::json!({ "headline": "CHAPTER 1" }),
-                        inline_html: Some(
+                        inline_html: Some(Arc::new(
                             "<div class=\"clip\"><h1>CHAPTER 1</h1></div>".to_string(),
-                        ),
+                        )),
                         motion_assertions: Vec::new(),
                     },
                 },
@@ -3424,7 +3543,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/a_roll.mp4".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: Arc::new(MediaIntelligenceManifest::default()),
         };
         let asset2 = MediaAsset {
             id: "m2".to_string(),
@@ -3433,7 +3552,7 @@ mod tests {
             role_hint: "b_roll".to_string(),
             path: "/tmp/b_roll.mp4".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: Arc::new(MediaIntelligenceManifest::default()),
         };
         engine
             .apply(
@@ -3480,7 +3599,10 @@ mod tests {
             )
             .expect("remove m1");
         assert_eq!(engine.project().media_pool.len(), 1);
-        assert_eq!(engine.removed_media_intel.get("m1"), Some(&intel1));
+        assert_eq!(
+            engine.removed_media_intel.get("m1").map(Arc::as_ref),
+            Some(&intel1)
+        );
 
         // Update m2 intelligence after m1 was removed
         let intel2 = MediaIntelligenceManifest {
@@ -3515,27 +3637,36 @@ mod tests {
             .iter()
             .find(|m| m.id == "m2")
             .unwrap();
-        assert_eq!(m1.intelligence, intel1);
-        assert_eq!(m2.intelligence, intel2);
+        assert_eq!(*m1.intelligence, intel1);
+        assert_eq!(*m2.intelligence, intel2);
         assert!(!engine.removed_media_intel.contains_key("m1"));
 
         // Redo RemoveMedia: m1 is removed again and cached in removed_media_intel, m2 keeps intel2
         engine.redo().expect("redo remove m1");
         assert_eq!(engine.project().media_pool.len(), 1);
-        assert_eq!(engine.removed_media_intel.get("m1"), Some(&intel1));
-        assert_eq!(engine.project().media_pool[0].intelligence, intel2);
+        assert_eq!(
+            engine.removed_media_intel.get("m1").map(Arc::as_ref),
+            Some(&intel1)
+        );
+        assert_eq!(*engine.project().media_pool[0].intelligence, intel2);
 
         // Undo RemoveMedia and then Undo Batch AddMedia -> Redo Batch AddMedia
         engine.undo().expect("undo remove m1 again");
         engine.undo().expect("undo batch add");
         assert!(engine.project().media_pool.is_empty());
-        assert_eq!(engine.removed_media_intel.get("m1"), Some(&intel1));
-        assert_eq!(engine.removed_media_intel.get("m2"), Some(&intel2));
+        assert_eq!(
+            engine.removed_media_intel.get("m1").map(Arc::as_ref),
+            Some(&intel1)
+        );
+        assert_eq!(
+            engine.removed_media_intel.get("m2").map(Arc::as_ref),
+            Some(&intel2)
+        );
 
         engine.redo().expect("redo batch add");
         assert_eq!(engine.project().media_pool.len(), 2);
         assert_eq!(
-            engine
+            *engine
                 .project()
                 .media_pool
                 .iter()
@@ -3545,7 +3676,7 @@ mod tests {
             intel1
         );
         assert_eq!(
-            engine
+            *engine
                 .project()
                 .media_pool
                 .iter()
@@ -3589,7 +3720,7 @@ mod tests {
                                 role_hint: "a_roll".to_string(),
                                 path: "/tmp/one.mp4".to_string(),
                                 added_at: Utc::now(),
-                                intelligence: intel1.clone(),
+                                intelligence: Arc::new(intel1.clone()),
                             },
                         },
                         TimelineCommand::AddMedia {
@@ -3600,7 +3731,7 @@ mod tests {
                                 role_hint: "b_roll".to_string(),
                                 path: "/tmp/two.mp4".to_string(),
                                 added_at: Utc::now(),
-                                intelligence: intel2.clone(),
+                                intelligence: Arc::new(intel2.clone()),
                             },
                         },
                     ],
@@ -3630,7 +3761,7 @@ mod tests {
                                 role_hint: "b_roll".to_string(),
                                 path: "/tmp/two_replaced.mp4".to_string(),
                                 added_at: Utc::now(),
-                                intelligence: MediaIntelligenceManifest::default(),
+                                intelligence: Arc::new(MediaIntelligenceManifest::default()),
                             },
                         },
                         TimelineCommand::PlaceClip {
@@ -3666,7 +3797,7 @@ mod tests {
         assert_eq!(engine.undo_stack.len(), undo_len_before);
         assert_eq!(engine.project().media_pool.len(), 2);
         assert_eq!(
-            engine
+            *engine
                 .project()
                 .media_pool
                 .iter()
@@ -3682,7 +3813,7 @@ mod tests {
             .find(|m| m.id == "m2")
             .unwrap();
         assert_eq!(m2.name, "two.mp4");
-        assert_eq!(m2.intelligence, intel2);
+        assert_eq!(*m2.intelligence, intel2);
         assert!(engine.removed_media_intel.is_empty());
     }
 
@@ -3710,7 +3841,7 @@ mod tests {
                         role_hint: "a_roll".to_string(),
                         path: "/tmp/evict.mp4".to_string(),
                         added_at: Utc::now(),
-                        intelligence: intel,
+                        intelligence: Arc::new(intel),
                     },
                 },
                 meta.clone(),
@@ -3756,7 +3887,8 @@ mod tests {
         assert!(engine.project().activity_log.len() >= 100);
         assert_eq!(
             std::mem::size_of::<HistoryMediaAsset>(),
-            std::mem::size_of::<MediaAsset>() - std::mem::size_of::<MediaIntelligenceManifest>()
+            std::mem::size_of::<MediaAsset>()
+                - std::mem::size_of::<Arc<MediaIntelligenceManifest>>()
         );
     }
 
@@ -3863,7 +3995,7 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/interview.mp4".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest::default(),
+            intelligence: Arc::new(MediaIntelligenceManifest::default()),
         };
         apply_and_verify(TimelineCommand::AddMedia { asset }, false);
 
@@ -4137,7 +4269,7 @@ mod tests {
                         role_hint: "a_roll".to_string(),
                         path: "/tmp/clip.mp4".to_string(),
                         added_at: Utc::now(),
-                        intelligence: MediaIntelligenceManifest::default(),
+                        intelligence: Arc::new(MediaIntelligenceManifest::default()),
                     },
                 },
                 user_meta.clone(),
@@ -4469,5 +4601,494 @@ mod tests {
                 "expected validate_intelligence to reject case: {label}"
             );
         }
+    }
+
+    #[test]
+    fn json_serialization_parity_with_arc_shared_fields() {
+        use crate::model::{CaptionPreset, CaptionWord, TranscriptWord};
+
+        let fixed_ts = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut project = Project::new_default("parity_proj", AspectPreset::Landscape16x9);
+        project.id = "proj-parity-001".to_string();
+        project.prompt = "Keep it crisp".to_string();
+        project.created_at = fixed_ts;
+        project.updated_at = fixed_ts;
+        project.revision = 3;
+        project.media_pool.push(MediaAsset {
+            id: "m1".to_string(),
+            name: "a_roll.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: "/tmp/a_roll.mp4".to_string(),
+            added_at: fixed_ts,
+            intelligence: Arc::new(MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 12.5,
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30.0),
+                codec: Some("h264".to_string()),
+                waveform_peaks: vec![0.25, 0.75],
+                transcript: vec![TranscriptWord {
+                    word: "Solaris".to_string(),
+                    start_sec: 0.1,
+                    end_sec: 0.5,
+                }],
+                has_audio: true,
+                ..Default::default()
+            }),
+        });
+        {
+            let t1 = Arc::make_mut(project.tracks.iter_mut().find(|t| t.id == "t1").unwrap());
+            t1.clips.push(Clip {
+                id: "cap1".to_string(),
+                label: "Solaris".to_string(),
+                start_sec: 0.0,
+                duration_sec: 2.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Caption {
+                    caption: CaptionBlock {
+                        words: Arc::new(vec![CaptionWord {
+                            text: "Solaris".to_string(),
+                            start_sec: 0.1,
+                            end_sec: 0.5,
+                        }]),
+                        preset: CaptionPreset::NeonGlow,
+                        font_family: "Sora".to_string(),
+                        highlight_color: "#F7B733".to_string(),
+                    },
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        }
+        {
+            let g1 = Arc::make_mut(project.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
+            g1.clips.push(Clip {
+                id: "gfx1".to_string(),
+                label: "Lower Third".to_string(),
+                start_sec: 0.5,
+                duration_sec: 3.0,
+                source_in_sec: 0.0,
+                transform: Transform2D::default(),
+                audio: AudioSettings::default(),
+                payload: ClipKind::Gfx {
+                    gfx: GfxInstance {
+                        asset_id: Some("lower-third-solar".to_string()),
+                        props: serde_json::json!({ "title": "Solaris" }),
+                        inline_html: Some(Arc::new(
+                            "<div class=\"clip\"><span>Solaris</span></div>".to_string(),
+                        )),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                transition_in: None,
+                playback_rate: None,
+                speed_ramp: None,
+            });
+        }
+
+        // Serialize via Project and via Arc<Project> and verify byte-for-byte parity
+        let json_direct = serde_json::to_string(&project).expect("serialize Project");
+        let arc_proj = Arc::new(project.clone());
+        let json_arc = serde_json::to_string(&arc_proj).expect("serialize Arc<Project>");
+        assert_eq!(json_direct, json_arc);
+
+        // Verify exact wire structure (no wrapper objects around Arc fields)
+        let val: serde_json::Value = serde_json::from_str(&json_direct).unwrap();
+        assert_eq!(val["media_pool"][0]["intelligence"]["analyzed"], true);
+        assert_eq!(
+            val["media_pool"][0]["intelligence"]["transcript"][0]["word"],
+            "Solaris"
+        );
+        let t1_val = val["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == "t1")
+            .unwrap();
+        assert_eq!(
+            t1_val["clips"][0]["payload"]["caption"]["words"][0]["text"],
+            "Solaris"
+        );
+        let g1_val = val["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == "g1")
+            .unwrap();
+        assert_eq!(
+            g1_val["clips"][0]["payload"]["gfx"]["inline_html"],
+            "<div class=\"clip\"><span>Solaris</span></div>"
+        );
+
+        // Round-trip deserialization must produce an equal Project and identical JSON bytes
+        let decoded: Project = serde_json::from_str(&json_direct).expect("deserialize Project");
+        assert_eq!(decoded, project);
+        let re_serialized = serde_json::to_string(&decoded).expect("re-serialize Project");
+        assert_eq!(re_serialized, json_direct);
+    }
+
+    #[test]
+    fn snapshot_isolation_across_apply_undo_redo_and_metadata_updates() {
+        use crate::model::{CaptionPreset, CaptionWord};
+
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "isolation_test",
+            AspectPreset::Landscape16x9,
+        ));
+        let meta = CommandMeta::default();
+
+        engine
+            .apply(
+                TimelineCommand::AddMedia {
+                    asset: MediaAsset {
+                        id: "m1".to_string(),
+                        name: "clip.mp4".to_string(),
+                        kind: MediaKind::Video,
+                        role_hint: "a_roll".to_string(),
+                        path: "/tmp/clip.mp4".to_string(),
+                        added_at: Utc::now(),
+                        intelligence: Arc::new(MediaIntelligenceManifest {
+                            analyzed: true,
+                            duration_sec: 10.0,
+                            waveform_peaks: vec![0.1, 0.9],
+                            ..Default::default()
+                        }),
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("add media");
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "v1".to_string(),
+                    clip: sample_clip("c1", 0.0, 10.0),
+                },
+                meta.clone(),
+            )
+            .expect("place v1 clip");
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "t1".to_string(),
+                    clip: Clip {
+                        id: "cap1".to_string(),
+                        label: "Hi".to_string(),
+                        start_sec: 1.0,
+                        duration_sec: 2.0,
+                        source_in_sec: 0.0,
+                        transform: Transform2D::default(),
+                        audio: AudioSettings::default(),
+                        payload: ClipKind::Caption {
+                            caption: CaptionBlock {
+                                words: Arc::new(vec![CaptionWord {
+                                    text: "Hi".to_string(),
+                                    start_sec: 1.1,
+                                    end_sec: 1.4,
+                                }]),
+                                preset: CaptionPreset::Minimal,
+                                font_family: "Sora".to_string(),
+                                highlight_color: "#F05A00".to_string(),
+                            },
+                        },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("place caption");
+
+        // Hold Arc<Project> snapshot from project_arc() before mutating
+        let snap1 = engine.project_arc();
+        let snap1_json = serde_json::to_string(&*snap1).unwrap();
+
+        // Apply trim (shifts caption words), update media intelligence, and update metadata
+        engine
+            .apply(
+                TimelineCommand::TrimClip {
+                    track_id: "t1".to_string(),
+                    clip_id: "cap1".to_string(),
+                    new_start_sec: Some(3.0),
+                    new_duration_sec: None,
+                    new_source_in_sec: None,
+                },
+                meta.clone(),
+            )
+            .expect("shift caption");
+        engine
+            .apply(
+                TimelineCommand::UpdateMediaIntelligence {
+                    media_id: "m1".to_string(),
+                    intelligence: MediaIntelligenceManifest {
+                        analyzed: true,
+                        duration_sec: 20.0,
+                        waveform_peaks: vec![0.5, 0.6, 0.7],
+                        ..Default::default()
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("update intel");
+        engine
+            .update_metadata(Some("renamed".to_string()), Some("new prompt".to_string()))
+            .expect("update metadata");
+
+        // Held snap1 must be byte-for-byte identical to before any of the edits
+        assert_eq!(serde_json::to_string(&*snap1).unwrap(), snap1_json);
+        assert_eq!(snap1.name, "isolation_test");
+        assert_eq!(snap1.media_pool[0].intelligence.duration_sec, 10.0);
+
+        // Hold Arc<Project> snapshot from undo() and mutate again
+        let undo_event = engine.undo().expect("undo shift caption");
+        let snap_undo = undo_event
+            .project_snapshot()
+            .expect("undo emits ProjectReset");
+        let snap_undo_json = serde_json::to_string(&*snap_undo).unwrap();
+
+        engine.redo().expect("redo shift caption");
+        engine
+            .apply(
+                TimelineCommand::TrimClip {
+                    track_id: "v1".to_string(),
+                    clip_id: "c1".to_string(),
+                    new_start_sec: Some(0.5),
+                    new_duration_sec: Some(8.0),
+                    new_source_in_sec: None,
+                },
+                meta,
+            )
+            .expect("trim v1");
+
+        // Both held snapshots remain completely untouched
+        assert_eq!(serde_json::to_string(&*snap_undo).unwrap(), snap_undo_json);
+        assert_eq!(serde_json::to_string(&*snap1).unwrap(), snap1_json);
+    }
+
+    #[test]
+    fn arc_structural_sharing_preserves_ptr_eq_for_untouched_payloads() {
+        use crate::model::{CaptionPreset, CaptionWord};
+
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "sharing_test",
+            AspectPreset::Landscape16x9,
+        ));
+        let meta = CommandMeta::default();
+
+        // Seed analyzed media, GFX clip with inline_html, caption clip with words, and V1 clip
+        engine
+            .apply(
+                TimelineCommand::AddMedia {
+                    asset: MediaAsset {
+                        id: "m1".to_string(),
+                        name: "clip.mp4".to_string(),
+                        kind: MediaKind::Video,
+                        role_hint: "a_roll".to_string(),
+                        path: "/tmp/clip.mp4".to_string(),
+                        added_at: Utc::now(),
+                        intelligence: Arc::new(MediaIntelligenceManifest {
+                            analyzed: true,
+                            duration_sec: 15.0,
+                            waveform_peaks: vec![0.2; 500],
+                            ..Default::default()
+                        }),
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("add media");
+        engine
+            .apply(
+                TimelineCommand::PlaceGfx {
+                    track_id: "g1".to_string(),
+                    clip_id: "gfx1".to_string(),
+                    label: "Overlay".to_string(),
+                    start_sec: 0.0,
+                    duration_sec: 4.0,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: serde_json::json!({ "k": 1 }),
+                        inline_html: Some(Arc::new("<div class=\"clip\">Heavy</div>".to_string())),
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("place gfx");
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "t1".to_string(),
+                    clip: Clip {
+                        id: "cap1".to_string(),
+                        label: "Hello".to_string(),
+                        start_sec: 0.0,
+                        duration_sec: 3.0,
+                        source_in_sec: 0.0,
+                        transform: Transform2D::default(),
+                        audio: AudioSettings::default(),
+                        payload: ClipKind::Caption {
+                            caption: CaptionBlock {
+                                words: Arc::new(vec![CaptionWord {
+                                    text: "Hello".to_string(),
+                                    start_sec: 0.2,
+                                    end_sec: 0.8,
+                                }]),
+                                preset: CaptionPreset::NeonGlow,
+                                font_family: "Sora".to_string(),
+                                highlight_color: "#F7B733".to_string(),
+                            },
+                        },
+                        transition_in: None,
+                        playback_rate: None,
+                        speed_ramp: None,
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("place caption");
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "v1".to_string(),
+                    clip: sample_clip("c1", 0.0, 10.0),
+                },
+                meta.clone(),
+            )
+            .expect("place v1");
+
+        let before = engine.project_arc();
+        let intel_before = Arc::clone(&before.media_pool[0].intelligence);
+        let g1_before = Arc::clone(before.tracks.iter().find(|t| t.id == "g1").unwrap());
+        let t1_before = Arc::clone(before.tracks.iter().find(|t| t.id == "t1").unwrap());
+        let v1_before = Arc::clone(before.tracks.iter().find(|t| t.id == "v1").unwrap());
+        let html_before = match &g1_before.clips[0].payload {
+            ClipKind::Gfx { gfx } => Arc::clone(gfx.inline_html.as_ref().unwrap()),
+            _ => panic!("expected gfx"),
+        };
+        let words_before = match &t1_before.clips[0].payload {
+            ClipKind::Caption { caption } => Arc::clone(&caption.words),
+            _ => panic!("expected caption"),
+        };
+
+        // 1. Edit only V1: G1, T1, intelligence, inline_html, and words must stay Arc::ptr_eq
+        engine
+            .apply(
+                TimelineCommand::TrimClip {
+                    track_id: "v1".to_string(),
+                    clip_id: "c1".to_string(),
+                    new_start_sec: Some(0.0),
+                    new_duration_sec: Some(6.0),
+                    new_source_in_sec: None,
+                },
+                meta.clone(),
+            )
+            .expect("trim v1");
+
+        let after_v1 = engine.project_arc();
+        assert!(Arc::ptr_eq(
+            &after_v1.media_pool[0].intelligence,
+            &intel_before
+        ));
+        assert!(Arc::ptr_eq(
+            after_v1.tracks.iter().find(|t| t.id == "g1").unwrap(),
+            &g1_before
+        ));
+        assert!(Arc::ptr_eq(
+            after_v1.tracks.iter().find(|t| t.id == "t1").unwrap(),
+            &t1_before
+        ));
+        assert!(!Arc::ptr_eq(
+            after_v1.tracks.iter().find(|t| t.id == "v1").unwrap(),
+            &v1_before
+        ));
+
+        // 2. Edit GFX props on G1: G1 gets copy-on-write cloned, but inline_html inside G1 stays Arc::ptr_eq!
+        engine
+            .apply(
+                TimelineCommand::UpdateGfxProps {
+                    track_id: "g1".to_string(),
+                    clip_id: "gfx1".to_string(),
+                    props: serde_json::json!({ "k": 2 }),
+                },
+                meta,
+            )
+            .expect("update gfx props");
+
+        let after_g1 = engine.project_arc();
+        let g1_after = after_g1.tracks.iter().find(|t| t.id == "g1").unwrap();
+        assert!(!Arc::ptr_eq(g1_after, &g1_before));
+        let html_after = match &g1_after.clips[0].payload {
+            ClipKind::Gfx { gfx } => gfx.inline_html.as_ref().unwrap(),
+            _ => panic!("expected gfx"),
+        };
+        assert!(Arc::ptr_eq(html_after, &html_before));
+        assert!(Arc::ptr_eq(
+            after_g1.tracks.iter().find(|t| t.id == "t1").unwrap(),
+            &t1_before
+        ));
+        assert!(Arc::ptr_eq(
+            &after_g1.media_pool[0].intelligence,
+            &intel_before
+        ));
+
+        // 3. Undo & redo preserve Arc::ptr_eq for untouched tracks, intelligence, inline_html, and caption words
+        let undo_ev = engine.undo().expect("undo gfx props");
+        let after_undo = undo_ev.project_snapshot().unwrap();
+        assert!(Arc::ptr_eq(
+            after_undo.tracks.iter().find(|t| t.id == "g1").unwrap(),
+            &g1_before
+        ));
+        assert!(Arc::ptr_eq(
+            after_undo.tracks.iter().find(|t| t.id == "t1").unwrap(),
+            &t1_before
+        ));
+        assert!(Arc::ptr_eq(
+            &after_undo.media_pool[0].intelligence,
+            &intel_before
+        ));
+
+        let redo_ev = engine.redo().expect("redo gfx props");
+        let after_redo = redo_ev.project_snapshot().unwrap();
+        assert!(Arc::ptr_eq(
+            after_redo.tracks.iter().find(|t| t.id == "t1").unwrap(),
+            &t1_before
+        ));
+        assert!(Arc::ptr_eq(
+            &after_redo.media_pool[0].intelligence,
+            &intel_before
+        ));
+        let html_redo = match &after_redo
+            .tracks
+            .iter()
+            .find(|t| t.id == "g1")
+            .unwrap()
+            .clips[0]
+            .payload
+        {
+            ClipKind::Gfx { gfx } => gfx.inline_html.as_ref().unwrap(),
+            _ => panic!("expected gfx"),
+        };
+        assert!(Arc::ptr_eq(html_redo, &html_before));
+        let words_redo = match &after_redo
+            .tracks
+            .iter()
+            .find(|t| t.id == "t1")
+            .unwrap()
+            .clips[0]
+            .payload
+        {
+            ClipKind::Caption { caption } => &caption.words,
+            _ => panic!("expected caption"),
+        };
+        assert!(Arc::ptr_eq(words_redo, &words_before));
     }
 }

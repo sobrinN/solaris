@@ -1065,14 +1065,14 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/s.mp4".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 8.0,
                 is_log_footage: true,
                 has_audio: true,
                 integrated_lufs: Some(-21.0),
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         proj.media_pool.push(MediaAsset {
             id: "m2".to_string(),
@@ -1081,12 +1081,12 @@ mod tests {
             role_hint: "music".to_string(),
             path: "/tmp/m.wav".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 8.0,
                 has_audio: true,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
 
         let mut engine = ProjectEngine::new(proj);
@@ -1156,11 +1156,11 @@ mod tests {
                         audio: AudioSettings::default(),
                         payload: ClipKind::Caption {
                             caption: CaptionBlock {
-                                words: vec![CaptionWord {
+                                words: std::sync::Arc::new(vec![CaptionWord {
                                     text: "HI".into(),
                                     start_sec: 0.5,
                                     end_sec: 1.5,
-                                }],
+                                }]),
                                 preset: CaptionPreset::NeonGlow,
                                 font_family: "Sora".into(),
                                 highlight_color: "#F7B733".into(),
@@ -1186,7 +1186,7 @@ mod tests {
                         asset_id: None,
                         props: json!({}),
                         inline_html: Some(
-                            r#"<script src="https://evil.test/x.js"></script>"#.into(),
+                            r#"<script src="https://evil.test/x.js"></script>"#.to_string().into(),
                         ),
                         motion_assertions: Vec::new(),
                     },
@@ -1250,11 +1250,11 @@ mod tests {
                         audio: AudioSettings::default(),
                         payload: ClipKind::Caption {
                             caption: CaptionBlock {
-                                words: vec![CaptionWord {
+                                words: std::sync::Arc::new(vec![CaptionWord {
                                     text: "TOP".into(),
                                     start_sec: 0.0,
                                     end_sec: 1.5,
-                                }],
+                                }]),
                                 preset: CaptionPreset::Minimal,
                                 font_family: "Sora".into(),
                                 highlight_color: "#F05A00".into(),
@@ -1281,7 +1281,7 @@ mod tests {
                         props: json!({}),
                         inline_html: Some(
                             r#"<div class="clip" data-start="0" data-duration="2" style="color:var(--brand-ink);">Hi</div>"#
-                                .into(),
+                                .to_string().into(),
                         ),
                         motion_assertions: Vec::new(),
                     },
@@ -1342,12 +1342,12 @@ mod tests {
             role_hint: "a_roll".to_string(),
             path: "/tmp/s.mp4".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 5.0,
                 is_log_footage: true,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         let mut engine = ProjectEngine::new(proj);
         let meta = CommandMeta::default();
@@ -1453,7 +1453,7 @@ mod tests {
                         audio: AudioSettings::default(),
                         payload: ClipKind::Caption {
                             caption: CaptionBlock {
-                                words: vec![],
+                                words: std::sync::Arc::new(vec![]),
                                 preset: CaptionPreset::NeonGlow,
                                 font_family: "Sora".into(),
                                 highlight_color: "#F7B733".into(),
@@ -1525,7 +1525,7 @@ mod tests {
                         props: json!({}),
                         inline_html: Some(
                             "<div class=\"clip\" data-start=\"0\" data-duration=\"4\" style=\"position:fixed;inset:0;width:100vw;height:100vh;\">Scene</div>"
-                                .into(),
+                                .to_string().into(),
                         ),
                         motion_assertions: Vec::new(),
                     },
@@ -1589,7 +1589,7 @@ mod tests {
     #[test]
     fn pacing_early_gap_does_not_corrupt_g1_coverage_accumulation() {
         let mut proj = Project::new_default("gap_coverage", AspectPreset::Vertical9x16);
-        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         // Clip 1: 0.0..2.0, 0.5s gap (2.0..2.5), Clip 2: 2.5..20.0 -> 19.5s / 20.0s = 97.5% coverage
         for (id, start, dur) in [("g1-a", 0.0, 2.0), ("g1-b", 2.5, 17.5)] {
             g1.clips.push(Clip {
@@ -1606,6 +1606,7 @@ mod tests {
                         props: json!({}),
                         inline_html: Some(
                             r#"<div class="clip" data-start="0" data-duration="2">Scene</div>"#
+                                .to_string()
                                 .into(),
                         ),
                         motion_assertions: Vec::new(),
@@ -1646,7 +1647,7 @@ mod tests {
                     props: json!({}),
                     inline_html: Some(
                         r#"<div class="clip" data-start="0" data-duration="4" style="position:fixed; top:0; left:0; right:0; bottom:0;">BG</div>"#
-                            .into(),
+                            .to_string().into(),
                     ),
                     motion_assertions: Vec::new(),
                 },
@@ -1671,7 +1672,7 @@ mod tests {
                     props: json!({}),
                     inline_html: Some(
                         r#"<style>.card { position: relative; width: 320px; } .card::before { content: ""; position: absolute; inset: 0; }</style><div class="clip card" data-start="0" data-duration="4">Card</div>"#
-                            .into(),
+                            .to_string().into(),
                     ),
                     motion_assertions: Vec::new(),
                 },
@@ -1815,7 +1816,7 @@ mod tests {
                             audio: AudioSettings::default(),
                             payload: ClipKind::Caption {
                                 caption: CaptionBlock {
-                                    words: vec![],
+                                    words: std::sync::Arc::new(vec![]),
                                     preset: CaptionPreset::Minimal,
                                     font_family: "Sora".into(),
                                     highlight_color: "#F7B733".into(),
@@ -1843,6 +1844,7 @@ mod tests {
                         props: json!({}),
                         inline_html: Some(
                             r#"<div class="clip" data-start="0" data-duration="3">Badge</div>"#
+                                .to_string()
                                 .into(),
                         ),
                         motion_assertions: Vec::new(),
@@ -1881,7 +1883,7 @@ mod tests {
             (17.0, 4.0),
             (21.0, 3.0),
         ];
-        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         for (i, (start, dur)) in scenes.into_iter().enumerate() {
             g1.clips.push(Clip {
                 id: format!("gfx-s{:02}", i + 1),
@@ -1897,6 +1899,7 @@ mod tests {
                         props: json!({}),
                         inline_html: Some(
                             r#"<div class="clip" data-start="0" data-duration="4">Scene</div>"#
+                                .to_string()
                                 .into(),
                         ),
                         motion_assertions: Vec::new(),
@@ -1950,7 +1953,7 @@ mod tests {
                     gfx: GfxInstance {
                         asset_id: None,
                         props: json!({}),
-                        inline_html: Some(bad_html.into()),
+                        inline_html: Some(bad_html.to_string().into()),
                         motion_assertions: Vec::new(),
                     },
                 },
@@ -2113,11 +2116,11 @@ mod tests {
                         audio: AudioSettings::default(),
                         payload: ClipKind::Caption {
                             caption: CaptionBlock {
-                                words: vec![CaptionWord {
+                                words: std::sync::Arc::new(vec![CaptionWord {
                                     text: "Title".into(),
                                     start_sec: 0.0,
                                     end_sec: 2.0,
-                                }],
+                                }]),
                                 preset: CaptionPreset::Minimal,
                                 font_family: "Sora".into(),
                                 highlight_color: "#F7B733".into(),
@@ -2146,7 +2149,7 @@ mod tests {
                         props: json!({}),
                         inline_html: Some(
                             r#"<div class="clip" data-start="0" data-duration="3" style="color:var(--brand-ink);">Card</div>"#
-                                .into(),
+                                .to_string().into(),
                         ),
                         motion_assertions: Vec::new(),
                     },
@@ -2181,7 +2184,7 @@ mod tests {
                         asset_id: None,
                         props: json!({}),
                         inline_html: Some(
-                            r#"<script src="https://evil.test/x.js"></script>"#.into(),
+                            r#"<script src="https://evil.test/x.js"></script>"#.to_string().into(),
                         ),
                         motion_assertions: Vec::new(),
                     },
@@ -2367,7 +2370,7 @@ mod tests {
             default_duration_sec: 2.0,
             created_at: Utc::now(),
         };
-        let g1 = proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap();
+        let g1 = std::sync::Arc::make_mut(proj.tracks.iter_mut().find(|t| t.id == "g1").unwrap());
         g1.clips.push(Clip {
             id: "g1-missing".into(),
             label: "Missing Headline".into(),
@@ -2592,7 +2595,9 @@ mod tests {
                         gfx: GfxInstance {
                             asset_id: None,
                             props: serde_json::json!({}),
-                            inline_html: Some(format!(r#"<div class="clip">Scene {idx}</div>"#)),
+                            inline_html: Some(std::sync::Arc::new(format!(
+                                r#"<div class="clip">Scene {idx}</div>"#
+                            ))),
                             motion_assertions: Vec::new(),
                         },
                     },
@@ -2734,13 +2739,13 @@ mod tests {
             role_hint: "voiceover".to_string(),
             path: "/tmp/voice.wav".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 120.0,
                 has_audio: true,
                 integrated_lufs: Some(-21.0),
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
         proj.media_pool.push(MediaAsset {
             id: "m_music".to_string(),
@@ -2749,12 +2754,12 @@ mod tests {
             role_hint: "music".to_string(),
             path: "/tmp/music.wav".to_string(),
             added_at: Utc::now(),
-            intelligence: MediaIntelligenceManifest {
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
                 analyzed: true,
                 duration_sec: 120.0,
                 has_audio: true,
                 ..MediaIntelligenceManifest::default()
-            },
+            }),
         });
 
         let mut engine = ProjectEngine::new(proj);
@@ -2833,11 +2838,11 @@ mod tests {
                             audio: AudioSettings::default(),
                             payload: ClipKind::Caption {
                                 caption: CaptionBlock {
-                                    words: vec![CaptionWord {
+                                    words: std::sync::Arc::new(vec![CaptionWord {
                                         text: "HI".into(),
                                         start_sec: start,
                                         end_sec: start + 0.8,
-                                    }],
+                                    }]),
                                     preset: CaptionPreset::Minimal,
                                     font_family: "Sora".into(),
                                     highlight_color: "#F05A00".into(),
@@ -2869,7 +2874,7 @@ mod tests {
                             props: json!({}),
                             inline_html: Some(
                                 r#"<div class="clip" data-start="0" data-duration="1" style="color:var(--brand-ink);">Badge</div>"#
-                                    .into(),
+                                    .to_string().into(),
                             ),
                             motion_assertions: Vec::new(),
                         },

@@ -611,7 +611,9 @@ mod tests {
                     role_hint: "a_roll".to_string(),
                     path: String::new(),
                     added_at: p.created_at,
-                    intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+                    intelligence: std::sync::Arc::new(
+                        solaris_core_ir::MediaIntelligenceManifest::default(),
+                    ),
                 });
                 self.projects
                     .write()

@@ -143,7 +143,7 @@ fn make_media_asset(idx: usize, path: String) -> MediaAsset {
         role_hint: "a_roll".to_string(),
         path,
         added_at: Utc::now(),
-        intelligence: MediaIntelligenceManifest {
+        intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
             analyzed: true,
             duration_sec: 2.0,
             width: Some(1280),
@@ -151,7 +151,7 @@ fn make_media_asset(idx: usize, path: String) -> MediaAsset {
             fps: Some(30.0),
             codec: Some("h264".to_string()),
             ..Default::default()
-        },
+        }),
     }
 }
 
@@ -357,19 +357,23 @@ async fn enqueue_export_job_resolves_s3_assets_in_parallel_deduplicates_luts_and
             format!("s3://solaris-media/studio/uploads/p1/clip_{i}.mp4"),
         ));
     }
-    let v1 = project
-        .tracks
-        .iter_mut()
-        .find(|t| t.id == "v1")
-        .expect("v1 track");
+    let v1 = std::sync::Arc::make_mut(
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == "v1")
+            .expect("v1 track"),
+    );
     for i in 0..8 {
         v1.clips.push(make_media_clip(i, i as f64));
     }
-    let fx = project
-        .tracks
-        .iter_mut()
-        .find(|t| t.id == "fx")
-        .expect("fx track");
+    let fx = std::sync::Arc::make_mut(
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == "fx")
+            .expect("fx track"),
+    );
     for i in 0..4 {
         fx.clips.push(make_grade_clip(i, i as f64, shared_lut));
     }
@@ -429,11 +433,13 @@ async fn enqueue_export_job_resolves_s3_assets_in_parallel_deduplicates_luts_and
     bad_project
         .media_pool
         .push(make_media_asset(1, "   ".to_string()));
-    let v1_bad = bad_project
-        .tracks
-        .iter_mut()
-        .find(|t| t.id == "v1")
-        .expect("v1 track");
+    let v1_bad = std::sync::Arc::make_mut(
+        bad_project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == "v1")
+            .expect("v1 track"),
+    );
     v1_bad.clips.push(make_media_clip(0, 0.0));
     v1_bad.clips.push(make_media_clip(1, 1.0));
     let bad_pid = bad_project.id.clone();
@@ -475,11 +481,13 @@ async fn capture_preview_frames_pre_resolves_s3_assets_in_parallel_and_isolates_
             format!("s3://solaris-media/studio/uploads/p1/clip_{i}.mp4"),
         ));
     }
-    let v1 = project
-        .tracks
-        .iter_mut()
-        .find(|t| t.id == "v1")
-        .expect("v1 track");
+    let v1 = std::sync::Arc::make_mut(
+        project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == "v1")
+            .expect("v1 track"),
+    );
     for i in 0..8 {
         v1.clips.push(make_media_clip(i, i as f64));
     }
@@ -532,11 +540,13 @@ async fn capture_preview_frames_pre_resolves_s3_assets_in_parallel_and_isolates_
         1,
         "s3://solaris-media/studio/uploads/p1/missing_clip.mp4".to_string(),
     ));
-    let v1_iso = iso_project
-        .tracks
-        .iter_mut()
-        .find(|t| t.id == "v1")
-        .expect("v1 track");
+    let v1_iso = std::sync::Arc::make_mut(
+        iso_project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == "v1")
+            .expect("v1 track"),
+    );
     v1_iso.clips.push(make_media_clip(0, 0.0));
     v1_iso.clips.push(make_media_clip(1, 1.0));
     iso_project.active_grade.lut_path =

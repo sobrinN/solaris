@@ -122,11 +122,13 @@ mod tests {
 
     fn project_with_clip(id: &str) -> Project {
         let mut project = Project::new_default("req", AspectPreset::Vertical9x16);
-        let track = project
-            .tracks
-            .iter_mut()
-            .find(|t| t.id == "v1")
-            .expect("v1 track");
+        let track = std::sync::Arc::make_mut(
+            project
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == "v1")
+                .expect("v1 track"),
+        );
         track.clips.push(Clip {
             id: id.to_string(),
             label: id.to_string(),
