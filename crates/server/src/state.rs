@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -308,6 +308,82 @@ impl BroadcastEvent {
     }
 }
 
+/// Per-project sequencer that preserves strict commit order and monotonic
+/// commit timestamps when WebSocket JSON serialization runs outside
+/// `projects.write().await`.
+#[derive(Debug, Default)]
+pub struct ProjectEventSequencer {
+    next_ticket: u64,
+    next_to_publish: u64,
+    last_timestamp: Option<DateTime<Utc>>,
+    pending: BTreeMap<u64, Option<Arc<BroadcastEvent>>>,
+}
+
+/// Reservation token acquired under `projects.write().await` so JSON
+/// serialization can run after dropping the global projects write lock while
+/// still delivering frames to `events_tx` in exact commit order.
+pub struct ProjectEmitTicket {
+    state: AppState,
+    sequencer: Arc<std::sync::Mutex<ProjectEventSequencer>>,
+    seq: u64,
+    timestamp: DateTime<Utc>,
+    completed: bool,
+}
+
+impl ProjectEmitTicket {
+    pub fn emit(mut self, event: EngineEvent) {
+        let broadcast_event = if self.state.inner.events_tx.receiver_count() == 0 {
+            None
+        } else {
+            let envelope = EngineEventEnvelope {
+                timestamp: self.timestamp,
+                payload: event,
+            };
+            match BroadcastEvent::from_envelope(&envelope) {
+                Ok(ev) => {
+                    self.state
+                        .inner
+                        .ws_json_serializations
+                        .fetch_add(1, Ordering::Relaxed);
+                    Some(Arc::new(ev))
+                }
+                Err(err) => {
+                    tracing::error!("failed to serialize engine event for broadcast: {err}");
+                    None
+                }
+            }
+        };
+        self.finish(broadcast_event);
+    }
+
+    fn finish(&mut self, event: Option<Arc<BroadcastEvent>>) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        let mut guard = self.sequencer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending.insert(self.seq, event);
+        loop {
+            let next = guard.next_to_publish;
+            let Some(ready) = guard.pending.remove(&next) else {
+                break;
+            };
+            guard.next_to_publish = next.wrapping_add(1);
+            if let Some(broadcast_event) = ready {
+                let _ = self.state.inner.events_tx.send(broadcast_event);
+            }
+        }
+    }
+}
+
+impl Drop for ProjectEmitTicket {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.finish(None);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedBrandFontFile {
     pub resolved_path: PathBuf,
@@ -459,6 +535,8 @@ pub struct AppStateInner {
     pub gfx_sandboxes: RwLock<VecDeque<(String, String)>>,
     pub logs: std::sync::RwLock<VecDeque<LogEntry>>,
     pub project_persist_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<ProjectPersistState>>>>,
+    pub project_event_sequencers:
+        std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<ProjectEventSequencer>>>>,
     pub persist_debounce: std::time::Duration,
     pub persist_max_wait: std::time::Duration,
     pub project_disk_flushes: AtomicU64,
@@ -783,6 +861,7 @@ impl AppState {
                 gfx_sandboxes: RwLock::new(VecDeque::new()),
                 logs: std::sync::RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
                 project_persist_locks: std::sync::Mutex::new(HashMap::new()),
+                project_event_sequencers: std::sync::Mutex::new(HashMap::new()),
                 persist_debounce: DEFAULT_PROJECT_PERSIST_DEBOUNCE,
                 persist_max_wait: DEFAULT_PROJECT_PERSIST_MAX_WAIT,
                 project_disk_flushes: AtomicU64::new(0),
@@ -1513,6 +1592,14 @@ impl AppState {
     /// (canceling any pending debounced save), serializes against any in-flight save via
     /// `io_lock`, and deletes `projects/<project_id>.json` in `spawn_blocking`.
     pub async fn delete_project_file_locked(&self, project_id: &str) {
+        {
+            let mut sequencers = self
+                .inner
+                .project_event_sequencers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sequencers.remove(project_id);
+        }
         let lock = {
             let mut locks = self
                 .inner
@@ -1905,6 +1992,44 @@ impl AppState {
                 tracing::error!(brand_id = %brand_id, "{msg}");
                 Err(msg)
             }
+        }
+    }
+
+    fn project_event_sequencer(
+        &self,
+        project_id: &str,
+    ) -> Arc<std::sync::Mutex<ProjectEventSequencer>> {
+        let mut sequencers = self
+            .inner
+            .project_event_sequencers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sequencers
+            .entry(project_id.to_string())
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(ProjectEventSequencer::default())))
+            .clone()
+    }
+
+    /// Reserves an ordered broadcast slot and monotonic commit timestamp for
+    /// `project_id` while `projects.write().await` is held so JSON serialization
+    /// can run after dropping the global write lock.
+    pub fn reserve_project_emit(&self, project_id: &str) -> ProjectEmitTicket {
+        let sequencer = self.project_event_sequencer(project_id);
+        let (seq, timestamp) = {
+            let mut guard = sequencer.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = guard.next_ticket;
+            guard.next_ticket = guard.next_ticket.wrapping_add(1);
+            let now = Utc::now();
+            let timestamp = guard.last_timestamp.map_or(now, |prev| prev.max(now));
+            guard.last_timestamp = Some(timestamp);
+            (seq, timestamp)
+        };
+        ProjectEmitTicket {
+            state: self.clone(),
+            sequencer,
+            seq,
+            timestamp,
+            completed: false,
         }
     }
 
@@ -4436,7 +4561,6 @@ mod tests {
 
     #[tokio::test]
     async fn ephemeral_auth_tokens_verify_expire_evict_and_revoke_by_digest() {
-        let dir = std::env::temp_dir().join(format!("solaris_auth_digest_{}", Uuid::new_v4()));
         let state = AppState::initialize(&ServerConfig {
             workspace_dir: dir.clone(),
             ..ServerConfig::default()
@@ -4612,6 +4736,309 @@ mod tests {
             MAX_GFX_SANDBOX_TOKENS
         );
         assert!(!state.verify_gfx_sandbox_token("sb-evict", oldest_gfx).await);
+
+    #[tokio::test]
+    async fn project_event_sequencer_delivers_reversed_completions_in_commit_order() {
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let pid = "proj-order".to_string();
+
+        // Simulate two writers acquiring tickets under projects.write().await in commit order
+        let ticket0 = state.reserve_project_emit(&pid);
+        let ticket1 = state.reserve_project_emit(&pid);
+
+        let ev0 = EngineEvent::TrackLockChanged {
+            project_id: pid.clone(),
+            track_id: "v1".to_string(),
+            holder_agent_id: Some("agent-a".to_string()),
+            role: Some(solaris_core_ir::AgentRole::Razor),
+        };
+        let ev1 = EngineEvent::TrackLockChanged {
+            project_id: pid.clone(),
+            track_id: "v1".to_string(),
+            holder_agent_id: None,
+            role: None,
+        };
+
+        // Writer 2 completes serialization BEFORE Writer 1
+        ticket1.emit(ev1.clone());
+        assert!(
+            matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+            "later ticket must wait until earlier ticket completes"
+        );
+
+        // Writer 1 completes serialization; both frames drain in strict commit order
+        ticket0.emit(ev0.clone());
+
+        let first = rx
+            .try_recv()
+            .expect("first frame should drain immediately")
+            .decode_envelope()
+            .expect("decode first");
+        let second = rx
+            .try_recv()
+            .expect("second frame should drain immediately")
+            .decode_envelope()
+            .expect("decode second");
+
+        assert_eq!(first.payload, ev0);
+        assert_eq!(second.payload, ev1);
+        assert!(
+            first.timestamp <= second.timestamp,
+            "timestamps must remain monotonic in commit order"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dropped_project_emit_ticket_unblocks_subsequent_events() {
+        let dir = std::env::temp_dir().join(format!("solaris_seq_drop_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let pid = "proj-drop".to_string();
+
+        let ticket0 = state.reserve_project_emit(&pid);
+        let ticket1 = state.reserve_project_emit(&pid);
+        let ticket2 = state.reserve_project_emit(&pid);
+
+        let ev1 = EngineEvent::TrackLockChanged {
+            project_id: pid.clone(),
+            track_id: "v1".to_string(),
+            holder_agent_id: Some("agent-1".to_string()),
+            role: Some(solaris_core_ir::AgentRole::Razor),
+        };
+        let ev2 = EngineEvent::TrackLockChanged {
+            project_id: pid.clone(),
+            track_id: "v2".to_string(),
+            holder_agent_id: Some("agent-2".to_string()),
+            role: Some(solaris_core_ir::AgentRole::Mix),
+        };
+
+        // Ticket 1 emits while Ticket 0 is still outstanding
+        ticket1.emit(ev1.clone());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        // Dropping Ticket 0 without emitting must mark it None and drain Ticket 1
+        drop(ticket0);
+        let received1 = rx
+            .try_recv()
+            .expect("dropping abandoned ticket must unblock ticket 1")
+            .decode_envelope()
+            .expect("decode ev1");
+        assert_eq!(received1.payload, ev1);
+
+        // Subsequent Ticket 2 publishes immediately without stalling
+        ticket2.emit(ev2.clone());
+        let received2 = rx
+            .try_recv()
+            .expect("ticket 2 should publish immediately")
+            .decode_envelope()
+            .expect("decode ev2");
+        assert_eq!(received2.payload, ev2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_project_file_locked_cleans_up_event_sequencer() {
+        let dir = std::env::temp_dir().join(format!("solaris_seq_cleanup_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let pid = "proj-cleanup".to_string();
+        let ticket = state.reserve_project_emit(&pid);
+        ticket.emit(EngineEvent::TrackLockChanged {
+            project_id: pid.clone(),
+            track_id: "v1".to_string(),
+            holder_agent_id: None,
+            role: None,
+        });
+
+        assert!(
+            state
+                .inner
+                .project_event_sequencers
+                .lock()
+                .unwrap()
+                .contains_key(&pid),
+            "sequencer entry should exist after reserving a ticket"
+        );
+
+        state.delete_project_file_locked(&pid).await;
+
+        assert!(
+            !state
+                .inner
+                .project_event_sequencers
+                .lock()
+                .unwrap()
+                .contains_key(&pid),
+            "delete_project_file_locked must remove the project event sequencer entry"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn benchmark_off_lock_ws_serialization_eliminates_read_lock_stall() {
+        let dir = std::env::temp_dir().join(format!("solaris_ws_lock_bench_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let mut project = Project::new_default(
+            "Large ProjectReset Contention Benchmark",
+            solaris_core_ir::AspectPreset::Landscape16x9,
+        );
+        for i in 0..8 {
+            let mut intel = solaris_core_ir::MediaIntelligenceManifest {
+                analyzed: true,
+                duration_sec: 180.0,
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30.0),
+                has_audio: true,
+                ..Default::default()
+            };
+            intel.waveform_peaks = vec![0.42; 8000];
+            intel.transcript = (0..800)
+                .map(|w| solaris_core_ir::TranscriptWord {
+                    word: format!("utterance_{i}_{w}"),
+                    start_sec: w as f64 * 0.15,
+                    end_sec: (w + 1) as f64 * 0.15,
+                })
+                .collect();
+            project.media_pool.push(solaris_core_ir::MediaAsset {
+                id: format!("media-{i}"),
+                name: format!("clip_{i}.mp4"),
+                kind: solaris_core_ir::MediaKind::Video,
+                role_hint: "a_roll".to_string(),
+                path: format!("/tmp/clip_{i}.mp4"),
+                added_at: Utc::now(),
+                intelligence: intel,
+            });
+        }
+        let pid = project.id.clone();
+        {
+            let mut guard = state.inner.projects.write().await;
+            guard.insert(pid.clone(), ProjectEngine::new(project));
+        }
+
+        let mut rx = state.inner.events_tx.subscribe();
+        let iterations = 5usize;
+
+        // BEFORE (baseline): emitting ProjectReset while holding projects.write().await
+        let mut before_waits = Vec::with_capacity(iterations);
+        for iter in 0..iterations {
+            let reader_ready = Arc::new(tokio::sync::Notify::new());
+            let writer_entered = Arc::new(tokio::sync::Notify::new());
+
+            let state_r = state.clone();
+            let reader_ready_r = reader_ready.clone();
+            let writer_entered_r = writer_entered.clone();
+            let reader = tokio::spawn(async move {
+                writer_entered_r.notified().await;
+                reader_ready_r.notify_one();
+                let start = std::time::Instant::now();
+                let _read_guard = state_r.inner.projects.read().await;
+                start.elapsed()
+            });
+
+            {
+                let mut guard = state.inner.projects.write().await;
+                let engine = guard.get_mut(&pid).expect("project exists");
+                let event = engine
+                    .update_metadata(Some(format!("Before {iter}")), None)
+                    .expect("update metadata");
+                writer_entered.notify_one();
+                reader_ready.notified().await;
+                state.emit(event);
+            }
+
+            let wait = reader.await.expect("reader task");
+            before_waits.push(wait);
+            let _ = rx.recv().await.expect("baseline event received");
+        }
+
+        // AFTER (off-lock): reserve ticket under projects.write().await, drop guard, then emit
+        let mut after_waits = Vec::with_capacity(iterations);
+        for iter in 0..iterations {
+            let reader_ready = Arc::new(tokio::sync::Notify::new());
+            let writer_entered = Arc::new(tokio::sync::Notify::new());
+
+            let state_r = state.clone();
+            let reader_ready_r = reader_ready.clone();
+            let writer_entered_r = writer_entered.clone();
+            let reader = tokio::spawn(async move {
+                writer_entered_r.notified().await;
+                reader_ready_r.notify_one();
+                let start = std::time::Instant::now();
+                let _read_guard = state_r.inner.projects.read().await;
+                start.elapsed()
+            });
+
+            let (event, ticket) = {
+                let mut guard = state.inner.projects.write().await;
+                let engine = guard.get_mut(&pid).expect("project exists");
+                let event = engine
+                    .update_metadata(Some(format!("After {iter}")), None)
+                    .expect("update metadata");
+                let ticket = state.reserve_project_emit(&pid);
+                writer_entered.notify_one();
+                reader_ready.notified().await;
+                (event, ticket)
+            };
+            // Serialization runs off-lock while the concurrent reader acquires projects.read().await
+            ticket.emit(event);
+
+            let wait = reader.await.expect("reader task");
+            after_waits.push(wait);
+            let received = rx.recv().await.expect("off-lock event received");
+            assert!(received.matches_project(Some(&pid)));
+        }
+
+        before_waits.sort();
+        after_waits.sort();
+        let before_median = before_waits[iterations / 2];
+        let after_median = after_waits[iterations / 2];
+
+        eprintln!(
+            "[ws-lock-bench] ProjectReset read-lock wait median: before(on-lock)={:?}, after(off-lock)={:?}",
+            before_median, after_median
+        );
+
+        assert!(
+            after_median < before_median,
+            "off-lock serialization must reduce projects.read().await wait latency (before={before_median:?}, after={after_median:?})"
+        );
+        assert_eq!(
+            state.ws_json_serializations(),
+            (iterations * 2) as u64,
+            "each broadcast with a connected subscriber should serialize once"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

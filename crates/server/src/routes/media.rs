@@ -356,37 +356,53 @@ pub async fn import_media(
         .iter()
         .map(|(asset, _)| asset.clone())
         .collect();
-    let project_with_lock = {
+    let mut pending_events = Vec::new();
+    let import_result = {
         let mut guard = state.inner.projects.write().await;
-        let engine = guard
-            .get_mut(&id)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-
-        for chunk in pending_assets.chunks(MAX_BATCH_COMMANDS) {
-            let cmd = if chunk.len() == 1 {
-                TimelineCommand::AddMedia {
-                    asset: chunk[0].0.clone(),
+        match guard.get_mut(&id) {
+            None => Err((StatusCode::NOT_FOUND, format!("project '{id}' not found"))),
+            Some(engine) => {
+                let mut apply_err = None;
+                for chunk in pending_assets.chunks(MAX_BATCH_COMMANDS) {
+                    let cmd = if chunk.len() == 1 {
+                        TimelineCommand::AddMedia {
+                            asset: chunk[0].0.clone(),
+                        }
+                    } else {
+                        TimelineCommand::Batch {
+                            commands: chunk
+                                .iter()
+                                .map(|(asset, _)| TimelineCommand::AddMedia {
+                                    asset: asset.clone(),
+                                })
+                                .collect(),
+                            summary: Some(format!("imported {} media files", chunk.len())),
+                        }
+                    };
+                    match engine.apply(cmd, CommandMeta::default()) {
+                        Ok((_, event)) => {
+                            pending_events.push((state.reserve_project_emit(&id), event));
+                        }
+                        Err(err) => {
+                            apply_err = Some(map_core_error(err));
+                            break;
+                        }
+                    }
                 }
-            } else {
-                TimelineCommand::Batch {
-                    commands: chunk
-                        .iter()
-                        .map(|(asset, _)| TimelineCommand::AddMedia {
-                            asset: asset.clone(),
-                        })
-                        .collect(),
-                    summary: Some(format!("imported {} media files", chunk.len())),
+                if let Some(err) = apply_err {
+                    Err(err)
+                } else {
+                    upload_guard.commit();
+                    Ok((!pending_assets.is_empty())
+                        .then(|| (engine.project_arc(), state.project_persist_lock(&id))))
                 }
-            };
-            let (_, event) = engine
-                .apply(cmd, CommandMeta::default())
-                .map_err(map_core_error)?;
-            state.emit(event);
+            }
         }
-        upload_guard.commit();
-        (!pending_assets.is_empty())
-            .then(|| (engine.project_arc(), state.project_persist_lock(&id)))
     };
+    for (emit_ticket, event) in pending_events {
+        emit_ticket.emit(event);
+    }
+    let project_with_lock = import_result?;
     if let Some((project_snapshot, persist_lock)) = project_with_lock {
         state
             .persist_project_with_lock(persist_lock, project_snapshot)
@@ -475,7 +491,7 @@ pub async fn delete_media(
     validate_safe_id(&id)?;
     validate_safe_id(&media_id)?;
 
-    let (project, persist_lock, removed_asset, defer_file_cleanup) = {
+    let (project, persist_lock, removed_asset, defer_file_cleanup, event, emit_ticket) = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
@@ -497,10 +513,11 @@ pub async fn delete_media(
         let project = engine.project_arc();
         let persist_lock = state.project_persist_lock(&id);
         let defer = engine.can_undo() || engine.can_redo();
-        state.emit(event);
-        (project, persist_lock, existing, defer)
+        let emit_ticket = state.reserve_project_emit(&id);
+        (project, persist_lock, existing, defer, event, emit_ticket)
     };
 
+    emit_ticket.emit(event);
     state
         .persist_project_with_lock(persist_lock, Arc::clone(&project))
         .await;
@@ -527,7 +544,7 @@ pub async fn update_media_role(
     validate_safe_id(&id)?;
     validate_safe_id(&media_id)?;
 
-    let (result, project_snapshot, persist_lock) = {
+    let (result, project_snapshot, persist_lock, event, emit_ticket) = {
         let mut guard = state.inner.projects.write().await;
         let engine = guard
             .get_mut(&id)
@@ -543,10 +560,11 @@ pub async fn update_media_role(
             .map_err(map_core_error)?;
         let snapshot = engine.project_arc();
         let persist_lock = state.project_persist_lock(&id);
-        state.emit(event);
-        (res, snapshot, persist_lock)
+        let emit_ticket = state.reserve_project_emit(&id);
+        (res, snapshot, persist_lock, event, emit_ticket)
     };
 
+    emit_ticket.emit(event);
     state
         .persist_project_with_lock(persist_lock, project_snapshot)
         .await;
@@ -623,8 +641,8 @@ pub fn spawn_media_analysis_task(
                 ) {
                     let project = engine.project_arc();
                     let persist_lock = state_runner.project_persist_lock(&project_id);
-                    state_runner.emit(op_event);
-                    Some((project, persist_lock))
+                    let emit_ticket = state_runner.reserve_project_emit(&project_id);
+                    Some((project, persist_lock, op_event, emit_ticket))
                 } else {
                     None
                 }
@@ -632,7 +650,8 @@ pub fn spawn_media_analysis_task(
                 None
             }
         };
-        if let Some((project, persist_lock)) = snap1 {
+        if let Some((project, persist_lock, op_event, emit_ticket)) = snap1 {
+            emit_ticket.emit(op_event);
             state_runner
                 .enqueue_project_persist(persist_lock, project)
                 .await;
@@ -696,8 +715,8 @@ pub fn spawn_media_analysis_task(
                         ) {
                             let project = engine.project_arc();
                             let persist_lock = state_runner.project_persist_lock(&project_id);
-                            state_runner.emit(op_event);
-                            Some((project, persist_lock))
+                            let emit_ticket = state_runner.reserve_project_emit(&project_id);
+                            Some((project, persist_lock, op_event, emit_ticket))
                         } else {
                             None
                         }
@@ -705,7 +724,8 @@ pub fn spawn_media_analysis_task(
                         None
                     }
                 };
-                if let Some((project, persist_lock)) = snap2 {
+                if let Some((project, persist_lock, op_event, emit_ticket)) = snap2 {
+                    emit_ticket.emit(op_event);
                     state_runner
                         .enqueue_project_persist(persist_lock, project)
                         .await;
