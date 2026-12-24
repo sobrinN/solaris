@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use chrono::Utc;
 use solaris_core_ir::{
-    AgentRole, CommandMeta, MAX_BATCH_COMMANDS, Project, QaCheckItem, QaReport, QaSeverity,
-    TimelineCommand,
+    AgentRole, BrandPlaybook, CommandMeta, MAX_BATCH_COMMANDS, Project, QaCheckItem, QaReport,
+    QaSeverity, SavedCodeAsset, TimelineCommand,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -21,7 +21,7 @@ use checks::{
     check_gfx_dom_and_contrast, check_gfx_lint, check_overlay_cut_overhangs, check_timeline_pacing,
 };
 use repair::repair_gfx_clips_from_vision;
-use vision::{VisionClipFix, inspect_playback_frames};
+use vision::{VisionClipFix, VisionQaInspection, inspect_playback_frames};
 
 pub const QA_PASS_SCORE: u8 = 80;
 
@@ -207,40 +207,33 @@ pub async fn run_qa_pass_with_options(
         .await;
     }
 
-    // 4. Deterministic GFX HTML lint, cut-overhang check + Chromium CDP DOM/motion/WCAG-contrast audit
-    let mut dom_clip_fixes = Vec::new();
-    if !cancel.is_cancelled() {
+    // 4 & 5. Deterministic GFX HTML lint + cut-overhang check, followed by concurrent
+    // Chromium CDP DOM/motion/WCAG-contrast audit and playback frame / Vision QA inspection.
+    let (dom_clip_fixes, mut vision_res) = if !cancel.is_cancelled() {
         check_gfx_lint(&project, &assets, &mut checks);
         check_overlay_cut_overhangs(&project, &assets, &mut checks);
-        dom_clip_fixes = check_gfx_dom_and_contrast(
-            backend,
-            &project,
-            brand.as_ref(),
-            &assets,
-            None,
-            &mut checks,
-        )
-        .await;
-    }
-
-    // 5. Playback frame capture & optional OpenRouter multimodal vision critique
-    if !cancel.is_cancelled() {
         report_progress(
             0.25,
             "Inspector capturing playback frames & running Vision QA",
         );
-    }
-    let mut vision_res = inspect_playback_frames(
-        backend,
-        openrouter,
-        vision_model,
-        options.director_supports_reasoning,
-        &project,
-        None,
-        cancel,
-        &mut checks,
-    )
-    .await;
+        let stage = run_dom_and_vision_checks(
+            backend,
+            openrouter,
+            vision_model,
+            options.director_supports_reasoning,
+            &project,
+            brand.as_ref(),
+            &assets,
+            None,
+            cancel,
+        )
+        .await;
+        checks.extend(stage.dom_checks);
+        checks.extend(stage.vision_checks);
+        (stage.dom_clip_fixes, stage.vision)
+    } else {
+        (Vec::new(), VisionQaInspection::default())
+    };
     if !dom_clip_fixes.is_empty() {
         let mut seen_fixes: HashSet<(String, String)> = vision_res
             .clip_fixes
@@ -369,27 +362,25 @@ pub async fn run_qa_pass_with_options(
             );
 
             let round_set: HashSet<String> = round_repaired_ids.into_iter().collect();
-            let mut verify_checks = Vec::new();
-            let verified_dom_fixes = check_gfx_dom_and_contrast(
-                backend,
-                &project,
-                brand.as_ref(),
-                &assets,
-                Some(&round_set),
-                &mut verify_checks,
-            )
-            .await;
-            let verified = inspect_playback_frames(
+            let verified_stage = run_dom_and_vision_checks(
                 backend,
                 openrouter,
                 vision_model,
                 options.director_supports_reasoning,
                 &project,
+                brand.as_ref(),
+                &assets,
                 Some(&round_set),
                 cancel,
-                &mut verify_checks,
             )
             .await;
+            let mut verify_checks = Vec::with_capacity(
+                verified_stage.dom_checks.len() + verified_stage.vision_checks.len(),
+            );
+            verify_checks.extend(verified_stage.dom_checks);
+            verify_checks.extend(verified_stage.vision_checks);
+            let verified_dom_fixes = verified_stage.dom_clip_fixes;
+            let verified = verified_stage.vision;
 
             total_frames_inspected = total_frames_inspected.max(verified.frames_inspected);
             for (cid, frame) in verified.captured_by_clip {
@@ -499,6 +490,60 @@ pub async fn run_qa_pass_with_options(
         auto_fixes_applied,
         vision_res.multimodal_summary,
     )
+}
+
+struct DomAndVisionOutcome {
+    dom_checks: Vec<QaCheckItem>,
+    dom_clip_fixes: Vec<VisionClipFix>,
+    vision_checks: Vec<QaCheckItem>,
+    vision: VisionQaInspection,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_dom_and_vision_checks(
+    backend: &dyn SolarisBackend,
+    openrouter: Option<&OpenRouterClient>,
+    vision_model: Option<(&str, &[String])>,
+    director_supports_reasoning: bool,
+    project: &Project,
+    brand: Option<&BrandPlaybook>,
+    assets: &[SavedCodeAsset],
+    only_clip_ids: Option<&HashSet<String>>,
+    cancel: &CancellationToken,
+) -> DomAndVisionOutcome {
+    let mut dom_checks = Vec::new();
+    let mut vision_checks = Vec::new();
+
+    // Use tokio::join! (not try_join!) so a failure or skip in one stage never aborts
+    // or suppresses findings from the sibling stage.
+    let (dom_clip_fixes, vision) = tokio::join!(
+        check_gfx_dom_and_contrast(
+            backend,
+            project,
+            brand,
+            assets,
+            only_clip_ids,
+            cancel,
+            &mut dom_checks,
+        ),
+        inspect_playback_frames(
+            backend,
+            openrouter,
+            vision_model,
+            director_supports_reasoning,
+            project,
+            only_clip_ids,
+            cancel,
+            &mut vision_checks,
+        ),
+    );
+
+    DomAndVisionOutcome {
+        dom_checks,
+        dom_clip_fixes,
+        vision_checks,
+        vision,
+    }
 }
 
 pub(super) struct BatchTrackCommand {
@@ -3073,5 +3118,900 @@ mod tests {
         assert_eq!(cancelled_res.committed, vec![false]);
         assert!(cancelled_res.updated_project.is_none());
         assert_eq!(backend.apply_op_calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn build_two_clip_gfx_engine() -> (ProjectEngine, String) {
+        let proj = Project::new_default("qa_concurrent_gfx", AspectPreset::Vertical9x16);
+        let pid = proj.id.clone();
+        let mut engine = ProjectEngine::new(proj);
+        let meta = CommandMeta::default();
+        for (idx, (clip_id, start_sec)) in [("g1-c1", 0.0), ("g1-c2", 3.0)].into_iter().enumerate()
+        {
+            engine
+                .apply(
+                    TimelineCommand::PlaceGfx {
+                        track_id: "g1".into(),
+                        clip_id: clip_id.into(),
+                        label: format!("Scene {}", idx + 1),
+                        start_sec,
+                        duration_sec: 3.0,
+                        gfx: GfxInstance {
+                            asset_id: None,
+                            props: json!({}),
+                            inline_html: Some(format!(
+                                r#"<div class="clip" data-start="0" data-duration="3" style="position:fixed;inset:0;width:100vw;height:100vh;"><p id="copy">Scene {}</p></div>"#,
+                                idx + 1
+                            )),
+                            motion_assertions: Vec::new(),
+                        },
+                    },
+                    meta.clone(),
+                )
+                .unwrap();
+        }
+        let clean = ProjectEngine::new(engine.project().clone());
+        (clean, pid)
+    }
+
+    struct ConcurrentQaMockBackend {
+        inner: TestBackendAdapter<QaMockBackend>,
+        capture_delay: std::time::Duration,
+        font_delay: std::time::Duration,
+        cancel_on_load_fonts: Option<CancellationToken>,
+        load_brand_fonts_calls: std::sync::atomic::AtomicUsize,
+        capture_batch_calls: std::sync::atomic::AtomicUsize,
+        in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ConcurrentQaMockBackend {
+        fn new(engine: ProjectEngine) -> Self {
+            Self {
+                inner: TestBackendAdapter(QaMockBackend {
+                    engine: RwLock::new(engine),
+                }),
+                capture_delay: std::time::Duration::ZERO,
+                font_delay: std::time::Duration::ZERO,
+                cancel_on_load_fonts: None,
+                load_brand_fonts_calls: std::sync::atomic::AtomicUsize::new(0),
+                capture_batch_calls: std::sync::atomic::AtomicUsize::new(0),
+                in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl TestBackendDelegate for ConcurrentQaMockBackend {
+        fn inner(&self) -> &dyn SolarisBackend {
+            &self.inner
+        }
+
+        fn undo(&self, _pid: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
+            Box::pin(async {
+                let mut g = self.inner.engine.write().await;
+                let _ = g.undo();
+                Ok(g.project().clone())
+            })
+        }
+
+        fn load_brand_fonts(
+            &self,
+            _bid: &str,
+        ) -> BoxFuture<'_, Result<Vec<solaris_media_engine::BrandFontData>, AgentError>> {
+            self.load_brand_fonts_calls.fetch_add(1, Ordering::SeqCst);
+            let delay = self.font_delay;
+            let cancel_token = self.cancel_on_load_fonts.clone();
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if let Some(tok) = cancel_token {
+                    tok.cancel();
+                }
+                Ok(Vec::new())
+            })
+        }
+
+        fn capture_preview_frames(
+            &self,
+            _pid: &str,
+            timestamps_sec: Vec<f64>,
+        ) -> BoxFuture<'_, Result<Vec<Result<CapturedFrame, AgentError>>, AgentError>> {
+            self.capture_batch_calls.fetch_add(1, Ordering::SeqCst);
+            let delay = self.capture_delay;
+            let in_flight = std::sync::Arc::clone(&self.in_flight);
+            let max_in_flight = std::sync::Arc::clone(&self.max_in_flight);
+            Box::pin(async move {
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(active, Ordering::SeqCst);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(timestamps_sec
+                    .into_iter()
+                    .map(|ts| {
+                        Ok(CapturedFrame {
+                            time_sec: ts,
+                            width: 1080,
+                            height: 1920,
+                            png_base64: "iVBORw0KGgo=".to_string(),
+                            note: "mock concurrent frame".to_string(),
+                        })
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    fn make_dom_audit(
+        clip_id: &str,
+        clip_label: &str,
+        clip_start_sec: f64,
+        code: &str,
+        severity: QaSeverity,
+        message: &str,
+    ) -> solaris_media_engine::ClipGfxDomAudit {
+        solaris_media_engine::ClipGfxDomAudit {
+            clip_id: clip_id.to_string(),
+            clip_label: clip_label.to_string(),
+            clip_start_sec,
+            report: solaris_media_engine::GfxDomAuditReport {
+                sample_times_sec: vec![1.0],
+                findings: vec![solaris_media_engine::GfxDomAuditFinding {
+                    code: code.to_string(),
+                    severity,
+                    timestamp_sec: 1.0,
+                    selector: "#copy".to_string(),
+                    message: message.to_string(),
+                    fix_hint: "Increase contrast".to_string(),
+                    suggested_color: Some("#F7F5EF".to_string()),
+                    measured_ratio: Some(2.1),
+                }],
+                first_frame_ink_ratio: 0.4,
+                static_span_sec: 0.0,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_dom_and_vision_matches_sequential_ordering_fixes_and_score() {
+        use super::checks::with_dom_audit_test_hook;
+        use crate::swarm::test_support::{chat_reply, spawn_openrouter_stub, stub_client};
+        use std::sync::{Arc, Mutex};
+
+        let make_dom_hook = || -> super::checks::DomAuditTestHook {
+            Arc::new(|_proj, only_ids| {
+                let mut out = Vec::new();
+                if only_ids.is_none_or(|ids| ids.contains("g1-c1")) {
+                    out.push(make_dom_audit(
+                        "g1-c1",
+                        "Scene 1",
+                        0.0,
+                        "contrast_aa_failure",
+                        QaSeverity::Issue,
+                        "Low contrast on #copy",
+                    ));
+                }
+                if only_ids.is_none_or(|ids| ids.contains("g1-c2")) {
+                    out.push(make_dom_audit(
+                        "g1-c2",
+                        "Scene 2",
+                        3.0,
+                        "sweep_static",
+                        QaSeverity::Warning,
+                        "Static scene hold",
+                    ));
+                }
+                Ok(out)
+            })
+        };
+
+        let vision_baseline_json = json!({
+            "summary": "Scene 1 has low contrast and spacing issues.",
+            "issues": ["Scene 1 headline clipped"],
+            "warnings": ["Scene 2 slight padding tightness"],
+            "clip_fixes": [
+                {
+                    "clip_id": "g1-c1",
+                    "severity": "issue",
+                    "defect": "[contrast_aa_failure] Low contrast on #copy",
+                    "fix_instruction": "Brighten text"
+                },
+                {
+                    "clip_id": "g1-c1",
+                    "severity": "issue",
+                    "defect": "Headline clipped at right edge",
+                    "fix_instruction": "Reduce font size"
+                }
+            ]
+        })
+        .to_string();
+
+        // 1. Baseline pass: compare concurrent run_dom_and_vision_checks against sequential awaits.
+        let (engine_conc, pid) = build_two_clip_gfx_engine();
+        let proj_snapshot = engine_conc.project().clone();
+        let backend_conc = TestBackendAdapter(ConcurrentQaMockBackend::new(engine_conc));
+        let base_url_conc = spawn_openrouter_stub(vec![chat_reply(&vision_baseline_json)]).await;
+        let client_conc = stub_client(base_url_conc);
+        let base_url_seq = spawn_openrouter_stub(vec![chat_reply(&vision_baseline_json)]).await;
+        let client_seq = stub_client(base_url_seq);
+        let fallbacks: Vec<String> = Vec::new();
+        let brand = BrandPlaybook::solaris_default();
+        let cancel = CancellationToken::new();
+
+        let concurrent_outcome = with_dom_audit_test_hook(
+            make_dom_hook(),
+            run_dom_and_vision_checks(
+                &backend_conc,
+                Some(&client_conc),
+                Some(("stub/vision", fallbacks.as_slice())),
+                false,
+                &proj_snapshot,
+                Some(&brand),
+                &[],
+                None,
+                &cancel,
+            ),
+        )
+        .await;
+
+        let mut conc_checks = Vec::new();
+        conc_checks.extend(concurrent_outcome.dom_checks);
+        conc_checks.extend(concurrent_outcome.vision_checks);
+        let mut conc_fixes = concurrent_outcome.vision.clip_fixes;
+        let mut seen: HashSet<(String, String)> = conc_fixes
+            .iter()
+            .map(|f| (f.clip_id.trim().to_string(), f.defect.trim().to_string()))
+            .collect();
+        for fix in concurrent_outcome.dom_clip_fixes {
+            if seen.insert((
+                fix.clip_id.trim().to_string(),
+                fix.defect.trim().to_string(),
+            )) {
+                conc_fixes.push(fix);
+            }
+        }
+
+        let (seq_checks, seq_fixes, seq_frames, seq_summary) =
+            with_dom_audit_test_hook(make_dom_hook(), async {
+                let mut checks = Vec::new();
+                let dom_fixes = check_gfx_dom_and_contrast(
+                    &backend_conc,
+                    &proj_snapshot,
+                    Some(&brand),
+                    &[],
+                    None,
+                    &cancel,
+                    &mut checks,
+                )
+                .await;
+                let mut vision = inspect_playback_frames(
+                    &backend_conc,
+                    Some(&client_seq),
+                    Some(("stub/vision", fallbacks.as_slice())),
+                    false,
+                    &proj_snapshot,
+                    None,
+                    &cancel,
+                    &mut checks,
+                )
+                .await;
+                let mut seen_seq: HashSet<(String, String)> = vision
+                    .clip_fixes
+                    .iter()
+                    .map(|f| (f.clip_id.trim().to_string(), f.defect.trim().to_string()))
+                    .collect();
+                for fix in dom_fixes {
+                    if seen_seq.insert((
+                        fix.clip_id.trim().to_string(),
+                        fix.defect.trim().to_string(),
+                    )) {
+                        vision.clip_fixes.push(fix);
+                    }
+                }
+                (
+                    checks,
+                    vision.clip_fixes,
+                    vision.frames_inspected,
+                    vision.multimodal_summary,
+                )
+            })
+            .await;
+
+        assert_eq!(conc_checks, seq_checks);
+        assert_eq!(conc_fixes, seq_fixes);
+        assert_eq!(concurrent_outcome.vision.frames_inspected, seq_frames);
+        assert_eq!(concurrent_outcome.vision.multimodal_summary, seq_summary);
+
+        // Verify strict ordering: all dom-audit-* before visual-frame-* and vision-*.
+        let last_dom_idx = conc_checks
+            .iter()
+            .rposition(|c| c.id.starts_with("dom-audit-"))
+            .expect("expected dom-audit checks");
+        let first_visual_idx = conc_checks
+            .iter()
+            .position(|c| c.id.starts_with("visual-frame-"))
+            .expect("expected visual-frame check");
+        let first_vision_idx = conc_checks
+            .iter()
+            .position(|c| c.id.starts_with("vision-"))
+            .expect("expected vision checks");
+        assert!(last_dom_idx < first_visual_idx);
+        assert!(first_visual_idx < first_vision_idx);
+
+        // Verify deduplication order: vision fixes first, then unseen DOM fix (g1-c2).
+        assert_eq!(conc_fixes.len(), 3);
+        assert_eq!(conc_fixes[0].clip_id, "g1-c1");
+        assert!(!conc_fixes[0].from_dom_audit);
+        assert_eq!(conc_fixes[1].clip_id, "g1-c1");
+        assert!(!conc_fixes[1].from_dom_audit);
+        assert_eq!(conc_fixes[2].clip_id, "g1-c2");
+        assert!(conc_fixes[2].from_dom_audit);
+
+        // 2. End-to-end baseline + repair pass via run_qa_pass_with_options: verify ordering & score.
+        let (engine_repair, _) = build_two_clip_gfx_engine();
+        let backend_repair = TestBackendAdapter(ConcurrentQaMockBackend::new(engine_repair));
+        let repair_html_reply = json!({
+            "inline_html": r##"<div class="clip" data-start="0" data-duration="3" style="position:fixed;inset:0;width:100vw;height:100vh;"><p id="copy" style="color:#F7F5EF;">Repaired</p></div>"##
+        })
+        .to_string();
+        let vision_clean_json = json!({
+            "summary": "All repaired scenes clean.",
+            "issues": [],
+            "warnings": [],
+            "clip_fixes": []
+        })
+        .to_string();
+        // Call order:
+        // 1: baseline vision QA
+        // 2 & 3: repair LLM calls for g1-c1 and g1-c2
+        // 4: repair verification vision QA (clean)
+        let repair_url = spawn_openrouter_stub(vec![
+            chat_reply(&vision_baseline_json),
+            chat_reply(&repair_html_reply),
+            chat_reply(&repair_html_reply),
+            chat_reply(&vision_clean_json),
+        ])
+        .await;
+        let repair_client = stub_client(repair_url);
+        let dom_call_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dom_call_idx_hook = Arc::clone(&dom_call_idx);
+        let repair_dom_hook: super::checks::DomAuditTestHook = Arc::new(move |_proj, only_ids| {
+            let call = dom_call_idx_hook.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Ok(vec![
+                    make_dom_audit(
+                        "g1-c1",
+                        "Scene 1",
+                        0.0,
+                        "contrast_aa_failure",
+                        QaSeverity::Issue,
+                        "Low contrast on #copy",
+                    ),
+                    make_dom_audit(
+                        "g1-c2",
+                        "Scene 2",
+                        3.0,
+                        "sweep_static",
+                        QaSeverity::Warning,
+                        "Static scene hold",
+                    ),
+                ])
+            } else {
+                // Post-repair re-verification: clean DOM audit (0 findings).
+                assert!(only_ids.is_some());
+                Ok(vec![solaris_media_engine::ClipGfxDomAudit {
+                    clip_id: "g1-c1".into(),
+                    clip_label: "Scene 1".into(),
+                    clip_start_sec: 0.0,
+                    report: solaris_media_engine::GfxDomAuditReport::default(),
+                }])
+            }
+        });
+
+        type RoundSnapshot = (usize, u8, Vec<String>);
+        let round_reports: Arc<Mutex<Vec<RoundSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let round_reports_cb = Arc::clone(&round_reports);
+        let progress_events: Arc<Mutex<Vec<(f32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let progress_events_cb = Arc::clone(&progress_events);
+
+        let on_round = move |rep: &QaReport, round: usize| {
+            round_reports_cb.lock().unwrap().push((
+                round,
+                rep.score,
+                rep.checks.iter().map(|c| c.id.clone()).collect(),
+            ));
+        };
+        let on_prog = move |frac: f32, label: String| {
+            progress_events_cb.lock().unwrap().push((frac, label));
+        };
+
+        let report = with_dom_audit_test_hook(
+            repair_dom_hook,
+            run_qa_pass_with_options(
+                &backend_repair,
+                Some(&repair_client),
+                Some(("stub/vision", fallbacks.as_slice())),
+                &pid,
+                true,
+                &CancellationToken::new(),
+                None,
+                QaPassOptions {
+                    on_progress: Some(&on_prog),
+                    on_round_report: Some(&on_round),
+                    ..QaPassOptions::default()
+                },
+            ),
+        )
+        .await;
+
+        assert!(
+            report.passed,
+            "expected repaired report to pass: {report:?}"
+        );
+        assert_eq!(report.score, 100);
+        assert_eq!(dom_call_idx.load(Ordering::SeqCst), 2);
+        let rounds = round_reports.lock().unwrap();
+        assert_eq!(
+            rounds.len(),
+            2,
+            "expected baseline round 0 and repair round 1"
+        );
+        assert_eq!(rounds[0].0, 0);
+        assert!(
+            rounds[0].1 <= 65,
+            "baseline had issues so score must be <= 65"
+        );
+        assert_eq!(rounds[1].0, 1);
+        assert_eq!(rounds[1].1, 100);
+
+        // Verify baseline round 0 check order: dom-audit-* before visual-frame-* and vision-*.
+        let r0_ids = &rounds[0].2;
+        let r0_dom = r0_ids
+            .iter()
+            .rposition(|id| id.starts_with("dom-audit-"))
+            .unwrap();
+        let r0_frame = r0_ids
+            .iter()
+            .position(|id| id == "visual-frame-capture")
+            .unwrap();
+        let r0_vision = r0_ids
+            .iter()
+            .position(|id| id.starts_with("vision-"))
+            .unwrap();
+        assert!(r0_dom < r0_frame && r0_frame < r0_vision);
+
+        // Verify progress telemetry ordering preserved.
+        let progs = progress_events.lock().unwrap();
+        assert!(
+            progs
+                .iter()
+                .any(|(f, l)| (*f - 0.25).abs() < 1e-4 && l.contains("Vision QA"))
+        );
+        assert!(
+            progs
+                .iter()
+                .any(|(_, l)| l.contains("re-verifying") && l.contains("pass 1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_dom_and_vision_runs_in_parallel_and_cuts_latency_on_baseline_and_repair() {
+        use super::checks::with_dom_audit_test_hook;
+        use crate::swarm::test_support::{chat_reply, spawn_openrouter_stub, stub_client};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let d_dom = Duration::from_millis(150);
+        let d_vision = Duration::from_millis(150);
+
+        // 1. Baseline pass speedup test (D_dom = 150ms, D_vision = 150ms -> expect < 240ms).
+        let (engine_base, pid_base) = build_two_clip_gfx_engine();
+        let mut mock_base = ConcurrentQaMockBackend::new(engine_base);
+        mock_base.capture_delay = d_vision;
+        let in_flight_base = Arc::clone(&mock_base.in_flight);
+        let max_in_flight_base = Arc::clone(&mock_base.max_in_flight);
+        let backend_base = TestBackendAdapter(mock_base);
+
+        let dom_hook_base: super::checks::DomAuditTestHook = Arc::new(move |_proj, _only_ids| {
+            let active = in_flight_base.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight_base.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(d_dom);
+            in_flight_base.fetch_sub(1, Ordering::SeqCst);
+            Ok(vec![solaris_media_engine::ClipGfxDomAudit {
+                clip_id: "g1-c1".into(),
+                clip_label: "Scene 1".into(),
+                clip_start_sec: 0.0,
+                report: solaris_media_engine::GfxDomAuditReport::default(),
+            }])
+        });
+
+        let start_base = Instant::now();
+        let report_base = with_dom_audit_test_hook(
+            dom_hook_base,
+            run_qa_pass(
+                &backend_base,
+                None,
+                None,
+                &pid_base,
+                false,
+                &CancellationToken::new(),
+                None,
+            ),
+        )
+        .await;
+        let elapsed_base = start_base.elapsed();
+        eprintln!(
+            "[qa-bench] baseline pass (D_dom={}ms, D_vision={}ms): elapsed={}ms, max_in_flight={}",
+            d_dom.as_millis(),
+            d_vision.as_millis(),
+            elapsed_base.as_millis(),
+            backend_base.max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(report_base.passed);
+        assert!(
+            backend_base.max_in_flight.load(Ordering::SeqCst) >= 2,
+            "DOM audit and vision inspection must execute concurrently"
+        );
+        assert!(
+            elapsed_base < Duration::from_millis(240),
+            "baseline pass took {:?}, expected < 240ms (sequential would be >= 300ms)",
+            elapsed_base
+        );
+
+        // 2. 2-round repair pass speedup test (baseline + 2 repair verification passes = 3 concurrent stages).
+        let (engine_rep, pid_rep) = build_two_clip_gfx_engine();
+        let mut mock_rep = ConcurrentQaMockBackend::new(engine_rep);
+        mock_rep.capture_delay = d_vision;
+        let in_flight_rep = Arc::clone(&mock_rep.in_flight);
+        let max_in_flight_rep = Arc::clone(&mock_rep.max_in_flight);
+        let backend_rep = TestBackendAdapter(mock_rep);
+
+        let dom_round_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dom_round_counter_hook = Arc::clone(&dom_round_counter);
+        let dom_hook_rep: super::checks::DomAuditTestHook = Arc::new(move |_proj, _only_ids| {
+            let active = in_flight_rep.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight_rep.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(d_dom);
+            in_flight_rep.fetch_sub(1, Ordering::SeqCst);
+            let call = dom_round_counter_hook.fetch_add(1, Ordering::SeqCst);
+            match call {
+                0 => Ok(vec![
+                    make_dom_audit(
+                        "g1-c1",
+                        "Scene 1",
+                        0.0,
+                        "contrast_aa_failure",
+                        QaSeverity::Issue,
+                        "Low contrast #1",
+                    ),
+                    make_dom_audit(
+                        "g1-c2",
+                        "Scene 2",
+                        3.0,
+                        "contrast_aa_failure",
+                        QaSeverity::Issue,
+                        "Low contrast #2",
+                    ),
+                ]),
+                1 => Ok(vec![make_dom_audit(
+                    "g1-c2",
+                    "Scene 2",
+                    3.0,
+                    "sweep_static",
+                    QaSeverity::Warning,
+                    "Still slightly static",
+                )]),
+                _ => Ok(vec![solaris_media_engine::ClipGfxDomAudit {
+                    clip_id: "g1-c2".into(),
+                    clip_label: "Scene 2".into(),
+                    clip_start_sec: 3.0,
+                    report: solaris_media_engine::GfxDomAuditReport::default(),
+                }]),
+            }
+        });
+
+        let vision_r0 = json!({
+            "summary": "Two issues.",
+            "issues": ["Scene 1 contrast", "Scene 2 contrast"],
+            "warnings": [],
+            "clip_fixes": [
+                {"clip_id": "g1-c1", "severity": "issue", "defect": "Low contrast #1", "fix_instruction": "Fix 1"},
+                {"clip_id": "g1-c2", "severity": "issue", "defect": "Low contrast #2", "fix_instruction": "Fix 2"}
+            ]
+        })
+        .to_string();
+        let repair_html_1 = json!({
+            "inline_html": r##"<div class="clip" data-start="0" data-duration="3" style="position:fixed;inset:0;width:100vw;height:100vh;"><p id="copy" style="color:#F7F5EF;">Repaired R1</p></div>"##
+        })
+        .to_string();
+        let vision_r1 = json!({
+            "summary": "Scene 1 fixed, Scene 2 still needs polish.",
+            "issues": ["Scene 2 edge clipping"],
+            "warnings": [],
+            "clip_fixes": [
+                {"clip_id": "g1-c2", "severity": "issue", "defect": "Scene 2 edge clipping", "fix_instruction": "Fix 2b"}
+            ]
+        })
+        .to_string();
+        let repair_html_2 = json!({
+            "inline_html": r##"<div class="clip" data-start="0" data-duration="3" style="position:fixed;inset:0;width:100vw;height:100vh;"><p id="copy" style="color:#F7F5EF;">Repaired R2</p></div>"##
+        })
+        .to_string();
+        let vision_r2 = json!({
+            "summary": "All clean after round 2.",
+            "issues": [],
+            "warnings": [],
+            "clip_fixes": []
+        })
+        .to_string();
+
+        // Call sequence:
+        // 1: baseline vision QA
+        // 2, 3: round 1 repairs (g1-c1, g1-c2)
+        // 4: round 1 re-verify vision QA (still 1 issue on g1-c2 -> triggers round 2)
+        // 5: round 2 repair (g1-c2)
+        // 6: round 2 re-verify vision QA (clean -> passes)
+        let rep_url = spawn_openrouter_stub(vec![
+            chat_reply(&vision_r0),
+            chat_reply(&repair_html_1),
+            chat_reply(&repair_html_1),
+            chat_reply(&vision_r1),
+            chat_reply(&repair_html_2),
+            chat_reply(&vision_r2),
+        ])
+        .await;
+        let rep_client = stub_client(rep_url);
+        let fallbacks: Vec<String> = Vec::new();
+
+        let start_rep = Instant::now();
+        let report_rep = with_dom_audit_test_hook(
+            dom_hook_rep,
+            run_qa_pass(
+                &backend_rep,
+                Some(&rep_client),
+                Some(("stub/vision", fallbacks.as_slice())),
+                &pid_rep,
+                true,
+                &CancellationToken::new(),
+                None,
+            ),
+        )
+        .await;
+        let elapsed_rep = start_rep.elapsed();
+        eprintln!(
+            "[qa-bench] 2-round repair pass (3 stages x D_dom={}ms, D_vision={}ms): elapsed={}ms, dom_calls={}, max_in_flight={}",
+            d_dom.as_millis(),
+            d_vision.as_millis(),
+            elapsed_rep.as_millis(),
+            dom_round_counter.load(Ordering::SeqCst),
+            backend_rep.max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            report_rep.passed,
+            "expected 2-round repair pass to succeed: {report_rep:?}"
+        );
+        assert_eq!(
+            dom_round_counter.load(Ordering::SeqCst),
+            3,
+            "expected baseline + 2 repair verification stages"
+        );
+        assert!(
+            elapsed_rep < Duration::from_millis(720),
+            "2-round repair pass took {:?}, expected < 720ms (sequential would be >= 900ms)",
+            elapsed_rep
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_dom_and_vision_respects_cancellation_before_and_during_stage() {
+        use super::checks::with_dom_audit_test_hook;
+        use std::sync::Arc;
+
+        // 1. Pre-cancelled token: neither load_brand_fonts nor Chromium DOM audit nor frame capture runs.
+        let (engine_pre, pid_pre) = build_two_clip_gfx_engine();
+        let backend_pre = TestBackendAdapter(ConcurrentQaMockBackend::new(engine_pre));
+        let dom_launches_pre = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dom_launches_pre_hook = Arc::clone(&dom_launches_pre);
+        let hook_pre: super::checks::DomAuditTestHook = Arc::new(move |_proj, _ids| {
+            dom_launches_pre_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        });
+        let cancel_pre = CancellationToken::new();
+        cancel_pre.cancel();
+
+        let report_pre = with_dom_audit_test_hook(
+            hook_pre,
+            run_qa_pass(&backend_pre, None, None, &pid_pre, false, &cancel_pre, None),
+        )
+        .await;
+
+        assert!(!report_pre.passed);
+        assert!(report_pre.checks.iter().any(|c| c.id == "qa-cancelled"));
+        assert_eq!(backend_pre.load_brand_fonts_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(dom_launches_pre.load(Ordering::SeqCst), 0);
+        assert_eq!(backend_pre.capture_batch_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Cancelled during load_brand_fonts: spawn_blocking Chromium DOM audit must NOT start.
+        let (engine_mid, pid_mid) = build_two_clip_gfx_engine();
+        let cancel_mid = CancellationToken::new();
+        let mut mock_mid = ConcurrentQaMockBackend::new(engine_mid);
+        mock_mid.cancel_on_load_fonts = Some(cancel_mid.clone());
+        let backend_mid = TestBackendAdapter(mock_mid);
+        let dom_launches_mid = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dom_launches_mid_hook = Arc::clone(&dom_launches_mid);
+        let hook_mid: super::checks::DomAuditTestHook = Arc::new(move |_proj, _ids| {
+            dom_launches_mid_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        });
+
+        let report_mid = with_dom_audit_test_hook(
+            hook_mid,
+            run_qa_pass(&backend_mid, None, None, &pid_mid, false, &cancel_mid, None),
+        )
+        .await;
+
+        assert!(!report_mid.passed);
+        assert!(report_mid.checks.iter().any(|c| c.id == "qa-cancelled"));
+        assert_eq!(backend_mid.load_brand_fonts_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            dom_launches_mid.load(Ordering::SeqCst),
+            0,
+            "cancelled pass must not launch Chromium audit after load_brand_fonts"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_dom_and_vision_isolates_dom_skip_and_vision_errors() {
+        use super::checks::with_dom_audit_test_hook;
+        use crate::swarm::test_support::{chat_reply, spawn_openrouter_stub, stub_client};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let fallbacks: Vec<String> = Vec::new();
+
+        // 1. DOM audit skipped (ToolchainUnavailable) -> vision inspection still completes and populates checks & fixes.
+        let (engine_a, pid_a) = build_two_clip_gfx_engine();
+        let backend_a = TestBackendAdapter(ConcurrentQaMockBackend::new(engine_a));
+        let vision_reply = json!({
+            "summary": "Vision still ran cleanly.",
+            "issues": ["Headline misaligned"],
+            "warnings": [],
+            "clip_fixes": [
+                {"clip_id": "g1-c1", "severity": "issue", "defect": "Headline misaligned", "fix_instruction": "Center headline"}
+            ]
+        })
+        .to_string();
+        let url_a = spawn_openrouter_stub(vec![chat_reply(&vision_reply)]).await;
+        let client_a = stub_client(url_a);
+        let dom_skip_hook: super::checks::DomAuditTestHook = Arc::new(|_proj, _ids| {
+            Err(solaris_media_engine::MediaError::ToolchainUnavailable(
+                "mock chromium missing".into(),
+            ))
+        });
+
+        let report_a = with_dom_audit_test_hook(
+            dom_skip_hook,
+            run_qa_pass(
+                &backend_a,
+                Some(&client_a),
+                Some(("stub/vision", fallbacks.as_slice())),
+                &pid_a,
+                false,
+                &CancellationToken::new(),
+                None,
+            ),
+        )
+        .await;
+
+        let dom_skip_idx = report_a
+            .checks
+            .iter()
+            .position(|c| c.id == "dom-audit-skipped" && c.severity == QaSeverity::Warning)
+            .expect("expected dom-audit-skipped warning");
+        let frame_idx = report_a
+            .checks
+            .iter()
+            .position(|c| c.id == "visual-frame-capture")
+            .expect("expected visual-frame-capture from healthy vision stage");
+        let vision_issue_idx = report_a
+            .checks
+            .iter()
+            .position(|c| c.id.starts_with("vision-issue-"))
+            .expect("expected vision issue from healthy vision stage");
+        assert!(dom_skip_idx < frame_idx && frame_idx < vision_issue_idx);
+        assert_eq!(
+            report_a.multimodal_summary.as_deref(),
+            Some("Vision still ran cleanly.")
+        );
+
+        // 2. Vision QA fails (HTTP 500) -> DOM audit still completes and populates dom-audit-* checks and fixes.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let body = r#"{"error":{"message":"simulated upstream 500"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        let err_client = stub_client(format!("http://{err_addr}"));
+
+        let (engine_b, pid_b) = build_two_clip_gfx_engine();
+        let proj_b = engine_b.project().clone();
+        let backend_b = TestBackendAdapter(ConcurrentQaMockBackend::new(engine_b));
+        let dom_ok_hook: super::checks::DomAuditTestHook = Arc::new(|_proj, _ids| {
+            Ok(vec![make_dom_audit(
+                "g1-c1",
+                "Scene 1",
+                0.0,
+                "contrast_aa_failure",
+                QaSeverity::Issue,
+                "Low contrast on #copy",
+            )])
+        });
+
+        let stage_b = with_dom_audit_test_hook(
+            Arc::clone(&dom_ok_hook),
+            run_dom_and_vision_checks(
+                &backend_b,
+                Some(&err_client),
+                Some(("stub/vision", fallbacks.as_slice())),
+                false,
+                &proj_b,
+                Some(&BrandPlaybook::solaris_default()),
+                &[],
+                None,
+                &CancellationToken::new(),
+            ),
+        )
+        .await;
+        assert_eq!(stage_b.dom_clip_fixes.len(), 1);
+        assert_eq!(stage_b.dom_clip_fixes[0].clip_id, "g1-c1");
+        assert!(
+            stage_b
+                .dom_checks
+                .iter()
+                .any(|c| c.id.starts_with("dom-audit-g1-c1-"))
+        );
+        assert!(
+            stage_b
+                .vision_checks
+                .iter()
+                .any(|c| c.id == "vision-qa-error" && c.severity == QaSeverity::Warning)
+        );
+
+        let report_b = with_dom_audit_test_hook(
+            dom_ok_hook,
+            run_qa_pass(
+                &backend_b,
+                Some(&err_client),
+                Some(("stub/vision", fallbacks.as_slice())),
+                &pid_b,
+                false,
+                &CancellationToken::new(),
+                None,
+            ),
+        )
+        .await;
+        let dom_idx = report_b
+            .checks
+            .iter()
+            .position(|c| c.id.starts_with("dom-audit-g1-c1-"))
+            .expect("expected dom-audit check despite vision error");
+        let vision_err_idx = report_b
+            .checks
+            .iter()
+            .position(|c| c.id == "vision-qa-error")
+            .expect("expected vision-qa-error warning");
+        assert!(dom_idx < vision_err_idx);
     }
 }
