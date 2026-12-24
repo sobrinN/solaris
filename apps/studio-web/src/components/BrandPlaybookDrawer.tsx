@@ -28,6 +28,10 @@ import { SolarField } from "./ui/SolarField";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSection } from "./ui/SolarPane";
 import { SolarSelect } from "./ui/SolarSelect";
+import {
+  formatAssetNotesAriaLabel,
+  formatBrandFontRoleAriaLabel,
+} from "../lib/studioAccessibility";
 import { useRemovalFocusHandoff } from "../lib/useRemovalFocusHandoff";
 
 interface BrandPlaybookDrawerProps {
@@ -370,6 +374,7 @@ export function BrandPlaybookDrawer({
                           {(field) => (
                             <input
                               {...field}
+                              aria-label={formatAssetNotesAriaLabel(item.name)}
                               value={item.notes}
                               placeholder="Tell the LLM what to learn from this asset (e.g. 'use this caption bounce & warm highlights')..."
                               onChange={(e) => {
@@ -565,6 +570,7 @@ export function BrandPlaybookDrawer({
                         <span className="max-w-[120px] truncate font-medium">{f.family}</span>
                         <button
                           type="button"
+                          aria-label={formatBrandFontRoleAriaLabel("Display", f.family)}
                           onClick={() =>
                             setDraft((prev) =>
                               prev
@@ -582,6 +588,7 @@ export function BrandPlaybookDrawer({
                         </button>
                         <button
                           type="button"
+                          aria-label={formatBrandFontRoleAriaLabel("Body", f.family)}
                           onClick={() =>
                             setDraft((prev) =>
                               prev

@@ -21,6 +21,12 @@ import {
   type TargetTrackState,
   type VideoTargetTrack,
 } from "../../lib/targetTracks";
+import {
+  formatMediaCaptionsAriaLabel,
+  formatMediaInspectAriaLabel,
+  formatMediaTimelineAriaLabel,
+  formatMediaTranscribeAriaLabel,
+} from "../../lib/studioAccessibility";
 import { formatCompactDuration } from "../../lib/timelineFormat";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
@@ -302,6 +308,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
 
                   {media.kind !== "document" && (
                     <SolarButton
+                      aria-label={formatMediaInspectAriaLabel(media.name)}
                       onClick={(e) => {
                         e.stopPropagation();
                         onPreviewInSource(media.id);
@@ -314,6 +321,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                   )}
 
                   <SolarButton
+                    aria-label={formatMediaTimelineAriaLabel(media.name)}
                     onClick={(e) => {
                       e.stopPropagation();
                       const resolvedTrackId = tracks
@@ -332,6 +340,10 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                     <>
                       <SolarButton
                         disabled={isTranscribing}
+                        aria-label={formatMediaTranscribeAriaLabel(
+                          intel.transcript.length,
+                          media.name,
+                        )}
                         onClick={(e) => {
                           e.stopPropagation();
                           void onTranscribe(media.id);
@@ -354,6 +366,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                       <button
                         type="button"
                         disabled={isTranscribing || generatingCaptions}
+                        aria-label={formatMediaCaptionsAriaLabel(media.name)}
                         onClick={(e) => {
                           e.stopPropagation();
                           void onAutoCaptions(media);

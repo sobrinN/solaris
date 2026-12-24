@@ -41,6 +41,7 @@ import {
   restoreFocusAfterRemoval,
   shouldTransferFocusAfterRemoval,
 } from "../../lib/focusManagement";
+import { formatSectionResetAriaLabel } from "../../lib/studioAccessibility";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
@@ -1295,6 +1296,7 @@ export const InspectorPanel = memo(function InspectorPanel({
           actions={
             <CompactTabButton
               shape="rounded"
+              aria-label={formatSectionResetAriaLabel("Transform", selectedClip.clip.label)}
               onClick={() =>
                 commitTransform({
                   ...effectiveTransform,
@@ -1629,6 +1631,7 @@ export const InspectorPanel = memo(function InspectorPanel({
               isSpeedModified ? (
                 <CompactTabButton
                   shape="rounded"
+                  aria-label={formatSectionResetAriaLabel("Speed & Ramp")}
                   onClick={(e) => {
                     scheduleFocusHandoff([() => speedRateInputRef.current], {
                       removedControl: e.currentTarget,
@@ -1769,6 +1772,7 @@ export const InspectorPanel = memo(function InspectorPanel({
               {isGradeModified && (
                 <CompactTabButton
                   shape="rounded"
+                  aria-label={formatSectionResetAriaLabel("Master Wheels")}
                   onClick={(e) => {
                     scheduleFocusHandoff(
                       [

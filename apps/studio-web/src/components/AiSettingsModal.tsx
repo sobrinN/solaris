@@ -22,6 +22,7 @@ import {
   isDesktopTauri,
   saveDesktopOpenRouterKey,
 } from "../lib/engineBridge";
+import { formatCopyActionAriaLabel } from "../lib/studioAccessibility";
 import {
   SolarDialog,
   SolarDialogBody,
@@ -572,6 +573,7 @@ export function AiSettingsModal({
                   </div>
                   <button
                     type="button"
+                    aria-label={formatCopyActionAriaLabel(copiedId === row.id, row.label)}
                     onClick={() => copyText(row.id, row.value, row.label)}
                     className="solaris-target-24 flex min-h-7 shrink-0 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-2xs leading-tight text-areia/80 hover:border-amarelo-ideias/50"
                   >
