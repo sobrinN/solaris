@@ -4561,6 +4561,7 @@ mod tests {
 
     #[tokio::test]
     async fn ephemeral_auth_tokens_verify_expire_evict_and_revoke_by_digest() {
+        let dir = std::env::temp_dir().join(format!("solaris_auth_digest_{}", Uuid::new_v4()));
         let state = AppState::initialize(&ServerConfig {
             workspace_dir: dir.clone(),
             ..ServerConfig::default()
@@ -4737,8 +4738,12 @@ mod tests {
         );
         assert!(!state.verify_gfx_sandbox_token("sb-evict", oldest_gfx).await);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn project_event_sequencer_delivers_reversed_completions_in_commit_order() {
+        let dir = std::env::temp_dir().join(format!("solaris_seq_order_{}", Uuid::new_v4()));
         let state = AppState::initialize(&ServerConfig {
             workspace_dir: dir.clone(),
             ..ServerConfig::default()
@@ -4938,7 +4943,7 @@ mod tests {
                 role_hint: "a_roll".to_string(),
                 path: format!("/tmp/clip_{i}.mp4"),
                 added_at: Utc::now(),
-                intelligence: intel,
+                intelligence: intel.into(),
             });
         }
         let pid = project.id.clone();

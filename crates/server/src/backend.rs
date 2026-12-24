@@ -2855,7 +2855,8 @@ mod tests {
                     props: serde_json::json!({}),
                     inline_html: Some(
                         r##"<div class="clip" data-start="0" data-duration="3" style="position:fixed;inset:0;width:100vw;height:100vh;padding:12vh 8vw;"><div style="background:#1A0E0E;padding:18px;border-radius:12px;"><h1 style="margin:0;font-size:28px;color:#F7F5EF;">UNIFIED POOL SCENE 1</h1></div></div>"##
-                            .to_string(),
+                            .to_string()
+                            .into(),
                     ),
                     motion_assertions: Vec::new(),
                 },
@@ -2871,7 +2872,8 @@ mod tests {
                     props: serde_json::json!({}),
                     inline_html: Some(
                         r##"<div class="clip" data-start="0" data-duration="3" style="position:fixed;inset:0;width:100vw;height:100vh;padding:12vh 8vw;"><div style="background:#1A0E0E;padding:18px;border-radius:12px;"><h1 style="margin:0;font-size:28px;color:#F7F5EF;">UNIFIED POOL SCENE 2</h1></div></div>"##
-                            .to_string(),
+                            .to_string()
+                            .into(),
                     ),
                     motion_assertions: Vec::new(),
                 },
@@ -2887,7 +2889,8 @@ mod tests {
                     props: serde_json::json!({}),
                     inline_html: Some(
                         r##"<div class="clip" data-start="0" data-duration="6" style="position:fixed;inset:0;width:100vw;height:100vh;padding:12vh 8vw;display:flex;align-items:flex-end;justify-content:flex-start;"><div style="background:#F05A00;padding:8px 14px;border-radius:8px;font-size:16px;color:#F7F5EF;">SOLARIS</div></div>"##
-                            .to_string(),
+                            .to_string()
+                            .into(),
                     ),
                     motion_assertions: Vec::new(),
                 },

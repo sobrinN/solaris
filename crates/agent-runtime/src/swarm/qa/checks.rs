@@ -1058,7 +1058,8 @@ pub(super) type DomAuditTestHook = std::sync::Arc<
     dyn Fn(
             &Project,
             Option<&HashSet<String>>,
-        ) -> Result<Vec<solaris_media_engine::ClipGfxDomAudit>, solaris_media_engine::MediaError>
+        )
+            -> Result<Vec<solaris_media_engine::ClipGfxDomAudit>, solaris_media_engine::MediaError>
         + Send
         + Sync,
 >;
@@ -1117,19 +1118,26 @@ pub(super) async fn check_gfx_dom_and_contrast(
     }
 
     #[cfg(test)]
-    let audit_res = if let Some(hook) = DOM_AUDIT_TEST_HOOK.try_with(std::sync::Arc::clone).ok() {
+    let audit_res = if let Ok(hook) = DOM_AUDIT_TEST_HOOK.try_with(std::sync::Arc::clone) {
         let proj_clone = project.clone();
         let ids_clone = only_clip_ids.cloned();
         match tokio::task::spawn_blocking(move || hook(&proj_clone, ids_clone.as_ref())).await {
             Ok(Ok(list)) => Ok(Some(list)),
-            Ok(Err(err)) => Err(crate::backend::AgentError::Backend(err.to_string())),
-            Err(err) => Err(crate::backend::AgentError::Backend(format!(
+            Ok(Err(solaris_media_engine::MediaError::ToolchainUnavailable(_))) => Ok(None),
+            Ok(Err(err)) => Err(crate::error::AgentError::Backend(err.to_string())),
+            Err(err) => Err(crate::error::AgentError::Backend(format!(
                 "CDP audit task panicked: {err}"
             ))),
         }
     } else {
         backend
-            .audit_project_gfx_via_chromium(project, &brand_tokens, assets, &brand_fonts, only_clip_ids)
+            .audit_project_gfx_via_chromium(
+                project,
+                &brand_tokens,
+                assets,
+                &brand_fonts,
+                only_clip_ids,
+            )
             .await
     };
     #[cfg(not(test))]

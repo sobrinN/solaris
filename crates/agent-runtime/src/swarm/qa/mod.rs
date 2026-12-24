@@ -3143,10 +3143,13 @@ mod tests {
                         gfx: GfxInstance {
                             asset_id: None,
                             props: json!({}),
-                            inline_html: Some(format!(
-                                r#"<div class="clip" data-start="0" data-duration="3" style="position:fixed;inset:0;width:100vw;height:100vh;"><p id="copy">Scene {}</p></div>"#,
-                                idx + 1
-                            )),
+                            inline_html: Some(
+                                format!(
+                                    r#"<div class="clip" data-start="0" data-duration="3" style="position:fixed;inset:0;width:100vw;height:100vh;"><p id="copy">Scene {}</p></div>"#,
+                                    idx + 1
+                                )
+                                .into(),
+                            ),
                             motion_assertions: Vec::new(),
                         },
                     },

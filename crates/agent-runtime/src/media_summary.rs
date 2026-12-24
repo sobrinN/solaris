@@ -457,7 +457,7 @@ mod tests {
 
     fn sample_asset_with_many_silences(idx: usize) -> MediaAsset {
         let mut asset = sample_asset(idx);
-        asset.intelligence.silences = (0..80)
+        std::sync::Arc::make_mut(&mut asset.intelligence).silences = (0..80)
             .map(|i| TimeSpan {
                 start_sec: i as f64 * 2.0,
                 end_sec: i as f64 * 2.0 + 0.4,

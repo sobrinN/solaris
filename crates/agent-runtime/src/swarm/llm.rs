@@ -3713,7 +3713,8 @@ mod tests {
                         })
                         .collect(),
                     ..Default::default()
-                },
+                }
+                .into(),
             });
         }
 
