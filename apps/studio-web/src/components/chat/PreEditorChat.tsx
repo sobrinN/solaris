@@ -40,7 +40,7 @@ import { SolarisWordmark } from "../SolarisBrand";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
-import { SolarLiveRegion } from "../ui/SolarLiveRegion";
+import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { SolarSection } from "../ui/SolarPane";
 import { SolarSelect } from "../ui/SolarSelect";
 import { SolarSkipLink } from "../ui/SolarSkipLink";
@@ -119,6 +119,7 @@ export function PreEditorChat({
   const attachmentRailRef = useRef<HTMLDivElement | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const { scheduleFocusHandoff } = useRemovalFocusHandoff();
+  const { announce } = useLiveAnnouncer();
   const recentMenuRef = useRef<HTMLDivElement | null>(null);
   const recentTriggerRef = useRef<HTMLButtonElement | null>(null);
   const recentPanelRef = useRef<HTMLDivElement | null>(null);
@@ -238,10 +239,13 @@ export function PreEditorChat({
 
   const handleDeleteRecentProject = async (projectId: string) => {
     if (!onDeleteProject) return;
+    const projectName =
+      recentProjects.find((p) => p.id === projectId)?.name ?? "project";
     setDeletingId(projectId);
     setErrorMsg(null);
     try {
       await onDeleteProject(projectId);
+      announce(`Deleted project "${projectName}"`, "polite");
       setConfirmDeleteId(null);
     } catch (err) {
       setErrorMsg(

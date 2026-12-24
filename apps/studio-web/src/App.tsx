@@ -206,12 +206,8 @@ export function App() {
 
   const refreshModelAdvisor = useCallback(async () => {
     if (!client) return;
-    try {
-      const adv = await client.getRecommendedModels();
-      setModelAdvisor(adv);
-    } catch {
-      // Keep existing recommendations if offline
-    }
+    const adv = await client.getRecommendedModels();
+    setModelAdvisor(adv);
   }, [client]);
 
   useEffect(() => {

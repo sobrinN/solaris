@@ -102,6 +102,10 @@ export function BrandPlaybookDrawer({
     setErrorMsg(null);
     try {
       await onSave(draft);
+      const savedName = draft.name.trim() || "Brand playbook";
+      announce(`Saved brand playbook "${savedName}"`, "polite", {
+        scope: "root",
+      });
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to save brand playbook");
@@ -125,6 +129,7 @@ export function BrandPlaybookDrawer({
       };
       await onCreateBrand(next);
       onSelectBrand(id);
+      announce(`Created brand playbook "${next.name}"`, "polite");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to create brand");
     }
@@ -161,6 +166,8 @@ export function BrandPlaybookDrawer({
     const removedControl =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const items = draft.reference_media ?? [];
+    const deletedName =
+      items.find((r) => r.id === assetId)?.name ?? "reference asset";
     const idx = items.findIndex((r) => r.id === assetId);
     const nextId = idx >= 0 ? (items[idx + 1]?.id ?? null) : null;
     const prevId = idx > 0 ? (items[idx - 1]?.id ?? null) : null;
@@ -168,6 +175,7 @@ export function BrandPlaybookDrawer({
     try {
       const updated = await client.deleteBrandMedia(draft.id, assetId);
       mergeServerMediaFields(updated);
+      announce(`Deleted reference asset "${deletedName}"`, "polite");
       scheduleFocusHandoff(
         [
           nextId ? () => deleteButtonRefs.current.get(nextId) : null,
@@ -187,6 +195,7 @@ export function BrandPlaybookDrawer({
     try {
       const updated = await client.updateBrandMedia(draft.id, item.id, { notes });
       mergeServerMediaFields(updated);
+      announce(`Updated notes for "${item.name}"`, "polite");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to update note");
     }

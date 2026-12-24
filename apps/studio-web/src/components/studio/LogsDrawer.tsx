@@ -8,7 +8,11 @@ import {
   type LogStore,
 } from "../../lib/logStore";
 import { SolarDialog } from "../ui/SolarDialog";
-import { SolarLiveRegion, useLiveAnnouncer } from "../ui/SolarLiveRegion";
+import {
+  SolarLiveRegion,
+  useFilterResultsAnnouncement,
+  useLiveAnnouncer,
+} from "../ui/SolarLiveRegion";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 import { DiagnosticLogList } from "./DiagnosticLogList";
 import { SolarField } from "../ui/SolarField";
@@ -75,6 +79,17 @@ function LogsDrawerContent({ logStore, onClear, onClose }: LogsDrawerContentProp
       });
   }, [logs, filter, query]);
 
+  useFilterResultsAnnouncement({
+    key: "logs-drawer-filter",
+    active: true,
+    query,
+    filterKey: filter,
+    count: filtered.length,
+    singularLabel: "diagnostic log",
+    pluralLabel: "diagnostic logs",
+    emptyMessage: "No diagnostic logs match the current filter.",
+  });
+
   const handleCopyAll = () => {
     const text = formatLogsForCopy([...filtered].reverse());
     if (!text) return;
@@ -108,6 +123,7 @@ function LogsDrawerContent({ logStore, onClear, onClose }: LogsDrawerContentProp
     setClearError(null);
     try {
       await onClear();
+      announce("Cleared diagnostic logs", "polite");
     } catch (err) {
       setClearError(
         err instanceof Error ? err.message : "Failed to clear diagnostic logs",

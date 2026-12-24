@@ -199,6 +199,23 @@ export function AiSettingsModal({
     }
   };
 
+  const handleRefreshModels = async () => {
+    if (refreshingModels) return;
+    setRefreshingModels(true);
+    setErrorMsg(null);
+    announce("Refreshing AI models...", "polite");
+    try {
+      await onRefreshModels();
+      announce("AI models refreshed.", "polite");
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to refresh AI models",
+      );
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
   const directorCandidates = modelAdvisor?.director.candidates ?? [];
   const omniCandidates = directorCandidates.filter(isOmniModalModel).slice(0, 6);
   const programmaticCandidates = directorCandidates
@@ -402,14 +419,7 @@ export function AiSettingsModal({
                 ref={refreshModelsButtonRef}
                 type="button"
                 disabled={refreshingModels}
-                onClick={async () => {
-                  setRefreshingModels(true);
-                  try {
-                    await onRefreshModels();
-                  } finally {
-                    setRefreshingModels(false);
-                  }
-                }}
+                onClick={() => void handleRefreshModels()}
                 className="solaris-target-24 flex min-h-7 shrink-0 items-center gap-1 rounded-full border border-border-control bg-carbono px-2.5 py-1 text-2xs leading-tight text-areia/80 hover:border-amarelo-ideias/50 disabled:opacity-45"
               >
                 <RefreshCw

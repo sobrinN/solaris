@@ -23,7 +23,11 @@ import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
-import { SolarLiveRegion } from "../ui/SolarLiveRegion";
+import {
+  SolarLiveRegion,
+  useFilterResultsAnnouncement,
+  useLiveAnnouncer,
+} from "../ui/SolarLiveRegion";
 import { SolarSection } from "../ui/SolarPane";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
@@ -106,6 +110,7 @@ export function ProjectManagerPopover({
   const [newAspect, setNewAspect] = useState<AspectPreset>("vertical9x16");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
     setRenameDraft(currentProject.name);
@@ -181,6 +186,16 @@ export function ProjectManagerPopover({
     );
   }, [projects, search]);
 
+  useFilterResultsAnnouncement({
+    key: "project-manager-filter",
+    active: open,
+    query: search,
+    count: sortedProjects.length,
+    singularLabel: "project",
+    pluralLabel: "projects",
+    emptyMessage: "No matching projects.",
+  });
+
   const handleRenameSubmit = async (e: SyntheticEvent<HTMLFormElement>) => {
     e.preventDefault();
     const removedControl =
@@ -198,6 +213,7 @@ export function ProjectManagerPopover({
     setErrorMsg(null);
     try {
       await onRenameProject(trimmed);
+      announce(`Renamed project to "${trimmed}"`, "polite");
       scheduleFocusHandoff(
         [() => renameTriggerRef.current, () => panelRef.current],
         { removedControl },
@@ -217,6 +233,7 @@ export function ProjectManagerPopover({
     setErrorMsg(null);
     try {
       await onCreateBlankProject(trimmed, newAspect);
+      announce(`Created blank project "${trimmed}"`, "polite");
       setNewName("");
       setCreatingBlank(false);
       onOpenChange(false);
@@ -248,6 +265,9 @@ export function ProjectManagerPopover({
     const removedControl =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const isCurrentDelete = projectId === currentProject.id;
+    const projectName =
+      projects.find((p) => p.id === projectId)?.name ??
+      (isCurrentDelete ? currentProject.name : "project");
     const deleteIndex = sortedProjects.findIndex((p) => p.id === projectId);
     const nextProjectId =
       deleteIndex >= 0 ? (sortedProjects[deleteIndex + 1]?.id ?? null) : null;
@@ -258,6 +278,7 @@ export function ProjectManagerPopover({
     setErrorMsg(null);
     try {
       await onDeleteProject(projectId);
+      announce(`Deleted project "${projectName}"`, "polite");
       setConfirmDeleteId(null);
       if (isCurrentDelete) {
         cancelFocusHandoff();
