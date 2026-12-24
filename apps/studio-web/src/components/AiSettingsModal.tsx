@@ -23,6 +23,7 @@ import {
   saveDesktopOpenRouterKey,
 } from "../lib/engineBridge";
 import { formatCopyActionAriaLabel } from "../lib/studioAccessibility";
+import { isOmniModalModel } from "../lib/modelCapabilities";
 import {
   SolarDialog,
   SolarDialogBody,
@@ -46,20 +47,6 @@ interface AiSettingsModalProps {
   onAgentStatusChange: (status: AgentStatusResponse) => void;
   onRefreshModels: () => Promise<void>;
   onClose: () => void;
-}
-
-export function isOmniModalModel(candidate: ModelCandidate): boolean {
-  if (candidate.match_tier) {
-    return candidate.match_tier === "best_match";
-  }
-  const inputs = candidate.input_modalities ?? [];
-  return (
-    candidate.supports_tools &&
-    inputs.includes("video") &&
-    inputs.includes("audio") &&
-    inputs.includes("image") &&
-    inputs.includes("text")
-  );
 }
 
 function isVisionFallbackModel(candidate: ModelCandidate): boolean {

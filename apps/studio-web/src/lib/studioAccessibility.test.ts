@@ -520,7 +520,7 @@ describe("SolarPane, SolarSection, and clip Mute toggle contracts (WCAG 1.3.1, 2
       );
     }
 
-    const projectPopover = readSrc("components", "studio", "ProjectManagerPopover.tsx");
+    const projectPopover = readSrc("components", "studio", "ProjectManagerPopoverPanel.tsx");
     for (const heading of ["Current Project", "All Projects"]) {
       assert.match(
         projectPopover,

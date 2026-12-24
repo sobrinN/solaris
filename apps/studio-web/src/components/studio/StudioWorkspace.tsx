@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent,
+} from "react";
 import { Activity } from "lucide-react";
 import type {
   AgentRole,
@@ -114,14 +123,11 @@ import {
   formatTrackFlagAnnouncement,
   formatUndoAnnouncement,
 } from "../../lib/statusAnnouncements";
-import {
-  BroadcastScopes,
-  type BroadcastScopesHandle,
-  type SampledPixelFrame,
+import type {
+  BroadcastScopesHandle,
+  SampledPixelFrame,
 } from "./BroadcastScopes";
-import { ExportModal } from "./ExportModal";
 import { InspectorPanel } from "./InspectorPanel";
-import { LogsDrawer } from "./LogsDrawer";
 import { SolarButton } from "../ui/SolarButton";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
@@ -130,7 +136,6 @@ import { SolarSkipLink } from "../ui/SolarSkipLink";
 import { SolarToast } from "../ui/SolarToast";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { MediaBinPanel } from "./MediaBinPanel";
-import { SourceMonitor } from "./SourceMonitor";
 import { StudioHeader } from "./StudioHeader";
 import { StudioStatusBar } from "./StudioStatusBar";
 import {
@@ -138,9 +143,24 @@ import {
   type ActivityEntry,
   type StartSwarmOptions,
 } from "./SwarmActivityPanel";
-import { SwarmCursorLayer } from "./SwarmCursorLayer";
 import { TimelinePanel } from "./TimelinePanel";
 import { WebGLProgramStage, type StageVisualLayer } from "./WebGLProgramStage";
+
+const BroadcastScopes = lazy(() =>
+  import("./BroadcastScopes").then((m) => ({ default: m.BroadcastScopes })),
+);
+const ExportModal = lazy(() =>
+  import("./ExportModal").then((m) => ({ default: m.ExportModal })),
+);
+const LogsDrawer = lazy(() =>
+  import("./LogsDrawer").then((m) => ({ default: m.LogsDrawer })),
+);
+const SourceMonitor = lazy(() =>
+  import("./SourceMonitor").then((m) => ({ default: m.SourceMonitor })),
+);
+const SwarmCursorLayer = lazy(() =>
+  import("./SwarmCursorLayer").then((m) => ({ default: m.SwarmCursorLayer })),
+);
 
 const EMPTY_ROLES: AgentRole[] = [];
 
@@ -322,7 +342,15 @@ export function StudioWorkspace({
     [],
   );
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [hasMountedExport, setHasMountedExport] = useState(false);
   const [logsDrawerOpen, setLogsDrawerOpen] = useState(false);
+  const shouldMountExportModal =
+    exportModalOpen || Boolean(exportJob) || hasMountedExport;
+  useEffect(() => {
+    if ((exportModalOpen || Boolean(exportJob)) && !hasMountedExport) {
+      setHasMountedExport(true);
+    }
+  }, [exportModalOpen, exportJob, hasMountedExport]);
   const [brandLut, setBrandLut] = useState<ParsedCubeLut | null>(null);
   const [brandFontCss, setBrandFontCss] = useState<string>("");
   const [opErrorToast, setOpErrorToast] = useState<{ id: number; message: string } | null>(null);
@@ -2363,35 +2391,47 @@ export function StudioWorkspace({
     <div className="relative flex min-h-dvh flex-col overflow-x-hidden overflow-y-auto bg-void text-areia">
       <SolarSkipLink targetId="studio-main-content" />
 
-      <SwarmCursorLayer
-        enabled={swarmCursorsEnabled}
-        swarmActive={isSwarmActive}
-        activeRoles={activeSwarmRun?.active_roles ?? EMPTY_ROLES}
-        studioEventStore={studioEventStore}
-        totalDurationSec={totalDurationSec}
-      />
+      {swarmCursorsEnabled && isSwarmActive && (
+        <Suspense fallback={null}>
+          <SwarmCursorLayer
+            enabled={swarmCursorsEnabled}
+            swarmActive={isSwarmActive}
+            activeRoles={activeSwarmRun?.active_roles ?? EMPTY_ROLES}
+            studioEventStore={studioEventStore}
+            totalDurationSec={totalDurationSec}
+          />
+        </Suspense>
+      )}
 
-      <ExportModal
-        open={exportModalOpen}
-        projectId={project.id}
-        projectName={project.name}
-        client={client}
-        activeJob={exportJob}
-        onJobStarted={(job) => {
-          if (activeProjectIdRef.current === job.project_id) {
-            onExportJobChange(job);
-          }
-        }}
-        onExportDelivered={handleExportDelivered}
-        onClose={() => setExportModalOpen(false)}
-      />
+      {shouldMountExportModal && (
+        <Suspense fallback={null}>
+          <ExportModal
+            open={exportModalOpen}
+            projectId={project.id}
+            projectName={project.name}
+            client={client}
+            activeJob={exportJob}
+            onJobStarted={(job) => {
+              if (activeProjectIdRef.current === job.project_id) {
+                onExportJobChange(job);
+              }
+            }}
+            onExportDelivered={handleExportDelivered}
+            onClose={() => setExportModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
-      <LogsDrawer
-        open={logsDrawerOpen}
-        logStore={logStore}
-        onClear={onClearLogs}
-        onClose={() => setLogsDrawerOpen(false)}
-      />
+      {logsDrawerOpen && (
+        <Suspense fallback={null}>
+          <LogsDrawer
+            open={logsDrawerOpen}
+            logStore={logStore}
+            onClear={onClearLogs}
+            onClose={() => setLogsDrawerOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {statusToast && !opErrorToast && (
         <SolarToast
@@ -2590,24 +2630,26 @@ export function StudioWorkspace({
               data-cursor-anchor="source.monitor"
               className="m-1.5 flex min-h-0 flex-1 overflow-hidden rounded-lg border border-areia/[0.06] bg-void"
             >
-              <SourceMonitor
-                key={selectedMedia?.id ?? "none"}
-                media={selectedMedia}
-                streamUrl={
-                  selectedMedia?.path ? mediaStreamUrl(selectedMedia) : null
-                }
-                aspectBadge={aspectBadge}
-                canvasAspect={project.canvas.width / Math.max(1, project.canvas.height)}
-                reframeBoxWidthPct={reframeBoxWidthPct}
-                tracks={project.tracks}
-                targetTracks={targetTracks}
-                onTargetTrackChange={handleTargetTrackChange}
-                onInsertRange={handleInsertSourceRange}
-                onTranscribe={handleTranscribeMedia}
-                isTranscribing={
-                  selectedMedia ? transcribingMediaIds.has(selectedMedia.id) : false
-                }
-              />
+              <Suspense fallback={null}>
+                <SourceMonitor
+                  key={selectedMedia?.id ?? "none"}
+                  media={selectedMedia}
+                  streamUrl={
+                    selectedMedia?.path ? mediaStreamUrl(selectedMedia) : null
+                  }
+                  aspectBadge={aspectBadge}
+                  canvasAspect={project.canvas.width / Math.max(1, project.canvas.height)}
+                  reframeBoxWidthPct={reframeBoxWidthPct}
+                  tracks={project.tracks}
+                  targetTracks={targetTracks}
+                  onTargetTrackChange={handleTargetTrackChange}
+                  onInsertRange={handleInsertSourceRange}
+                  onTranscribe={handleTranscribeMedia}
+                  isTranscribing={
+                    selectedMedia ? transcribingMediaIds.has(selectedMedia.id) : false
+                  }
+                />
+              </Suspense>
             </div>
           )}
             </>
@@ -2617,14 +2659,16 @@ export function StudioWorkspace({
         {/* Optional Broadcast Scopes Column (mounted only when visible on xl+) */}
         {scopesVisible && (
           <div className="hidden min-h-0 xl:block">
-            <BroadcastScopes
-              scopesRef={scopesRef}
-              grade={effectiveStageGrade}
-              playheadStore={playheadStore}
-              integratedLufs={avgLufs}
-              voiceLevelPct={voiceLevelPct}
-              musicLevelPct={musicLevelPct}
-            />
+            <Suspense fallback={null}>
+              <BroadcastScopes
+                scopesRef={scopesRef}
+                grade={effectiveStageGrade}
+                playheadStore={playheadStore}
+                integratedLufs={avgLufs}
+                voiceLevelPct={voiceLevelPct}
+                musicLevelPct={musicLevelPct}
+              />
+            </Suspense>
           </div>
         )}
 
