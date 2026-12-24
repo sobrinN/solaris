@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
@@ -190,6 +190,20 @@ fn configured_cache_max_bytes() -> u64 {
         .unwrap_or(DEFAULT_S3_CACHE_MAX_BYTES)
 }
 
+#[cfg(test)]
+type EvictionHookCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct EvictionTestHook(Arc<std::sync::Mutex<Option<EvictionHookCallback>>>);
+
+#[cfg(test)]
+impl fmt::Debug for EvictionTestHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EvictionTestHook(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct S3Storage {
     config: S3StorageConfig,
@@ -197,6 +211,12 @@ pub struct S3Storage {
     http_client: Arc<reqwest::Client>,
     eviction_running: Arc<AtomicBool>,
     eviction_dirty: Arc<AtomicBool>,
+    cache_bytes: Arc<AtomicU64>,
+    cache_bytes_initialized: Arc<AtomicBool>,
+    #[cfg(test)]
+    cache_max_bytes_override: Option<u64>,
+    #[cfg(test)]
+    eviction_before_scan_hook: EvictionTestHook,
 }
 
 impl S3Storage {
@@ -223,7 +243,54 @@ impl S3Storage {
             http_client: Arc::new(http_client),
             eviction_running: Arc::new(AtomicBool::new(false)),
             eviction_dirty: Arc::new(AtomicBool::new(false)),
+            cache_bytes: Arc::new(AtomicU64::new(0)),
+            cache_bytes_initialized: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            cache_max_bytes_override: None,
+            #[cfg(test)]
+            eviction_before_scan_hook: EvictionTestHook::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_cache_max_bytes_for_test(mut self, max_bytes: u64) -> Self {
+        self.cache_max_bytes_override = Some(max_bytes);
+        self
+    }
+
+    #[cfg(test)]
+    fn set_eviction_before_scan_hook(&self, hook: Option<EvictionHookCallback>) {
+        *self.eviction_before_scan_hook.0.lock().unwrap() = hook;
+    }
+
+    fn effective_cache_max_bytes(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(override_bytes) = self.cache_max_bytes_override {
+            return override_bytes;
+        }
+        configured_cache_max_bytes()
+    }
+
+    fn record_cache_write(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self
+            .cache_bytes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_add(bytes))
+            });
+    }
+
+    fn record_cache_removal(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self
+            .cache_bytes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
     }
 
     pub fn config(&self) -> &S3StorageConfig {
@@ -285,14 +352,21 @@ impl S3Storage {
             .local_cache
             .workspace_root()
             .join(self.cache_relative_key(full_key));
-        if let Err(err) = std::fs::remove_file(&cached_path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                path = %cached_path.display(),
-                error = %err,
-                "failed to invalidate cached S3 object after upload"
-            );
+        let cached_len = std::fs::metadata(&cached_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        match std::fs::remove_file(&cached_path) {
+            Ok(()) => {
+                self.record_cache_removal(cached_len);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %cached_path.display(),
+                    error = %err,
+                    "failed to invalidate cached S3 object after upload"
+                );
+            }
         }
     }
 
@@ -327,13 +401,58 @@ impl S3Storage {
         }
     }
 
+    fn needs_cache_eviction_scan(&self) -> bool {
+        !self.cache_bytes_initialized.load(Ordering::Acquire)
+            || self.cache_bytes.load(Ordering::Acquire) > self.effective_cache_max_bytes()
+    }
+
     fn evict_s3_cache_if_needed(&self) {
         self.run_coalesced_eviction(|| {
+            if !self.needs_cache_eviction_scan() {
+                return;
+            }
             if let Ok(root) = self.local_cache.canonical_root() {
                 let cache_dir = root.join(".s3-cache");
-                evict_cache_dir_lru(&cache_dir, configured_cache_max_bytes());
+                let max_bytes = self.effective_cache_max_bytes();
+                let pre_scan = self.cache_bytes.load(Ordering::SeqCst);
+                #[cfg(test)]
+                if let Some(hook) = self.eviction_before_scan_hook.0.lock().unwrap().clone() {
+                    hook();
+                }
+                let actual_bytes = evict_cache_dir_lru(&cache_dir, max_bytes);
+                let _ =
+                    self.cache_bytes
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                            if current >= pre_scan {
+                                Some(actual_bytes.saturating_add(current - pre_scan))
+                            } else {
+                                Some(actual_bytes.saturating_sub(pre_scan - current))
+                            }
+                        });
+                self.cache_bytes_initialized.store(true, Ordering::Release);
             }
         });
+    }
+
+    fn schedule_evict_s3_cache_if_needed(&self) {
+        if !self.needs_cache_eviction_scan() {
+            return;
+        }
+        // Store dirty before checking running (Dekker ordering with run_coalesced_eviction)
+        // so an active background worker always picks up the trailing pass without spawning
+        // redundant blocking tasks.
+        self.eviction_dirty.store(true, Ordering::SeqCst);
+        if self.eviction_running.load(Ordering::SeqCst) {
+            return;
+        }
+        let storage = self.clone();
+        if let Ok(rt) = shared_s3_runtime() {
+            rt.spawn_blocking(move || {
+                storage.evict_s3_cache_if_needed();
+            });
+        } else {
+            storage.evict_s3_cache_if_needed();
+        }
     }
 
     fn parse_s3_uri(&self, uri: &str) -> Result<(String, String), MediaError> {
@@ -508,7 +627,7 @@ impl S3Storage {
         let tmp_clone = tmp.clone();
         let dest_clone = dest.clone();
 
-        run_blocking_http(move || async move {
+        let written_bytes = run_blocking_http(move || async move {
             let now = Utc::now();
             let signed = sign_s3_request(&config, "GET", &host, &canonical_uri, b"", now);
             let req = attach_signed_headers(client.get(&url), &config, &host, &signed);
@@ -527,6 +646,7 @@ impl S3Storage {
 
             let mut file = tokio::fs::File::create(&tmp_clone).await?;
             let mut stream = resp.bytes_stream();
+            let mut written_bytes: u64 = 0;
             while let Some(chunk) = stream.next().await {
                 let bytes = match chunk {
                     Ok(b) => b,
@@ -543,6 +663,7 @@ impl S3Storage {
                     let _ = tokio::fs::remove_file(&tmp_clone).await;
                     return Err(MediaError::Io(e));
                 }
+                written_bytes = written_bytes.saturating_add(bytes.len() as u64);
             }
             if let Err(e) = file.flush().await {
                 drop(file);
@@ -554,10 +675,11 @@ impl S3Storage {
                 let _ = tokio::fs::remove_file(&tmp_clone).await;
                 return Err(MediaError::Io(e));
             }
-            Ok(())
+            Ok(written_bytes)
         })?;
 
-        self.evict_s3_cache_if_needed();
+        self.record_cache_write(written_bytes);
+        self.schedule_evict_s3_cache_if_needed();
         Ok(())
     }
 
@@ -950,7 +1072,16 @@ async fn put_file_multipart_async(
                 let _permit = permit;
                 let query = format!("partNumber={part_number}&uploadId={task_upload_id}");
                 let part_url = format!("{task_base_url}?{query}");
-                let payload_hash = sha256_hex(&chunk);
+                let (chunk, payload_hash) = tokio::task::spawn_blocking(move || {
+                    let hash = sha256_hex(&chunk);
+                    (chunk, hash)
+                })
+                .await
+                .map_err(|e| {
+                    MediaError::StorageError(format!(
+                        "S3 UploadPart {part_number} hash task failed: {e}"
+                    ))
+                })?;
                 let signed = sign_s3_request_with_query(
                     &task_config,
                     "PUT",
@@ -1170,15 +1301,15 @@ fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
     }
 }
 
-fn evict_cache_dir_lru(cache_dir: &Path, max_bytes: u64) {
+fn evict_cache_dir_lru(cache_dir: &Path, max_bytes: u64) -> u64 {
     if !cache_dir.is_dir() {
-        return;
+        return 0;
     }
     let mut files = Vec::new();
     collect_cache_files(cache_dir, &mut files);
     let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
     if total <= max_bytes {
-        return;
+        return total;
     }
     // Sort oldest-first by modification time
     files.sort_by_key(|(_, _, mtime)| *mtime);
@@ -1190,6 +1321,7 @@ fn evict_cache_dir_lru(cache_dir: &Path, max_bytes: u64) {
             total = total.saturating_sub(len);
         }
     }
+    total
 }
 
 fn touch_cache_file(path: &Path) {
@@ -2574,10 +2706,19 @@ mod tests {
         }
         assert_eq!(resolved_count, 8);
 
-        let counts = get_counts.lock().unwrap();
-        assert_eq!(counts.len(), 8);
-        for (k, &v) in counts.iter() {
-            assert_eq!(v, 1, "expected exactly 1 GET for {k}, got {v}");
+        {
+            let counts = get_counts.lock().unwrap();
+            assert_eq!(counts.len(), 8);
+            for (k, &v) in counts.iter() {
+                assert_eq!(v, 1, "expected exactly 1 GET for {k}, got {v}");
+            }
+        }
+        let settle_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (s3.eviction_running.load(Ordering::SeqCst)
+            || s3.eviction_dirty.load(Ordering::SeqCst))
+            && std::time::Instant::now() < settle_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(
             !s3.eviction_running
@@ -3019,5 +3160,669 @@ mod tests {
         server_task.abort();
         let _ = fs::remove_dir_all(&temp_base);
         let _ = fs::remove_dir_all(&temp_post);
+    }
+
+    fn duration_percentile(samples: &[Duration], pct: f64) -> Duration {
+        assert!(!samples.is_empty());
+        let mut sorted = samples.to_vec();
+        sorted.sort();
+        let idx = ((pct / 100.0) * (sorted.len().saturating_sub(1) as f64)).ceil() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resolve_readable_path_returns_before_slow_background_eviction_finishes_and_evicts_over_budget()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, mpsc};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let new_payload = Arc::new(vec![0xABu8; 16 * 1024]);
+        let small_payload = Arc::new(vec![0xCDu8; 1024]);
+        let new_bg = Arc::clone(&new_payload);
+        let small_bg = Arc::clone(&small_payload);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let new_c = Arc::clone(&new_bg);
+                let small_c = Arc::clone(&small_bg);
+                tokio::spawn(async move {
+                    let Some((method, path, _body)) = read_mock_http_request(&mut sock).await
+                    else {
+                        return;
+                    };
+                    if method == "GET" && path == "/solaris-media/studio/uploads/clip_new.bin" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            new_c.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&new_c).await;
+                    } else if method == "GET"
+                        && path == "/solaris-media/studio/uploads/clip_small.bin"
+                    {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            small_c.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&small_c).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let temp = std::env::temp_dir().join(format!("solaris_s3_bg_evict_{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&temp);
+        let cache_dir = temp.join(".s3-cache/studio/uploads");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // Pre-populate 200 KiB of older cached files (10 x 20 KiB)
+        let now = SystemTime::now();
+        for i in 0..10u64 {
+            let p = cache_dir.join(format!("old_{i:02}.bin"));
+            fs::write(&p, vec![i as u8; 20 * 1024]).unwrap();
+            let old_mtime = now - Duration::from_secs(600 - i * 10);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old_mtime)
+                .unwrap();
+        }
+
+        let max_bytes: u64 = 64 * 1024;
+        let cfg = sample_config(Some(format!("http://{addr}")));
+        let s3 = S3Storage::new(cfg, &temp, false).with_cache_max_bytes_for_test(max_bytes);
+
+        let scan_count = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::sync_channel::<()>(4);
+
+        let scan_count_hook = Arc::clone(&scan_count);
+        let gate_hook = Arc::clone(&gate);
+        s3.set_eviction_before_scan_hook(Some(Arc::new(move || {
+            scan_count_hook.fetch_add(1, Ordering::SeqCst);
+            let _ = started_tx.try_send(());
+            let (lock, cvar) = &*gate_hook;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                let (guard, timeout) = cvar.wait_timeout(released, Duration::from_secs(5)).unwrap();
+                released = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+        })));
+
+        // Resolve cache miss: MUST return while the slow eviction hook is still blocked on `gate`
+        let s3_miss = s3.clone();
+        let resolved_new = tokio::task::spawn_blocking(move || {
+            s3_miss.resolve_readable_path("s3://solaris-media/studio/uploads/clip_new.bin")
+        })
+        .await
+        .unwrap()
+        .expect("cache miss should succeed without waiting for slow eviction");
+        assert_eq!(fs::read(&resolved_new).unwrap(), *new_payload);
+
+        // Confirm the background eviction worker entered the hook and is still blocked
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background eviction worker should have started");
+        assert!(
+            s3.eviction_running.load(Ordering::SeqCst),
+            "background eviction should still be running after resolve_readable_path returned"
+        );
+        assert!(
+            !*gate.0.lock().unwrap(),
+            "resolve_readable_path returned before gate was released"
+        );
+
+        // Release gate and wait for background eviction to finish
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (s3.eviction_running.load(Ordering::SeqCst)
+            || s3.eviction_dirty.load(Ordering::SeqCst))
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!s3.eviction_running.load(Ordering::SeqCst));
+        assert!(!s3.eviction_dirty.load(Ordering::SeqCst));
+
+        // Verify .s3-cache/ is now under max_bytes and counter reconciled from disk
+        let mut remaining = Vec::new();
+        collect_cache_files(&temp.join(".s3-cache"), &mut remaining);
+        let disk_bytes: u64 = remaining.iter().map(|(_, len, _)| *len).sum();
+        assert!(
+            disk_bytes <= max_bytes,
+            "expected .s3-cache/ ({disk_bytes} bytes) to be evicted under {max_bytes} bytes"
+        );
+        assert!(
+            resolved_new.exists(),
+            "newly downloaded object should be retained by LRU eviction"
+        );
+        assert!(s3.cache_bytes_initialized.load(Ordering::SeqCst));
+        assert_eq!(s3.cache_bytes.load(Ordering::SeqCst), disk_bytes);
+
+        // Next cache miss stays under budget (disk_bytes <= 56 KiB, +1 KiB <= 64 KiB) -> must skip walking .s3-cache/
+        let scans_before_small = scan_count.load(Ordering::SeqCst);
+        let s3_small = s3.clone();
+        let resolved_small = tokio::task::spawn_blocking(move || {
+            s3_small.resolve_readable_path("s3://solaris-media/studio/uploads/clip_small.bin")
+        })
+        .await
+        .unwrap()
+        .expect("under-budget cache miss should succeed");
+        assert_eq!(fs::read(&resolved_small).unwrap(), *small_payload);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            scan_count.load(Ordering::SeqCst),
+            scans_before_small,
+            "under-budget cache miss must skip walking .s3-cache/"
+        );
+        assert_eq!(
+            s3.cache_bytes.load(Ordering::SeqCst),
+            disk_bytes + small_payload.len() as u64
+        );
+
+        // Invalidating cached object decrements the tracked byte counter
+        s3.invalidate_cached_object("studio/uploads/clip_small.bin");
+        assert!(!resolved_small.exists());
+        assert_eq!(s3.cache_bytes.load(Ordering::SeqCst), disk_bytes);
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    async fn read_mock_http_request_with_headers(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, HashMap<String, String>, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let header_end;
+        loop {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = head.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf[header_end..(header_end + content_len).min(buf.len())].to_vec();
+        Some((method, path, headers, body))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_get_and_head_stay_responsive_during_multipart_chunk_hashing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let verified_parts = Arc::new(AtomicUsize::new(0));
+        let verified_bg = Arc::clone(&verified_parts);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let verified_c = Arc::clone(&verified_bg);
+                tokio::spawn(async move {
+                    let Some((method, path, headers, body)) =
+                        read_mock_http_request_with_headers(&mut sock).await
+                    else {
+                        return;
+                    };
+                    if method == "POST" && path.contains("?uploads") {
+                        let xml = "<InitiateMultipartUploadResult><UploadId>up-resp</UploadId></InitiateMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    } else if method == "PUT" && path.contains("uploadId=up-resp") {
+                        let part_num = extract_query_param(&path, "partNumber")
+                            .unwrap_or_else(|| "0".to_string());
+                        let expected_hash = sha256_hex(&body);
+                        let header_hash = headers
+                            .get("x-amz-content-sha256")
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        if header_hash == expected_hash {
+                            verified_c.fetch_add(1, Ordering::SeqCst);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"etag-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 13\r\nConnection: close\r\n\r\nhash mismatch",
+                                )
+                                .await;
+                        }
+                    } else if method == "POST" && path.contains("uploadId=up-resp") {
+                        let xml = "<CompleteMultipartUploadResult><ETag>\"done\"</ETag></CompleteMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    } else if method == "HEAD" && path == "/solaris-media/studio/uploads/probe.bin"
+                    {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else if method == "GET"
+                        && path.starts_with("/solaris-media/studio/uploads/probe_get_")
+                    {
+                        let payload = vec![0x33u8; 4096];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&payload).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let temp = std::env::temp_dir().join(format!("solaris_s3_mp_resp_{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp).unwrap();
+        let mut cfg = sample_config(Some(format!("http://{addr}")));
+        cfg.multipart_concurrency = 4;
+        let s3 = S3Storage::new(cfg.clone(), &temp, false);
+        let (url, host, uri) = s3.build_object_url("studio/uploads/large.bin").unwrap();
+
+        // 4 parts x 8 MiB = 32 MiB file
+        let part_size = 8 * 1024 * 1024;
+        let big_file = temp.join("large.bin");
+        fs::write(&big_file, vec![0x5Au8; part_size * 4]).unwrap();
+
+        let upload_client = s3.http_client.clone();
+        let upload_cfg = cfg.clone();
+        let upload_path = big_file.clone();
+        let upload_handle = tokio::task::spawn_blocking(move || {
+            run_blocking_http(move || async move {
+                put_file_multipart_async(
+                    &upload_client,
+                    &upload_cfg,
+                    &url,
+                    &host,
+                    &uri,
+                    &upload_path,
+                    part_size,
+                )
+                .await
+            })
+        });
+
+        // Concurrently fire HEAD and GET probes through shared_s3_runtime while multipart hashing runs
+        let mut probe_set: JoinSet<Result<(&'static str, Duration), MediaError>> = JoinSet::new();
+        for i in 0..8 {
+            let s3_head = s3.clone();
+            probe_set.spawn_blocking(move || {
+                let t0 = Instant::now();
+                s3_head.validate_readable_path("s3://solaris-media/studio/uploads/probe.bin")?;
+                Ok(("HEAD", t0.elapsed()))
+            });
+            let s3_get = s3.clone();
+            probe_set.spawn_blocking(move || {
+                let t0 = Instant::now();
+                let uri = format!("s3://solaris-media/studio/uploads/probe_get_{i}.bin");
+                let path = s3_get.resolve_readable_path(&uri)?;
+                assert_eq!(fs::metadata(path).unwrap().len(), 4096);
+                Ok(("GET", t0.elapsed()))
+            });
+        }
+
+        let mut head_latencies = Vec::new();
+        let mut get_latencies = Vec::new();
+        while let Some(joined) = probe_set.join_next().await {
+            let (kind, elapsed) = joined.unwrap().expect("concurrent probe should succeed");
+            if kind == "HEAD" {
+                head_latencies.push(elapsed);
+            } else {
+                get_latencies.push(elapsed);
+            }
+        }
+
+        upload_handle
+            .await
+            .unwrap()
+            .expect("multipart upload should succeed");
+        assert_eq!(
+            verified_parts.load(Ordering::SeqCst),
+            4,
+            "all 4 multipart chunks must carry valid SigV4 SHA-256 payload hashes"
+        );
+
+        let head_p95 = duration_percentile(&head_latencies, 95.0);
+        let get_p95 = duration_percentile(&get_latencies, 95.0);
+        assert!(
+            head_p95 < Duration::from_millis(500),
+            "expected concurrent HEAD p95 < 500ms during multipart hashing, got {head_p95:?}"
+        );
+        assert!(
+            get_p95 < Duration::from_millis(500),
+            "expected concurrent GET p95 < 500ms during multipart hashing, got {get_p95:?}"
+        );
+
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        while (s3.eviction_running.load(Ordering::SeqCst)
+            || s3.eviction_dirty.load(Ordering::SeqCst))
+            && Instant::now() < settle_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn benchmark_background_eviction_and_multipart_hashing_offload() {
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Some((method, path, _body)) = read_mock_http_request(&mut sock).await
+                    else {
+                        return;
+                    };
+                    if method == "POST" && path.contains("?uploads") {
+                        let xml = "<InitiateMultipartUploadResult><UploadId>up-bench-offload</UploadId></InitiateMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    } else if method == "PUT" && path.contains("uploadId=up-bench-offload") {
+                        let part_num = extract_query_param(&path, "partNumber")
+                            .unwrap_or_else(|| "0".to_string());
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"etag-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if method == "POST" && path.contains("uploadId=up-bench-offload") {
+                        let xml = "<CompleteMultipartUploadResult><ETag>\"done\"</ETag></CompleteMultipartUploadResult>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(xml.as_bytes()).await;
+                    } else if method == "GET"
+                        && path.starts_with("/solaris-media/studio/uploads/miss_")
+                    {
+                        let payload = vec![0x42u8; 1024];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&payload).await;
+                    } else if method == "HEAD"
+                        && path == "/solaris-media/studio/uploads/head_probe.bin"
+                    {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let populate_cache = |root: &Path| {
+            let cache_base = root.join(".s3-cache/studio/prepopulated");
+            for dir_idx in 0..25 {
+                let sub = cache_base.join(format!("bucket_{dir_idx:02}"));
+                fs::create_dir_all(&sub).unwrap();
+                for file_idx in 0..100 {
+                    fs::write(sub.join(format!("item_{file_idx:03}.bin")), [0x11u8; 512]).unwrap();
+                }
+            }
+        };
+
+        // --- Part A: Cache-miss latency with 2,500 populated files in .s3-cache/ ---
+        let temp_before =
+            std::env::temp_dir().join(format!("solaris_s3_evict_bench_before_{}", Uuid::new_v4()));
+        let temp_after =
+            std::env::temp_dir().join(format!("solaris_s3_evict_bench_after_{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&temp_before);
+        let _ = fs::remove_dir_all(&temp_after);
+        populate_cache(&temp_before);
+        populate_cache(&temp_after);
+
+        let mut cfg = sample_config(Some(format!("http://{addr}")));
+        cfg.multipart_concurrency = 4;
+
+        // Baseline: synchronous evict_cache_dir_lru on every cache miss (pre-fix behavior)
+        let s3_before = S3Storage::new(cfg.clone(), &temp_before, false);
+        s3_before
+            .cache_bytes_initialized
+            .store(true, Ordering::SeqCst);
+        let before_cache_dir = temp_before.join(".s3-cache");
+        let before_miss_latencies = tokio::task::spawn_blocking(move || {
+            let mut latencies = Vec::with_capacity(20);
+            for i in 0..20 {
+                let uri = format!("s3://solaris-media/studio/uploads/miss_{i}.bin");
+                let t0 = Instant::now();
+                s3_before.resolve_readable_path(&uri).unwrap();
+                evict_cache_dir_lru(&before_cache_dir, DEFAULT_S3_CACHE_MAX_BYTES);
+                latencies.push(t0.elapsed());
+            }
+            latencies
+        })
+        .await
+        .unwrap();
+
+        // Post-fix: background coalesced eviction gated by lazily initialized atomic byte counter
+        let s3_after = S3Storage::new(cfg.clone(), &temp_after, false);
+        let s3_after_wait = s3_after.clone();
+        let after_miss_latencies = tokio::task::spawn_blocking(move || {
+            let mut latencies = Vec::with_capacity(20);
+            for i in 0..20 {
+                let uri = format!("s3://solaris-media/studio/uploads/miss_{i}.bin");
+                let t0 = Instant::now();
+                s3_after.resolve_readable_path(&uri).unwrap();
+                latencies.push(t0.elapsed());
+            }
+            latencies
+        })
+        .await
+        .unwrap();
+
+        let settle_deadline = Instant::now() + Duration::from_secs(5);
+        while (s3_after_wait.eviction_running.load(Ordering::SeqCst)
+            || s3_after_wait.eviction_dirty.load(Ordering::SeqCst))
+            && Instant::now() < settle_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let before_miss_p50 = duration_percentile(&before_miss_latencies, 50.0);
+        let before_miss_p95 = duration_percentile(&before_miss_latencies, 95.0);
+        let after_miss_p50 = duration_percentile(&after_miss_latencies, 50.0);
+        let after_miss_p95 = duration_percentile(&after_miss_latencies, 95.0);
+        let miss_p95_speedup =
+            before_miss_p95.as_secs_f64() / after_miss_p95.as_secs_f64().max(1e-6);
+        eprintln!(
+            "S3 cache-miss benchmark (2,500 files in .s3-cache/, 20 misses): \
+             before p50={before_miss_p50:?} p95={before_miss_p95:?}, \
+             after p50={after_miss_p50:?} p95={after_miss_p95:?}, \
+             p95 speedup={miss_p95_speedup:.2}x"
+        );
+        assert!(
+            after_miss_p95 < before_miss_p95,
+            "expected post-fix cache-miss p95 ({after_miss_p95:?}) to beat synchronous baseline ({before_miss_p95:?})"
+        );
+
+        // --- Part B: Concurrent HEAD latency on shared_s3_runtime during multipart upload ---
+        let mp_part_size = MULTIPART_PART_SIZE_BYTES;
+        let mp_parts_count = 4usize;
+        let mp_file = temp_after.join("multipart_64mib.bin");
+        fs::write(&mp_file, vec![0x77u8; mp_part_size * mp_parts_count]).unwrap();
+
+        let s3_mp = S3Storage::new(cfg.clone(), &temp_after, false);
+        let (mp_url, mp_host, mp_uri) = s3_mp
+            .build_object_url("studio/uploads/multipart_64mib.bin")
+            .unwrap();
+
+        // Baseline: inline synchronous sha256_hex on shared_s3_runtime's 2 worker threads
+        let rt = shared_s3_runtime().unwrap();
+        let baseline_barrier = Arc::new(tokio::sync::Barrier::new(mp_parts_count + 1));
+        let mut baseline_hash_handles = Vec::with_capacity(mp_parts_count);
+        for _ in 0..mp_parts_count {
+            let b = Arc::clone(&baseline_barrier);
+            baseline_hash_handles.push(rt.spawn(async move {
+                let buf = vec![0x77u8; mp_part_size];
+                b.wait().await;
+                // Simulate 2 consecutive 16 MiB inline hashes per task on the 2-thread runtime
+                let _ = sha256_hex(&buf);
+                let _ = sha256_hex(&buf);
+            }));
+        }
+        baseline_barrier.wait().await;
+        let mut before_head_set: JoinSet<Duration> = JoinSet::new();
+        for _ in 0..16 {
+            let s3_h = s3_mp.clone();
+            before_head_set.spawn_blocking(move || {
+                let t0 = Instant::now();
+                s3_h.validate_readable_path("s3://solaris-media/studio/uploads/head_probe.bin")
+                    .unwrap();
+                t0.elapsed()
+            });
+        }
+        let mut before_head_latencies = Vec::with_capacity(16);
+        while let Some(res) = before_head_set.join_next().await {
+            before_head_latencies.push(res.unwrap());
+        }
+        for h in baseline_hash_handles {
+            h.await.unwrap();
+        }
+
+        // Post-fix: actual put_file_multipart_async with spawn_blocking SHA-256 offload
+        let upload_client = s3_mp.http_client.clone();
+        let upload_cfg = cfg.clone();
+        let upload_path = mp_file.clone();
+        let upload_handle = tokio::task::spawn_blocking(move || {
+            run_blocking_http(move || async move {
+                put_file_multipart_async(
+                    &upload_client,
+                    &upload_cfg,
+                    &mp_url,
+                    &mp_host,
+                    &mp_uri,
+                    &upload_path,
+                    mp_part_size,
+                )
+                .await
+            })
+        });
+        let mut after_head_set: JoinSet<Duration> = JoinSet::new();
+        for _ in 0..16 {
+            let s3_h = s3_mp.clone();
+            after_head_set.spawn_blocking(move || {
+                let t0 = Instant::now();
+                s3_h.validate_readable_path("s3://solaris-media/studio/uploads/head_probe.bin")
+                    .unwrap();
+                t0.elapsed()
+            });
+        }
+        let mut after_head_latencies = Vec::with_capacity(16);
+        while let Some(res) = after_head_set.join_next().await {
+            after_head_latencies.push(res.unwrap());
+        }
+        upload_handle.await.unwrap().unwrap();
+
+        let before_head_p50 = duration_percentile(&before_head_latencies, 50.0);
+        let before_head_p95 = duration_percentile(&before_head_latencies, 95.0);
+        let after_head_p50 = duration_percentile(&after_head_latencies, 50.0);
+        let after_head_p95 = duration_percentile(&after_head_latencies, 95.0);
+        let head_p95_speedup =
+            before_head_p95.as_secs_f64() / after_head_p95.as_secs_f64().max(1e-6);
+        eprintln!(
+            "S3 concurrent HEAD during multipart upload benchmark (4x16 MiB parts, 16 HEADs): \
+             before (inline SHA-256) p50={before_head_p50:?} p95={before_head_p95:?}, \
+             after (spawn_blocking SHA-256) p50={after_head_p50:?} p95={after_head_p95:?}, \
+             p95 speedup={head_p95_speedup:.2}x"
+        );
+        assert!(
+            after_head_p95 < before_head_p95,
+            "expected offloaded HEAD p95 ({after_head_p95:?}) to beat inline-hashing baseline ({before_head_p95:?})"
+        );
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&temp_before);
+        let _ = fs::remove_dir_all(&temp_after);
     }
 }
