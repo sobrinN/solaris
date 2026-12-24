@@ -24,6 +24,7 @@ import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
+import { SolarSection } from "../ui/SolarPane";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 const PROJECT_MANAGER_PANEL_ID = "solaris-project-manager-popover";
@@ -322,13 +323,17 @@ export function ProjectManagerPopover({
           className="fixed inset-x-3 z-50 mt-2 max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-4rem)] overflow-y-auto rounded-2xl border border-areia/14 bg-carbono/96 p-3 shadow-[0_24px_64px_-16px_rgba(0,0,0,0.92)] backdrop-blur-xl sm:absolute sm:inset-x-auto sm:left-0 sm:w-[340px] md:w-[376px]"
         >
           {/* Active Project Header & Inline Rename */}
-          <div className="rounded-xl border border-areia/10 bg-void/75 p-2.5">
-            <div className="mb-1.5 flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/50">
-              <span>Current Project</span>
+          <SolarSection
+            headingLevel="h2"
+            title="Current Project"
+            headerClassName="mb-1.5 flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/50"
+            actions={
               <span className="tabular-nums text-amarelo-ideias">
                 {currentAspectLabel} · rev {currentProject.revision}
               </span>
-            </div>
+            }
+            className="rounded-xl border border-areia/10 bg-void/75 p-2.5"
+          >
 
             {renaming ? (
               <form onSubmit={(e) => void handleRenameSubmit(e)} className="flex items-center gap-1.5">
@@ -441,7 +446,7 @@ export function ProjectManagerPopover({
                 </div>
               </div>
             )}
-          </div>
+          </SolarSection>
 
           {/* Primary Actions: New Project with Media/Prompt or Quick Blank */}
           <div className="mt-2.5 flex items-center gap-2">
@@ -530,11 +535,15 @@ export function ProjectManagerPopover({
           </SolarLiveRegion>
 
           {/* Project List Header & Search */}
-          <div className="mt-3 border-t border-areia/10 pt-2.5">
-            <div className="mb-2 flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/50">
-              <span>All Projects</span>
+          <SolarSection
+            headingLevel="h2"
+            title="All Projects"
+            headerClassName="mb-2 flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/50"
+            actions={
               <span className="tabular-nums text-text-muted">{projects.length}</span>
-            </div>
+            }
+            className="mt-3 border-t border-areia/10 pt-2.5"
+          >
 
             {projects.length > 4 && (
               <SolarField
@@ -689,7 +698,7 @@ export function ProjectManagerPopover({
                 })
               )}
             </div>
-          </div>
+          </SolarSection>
         </div>
       )}
     </div>

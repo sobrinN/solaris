@@ -41,6 +41,7 @@ import { CompactIconButton } from "../ui/CompactIconButton";
 import { CompactTabButton } from "../ui/CompactTabButton";
 import { SolarField } from "../ui/SolarField";
 import { SolarLiveRegion } from "../ui/SolarLiveRegion";
+import { SolarSection } from "../ui/SolarPane";
 import { SolarSelect } from "../ui/SolarSelect";
 import { SolarSkipLink } from "../ui/SolarSkipLink";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
@@ -409,13 +410,13 @@ export function PreEditorChat({
                   tabIndex={-1}
                   className="fixed inset-x-3 mt-2 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-areia/14 bg-carbono/95 p-2 shadow-2xl backdrop-blur-xl sm:absolute sm:inset-x-auto sm:right-0 sm:w-72"
                 >
-                  <div
-                    id={RECENT_PROJECTS_HEADING_ID}
-                    className="px-2.5 py-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/55"
+                  <SolarSection
+                    headingLevel="h2"
+                    headingId={RECENT_PROJECTS_HEADING_ID}
+                    title="Saved Projects"
+                    titleClassName="px-2.5 py-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/55"
                   >
-                    Saved Projects
-                  </div>
-                  <div className="max-h-64 space-y-1 overflow-y-auto">
+                    <div className="max-h-64 space-y-1 overflow-y-auto">
                     {recentProjects.map((proj) => {
                       const isConfirming = confirmDeleteId === proj.id;
                       const isDeleting = deletingId === proj.id;
@@ -492,7 +493,8 @@ export function PreEditorChat({
                         </div>
                       );
                     })}
-                  </div>
+                    </div>
+                  </SolarSection>
                 </div>
               )}
             </div>

@@ -87,24 +87,33 @@ export function SolarPane({
 }
 
 export interface SolarSectionProps extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
-  /** Subsection heading rendered as a semantic `<h3>`. */
+  /** Subsection heading rendered as a semantic `<h2>` or `<h3>`. */
   title: ReactNode;
+  /** Semantic heading level (`"h2"` or `"h3"`). Defaults to `"h3"`. */
+  headingLevel?: "h2" | "h3";
+  /** Optional DOM `id` attached to the heading element (e.g. for `aria-labelledby`). */
+  headingId?: string;
+  /** Optional subtitle content rendered below the heading. */
+  subtitle?: ReactNode;
   /** Optional controls or badges rendered opposite the heading in the header row. */
   actions?: ReactNode;
   /** Optional className for the header row container. */
   headerClassName?: string;
-  /** Optional className for the `<h3>` heading element. */
+  /** Optional className for the heading element. */
   titleClassName?: string;
   children: ReactNode;
 }
 
 /**
- * Shared non-landmark subsection/card container with a semantic `<h3>` heading
- * per WCAG 2.2 SC 1.3.1 (G115) and SC 2.4.6 (G130).
+ * Shared non-landmark subsection/card container with a semantic `<h2>` or `<h3>` heading
+ * per WCAG 2.2 SC 1.3.1 (G115, G140) and SC 2.4.6 (G130).
  * Intentionally renders a `<div>` rather than `<section>` to avoid landmark clutter.
  */
 export function SolarSection({
   title,
+  headingLevel = "h3",
+  headingId,
+  subtitle,
   actions,
   headerClassName,
   titleClassName,
@@ -114,18 +123,47 @@ export function SolarSection({
 }: SolarSectionProps) {
   const defaultHeaderClass =
     "flex items-center justify-between gap-2 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65";
+  const defaultTitleClass =
+    "text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65";
+
+  const hasActions = actions !== undefined && actions !== null && actions !== false;
+  const hasSubtitle = subtitle !== undefined && subtitle !== null && subtitle !== false;
+  const resolvedTitleClass = hasActions
+    ? titleClassName
+    : (titleClassName ?? (hasSubtitle ? defaultTitleClass : (headerClassName ?? defaultTitleClass)));
+
+  const headingElement =
+    headingLevel === "h2" ? (
+      <h2 id={headingId} className={resolvedTitleClass}>
+        {title}
+      </h2>
+    ) : (
+      <h3 id={headingId} className={resolvedTitleClass}>
+        {title}
+      </h3>
+    );
 
   return (
     <div {...rest} className={className || undefined}>
-      {actions !== undefined && actions !== null && actions !== false ? (
+      {hasActions ? (
         <div className={headerClassName ?? defaultHeaderClass}>
-          <h3 className={titleClassName}>{title}</h3>
+          {hasSubtitle ? (
+            <div className="min-w-0">
+              {headingElement}
+              {subtitle}
+            </div>
+          ) : (
+            headingElement
+          )}
           {actions}
         </div>
+      ) : hasSubtitle ? (
+        <div className={headerClassName ?? "min-w-0"}>
+          {headingElement}
+          {subtitle}
+        </div>
       ) : (
-        <h3 className={titleClassName ?? headerClassName ?? "text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65"}>
-          {title}
-        </h3>
+        headingElement
       )}
       {children}
     </div>

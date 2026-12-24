@@ -356,13 +356,87 @@ describe("SolarPane, SolarSection, and clip Mute toggle contracts (WCAG 1.3.1, 2
     assert.match(source, /\bref,/);
   });
 
-  it("defines SolarSection as a non-landmark div container with a semantic h3 heading", () => {
+  it("defines SolarSection as a non-landmark div container with explicit h2 and h3 headings", () => {
     const source = readSrc("components", "ui", "SolarPane.tsx");
+    const sectionPropsBlock = source.slice(
+      source.indexOf("export interface SolarSectionProps"),
+      source.indexOf("export function SolarSection"),
+    );
+    assert.match(sectionPropsBlock, /headingLevel\?:\s*"h2"\s*\|\s*"h3"/);
+    assert.match(sectionPropsBlock, /headingId\?:\s*string/);
+    assert.match(sectionPropsBlock, /subtitle\?:\s*ReactNode/);
+
     const sectionBlock = source.slice(source.indexOf("export function SolarSection"));
     assert.match(sectionBlock, /export function SolarSection\b/);
+    assert.match(sectionBlock, /headingLevel\s*=\s*"h3"/);
     assert.match(sectionBlock, /<div\s+\{\.\.\.rest\}/);
-    assert.match(sectionBlock, /<h3\b/);
+    assert.match(sectionBlock, /<h2\s+id=\{headingId\}/);
+    assert.match(sectionBlock, /<h3\s+id=\{headingId\}/);
     assert.doesNotMatch(sectionBlock, /<(section|aside)\b/);
+  });
+
+  it("adopts SolarSection headings across AiSettingsModal, BrandPlaybookDrawer, ProjectManagerPopover, and PreEditorChat", () => {
+    const aiSettings = readSrc("components", "AiSettingsModal.tsx");
+    assert.match(aiSettings, /<h2\s+id="ai-settings-title"/);
+    for (const heading of [
+      "OpenRouter API Key \\(BYOK\\)",
+      "OpenRouter Model Advisor",
+      "External MCP Agent Mode \\(Codex · Antigravity · Claude Code\\)",
+    ]) {
+      assert.match(
+        aiSettings,
+        new RegExp(`<SolarSection[\\s\\S]*?headingLevel="h3"[\\s\\S]*?${heading}`),
+        `Expected SolarSection h3 for ${heading} in AiSettingsModal`,
+      );
+      assert.doesNotMatch(
+        aiSettings,
+        new RegExp(`<span[^>]*>\\s*${heading}\\s*<\\/span>`),
+        `Expected no span heading regression for ${heading} in AiSettingsModal`,
+      );
+    }
+
+    const brandDrawer = readSrc("components", "BrandPlaybookDrawer.tsx");
+    assert.match(brandDrawer, /<h2[\s\S]*?id="brand-drawer-title"/);
+    for (const heading of [
+      "Reference Media & Brand Kit",
+      "Injected CSS Design Tokens",
+    ]) {
+      assert.match(
+        brandDrawer,
+        new RegExp(`<SolarSection[\\s\\S]*?headingLevel="h3"[\\s\\S]*?title="${heading}"`),
+        `Expected SolarSection h3 for ${heading} in BrandPlaybookDrawer`,
+      );
+      assert.doesNotMatch(
+        brandDrawer,
+        new RegExp(`<span[^>]*>\\s*${heading.replace("&", "(?:&|&amp;)")}\\s*<\\/span>`),
+        `Expected no span heading regression for ${heading} in BrandPlaybookDrawer`,
+      );
+    }
+
+    const projectPopover = readSrc("components", "studio", "ProjectManagerPopover.tsx");
+    for (const heading of ["Current Project", "All Projects"]) {
+      assert.match(
+        projectPopover,
+        new RegExp(`<SolarSection[\\s\\S]*?headingLevel="h2"[\\s\\S]*?title="${heading}"`),
+        `Expected SolarSection h2 for ${heading} in ProjectManagerPopover`,
+      );
+      assert.doesNotMatch(
+        projectPopover,
+        new RegExp(`<span[^>]*>\\s*${heading}\\s*<\\/span>`),
+        `Expected no span heading regression for ${heading} in ProjectManagerPopover`,
+      );
+    }
+
+    const preEditor = readSrc("components", "chat", "PreEditorChat.tsx");
+    assert.match(preEditor, /aria-labelledby=\{RECENT_PROJECTS_HEADING_ID\}/);
+    assert.match(
+      preEditor,
+      /<SolarSection[\s\S]*?headingLevel="h2"[\s\S]*?headingId=\{RECENT_PROJECTS_HEADING_ID\}[\s\S]*?title="Saved Projects"/,
+    );
+    assert.doesNotMatch(
+      preEditor,
+      /<div[^>]*id=\{RECENT_PROJECTS_HEADING_ID\}[^>]*>\s*Saved Projects\s*<\/div>/,
+    );
   });
 
   it("adopts SolarPane and sr-only responsive Director h2 heading in SwarmActivityPanel", () => {
