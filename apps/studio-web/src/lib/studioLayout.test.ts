@@ -206,4 +206,114 @@ describe("studioLayout", () => {
       }
     }
   });
+
+  it("never overflows at 200% text resize (gapPx = 16, 32px horizontal padding) at 1024px and 1280px", () => {
+    const viewports = [
+      { viewportWidth: 1024, width: 992 },
+      { viewportWidth: 1280, width: 1248 },
+    ] as const;
+    const aspects = [9 / 16, 1, 16 / 9] as const;
+    const gapPx = 16;
+
+    for (const { viewportWidth, width } of viewports) {
+      for (const canvasAspect of aspects) {
+        for (const scopesOpen of [true, false]) {
+          for (const viewerMode of ["program", "source"] as const) {
+            const layout = computeStudioGridLayout({
+              width,
+              viewportWidth,
+              height: 580,
+              gapPx,
+              canvasAspect,
+              scopesOpen,
+              viewerMode,
+            });
+            assert.ok(layout);
+            const showScopes = areScopesVisible(scopesOpen, viewportWidth);
+            const gapsTotal = gapPx * (showScopes ? 3 : 2);
+            const total =
+              layout.directorPx +
+              layout.programPx +
+              layout.scopesPx +
+              layout.inspectorPx +
+              gapsTotal;
+            assert.equal(
+              total,
+              width,
+              `overflow/mismatch at ${viewportWidth}px aspect=${canvasAspect} scopes=${scopesOpen} mode=${viewerMode}: total=${total}, width=${width}`,
+            );
+            assert.ok(total <= width);
+          }
+        }
+      }
+    }
+
+    // Specific 1280px + 16:9 + Scopes open + 200% text resize case:
+    // 1248 - 48 (3*16 gaps) = 1200 available; fixed sides/scopes = 300 + 196 + 272 = 768 -> programPx capped to 432
+    const tightXl = computeStudioGridLayout({
+      width: 1248,
+      viewportWidth: 1280,
+      height: 580,
+      gapPx: 16,
+      canvasAspect: 16 / 9,
+      scopesOpen: true,
+      viewerMode: "program",
+    });
+    assert.ok(tightXl);
+    assert.equal(tightXl.directorPx, 300);
+    assert.equal(tightXl.programPx, 432);
+    assert.equal(tightXl.scopesPx, 196);
+    assert.equal(tightXl.inspectorPx, 272);
+    assert.equal(
+      tightXl.directorPx + tightXl.programPx + tightXl.scopesPx + tightXl.inspectorPx + 48,
+      1248,
+    );
+  });
+
+  it("falls back to 8px gap for non-finite or negative gapPx and scales proportionally under extreme squeeze", () => {
+    const baseline = computeStudioGridLayout({
+      width: 1264,
+      viewportWidth: 1280,
+      height: 580,
+      canvasAspect: 16 / 9,
+      scopesOpen: true,
+      viewerMode: "program",
+    });
+    for (const invalidGap of [Number.NaN, Number.POSITIVE_INFINITY, -4]) {
+      const layout = computeStudioGridLayout({
+        width: 1264,
+        viewportWidth: 1280,
+        height: 580,
+        gapPx: invalidGap,
+        canvasAspect: 16 / 9,
+        scopesOpen: true,
+        viewerMode: "program",
+      });
+      assert.deepEqual(layout, baseline);
+    }
+
+    // Above 200% text scale where availableTracks < combined minimums
+    const extreme = computeStudioGridLayout({
+      width: 900,
+      viewportWidth: 1280,
+      height: 580,
+      gapPx: 24,
+      canvasAspect: 16 / 9,
+      scopesOpen: true,
+      viewerMode: "program",
+    });
+    assert.ok(extreme);
+    const gapsTotal = 24 * 3;
+    const total =
+      extreme.directorPx +
+      extreme.programPx +
+      extreme.scopesPx +
+      extreme.inspectorPx +
+      gapsTotal;
+    assert.equal(total, 900);
+    assert.ok(extreme.directorPx > 0);
+    assert.ok(extreme.programPx > 0);
+    assert.ok(extreme.scopesPx > 0);
+    assert.ok(extreme.inspectorPx > 0);
+  });
 });

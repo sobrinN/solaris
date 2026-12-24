@@ -336,10 +336,12 @@ export function StudioWorkspace({
     w: number;
     h: number;
     viewportW: number;
+    gapPx: number;
   }>(() => ({
     w: 0,
     h: 0,
     viewportW: typeof window !== "undefined" ? window.innerWidth : 0,
+    gapPx: 8,
   }));
   const scopesVisible = areScopesVisible(scopesOpen, studioGridSize.viewportW);
   const scopesRef = useRef<BroadcastScopesHandle | null>(null);
@@ -456,16 +458,41 @@ export function StudioWorkspace({
     if (!el || typeof ResizeObserver === "undefined") return;
     const measure = () => {
       const rect = el.getBoundingClientRect();
-      // Subtract px-2 horizontal padding (16px) so gridTemplateColumns fits the content box
-      const w = Math.max(0, Math.floor(rect.width) - 16);
+      const computedStyle =
+        typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+          ? window.getComputedStyle(el)
+          : null;
+      const parsedPaddingLeft = computedStyle
+        ? Number.parseFloat(computedStyle.paddingLeft)
+        : Number.NaN;
+      const parsedPaddingRight = computedStyle
+        ? Number.parseFloat(computedStyle.paddingRight)
+        : Number.NaN;
+      const paddingLeft =
+        Number.isFinite(parsedPaddingLeft) && parsedPaddingLeft > 0 ? parsedPaddingLeft : 0;
+      const paddingRight =
+        Number.isFinite(parsedPaddingRight) && parsedPaddingRight > 0 ? parsedPaddingRight : 0;
+      const horizontalPadding = Math.ceil(paddingLeft + paddingRight);
+
+      const parsedGap = computedStyle
+        ? Number.parseFloat(computedStyle.columnGap)
+        : Number.NaN;
+      const gapPx =
+        Number.isFinite(parsedGap) && parsedGap >= 0 ? Math.ceil(parsedGap) : 8;
+
+      // Subtract live computed horizontal padding so gridTemplateColumns fits the content box across text resize levels
+      const w = Math.max(0, Math.floor(rect.width) - horizontalPadding);
       const h = Math.floor(rect.height);
       const viewportW =
         typeof window !== "undefined" ? window.innerWidth : Math.floor(rect.width);
       if (w <= 0 || h <= 0) return;
       setStudioGridSize((prev) =>
-        prev.w === w && prev.h === h && prev.viewportW === viewportW
+        prev.w === w &&
+        prev.h === h &&
+        prev.viewportW === viewportW &&
+        prev.gapPx === gapPx
           ? prev
-          : { w, h, viewportW },
+          : { w, h, viewportW, gapPx },
       );
     };
     measure();
@@ -2088,6 +2115,7 @@ export function StudioWorkspace({
       width: studioGridSize.w,
       height: studioGridSize.h,
       viewportWidth: studioGridSize.viewportW,
+      gapPx: studioGridSize.gapPx,
       canvasAspect,
       scopesOpen,
       viewerMode,
@@ -2097,6 +2125,7 @@ export function StudioWorkspace({
     studioGridSize.w,
     studioGridSize.h,
     studioGridSize.viewportW,
+    studioGridSize.gapPx,
     viewerMode,
     canvasAspect,
     scopesOpen,

@@ -3,6 +3,8 @@ export interface StudioGridInput {
   height: number;
   /** CSS viewport width used to stay aligned with Tailwind `lg:`/`xl:` breakpoints; defaults to `width`. */
   viewportWidth?: number;
+  /** Computed CSS grid column gap in pixels; defaults to `8` (`gap-2` at 100% text size). */
+  gapPx?: number;
   canvasAspect: number;
   scopesOpen: boolean;
   viewerMode: "program" | "source";
@@ -41,7 +43,7 @@ export function areScopesVisible(
 export function computeStudioGridLayout(
   input: StudioGridInput,
 ): StudioGridLayout | null {
-  const { width, height, viewportWidth, canvasAspect, scopesOpen, viewerMode } = input;
+  const { width, height, viewportWidth, gapPx, canvasAspect, scopesOpen, viewerMode } = input;
   const bpWidth = viewportWidth ?? width;
   if (
     !Number.isFinite(width) ||
@@ -56,9 +58,10 @@ export function computeStudioGridLayout(
 
   const isXl = bpWidth >= SCOPES_MIN_VIEWPORT_WIDTH;
   const showScopes = areScopesVisible(scopesOpen, bpWidth);
-  const gapPx = 8;
-  const gapsTotal = showScopes ? 24 : 16;
-  const scopesPx = showScopes
+  const safeGapPx =
+    gapPx !== undefined && Number.isFinite(gapPx) && gapPx >= 0 ? gapPx : 8;
+  const gapsTotal = safeGapPx * (showScopes ? 3 : 2);
+  let scopesPx = showScopes
     ? bpWidth >= 1600
       ? 216
       : bpWidth >= 1400
@@ -85,35 +88,44 @@ export function computeStudioGridLayout(
           ? 440
           : 360;
 
-  const maxProgramPx = Math.max(
-    minProgramPx,
-    width - minDirector - minInspector - scopesPx - gapsTotal,
-  );
-  const programPx = Math.round(
-    Math.max(minProgramPx, Math.min(idealProgramPx, maxProgramPx)),
-  );
-
-  const remaining = Math.max(
-    minDirector + minInspector,
-    width - programPx - scopesPx - gapsTotal,
-  );
+  const availableTracks = Math.max(0, Math.floor(width - gapsTotal));
+  const minSideAndScopes = minDirector + minInspector + scopesPx;
+  const minProgramFloor = Math.min(minProgramPx, 200);
 
   let directorPx: number;
+  let programPx: number;
   let inspectorPx: number;
 
-  if (showScopes) {
-    const idealInspector = Math.round((remaining - scopesPx - gapPx) / 2);
-    inspectorPx = Math.max(
-      minInspector,
-      Math.min(remaining - minDirector, idealInspector),
-    );
-    directorPx = remaining - inspectorPx;
+  if (availableTracks < minSideAndScopes + minProgramFloor) {
+    const totalMin = minDirector + minProgramPx + scopesPx + minInspector;
+    const scale = totalMin > 0 ? availableTracks / totalMin : 0;
+    directorPx = Math.floor(minDirector * scale);
+    programPx = Math.floor(minProgramPx * scale);
+    scopesPx = showScopes ? Math.floor(scopesPx * scale) : 0;
+    inspectorPx = Math.max(0, availableTracks - directorPx - programPx - scopesPx);
   } else {
-    directorPx = Math.max(
-      minDirector,
-      Math.min(remaining - minInspector, Math.round(remaining / 2)),
+    const maxProgramPx = availableTracks - minSideAndScopes;
+    const effectiveMinProgramPx = Math.min(minProgramPx, maxProgramPx);
+    programPx = Math.round(
+      Math.max(effectiveMinProgramPx, Math.min(idealProgramPx, maxProgramPx)),
     );
-    inspectorPx = remaining - directorPx;
+
+    const remaining = availableTracks - programPx - scopesPx;
+
+    if (showScopes) {
+      const idealInspector = Math.round((remaining - scopesPx - safeGapPx) / 2);
+      inspectorPx = Math.max(
+        minInspector,
+        Math.min(remaining - minDirector, idealInspector),
+      );
+      directorPx = remaining - inspectorPx;
+    } else {
+      directorPx = Math.max(
+        minDirector,
+        Math.min(remaining - minInspector, Math.round(remaining / 2)),
+      );
+      inspectorPx = remaining - directorPx;
+    }
   }
 
   const gridTemplateColumns = showScopes
