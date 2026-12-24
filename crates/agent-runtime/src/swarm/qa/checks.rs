@@ -5,10 +5,7 @@ use solaris_core_ir::{
     AspectPreset, BrandPlaybook, Clip, ClipKind, ColorGrade, Project, QaCheckItem, QaSeverity,
     SavedCodeAsset, TimelineCommand, TrackKind,
 };
-use solaris_media_engine::{
-    MediaError, MediaToolchain, PropInterpolationOptions, audit_project_gfx_via_chromium,
-    interpolate_props, merge_json_props,
-};
+use solaris_media_engine::{PropInterpolationOptions, interpolate_props, merge_json_props};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::SolarisBackend;
@@ -1060,7 +1057,7 @@ pub(super) type DomAuditTestHook = std::sync::Arc<
     dyn Fn(
             &Project,
             Option<&HashSet<String>>,
-        ) -> Result<Vec<solaris_media_engine::ClipGfxDomAudit>, MediaError>
+        ) -> Result<Vec<solaris_media_engine::ClipGfxDomAudit>, solaris_media_engine::MediaError>
         + Send
         + Sync,
 >;
@@ -1106,7 +1103,6 @@ pub(super) async fn check_gfx_dom_and_contrast(
         return Vec::new();
     }
 
-    let proj_clone = project.clone();
     let brand_tokens = brand
         .map(|b| b.tokens.clone())
         .unwrap_or_else(|| BrandPlaybook::solaris_default().tokens);
@@ -1118,32 +1114,31 @@ pub(super) async fn check_gfx_dom_and_contrast(
     if cancel.is_cancelled() {
         return Vec::new();
     }
-    let assets_clone = assets.to_vec();
-    let only_ids_clone = only_clip_ids.cloned();
 
     #[cfg(test)]
-    let test_hook = DOM_AUDIT_TEST_HOOK.try_with(std::sync::Arc::clone).ok();
-
-    let audit_res = tokio::task::spawn_blocking(move || {
-        #[cfg(test)]
-        if let Some(hook) = test_hook {
-            return hook(&proj_clone, only_ids_clone.as_ref());
+    let audit_res = if let Some(hook) = DOM_AUDIT_TEST_HOOK.try_with(std::sync::Arc::clone).ok() {
+        let proj_clone = project.clone();
+        let ids_clone = only_clip_ids.cloned();
+        match tokio::task::spawn_blocking(move || hook(&proj_clone, ids_clone.as_ref())).await {
+            Ok(Ok(list)) => Ok(Some(list)),
+            Ok(Err(err)) => Err(crate::backend::AgentError::Backend(err.to_string())),
+            Err(err) => Err(crate::backend::AgentError::Backend(format!(
+                "CDP audit task panicked: {err}"
+            ))),
         }
-        let toolchain = MediaToolchain::from_env();
-        audit_project_gfx_via_chromium(
-            &toolchain,
-            &proj_clone,
-            &brand_tokens,
-            &assets_clone,
-            &brand_fonts,
-            only_ids_clone.as_ref(),
-        )
-    })
-    .await;
+    } else {
+        backend
+            .audit_project_gfx_via_chromium(project, &brand_tokens, assets, &brand_fonts, only_clip_ids)
+            .await
+    };
+    #[cfg(not(test))]
+    let audit_res = backend
+        .audit_project_gfx_via_chromium(project, &brand_tokens, assets, &brand_fonts, only_clip_ids)
+        .await;
 
     let audits = match audit_res {
-        Ok(Ok(list)) => list,
-        Ok(Err(MediaError::ToolchainUnavailable(_))) => {
+        Ok(Some(list)) => list,
+        Ok(None) => {
             if only_clip_ids.is_none() {
                 checks.push(QaCheckItem {
                     id: "dom-audit-skipped".to_string(),
@@ -1159,27 +1154,13 @@ pub(super) async fn check_gfx_dom_and_contrast(
             }
             return Vec::new();
         }
-        Ok(Err(err)) => {
+        Err(err) => {
             if only_clip_ids.is_none() {
                 checks.push(QaCheckItem {
                     id: "dom-audit-error".to_string(),
                     category: "gfx".to_string(),
                     severity: QaSeverity::Warning,
                     message: format!("Chromium CDP DOM/contrast audit skipped due to error: {err}"),
-                    time_sec: None,
-                    auto_fixed: false,
-                    ..Default::default()
-                });
-            }
-            return Vec::new();
-        }
-        Err(join_err) => {
-            if only_clip_ids.is_none() {
-                checks.push(QaCheckItem {
-                    id: "dom-audit-error".to_string(),
-                    category: "gfx".to_string(),
-                    severity: QaSeverity::Warning,
-                    message: format!("Chromium CDP DOM/contrast audit task panicked: {join_err}"),
                     time_sec: None,
                     auto_fixed: false,
                     ..Default::default()
