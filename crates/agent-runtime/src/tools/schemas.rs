@@ -1055,6 +1055,14 @@ pub fn is_mutating_tool(raw_name: &str) -> bool {
         .is_some_and(|t| !t.annotations.read_only_hint)
 }
 
+pub fn is_read_only_tool(raw_name: &str) -> bool {
+    let norm = normalize_tool_name(raw_name.trim());
+    all_tools_static()
+        .iter()
+        .find(|t| t.mcp_name == norm)
+        .is_some_and(|t| t.annotations.read_only_hint)
+}
+
 fn to_llm_def(spec: &ToolSpec) -> ToolDefinition {
     ToolDefinition {
         kind: "function".to_string(),
@@ -1152,7 +1160,21 @@ mod tests {
                 "mutability mismatch for '{}'",
                 spec.llm_name
             );
+            assert_eq!(
+                is_read_only_tool(spec.mcp_name),
+                spec.annotations.read_only_hint,
+                "read-only mismatch for '{}'",
+                spec.mcp_name
+            );
+            assert_eq!(
+                is_read_only_tool(spec.llm_name),
+                spec.annotations.read_only_hint,
+                "read-only mismatch for '{}'",
+                spec.llm_name
+            );
         }
+        assert!(!is_read_only_tool("unknown.tool"));
+        assert!(!is_mutating_tool("unknown.tool"));
     }
 
     #[test]

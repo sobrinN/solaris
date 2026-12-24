@@ -38,5 +38,5 @@ pub use swarm::{
 };
 pub use tools::{
     ToolAnnotations, ToolOutput, ToolSpec, all_tools, all_tools_static, execute_tool,
-    is_mutating_tool, tools_for_role,
+    is_mutating_tool, is_read_only_tool, tools_for_role,
 };
