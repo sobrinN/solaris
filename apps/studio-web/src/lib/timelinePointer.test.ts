@@ -469,4 +469,39 @@ describe("TimelinePanel optimization regression guards", () => {
       `expected rulerTicks.map only once (in ruler), found ${rulerTickMaps.length}`,
     );
   });
+
+  it("uses a single compositor TimelinePlayheadOverlay with ResizeObserver pixel transforms and gated ARIA updates", () => {
+    assert.doesNotMatch(
+      panelSource,
+      /--playhead-pct/,
+      "TimelinePanel must not mutate or reference --playhead-pct",
+    );
+    assert.match(panelSource, /const TimelinePlayheadOverlay = memo\(/);
+    assert.match(
+      panelSource,
+      /<TimelinePlayheadOverlay zoom=\{zoom\} lineRef=\{tracksPlayheadRef\} \/>/,
+    );
+    assert.match(panelSource, /new ResizeObserver\(/);
+    assert.match(panelSource, /formatPlayheadTransform/);
+    assert.match(panelSource, /shouldSyncPlayheadAria/);
+    assert.match(panelSource, /will-change-transform/);
+
+    // Ensure no playhead line is rendered inside visibleTracks.map
+    const visibleTracksMapMatch = panelSource.match(
+      /visibleTracks\.map\([\s\S]*?<TimelineGridlinesLayer/,
+    );
+    assert.ok(visibleTracksMapMatch, "expected visibleTracks.map block before TimelineGridlinesLayer");
+    assert.doesNotMatch(
+      visibleTracksMapMatch[0],
+      /data-timeline-playhead-line|Playhead Line|bg-laranja-criacao shadow-\[0_0_8px_rgba\(240,90,0,0\.85\)\]/,
+      "must not render per-track playhead lines inside visibleTracks.map",
+    );
+
+    // Ensure applyPlayheadTransform performs no layout reads (getBoundingClientRect / clientWidth)
+    const transformCbMatch = panelSource.match(
+      /const applyPlayheadTransform = useCallback\([\s\S]*?\n\s*\);/,
+    );
+    assert.ok(transformCbMatch, "expected applyPlayheadTransform callback");
+    assert.doesNotMatch(transformCbMatch[0], /getBoundingClientRect|clientWidth|offsetWidth/);
+  });
 });

@@ -83,6 +83,11 @@ import {
   type MarqueeDraft,
 } from "../../lib/timelinePointer";
 import { buildWaveformPath, sliceWaveformPeaks } from "../../lib/timelineWaveform";
+import {
+  computePlayheadOffsetPx,
+  formatPlayheadTransform,
+  shouldSyncPlayheadAria,
+} from "../../lib/timelinePlayhead";
 
 interface TimelinePanelProps {
   containerRef?: Ref<HTMLElement>;
@@ -256,6 +261,35 @@ const TimelineGridlinesLayer = memo(function TimelineGridlinesLayer({
             style={{ left: `${tick.pct}%` }}
           />
         ))}
+      </div>
+    </div>
+  );
+});
+
+const TimelinePlayheadOverlay = memo(function TimelinePlayheadOverlay({
+  zoom,
+  lineRef,
+}: {
+  zoom: number;
+  lineRef: Ref<HTMLDivElement>;
+}) {
+  return (
+    <div
+      aria-hidden="true"
+      data-timeline-playhead-overlay="true"
+      className="pointer-events-none absolute inset-0 z-10 flex items-stretch"
+    >
+      <div className="w-48 shrink-0" />
+      <div
+        className="relative min-w-0 flex-1"
+        style={zoom > 1 ? { minWidth: `${Math.round(zoom * 100)}%` } : undefined}
+      >
+        <div
+          ref={lineRef}
+          data-timeline-playhead-line="true"
+          className="pointer-events-none absolute top-0 bottom-0 left-0 w-[1.5px] bg-laranja-criacao shadow-[0_0_8px_rgba(240,90,0,0.85)] will-change-transform"
+          style={{ transform: "translate3d(0px, 0, 0)" }}
+        />
       </div>
     </div>
   );
@@ -599,31 +633,112 @@ export const TimelinePanel = memo(function TimelinePanel({
   }, [tracks, mediaById]);
 
   const playheadSliderRef = useRef<HTMLDivElement | null>(null);
+  const rulerPlayheadRef = useRef<HTMLDivElement | null>(null);
+  const tracksPlayheadRef = useRef<HTMLDivElement | null>(null);
+  const laneWidthRef = useRef<number>(0);
+  const isSliderFocusedRef = useRef<boolean>(false);
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  const lastAriaWriteMsRef = useRef<number>(-Infinity);
+  const lastAriaNowRef = useRef<string | null>(null);
+  const lastAriaTextRef = useRef<string | null>(null);
   const safeFps = Math.max(1, Math.round(fps));
   const timelineSpan = totalDurationSec > 0 ? Math.max(12, Math.ceil(totalDurationSec + 2)) : 20;
-  const updatePlayheadCss = useCallback(
+  const hasVisibleTracks = visibleTracks.length > 0;
+
+  const applyPlayheadTransform = useCallback(
     (sec: number) => {
-      const el = tracksContainerRef.current;
-      if (el) {
-        const pct = Math.min(100, Math.max(0, (sec / timelineSpan) * 100));
-        el.style.setProperty("--playhead-pct", `${pct}%`);
+      const xPx = computePlayheadOffsetPx(sec, timelineSpan, laneWidthRef.current);
+      const transform = formatPlayheadTransform(xPx);
+      if (rulerPlayheadRef.current) {
+        rulerPlayheadRef.current.style.transform = transform;
       }
+      if (tracksPlayheadRef.current) {
+        tracksPlayheadRef.current.style.transform = transform;
+      }
+    },
+    [timelineSpan],
+  );
+  const applyPlayheadTransformRef = useRef(applyPlayheadTransform);
+  applyPlayheadTransformRef.current = applyPlayheadTransform;
+
+  const syncPlayheadAria = useCallback(
+    (sec: number, forceImmediate: boolean) => {
       const slider = playheadSliderRef.current;
-      if (slider) {
-        slider.setAttribute("aria-valuenow", String(Number(sec.toFixed(2))));
-        slider.setAttribute(
-          "aria-valuetext",
-          `${formatTimecode(sec, safeFps)} of ${formatTimecode(timelineSpan, safeFps)}`,
-        );
+      if (!slider) return;
+      const nowMs = performance.now();
+      if (
+        !shouldSyncPlayheadAria({
+          isPlaying: isPlayingRef.current,
+          isSliderFocused: isSliderFocusedRef.current,
+          forceImmediate,
+          nowMs,
+          lastWriteMs: lastAriaWriteMsRef.current,
+        })
+      ) {
+        return;
       }
+      const nextNow = String(Number(sec.toFixed(2)));
+      const nextText = `${formatTimecode(sec, safeFps)} of ${formatTimecode(timelineSpan, safeFps)}`;
+      if (lastAriaNowRef.current !== nextNow) {
+        slider.setAttribute("aria-valuenow", nextNow);
+        lastAriaNowRef.current = nextNow;
+      }
+      if (lastAriaTextRef.current !== nextText) {
+        slider.setAttribute("aria-valuetext", nextText);
+        lastAriaTextRef.current = nextText;
+      }
+      lastAriaWriteMsRef.current = nowMs;
     },
     [timelineSpan, safeFps],
   );
+  const syncPlayheadAriaRef = useRef(syncPlayheadAria);
+  syncPlayheadAriaRef.current = syncPlayheadAria;
 
   useLayoutEffect(() => {
-    updatePlayheadCss(playheadStore.getTime());
-    return playheadStore.subscribe(updatePlayheadCss);
-  }, [playheadStore, updatePlayheadCss]);
+    const slider = playheadSliderRef.current;
+    if (!slider) return;
+    laneWidthRef.current = slider.getBoundingClientRect().width;
+    applyPlayheadTransformRef.current(playheadStore.getTime());
+
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      const nextWidth = entry.contentRect.width;
+      if (nextWidth !== laneWidthRef.current) {
+        laneWidthRef.current = nextWidth;
+        applyPlayheadTransformRef.current(playheadStore.getTime());
+      }
+    });
+    observer.observe(slider);
+    return () => observer.disconnect();
+  }, [playheadStore]);
+
+  useLayoutEffect(() => {
+    const slider = playheadSliderRef.current;
+    if (slider) {
+      laneWidthRef.current = slider.getBoundingClientRect().width;
+    }
+    applyPlayheadTransform(playheadStore.getTime());
+  }, [zoom, timelineSpan, hasVisibleTracks, playheadStore, applyPlayheadTransform]);
+
+  useLayoutEffect(() => {
+    const cur = playheadStore.getTime();
+    applyPlayheadTransform(cur);
+    syncPlayheadAria(cur, true);
+    return playheadStore.subscribe((sec) => {
+      applyPlayheadTransform(sec);
+      syncPlayheadAria(sec, false);
+    });
+  }, [playheadStore, applyPlayheadTransform, syncPlayheadAria]);
+
+  useLayoutEffect(() => {
+    const wasPlaying = isPlayingRef.current;
+    isPlayingRef.current = isPlaying;
+    if (wasPlaying && !isPlaying) {
+      syncPlayheadAria(playheadStore.getTime(), true);
+    }
+  }, [isPlaying, playheadStore, syncPlayheadAria]);
 
   const { ticks: rulerTicks } = useMemo(
     () => computeRulerTicks(timelineSpan, zoom),
@@ -666,7 +781,9 @@ export const TimelinePanel = memo(function TimelinePanel({
     if (rect.width <= 0) return;
     const span = latestStateRef.current.timelineSpan;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    latestStateRef.current.onSeek(Math.min(span, ratio * span));
+    const nextSec = Math.min(span, ratio * span);
+    latestStateRef.current.onSeek(nextSec);
+    syncPlayheadAriaRef.current(nextSec, true);
   }, []);
 
   const resetZoomFit = () => {
@@ -1352,6 +1469,13 @@ export const TimelinePanel = memo(function TimelinePanel({
                 seekFromPointer(e.currentTarget, e.clientX);
               }
             }}
+            onFocus={() => {
+              isSliderFocusedRef.current = true;
+              syncPlayheadAria(playheadStore.getTime(), true);
+            }}
+            onBlur={() => {
+              isSliderFocusedRef.current = false;
+            }}
             onKeyDown={(e) => {
               const nextSec = computePlayheadKeySeek(
                 playheadStore.getTime(),
@@ -1362,6 +1486,7 @@ export const TimelinePanel = memo(function TimelinePanel({
               if (nextSec !== null) {
                 e.preventDefault();
                 onSeek(nextSec);
+                syncPlayheadAria(nextSec, true);
               }
             }}
             className="group/ruler relative min-w-0 flex-1 cursor-pointer select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-laranja-criacao"
@@ -1396,10 +1521,12 @@ export const TimelinePanel = memo(function TimelinePanel({
             ))}
             {/* Playhead Chevron Cap */}
             <div
-              className="pointer-events-none absolute top-0 bottom-0 z-10 -translate-x-1/2"
-              style={{ left: "var(--playhead-pct, 0%)" }}
+              ref={rulerPlayheadRef}
+              data-timeline-playhead-cap="true"
+              className="pointer-events-none absolute top-0 bottom-0 left-0 z-10 will-change-transform"
+              style={{ transform: "translate3d(0px, 0, 0)" }}
             >
-              <div className="mx-auto flex flex-col items-center">
+              <div className="mx-auto flex -translate-x-1/2 flex-col items-center">
                 <div className="h-[2px] w-3 rounded-t-sm bg-amarelo-ideias" />
                 <div
                   className="h-2.5 w-3 bg-laranja-criacao shadow-[0_0_8px_rgba(240,90,0,0.85)]"
@@ -1669,11 +1796,6 @@ export const TimelinePanel = memo(function TimelinePanel({
                         );
                       })}
 
-                      {/* Playhead Line */}
-                      <div
-                        className="pointer-events-none absolute top-0 bottom-0 z-10 w-[1.5px] bg-laranja-criacao shadow-[0_0_8px_rgba(240,90,0,0.85)]"
-                        style={{ left: "var(--playhead-pct, 0%)" }}
-                      />
                     </div>
                   </div>
                 );
@@ -1681,6 +1803,8 @@ export const TimelinePanel = memo(function TimelinePanel({
             </div>
             {/* Single memoized vertical timecode gridlines layer */}
             <TimelineGridlinesLayer ticks={rulerTicks} zoom={zoom} />
+            {/* Single memoized compositor playhead line overlay */}
+            <TimelinePlayheadOverlay zoom={zoom} lineRef={tracksPlayheadRef} />
           </div>
         )}
 
