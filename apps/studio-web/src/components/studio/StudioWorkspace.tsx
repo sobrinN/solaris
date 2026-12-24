@@ -126,6 +126,7 @@ import { SolarButton } from "../ui/SolarButton";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
 import { SolarPane } from "../ui/SolarPane";
+import { SolarSkipLink } from "../ui/SolarSkipLink";
 import { SolarToast } from "../ui/SolarToast";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { MediaBinPanel } from "./MediaBinPanel";
@@ -2324,12 +2325,7 @@ export function StudioWorkspace({
 
   return (
     <div className="relative flex min-h-dvh flex-col overflow-x-hidden overflow-y-auto bg-void text-areia">
-      <a
-        href="#studio-main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:border focus:border-amarelo-ideias focus:bg-carbono focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-areia focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-amarelo-ideias"
-      >
-        Skip to main content
-      </a>
+      <SolarSkipLink targetId="studio-main-content" />
 
       <SwarmCursorLayer
         enabled={swarmCursorsEnabled}

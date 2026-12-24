@@ -878,3 +878,67 @@ describe("semantic border tokens and WCAG 2.2 SC 1.4.11 non-text contrast", () =
     }
   });
 });
+
+describe("SolarSkipLink bypass blocks contract (WCAG 2.4.1)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const readSrc = (...segments: string[]) =>
+    fs.readFileSync(path.join(srcRoot, ...segments), "utf8");
+
+  it("defines SolarSkipLink with sr-only, focus:not-sr-only, high-contrast focus styles, and default label", () => {
+    const source = readSrc("components", "ui", "SolarSkipLink.tsx");
+    assert.match(source, /export function SolarSkipLink\b/);
+    assert.match(source, /ComponentPropsWithRef<"a">/);
+    assert.match(source, /\bsr-only\b/);
+    assert.match(source, /\bfocus:not-sr-only\b/);
+    assert.match(source, /\bfocus:fixed\b/);
+    assert.match(source, /\bfocus:z-50\b/);
+    assert.match(source, /children\s*=\s*"Skip to main content"/);
+    assert.match(source, /href=\{`#\$\{normalizedTargetId\}`\}/);
+  });
+
+  it("renders SolarSkipLink before <header> in PreEditorChat targeting focusable #pre-editor-main-content", () => {
+    const source = readSrc("components", "chat", "PreEditorChat.tsx");
+    const skipLinkIdx = source.indexOf('<SolarSkipLink targetId="pre-editor-main-content" />');
+    const headerIdx = source.indexOf("<header");
+    const mainMatch = source.match(
+      /<main\b[\s\S]*?id="pre-editor-main-content"[\s\S]*?tabIndex=\{-1\}/,
+    );
+
+    assert.ok(skipLinkIdx !== -1, "Expected PreEditorChat to render <SolarSkipLink targetId=\"pre-editor-main-content\" />");
+    assert.ok(headerIdx !== -1, "Expected PreEditorChat to render <header>");
+    assert.ok(
+      skipLinkIdx < headerIdx,
+      "Expected SolarSkipLink to appear before <header> in PreEditorChat",
+    );
+    assert.ok(
+      mainMatch,
+      "Expected PreEditorChat to define <main id=\"pre-editor-main-content\" tabIndex={-1}>",
+    );
+  });
+
+  it("renders SolarSkipLink before <StudioHeader in StudioWorkspace targeting focusable #studio-main-content", () => {
+    const source = readSrc("components", "studio", "StudioWorkspace.tsx");
+    const skipLinkIdx = source.indexOf('<SolarSkipLink targetId="studio-main-content" />');
+    const headerIdx = source.indexOf("<StudioHeader");
+    const mainMatch = source.match(
+      /<main\b[\s\S]*?id="studio-main-content"[\s\S]*?tabIndex=\{-1\}/,
+    );
+
+    assert.ok(skipLinkIdx !== -1, "Expected StudioWorkspace to render <SolarSkipLink targetId=\"studio-main-content\" />");
+    assert.ok(headerIdx !== -1, "Expected StudioWorkspace to render <StudioHeader>");
+    assert.ok(
+      skipLinkIdx < headerIdx,
+      "Expected SolarSkipLink to appear before <StudioHeader> in StudioWorkspace",
+    );
+    assert.ok(
+      mainMatch,
+      "Expected StudioWorkspace to define <main id=\"studio-main-content\" tabIndex={-1}>",
+    );
+    assert.doesNotMatch(
+      source,
+      /href="#studio-main-content"/,
+      "Expected StudioWorkspace to reuse SolarSkipLink instead of an inline anchor",
+    );
+  });
+});
+
