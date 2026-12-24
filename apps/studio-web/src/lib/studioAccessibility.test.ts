@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   COLOR_WHEEL_MAX,
   COLOR_WHEEL_MIN,
+  SINGLE_KEY_SPLIT_VISIBLE_LABEL,
   clampRgbChannel,
   formatColorWheelAnnouncement,
   formatColorWheelValueText,
@@ -13,6 +14,7 @@ import {
   formatGfxOverlayTitle,
   formatLoudnessMeterText,
   formatProgramStageAriaLabel,
+  formatSingleKeySplitAriaLabel,
   formatSourceMediaAriaLabel,
   formatVectorscopeAriaLabel,
   formatWaveformAriaLabel,
@@ -217,6 +219,27 @@ describe("accessible label formatters", () => {
       const label = formatDiagnosticLogsAriaLabel(count);
       assert.match(label, new RegExp(`Logs,\\s*${count}\\b`));
     }
+  });
+
+  it("aligns single-key split toggle visible label and accessible name (WCAG 2.5.3)", () => {
+    assert.equal(SINGLE_KEY_SPLIT_VISIBLE_LABEL, "S Key");
+    const ariaLabel = formatSingleKeySplitAriaLabel();
+    assert.equal(ariaLabel, "S Key, single-key split shortcut");
+    assert.ok(
+      ariaLabel.startsWith(SINGLE_KEY_SPLIT_VISIBLE_LABEL),
+      `Expected accessible name "${ariaLabel}" to start verbatim with "${SINGLE_KEY_SPLIT_VISIBLE_LABEL}"`,
+    );
+
+    const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const timelineSrc = fs.readFileSync(
+      path.join(srcRoot, "components", "studio", "TimelinePanel.tsx"),
+      "utf8",
+    );
+    assert.match(
+      timelineSrc,
+      /<SolarToggleButton[\s\S]*?onClick=\{onToggleSingleKeyShortcuts\}[\s\S]*?aria-label=\{formatSingleKeySplitAriaLabel\(\)\}[\s\S]*?<Keyboard\b[^>]*aria-hidden="true"[^>]*\/>[\s\S]*?<span[^>]*>\{SINGLE_KEY_SPLIT_VISIBLE_LABEL\}<\/span>[\s\S]*?<\/SolarToggleButton>/,
+    );
+    assert.doesNotMatch(timelineSrc, /⌘⇧S/);
   });
 });
 

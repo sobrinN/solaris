@@ -208,3 +208,9 @@ export function formatDiagnosticLogsAriaLabel(errorCount: number): string {
     ? "Diagnostic Logs, 1 error"
     : `Diagnostic Logs, ${count} errors`;
 }
+
+export const SINGLE_KEY_SPLIT_VISIBLE_LABEL = "S Key";
+
+export function formatSingleKeySplitAriaLabel(): string {
+  return `${SINGLE_KEY_SPLIT_VISIBLE_LABEL}, single-key split shortcut`;
+}
