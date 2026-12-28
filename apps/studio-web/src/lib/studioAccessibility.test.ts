@@ -2289,3 +2289,99 @@ describe("SolarInlineConfirm destructive error prevention (WCAG 2.2 SC 3.3.4 / G
   });
 });
 
+describe("fluid container-query controls and inline unit suffixes (WCAG 1.4.4, 1.4.12)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const readSrc = (...segments: string[]) =>
+    fs.readFileSync(path.join(srcRoot, ...segments), "utf8");
+
+  it("renders SolarNumericInput trailing suffix inside an inline flex shell without absolute overlay", () => {
+    const source = readSrc("components", "ui", "SolarNumericInput.tsx");
+    assert.match(source, /\bsolaris-focus-within\b/);
+    assert.match(source, /\bflex\b[\s\S]*?\bmin-w-0\b[\s\S]*?\bitems-center\b/);
+    assert.match(source, /\bshrink-0\b[\s\S]*?\{suffix\}/);
+    assert.doesNotMatch(
+      source,
+      /\babsolute\b[\s\S]*?\{suffix\}/,
+      "SolarNumericInput must not overlay the trailing suffix with absolute positioning",
+    );
+    assert.doesNotMatch(
+      source,
+      /\bpr-4\b/,
+      "SolarNumericInput should not rely on fixed pr-4 padding for an overlaid suffix",
+    );
+  });
+
+  it("wraps MediaBinPanel header and Route to bars with FluidBar and places media metadata below filename", () => {
+    const source = readSrc("components", "studio", "MediaBinPanel.tsx");
+    assert.match(source, /import\s*\{\s*FluidBar\s*\}\s*from\s*"\.\.\/ui\/FluidBar"/);
+    const fluidBarMatches = source.match(/<FluidBar\b/g) ?? [];
+    assert.ok(
+      fluidBarMatches.length >= 2,
+      `Expected MediaBinPanel to use FluidBar for both Project Media header and Route to bar, found ${fluidBarMatches.length}`,
+    );
+    const importButtonTag = extractJsxOpeningTags(source, ["button"]).find((tag) =>
+      tag.raw.includes("ref={importButtonRef}"),
+    );
+    assert.ok(importButtonTag, "Expected Import Media button with ref={importButtonRef}");
+    assert.match(
+      importButtonTag.raw,
+      /\bmin-h-7\b/,
+      "Expected Import Media button to use min-h-7 instead of fixed h-7",
+    );
+    assert.doesNotMatch(
+      importButtonTag.raw,
+      /(?<![-\w])h-7\b/,
+      "Import Media button must not use fixed h-7",
+    );
+
+    const removeIdx = source.indexOf("removeButtonRefs.current.set(media.id");
+    const dimsIdx = source.indexOf("{dims && <span>{dims}</span>}");
+    assert.ok(removeIdx > 0 && dimsIdx > removeIdx, "Expected media card metadata to render after the top filename/Remove row");
+  });
+
+  it("uses Tailwind @container responsive grids in InspectorPanel Clip tab Timing and Transform sections", () => {
+    const source = readSrc("components", "studio", "InspectorPanel.tsx");
+    assert.match(source, /\bgrid-cols-1\b[^"]*@\[18rem\]:grid-cols-3/);
+    assert.match(source, /\bgrid-cols-2\b[^"]*@\[17rem\]:grid-cols-4/);
+    assert.match(source, /\bgrid-cols-1\b[^"]*@\[16rem\]:grid-cols-2/);
+    assert.doesNotMatch(
+      source,
+      /className="grid grid-cols-3 gap-1\.5"/,
+      "Timing inputs must not use an unconditional grid-cols-3",
+    );
+    assert.doesNotMatch(
+      source,
+      /className="grid grid-cols-4 gap-1 pt-0\.5"/,
+      "Timing nudge buttons must not use an unconditional grid-cols-4",
+    );
+    assert.doesNotMatch(
+      source,
+      /className="grid grid-cols-2 gap-1\.5 text-2xs"/,
+      "Transform sliders must not use an unconditional grid-cols-2",
+    );
+  });
+
+  it("enables flex-wrap on SolarSection default header row", () => {
+    const source = readSrc("components", "ui", "SolarPane.tsx");
+    const sectionBlock = source.slice(source.indexOf("export function SolarSection"));
+    assert.match(
+      sectionBlock,
+      /const defaultHeaderClass\s*=\s*"[^"]*\bflex-wrap\b/,
+      "Expected SolarSection defaultHeaderClass to include flex-wrap",
+    );
+  });
+
+  it("uses scroll-safe min-h-full and my-auto centering on SwarmActivityPanel Director Prompt empty state", () => {
+    const source = readSrc("components", "studio", "SwarmActivityPanel.tsx");
+    const emptyPromptIdx = source.indexOf("Describe the video to direct the Solaris swarm");
+    assert.ok(emptyPromptIdx > 0, "Expected Director Prompt empty state copy in SwarmActivityPanel");
+    const emptyBlock = source.slice(Math.max(0, emptyPromptIdx - 650), emptyPromptIdx + 200);
+    assert.match(emptyBlock, /\bmin-h-full\b/);
+    assert.match(emptyBlock, /\bmy-auto\b/);
+    assert.doesNotMatch(
+      emptyBlock,
+      /\bh-full\b[^"]*\bjustify-center\b/,
+      "Director Prompt empty state must not use h-full justify-center inside the scroll container",
+    );
+  });
+});

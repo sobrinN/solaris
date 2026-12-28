@@ -39,35 +39,33 @@ export function SolarNumericInput({
   const hasSuffix =
     suffix !== undefined && suffix !== null && suffix !== false && suffix !== "";
 
-  const paddingClass =
-    density === "compact"
-      ? hasSuffix
-        ? "pl-1 pr-4"
-        : "px-1"
-      : hasSuffix
-        ? "pl-2 pr-4"
-        : "px-2";
-
   const borderClass = active
     ? "border-laranja-criacao/65 focus:border-laranja-criacao"
     : "border-border-control focus:border-laranja-criacao";
 
-  const inputEl = (
-    <input
-      ref={ref}
-      type="number"
-      {...rest}
-      className={`solaris-focus-ring tabular-nums w-full min-w-0 border text-areia transition-[border-color] disabled:opacity-45 motion-reduce:transition-none ${DENSITY_CLASSES[density]} ${paddingClass} ${borderClass} ${className}`.trim()}
-    />
-  );
-
   if (hasSuffix) {
+    const shellDensityClass =
+      density === "compact"
+        ? "solaris-target-24 min-h-6 rounded bg-carbono/90 px-1.5 py-0.5 text-3xs leading-tight"
+        : "rounded-lg bg-carbono px-2 py-1 text-caption";
+
+    const shellBorderClass = active
+      ? "border-laranja-criacao/65 focus-within:border-laranja-criacao"
+      : "border-border-control focus-within:border-laranja-criacao";
+
     return (
-      <div className={`relative ${wrapperClassName}`.trim()}>
-        {inputEl}
+      <div
+        className={`solaris-focus-within flex w-full min-w-0 items-center gap-1 border transition-[border-color] motion-reduce:transition-none ${shellDensityClass} ${shellBorderClass} ${rest.disabled ? "opacity-45" : ""} ${wrapperClassName}`.trim()}
+      >
+        <input
+          ref={ref}
+          type="number"
+          {...rest}
+          className={`tabular-nums w-full min-w-0 flex-1 border-0 bg-transparent p-0 text-areia outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none disabled:cursor-not-allowed ${density === "compact" ? "text-right" : ""} ${className}`.trim()}
+        />
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2 text-3xs text-text-muted"
+          className="shrink-0 select-none text-3xs text-text-muted"
         >
           {suffix}
         </span>
@@ -75,5 +73,14 @@ export function SolarNumericInput({
     );
   }
 
-  return inputEl;
+  const paddingClass = density === "compact" ? "px-1" : "px-2";
+
+  return (
+    <input
+      ref={ref}
+      type="number"
+      {...rest}
+      className={`solaris-focus-ring tabular-nums w-full min-w-0 border text-areia transition-[border-color] disabled:opacity-45 motion-reduce:transition-none ${DENSITY_CLASSES[density]} ${paddingClass} ${borderClass} ${className}`.trim()}
+    />
+  );
 }

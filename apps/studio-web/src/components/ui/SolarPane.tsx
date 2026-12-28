@@ -122,7 +122,7 @@ export function SolarSection({
   ...rest
 }: SolarSectionProps) {
   const defaultHeaderClass =
-    "flex items-center justify-between gap-2 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65";
+    "flex flex-wrap items-center justify-between gap-2 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65";
   const defaultTitleClass =
     "text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65";
 
