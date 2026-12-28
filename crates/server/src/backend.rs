@@ -2734,9 +2734,7 @@ mod tests {
     async fn audit_gfx_clip_via_chromium_10_clip_sequential_benchmark() {
         use crate::state::{AppState, ServerConfig};
         use solaris_agent_runtime::SolarisBackend;
-        use solaris_media_engine::{
-            CdpAuditSessionPoolConfig, MediaToolchain, audit_single_gfx_clip_via_chromium,
-        };
+        use solaris_media_engine::{CdpAuditSessionPoolConfig, MediaToolchain};
 
         let toolchain = MediaToolchain::from_env();
         if toolchain.chromium_path.is_none() {
@@ -2770,33 +2768,12 @@ mod tests {
             )
             .await
             .expect("create project");
-        let brand_tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
         let clips: Vec<solaris_core_ir::Clip> = (0..10)
             .map(|i| make_test_gfx_clip(&format!("bench-{i}"), &format!("BENCH CLIP {i}"), false))
             .collect();
 
-        // Before: 10 sequential unpooled cold Chromium launches.
-        let before_start = std::time::Instant::now();
-        let mut before_cold_launches = 0u64;
-        for clip in &clips {
-            let tc = toolchain.clone();
-            let proj = project.clone();
-            let tokens = brand_tokens.clone();
-            let clip_c = clip.clone();
-            let audit = tokio::task::spawn_blocking(move || {
-                audit_single_gfx_clip_via_chromium(&tc, &proj, &tokens, &[], &[], &clip_c, true)
-            })
-            .await
-            .expect("join")
-            .expect("unpooled audit ok")
-            .expect("unpooled audit Some");
-            assert_eq!(audit.clip_id, clip.id);
-            before_cold_launches += 1;
-        }
-        let before_elapsed = before_start.elapsed();
-
-        // After: 10 sequential pooled audit_gfx_clip_via_chromium calls.
-        let after_start = std::time::Instant::now();
+        // 10 sequential pooled audit_gfx_clip_via_chromium calls.
+        let pooled_start = std::time::Instant::now();
         for clip in &clips {
             let audit = state
                 .audit_gfx_clip_via_chromium(&project.id, clip)
@@ -2805,19 +2782,16 @@ mod tests {
                 .expect("pooled audit Some");
             assert_eq!(audit.clip_id, clip.id);
         }
-        let after_elapsed = after_start.elapsed();
+        let pooled_elapsed = pooled_start.elapsed();
 
         let stats = state.inner.cdp_audit_pool.stats();
         eprintln!(
-            "10-clip sequential CDP preflight benchmark: before(unpooled)={:.1}ms (cold_launches={}) vs after(pooled)={:.1}ms (cold_launches={}, warm_reuses={})",
-            before_elapsed.as_secs_f64() * 1000.0,
-            before_cold_launches,
-            after_elapsed.as_secs_f64() * 1000.0,
+            "10-clip sequential CDP preflight benchmark: pooled={:.1}ms (cold_launches={}, warm_reuses={})",
+            pooled_elapsed.as_secs_f64() * 1000.0,
             stats.cold_launches,
             stats.warm_reuses,
         );
 
-        assert_eq!(before_cold_launches, 10);
         assert_eq!(stats.cold_launches, 1);
         assert_eq!(stats.warm_reuses, 9);
 
@@ -3097,8 +3071,6 @@ mod tests {
         use solaris_agent_runtime::SolarisBackend;
         use solaris_media_engine::{
             CdpAuditSessionPoolConfig, MediaToolchain, audit_project_gfx_via_chromium,
-            render_batch_frame_overlays_via_chromium,
-            render_project_overlays_via_chromium_with_progress,
         };
 
         let toolchain = MediaToolchain::from_env();
@@ -3129,32 +3101,7 @@ mod tests {
         let brand_tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
         let preview_ts = vec![1.0, 4.0];
 
-        // --- Baseline (unpooled standalone) ---
-        let prev_before_start = std::time::Instant::now();
-        for pass in 0..3 {
-            let tc = toolchain.clone();
-            let proj = project.clone();
-            let tokens = brand_tokens.clone();
-            let ts = preview_ts.clone();
-            let out_dir = dir.join(format!("base_prev_{pass}"));
-            let res = tokio::task::spawn_blocking(move || {
-                render_batch_frame_overlays_via_chromium(
-                    &tc,
-                    &proj,
-                    &ts,
-                    &tokens,
-                    &[],
-                    &[],
-                    &out_dir,
-                )
-            })
-            .await
-            .expect("join")
-            .expect("baseline preview");
-            assert_eq!(res.len(), 2);
-        }
-        let prev_before_ms = prev_before_start.elapsed().as_secs_f64() * 1000.0;
-
+        // --- Live standalone QA baseline (`audit_project_gfx_via_chromium`) ---
         let qa_before_start = std::time::Instant::now();
         for _ in 0..4 {
             let tc = toolchain.clone();
@@ -3170,31 +3117,7 @@ mod tests {
         }
         let qa_before_ms = qa_before_start.elapsed().as_secs_f64() * 1000.0;
 
-        let exp_before_start = std::time::Instant::now();
-        for run in 0..2 {
-            let tc = toolchain.clone();
-            let proj = project.clone();
-            let tokens = brand_tokens.clone();
-            let out_dir = dir.join(format!("base_exp_{run}"));
-            let specs = tokio::task::spawn_blocking(move || {
-                render_project_overlays_via_chromium_with_progress(
-                    &tc,
-                    &proj,
-                    &tokens,
-                    &[],
-                    &[],
-                    &out_dir,
-                    |_| {},
-                )
-            })
-            .await
-            .expect("join")
-            .expect("baseline export");
-            assert_eq!(specs.len(), 3);
-        }
-        let exp_before_ms = exp_before_start.elapsed().as_secs_f64() * 1000.0;
-
-        // --- Post-fix (unified shared pool) ---
+        // --- Unified shared pool across preview, QA, and export ---
         let prev_after_start = std::time::Instant::now();
         for pass in 0..3 {
             let out_dir = dir.join(format!("pool_prev_{pass}"));
@@ -3252,8 +3175,7 @@ mod tests {
         let stats_final = state.inner.cdp_audit_pool.stats();
 
         eprintln!(
-            "Unified CDP Pool Benchmark (max_sessions=2):\n  3-pass preview: before={prev_before_ms:.1}ms vs after={prev_after_ms:.1}ms (stats={stats_after_prev:?})\n  4-pass QA DOM:  before={qa_before_ms:.1}ms vs after={qa_after_ms:.1}ms (stats={stats_after_qa:?})\n  2-run export:   before={exp_before_ms:.1}ms vs after={exp_after_ms:.1}ms (stats={stats_final:?})\n  Total:          before={:.1}ms vs after={:.1}ms",
-            prev_before_ms + qa_before_ms + exp_before_ms,
+            "Unified CDP Pool Benchmark (max_sessions=2):\n  3-pass preview: pooled={prev_after_ms:.1}ms (stats={stats_after_prev:?})\n  4-pass QA DOM:  standalone={qa_before_ms:.1}ms vs pooled={qa_after_ms:.1}ms (stats={stats_after_qa:?})\n  2-run export:   pooled={exp_after_ms:.1}ms (stats={stats_final:?})\n  Total pooled:   {:.1}ms",
             prev_after_ms + qa_after_ms + exp_after_ms,
         );
 
