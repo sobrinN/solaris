@@ -154,6 +154,7 @@ function runTrimRightBenchmark(mode: "baseline" | "optimized") {
       curSourceIn: targetClip.source_in_sec,
       groupDeltaSec: 0,
       groupMoved: false,
+      active: true,
     };
 
     for (let moveIdx = 1; moveIdx <= POINTER_MOVES_PER_SEC; moveIdx++) {
@@ -223,6 +224,7 @@ function runTrimRightBenchmark(mode: "baseline" | "optimized") {
     curSourceIn: targetClip.source_in_sec,
     groupDeltaSec: 0,
     groupMoved: false,
+    active: false,
   });
   // Exclude initial pointerdown commit so move commits are compared apples-to-apples
   previewCommits = 0;

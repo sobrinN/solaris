@@ -77,10 +77,12 @@ import {
   computeClipMaxDurationSec,
   createClipDragController,
   createMarqueeController,
+  createPlayheadScrubController,
   type ClipDragController,
   type ClipDragPreview,
   type MarqueeController,
   type MarqueeDraft,
+  type PlayheadScrubController,
 } from "../../lib/timelinePointer";
 import { buildWaveformPath, sliceWaveformPeaks } from "../../lib/timelineWaveform";
 import {
@@ -501,10 +503,22 @@ export const TimelinePanel = memo(function TimelinePanel({
   const [emptyDropHover, setEmptyDropHover] = useState(false);
   const [showAllTracks, setShowAllTracks] = useState(true);
   const [draggingPayload, setDraggingPayload] = useState<"media" | null>(null);
+  const playheadPointerRef = useRef<{ element: HTMLElement; pointerId: number } | null>(null);
+  const clipDragPointerRef = useRef<{ element: HTMLElement; pointerId: number } | null>(null);
+  const suppressNextClipClickRef = useRef(false);
   const dragControllerRef = useRef<ClipDragController | null>(null);
   if (dragControllerRef.current === null) {
     dragControllerRef.current = createClipDragController({
       onPreviewChange: setDragPreview,
+    });
+  }
+
+  const playheadScrubControllerRef = useRef<PlayheadScrubController | null>(null);
+  if (playheadScrubControllerRef.current === null) {
+    playheadScrubControllerRef.current = createPlayheadScrubController({
+      onPreviewTime: (sec) => {
+        applyPlayheadTransformRef.current(sec);
+      },
     });
   }
 
@@ -544,8 +558,51 @@ export const TimelinePanel = memo(function TimelinePanel({
   useEffect(() => {
     return () => {
       dragControllerRef.current?.dispose();
+      playheadScrubControllerRef.current?.dispose();
       marqueeControllerRef.current?.dispose();
     };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+
+      const scrubController = playheadScrubControllerRef.current;
+      if (scrubController?.isActive()) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const activePointer = playheadPointerRef.current;
+        playheadPointerRef.current = null;
+        if (activePointer?.element.hasPointerCapture(activePointer.pointerId)) {
+          activePointer.element.releasePointerCapture(activePointer.pointerId);
+        }
+        const initialTime = scrubController.cancel();
+        if (initialTime !== null) {
+          applyPlayheadTransformRef.current(initialTime);
+        }
+        return;
+      }
+
+      const dragController = dragControllerRef.current;
+      const activeDrag = dragController?.getCurrent();
+      if (dragController && activeDrag) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const activePointer = clipDragPointerRef.current;
+        clipDragPointerRef.current = null;
+        if (activePointer?.element.hasPointerCapture(activePointer.pointerId)) {
+          activePointer.element.releasePointerCapture(activePointer.pointerId);
+        }
+        if (activeDrag.mode === "move" || activeDrag.mode === "group-move") {
+          suppressNextClipClickRef.current = true;
+        }
+        dragController.cancel();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
   const panTimeline = (direction: -1 | 1) => {
@@ -689,8 +746,10 @@ export const TimelinePanel = memo(function TimelinePanel({
     applyPlayheadTransform(cur);
     syncPlayheadAria(cur, true);
     return playheadStore.subscribe((sec) => {
-      applyPlayheadTransform(sec);
-      syncPlayheadAria(sec, false);
+      if (!playheadScrubControllerRef.current?.isScrubbing()) {
+        applyPlayheadTransform(sec);
+        syncPlayheadAria(sec, false);
+      }
     });
   }, [playheadStore, applyPlayheadTransform, syncPlayheadAria]);
 
@@ -748,6 +807,74 @@ export const TimelinePanel = memo(function TimelinePanel({
     syncPlayheadAriaRef.current(nextSec, true);
   }, []);
 
+  const beginPlayheadScrub = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      const controller = playheadScrubControllerRef.current;
+      if (!controller) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const started = controller.begin(
+        rect,
+        playheadStore.getTime(),
+        e.clientX,
+        e.clientY,
+        latestStateRef.current.timelineSpan,
+      );
+      if (!started) return;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      playheadPointerRef.current = {
+        element: e.currentTarget,
+        pointerId: e.pointerId,
+      };
+    },
+    [playheadStore],
+  );
+
+  const updatePlayheadScrub = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const controller = playheadScrubControllerRef.current;
+      if (!controller || !controller.isActive()) return;
+      controller.move(e.clientX, e.clientY);
+    },
+    [],
+  );
+
+  const finishPlayheadScrub = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const controller = playheadScrubControllerRef.current;
+      if (!controller || !controller.isActive()) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      playheadPointerRef.current = null;
+      const result = controller.finish(e.clientX, e.clientY);
+      if (!result) return;
+      if (result.committed) {
+        latestStateRef.current.onSeek(result.finalTimeSec);
+        syncPlayheadAriaRef.current(result.finalTimeSec, true);
+      } else {
+        applyPlayheadTransformRef.current(result.initialTimeSec);
+      }
+    },
+    [],
+  );
+
+  const cancelPlayheadScrub = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const controller = playheadScrubControllerRef.current;
+      if (!controller || !controller.isActive()) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      playheadPointerRef.current = null;
+      const initialTime = controller.cancel();
+      if (initialTime !== null) {
+        applyPlayheadTransformRef.current(initialTime);
+      }
+    },
+    [],
+  );
+
   const resetZoomFit = () => {
     const removedControl =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -764,6 +891,10 @@ export const TimelinePanel = memo(function TimelinePanel({
   const handleClipClick = useCallback(
     (e: React.MouseEvent | React.KeyboardEvent, clipId: string) => {
       e.stopPropagation();
+      if (e.type === "click" && suppressNextClipClickRef.current) {
+        suppressNextClipClickRef.current = false;
+        return;
+      }
       const {
         selectedClipIds: curSelectedIds,
         selectionAnchorId: curAnchorId,
@@ -868,6 +999,7 @@ export const TimelinePanel = memo(function TimelinePanel({
       clip: Clip,
       mode: "move" | "trim-left" | "trim-right",
     ) => {
+      suppressNextClipClickRef.current = false;
       if (e.button !== 0) return;
       const {
         multiSelectMode: curMultiSelectMode,
@@ -877,7 +1009,6 @@ export const TimelinePanel = memo(function TimelinePanel({
         selectedClipIds: curSelectedIds,
         unlockedSelectedClips: curUnlockedSelected,
         mediaById: curMediaById,
-        onSelectionChange: emitSelection,
       } = latestStateRef.current;
       // Let modifier clicks or multi-select mode select without starting a drag
       if (mode === "move" && (curMultiSelectMode || e.metaKey || e.ctrlKey || e.shiftKey)) {
@@ -900,7 +1031,9 @@ export const TimelinePanel = memo(function TimelinePanel({
       const laneWidth = laneEl?.getBoundingClientRect().width ?? 0;
       if (laneWidth <= 0) return;
 
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      const targetEl = e.currentTarget as HTMLElement;
+      targetEl.setPointerCapture(e.pointerId);
+      clipDragPointerRef.current = { element: targetEl, pointerId: e.pointerId };
       const state: ClipDragPreview = {
         trackId: track.id,
         clipId: clip.id,
@@ -916,11 +1049,9 @@ export const TimelinePanel = memo(function TimelinePanel({
         curSourceIn: clip.source_in_sec,
         groupDeltaSec: 0,
         groupMoved: false,
+        active: false,
       };
       dragControllerRef.current?.begin(state);
-      if (!isGroupMove) {
-        emitSelection([clip.id], clip.id);
-      }
     },
     [],
   );
@@ -945,14 +1076,37 @@ export const TimelinePanel = memo(function TimelinePanel({
     const controller = dragControllerRef.current;
     if (!controller || !controller.getCurrent()) return;
     e.stopPropagation();
-    if ((e.currentTarget as HTMLElement).hasPointerCapture(e.pointerId)) {
-      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    const targetEl = e.currentTarget as HTMLElement;
+    if (targetEl.hasPointerCapture(e.pointerId)) {
+      targetEl.releasePointerCapture(e.pointerId);
     }
+    clipDragPointerRef.current = null;
     const st = controller.finish();
     if (!st) return;
 
-    const { onGroupMove: emitGroupMove, onTrimOrMoveClip: emitTrimOrMove } =
-      latestStateRef.current;
+    if (!st.active) {
+      // Tap did not exceed drag threshold: let click select only if released within bounds.
+      const rect = targetEl.getBoundingClientRect();
+      const releasedInside =
+        e.clientX >= rect.left &&
+        e.clientX <= rect.right &&
+        e.clientY >= rect.top &&
+        e.clientY <= rect.bottom;
+      if (!releasedInside && (st.mode === "move" || st.mode === "group-move")) {
+        suppressNextClipClickRef.current = true;
+      }
+      return;
+    }
+
+    if (st.mode === "move" || st.mode === "group-move") {
+      suppressNextClipClickRef.current = true;
+    }
+
+    const {
+      onGroupMove: emitGroupMove,
+      onTrimOrMoveClip: emitTrimOrMove,
+      onSelectionChange: emitSelection,
+    } = latestStateRef.current;
 
     if (st.mode === "group-move") {
       if (Math.abs(st.groupDeltaSec) > 0.01 && emitGroupMove) {
@@ -960,6 +1114,8 @@ export const TimelinePanel = memo(function TimelinePanel({
       }
       return;
     }
+
+    emitSelection([st.clipId], st.clipId);
 
     const changed =
       Math.abs(st.curStart - st.origStart) > 0.01 ||
@@ -976,10 +1132,16 @@ export const TimelinePanel = memo(function TimelinePanel({
 
   const cancelClipDrag = useCallback((e: React.PointerEvent) => {
     const controller = dragControllerRef.current;
-    if (!controller || !controller.getCurrent()) return;
+    const activeDrag = controller?.getCurrent();
+    if (!controller || !activeDrag) return;
     e.stopPropagation();
-    if ((e.currentTarget as HTMLElement).hasPointerCapture(e.pointerId)) {
-      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    const targetEl = e.currentTarget as HTMLElement;
+    if (targetEl.hasPointerCapture(e.pointerId)) {
+      targetEl.releasePointerCapture(e.pointerId);
+    }
+    clipDragPointerRef.current = null;
+    if (activeDrag.mode === "move" || activeDrag.mode === "group-move") {
+      suppressNextClipClickRef.current = true;
     }
     controller.cancel();
   }, []);
@@ -1421,16 +1583,10 @@ export const TimelinePanel = memo(function TimelinePanel({
             aria-valuenow={Number(playheadStore.getTime().toFixed(2))}
             aria-valuetext={`${formatTimecode(playheadStore.getTime(), safeFps)} of ${formatTimecode(timelineSpan, safeFps)}`}
             style={zoom > 1 ? { minWidth: `${Math.round(zoom * 100)}%` } : undefined}
-            onPointerDown={(e) => {
-              if (e.button !== 0) return;
-              e.currentTarget.setPointerCapture(e.pointerId);
-              seekFromPointer(e.currentTarget, e.clientX);
-            }}
-            onPointerMove={(e) => {
-              if (e.buttons === 1) {
-                seekFromPointer(e.currentTarget, e.clientX);
-              }
-            }}
+            onPointerDown={beginPlayheadScrub}
+            onPointerMove={updatePlayheadScrub}
+            onPointerUp={finishPlayheadScrub}
+            onPointerCancel={cancelPlayheadScrub}
             onFocus={() => {
               isSliderFocusedRef.current = true;
               syncPlayheadAria(playheadStore.getTime(), true);
