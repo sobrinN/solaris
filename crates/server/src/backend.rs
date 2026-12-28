@@ -386,26 +386,7 @@ impl SolarisBackend for AppState {
         let pid = project_id.to_string();
         let mid = media_id.to_string();
         Box::pin(async move {
-            validate_safe_id(&pid).map_err(|(_, msg)| AgentError::ToolError(msg))?;
-            validate_safe_id(&mid).map_err(|(_, msg)| AgentError::ToolError(msg))?;
-            let asset_path = {
-                let guard = self.inner.projects.read().await;
-                let engine = guard
-                    .get(&pid)
-                    .ok_or_else(|| AgentError::ToolError(format!("project '{pid}' not found")))?;
-                let asset = engine
-                    .project()
-                    .media_pool
-                    .iter()
-                    .find(|m| m.id == mid)
-                    .ok_or_else(|| AgentError::ToolError(format!("media '{mid}' not found")))?;
-                asset.path.clone()
-            };
-
-            let safe_path = self
-                .resolve_readable_path_async(asset_path)
-                .await
-                .map_err(|e| AgentError::ToolError(e.to_string()))?;
+            let safe_path = resolve_required_project_media_path(self, &pid, &mid).await?;
 
             let work_dir = self.inner.workspace_dir.join("tmp_stt").join(&pid);
             let whisper_model = match self.discover_whisper_model_cached(false).await {
@@ -561,25 +542,7 @@ impl SolarisBackend for AppState {
         let pid = project_id.to_string();
         let mid = media_id.to_string();
         Box::pin(async move {
-            validate_safe_id(&pid).map_err(|(_, msg)| AgentError::ToolError(msg))?;
-            validate_safe_id(&mid).map_err(|(_, msg)| AgentError::ToolError(msg))?;
-            let asset_path = {
-                let guard = self.inner.projects.read().await;
-                let engine = guard
-                    .get(&pid)
-                    .ok_or_else(|| AgentError::ToolError(format!("project '{pid}' not found")))?;
-                let asset = engine
-                    .project()
-                    .media_pool
-                    .iter()
-                    .find(|m| m.id == mid)
-                    .ok_or_else(|| AgentError::ToolError(format!("media '{mid}' not found")))?;
-                asset.path.clone()
-            };
-            let safe_path = self
-                .resolve_readable_path_async(asset_path)
-                .await
-                .map_err(|e| AgentError::ToolError(e.to_string()))?;
+            let safe_path = resolve_required_project_media_path(self, &pid, &mid).await?;
             let out_dir = self
                 .inner
                 .workspace_dir
@@ -1062,28 +1025,29 @@ impl SolarisBackend for AppState {
         let pid = project_id.to_string();
         let mid = media_id.to_string();
         Box::pin(async move {
-            let asset_path = {
-                let guard = self.inner.projects.read().await;
-                let Some(engine) = guard.get(&pid) else {
-                    return Ok(None);
-                };
-                let Some(asset) = engine
-                    .project()
-                    .media_pool
-                    .iter()
-                    .find(|m| m.id == mid && m.kind == MediaKind::Document)
-                else {
-                    return Ok(None);
-                };
-                asset.path.clone()
+            let safe_path = match resolve_project_media_path(
+                self,
+                &pid,
+                &mid,
+                MediaPathLookupOptions {
+                    allowed_kinds: Some(&[MediaKind::Document]),
+                    validate_ids: false,
+                    reject_blank_path: true,
+                },
+            )
+            .await
+            {
+                Ok(path) => path,
+                Err(
+                    MediaPathLookupError::ProjectNotFound
+                    | MediaPathLookupError::MediaNotFound
+                    | MediaPathLookupError::BlankPath,
+                ) => return Ok(None),
+                Err(
+                    MediaPathLookupError::InvalidId(msg)
+                    | MediaPathLookupError::UnreadablePath(msg),
+                ) => return Err(AgentError::ToolError(msg)),
             };
-            if asset_path.trim().is_empty() {
-                return Ok(None);
-            }
-            let safe_path = self
-                .resolve_readable_path_async(asset_path)
-                .await
-                .map_err(|e| AgentError::ToolError(e.to_string()))?;
             let capped_chars = max_chars.clamp(64, 16_000);
             let excerpt = tokio::task::spawn_blocking(move || {
                 extract_document_text(&safe_path, capped_chars)
@@ -1106,27 +1070,19 @@ impl SolarisBackend for AppState {
             if !self.inner.capabilities.ffmpeg_available {
                 return Ok(None);
             }
-            let asset_path = {
-                let guard = self.inner.projects.read().await;
-                let Some(engine) = guard.get(&pid) else {
-                    return Ok(None);
-                };
-                let Some(asset) = engine
-                    .project()
-                    .media_pool
-                    .iter()
-                    .find(|m| m.id == mid && m.kind == MediaKind::Video)
-                else {
-                    return Ok(None);
-                };
-                asset.path.clone()
-            };
-            if asset_path.trim().is_empty() {
+            let Ok(safe_path) = resolve_project_media_path(
+                self,
+                &pid,
+                &mid,
+                MediaPathLookupOptions {
+                    allowed_kinds: Some(&[MediaKind::Video]),
+                    validate_ids: false,
+                    reject_blank_path: true,
+                },
+            )
+            .await
+            else {
                 return Ok(None);
-            }
-            let safe_path = match self.resolve_readable_path_async(asset_path).await {
-                Ok(p) => p,
-                Err(_) => return Ok(None),
             };
             let out_mp4 = self
                 .inner
@@ -1162,27 +1118,19 @@ impl SolarisBackend for AppState {
         let pid = project_id.to_string();
         let mid = media_id.to_string();
         Box::pin(async move {
-            let asset_path = {
-                let guard = self.inner.projects.read().await;
-                let Some(engine) = guard.get(&pid) else {
-                    return Ok(None);
-                };
-                let Some(asset) = engine
-                    .project()
-                    .media_pool
-                    .iter()
-                    .find(|m| m.id == mid && m.kind == MediaKind::Image)
-                else {
-                    return Ok(None);
-                };
-                asset.path.clone()
-            };
-            if asset_path.trim().is_empty() {
+            let Ok(safe_path) = resolve_project_media_path(
+                self,
+                &pid,
+                &mid,
+                MediaPathLookupOptions {
+                    allowed_kinds: Some(&[MediaKind::Image]),
+                    validate_ids: false,
+                    reject_blank_path: true,
+                },
+            )
+            .await
+            else {
                 return Ok(None);
-            }
-            let safe_path = match self.resolve_readable_path_async(asset_path).await {
-                Ok(p) => p,
-                Err(_) => return Ok(None),
             };
             let ext = safe_path
                 .extension()
@@ -1271,25 +1219,19 @@ impl SolarisBackend for AppState {
             let Some(ffmpeg) = self.inner.toolchain.ffmpeg_path.clone() else {
                 return Ok(None);
             };
-            let asset_path =
-                {
-                    let guard = self.inner.projects.read().await;
-                    let Some(engine) = guard.get(&pid) else {
-                        return Ok(None);
-                    };
-                    let Some(asset) = engine.project().media_pool.iter().find(|m| {
-                        m.id == mid && matches!(m.kind, MediaKind::Audio | MediaKind::Video)
-                    }) else {
-                        return Ok(None);
-                    };
-                    asset.path.clone()
-                };
-            if asset_path.trim().is_empty() {
+            let Ok(safe_path) = resolve_project_media_path(
+                self,
+                &pid,
+                &mid,
+                MediaPathLookupOptions {
+                    allowed_kinds: Some(&[MediaKind::Audio, MediaKind::Video]),
+                    validate_ids: false,
+                    reject_blank_path: true,
+                },
+            )
+            .await
+            else {
                 return Ok(None);
-            }
-            let safe_path = match self.resolve_readable_path_async(asset_path).await {
-                Ok(p) => p,
-                Err(_) => return Ok(None),
             };
             let dur = if max_sec.is_finite() && max_sec > 0.0 {
                 max_sec.clamp(1.0, 60.0)
@@ -1708,6 +1650,93 @@ fn missing_overlay_frame_error(
         )
     };
     AgentError::ToolError(detail)
+}
+
+struct MediaPathLookupOptions<'a> {
+    allowed_kinds: Option<&'a [MediaKind]>,
+    validate_ids: bool,
+    reject_blank_path: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MediaPathLookupError {
+    InvalidId(String),
+    ProjectNotFound,
+    MediaNotFound,
+    BlankPath,
+    UnreadablePath(String),
+}
+
+async fn resolve_project_media_path(
+    state: &AppState,
+    project_id: &str,
+    media_id: &str,
+    options: MediaPathLookupOptions<'_>,
+) -> Result<PathBuf, MediaPathLookupError> {
+    if options.validate_ids {
+        validate_safe_id(project_id).map_err(|(_, msg)| MediaPathLookupError::InvalidId(msg))?;
+        validate_safe_id(media_id).map_err(|(_, msg)| MediaPathLookupError::InvalidId(msg))?;
+    }
+
+    let asset_path = {
+        let guard = state.inner.projects.read().await;
+        let engine = guard
+            .get(project_id)
+            .ok_or(MediaPathLookupError::ProjectNotFound)?;
+        let asset = engine
+            .project()
+            .media_pool
+            .iter()
+            .find(|m| {
+                m.id == media_id
+                    && options
+                        .allowed_kinds
+                        .is_none_or(|kinds| kinds.contains(&m.kind))
+            })
+            .ok_or(MediaPathLookupError::MediaNotFound)?;
+        asset.path.clone()
+    };
+
+    if options.reject_blank_path && asset_path.trim().is_empty() {
+        return Err(MediaPathLookupError::BlankPath);
+    }
+
+    state
+        .resolve_readable_path_async(asset_path)
+        .await
+        .map_err(|e| MediaPathLookupError::UnreadablePath(e.to_string()))
+}
+
+async fn resolve_required_project_media_path(
+    state: &AppState,
+    project_id: &str,
+    media_id: &str,
+) -> Result<PathBuf, AgentError> {
+    resolve_project_media_path(
+        state,
+        project_id,
+        media_id,
+        MediaPathLookupOptions {
+            allowed_kinds: None,
+            validate_ids: true,
+            reject_blank_path: false,
+        },
+    )
+    .await
+    .map_err(|err| match err {
+        MediaPathLookupError::InvalidId(msg) | MediaPathLookupError::UnreadablePath(msg) => {
+            AgentError::ToolError(msg)
+        }
+        MediaPathLookupError::ProjectNotFound => {
+            AgentError::ToolError(format!("project '{project_id}' not found"))
+        }
+        MediaPathLookupError::MediaNotFound => {
+            AgentError::ToolError(format!("media '{media_id}' not found"))
+        }
+        MediaPathLookupError::BlankPath => {
+            AgentError::ToolError(format!("media '{media_id}' path is empty"))
+        }
+    })
 }
 
 async fn resolve_cached_readable_path(
@@ -3266,5 +3295,520 @@ mod tests {
         state.cancel_all_active_jobs().await;
         assert_eq!(state.inner.cdp_audit_pool.stats().idle_sessions, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_project_media_path_handles_validation_filters_blank_and_unreadable_paths() {
+        use super::{
+            MediaPathLookupError, MediaPathLookupOptions, TempDirGuard, resolve_project_media_path,
+        };
+        use crate::state::{AppState, ServerConfig};
+        use solaris_agent_runtime::SolarisBackend;
+        use solaris_core_ir::{CommandMeta, TimelineCommand};
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("solaris_media_helper_{}", Uuid::new_v4()));
+        let _guard = TempDirGuard(dir.clone());
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let project = state
+            .create_project(
+                "media_helper".into(),
+                Some(AspectPreset::Vertical9x16),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("create project");
+        let pid = project.id.clone();
+
+        let upload_dir = dir.join("uploads").join(&pid);
+        std::fs::create_dir_all(&upload_dir).expect("create upload dir");
+        let doc_file = upload_dir.join("notes.txt");
+        std::fs::write(&doc_file, "hello solaris document excerpt").expect("write doc");
+        let canonical_doc = std::fs::canonicalize(&doc_file).expect("canonicalize doc");
+
+        let assets = vec![
+            MediaAsset {
+                id: "m_doc".into(),
+                name: "notes.txt".into(),
+                kind: MediaKind::Document,
+                role_hint: "document".into(),
+                path: doc_file.to_string_lossy().to_string(),
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+            MediaAsset {
+                id: "m_blank".into(),
+                name: "blank.txt".into(),
+                kind: MediaKind::Document,
+                role_hint: "document".into(),
+                path: "   ".into(),
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+            MediaAsset {
+                id: "m_unreadable".into(),
+                name: "missing.txt".into(),
+                kind: MediaKind::Document,
+                role_hint: "document".into(),
+                path: upload_dir
+                    .join("does_not_exist.txt")
+                    .to_string_lossy()
+                    .to_string(),
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+        ];
+
+        {
+            let mut guard = state.inner.projects.write().await;
+            let engine = guard.get_mut(&pid).expect("project exists");
+            for asset in assets {
+                engine
+                    .apply(TimelineCommand::AddMedia { asset }, CommandMeta::default())
+                    .expect("add media");
+            }
+        }
+
+        // Valid resolution with and without kind filter
+        let resolved = resolve_project_media_path(
+            &state,
+            &pid,
+            "m_doc",
+            MediaPathLookupOptions {
+                allowed_kinds: Some(&[MediaKind::Document]),
+                validate_ids: true,
+                reject_blank_path: true,
+            },
+        )
+        .await
+        .expect("resolve valid document");
+        assert_eq!(resolved, canonical_doc);
+
+        let resolved_any_kind = resolve_project_media_path(
+            &state,
+            &pid,
+            "m_doc",
+            MediaPathLookupOptions {
+                allowed_kinds: None,
+                validate_ids: true,
+                reject_blank_path: false,
+            },
+        )
+        .await
+        .expect("resolve valid media without kind filter");
+        assert_eq!(resolved_any_kind, canonical_doc);
+
+        // Invalid project ID and media ID when validate_ids is true
+        assert!(matches!(
+            resolve_project_media_path(
+                &state,
+                "../bad-pid",
+                "m_doc",
+                MediaPathLookupOptions {
+                    allowed_kinds: None,
+                    validate_ids: true,
+                    reject_blank_path: false,
+                },
+            )
+            .await,
+            Err(MediaPathLookupError::InvalidId(_))
+        ));
+        assert!(matches!(
+            resolve_project_media_path(
+                &state,
+                &pid,
+                "../bad-mid",
+                MediaPathLookupOptions {
+                    allowed_kinds: None,
+                    validate_ids: true,
+                    reject_blank_path: false,
+                },
+            )
+            .await,
+            Err(MediaPathLookupError::InvalidId(_))
+        ));
+
+        // Missing project
+        assert_eq!(
+            resolve_project_media_path(
+                &state,
+                "missing_project",
+                "m_doc",
+                MediaPathLookupOptions {
+                    allowed_kinds: None,
+                    validate_ids: true,
+                    reject_blank_path: true,
+                },
+            )
+            .await,
+            Err(MediaPathLookupError::ProjectNotFound)
+        );
+
+        // Missing media and MediaKind mismatch
+        assert_eq!(
+            resolve_project_media_path(
+                &state,
+                &pid,
+                "missing_media",
+                MediaPathLookupOptions {
+                    allowed_kinds: None,
+                    validate_ids: false,
+                    reject_blank_path: true,
+                },
+            )
+            .await,
+            Err(MediaPathLookupError::MediaNotFound)
+        );
+        assert_eq!(
+            resolve_project_media_path(
+                &state,
+                &pid,
+                "m_doc",
+                MediaPathLookupOptions {
+                    allowed_kinds: Some(&[MediaKind::Image]),
+                    validate_ids: false,
+                    reject_blank_path: true,
+                },
+            )
+            .await,
+            Err(MediaPathLookupError::MediaNotFound)
+        );
+
+        // Blank path: BlankPath when reject_blank_path=true, UnreadablePath when false
+        assert_eq!(
+            resolve_project_media_path(
+                &state,
+                &pid,
+                "m_blank",
+                MediaPathLookupOptions {
+                    allowed_kinds: Some(&[MediaKind::Document]),
+                    validate_ids: false,
+                    reject_blank_path: true,
+                },
+            )
+            .await,
+            Err(MediaPathLookupError::BlankPath)
+        );
+        assert!(matches!(
+            resolve_project_media_path(
+                &state,
+                &pid,
+                "m_blank",
+                MediaPathLookupOptions {
+                    allowed_kinds: None,
+                    validate_ids: true,
+                    reject_blank_path: false,
+                },
+            )
+            .await,
+            Err(MediaPathLookupError::UnreadablePath(_))
+        ));
+
+        // Unreadable path
+        assert!(matches!(
+            resolve_project_media_path(
+                &state,
+                &pid,
+                "m_unreadable",
+                MediaPathLookupOptions {
+                    allowed_kinds: Some(&[MediaKind::Document]),
+                    validate_ids: false,
+                    reject_blank_path: true,
+                },
+            )
+            .await,
+            Err(MediaPathLookupError::UnreadablePath(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn backend_media_path_caller_contracts_are_preserved() {
+        use super::TempDirGuard;
+        use crate::state::{AppState, ServerConfig};
+        use solaris_agent_runtime::{AgentError, SolarisBackend};
+        use solaris_core_ir::{CommandMeta, TimelineCommand};
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("solaris_media_contracts_{}", Uuid::new_v4()));
+        let _guard = TempDirGuard(dir.clone());
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let project = state
+            .create_project(
+                "media_contracts".into(),
+                Some(AspectPreset::Vertical9x16),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("create project");
+        let pid = project.id.clone();
+
+        let upload_dir = dir.join("uploads").join(&pid);
+        std::fs::create_dir_all(&upload_dir).expect("create upload dir");
+
+        let doc_file = upload_dir.join("brief.txt");
+        std::fs::write(&doc_file, "Solaris brief content for excerpt testing.").expect("write doc");
+
+        let img_file = upload_dir.join("frame.png");
+        std::fs::write(&img_file, b"\x89PNG\r\n\x1a\nfake-png-bytes").expect("write png");
+
+        let missing_path = upload_dir
+            .join("missing_asset.bin")
+            .to_string_lossy()
+            .to_string();
+
+        let assets = vec![
+            MediaAsset {
+                id: "m_doc_ok".into(),
+                name: "brief.txt".into(),
+                kind: MediaKind::Document,
+                role_hint: "document".into(),
+                path: doc_file.to_string_lossy().to_string(),
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+            MediaAsset {
+                id: "m_doc_blank".into(),
+                name: "blank.txt".into(),
+                kind: MediaKind::Document,
+                role_hint: "document".into(),
+                path: "  ".into(),
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+            MediaAsset {
+                id: "m_doc_missing".into(),
+                name: "missing.txt".into(),
+                kind: MediaKind::Document,
+                role_hint: "document".into(),
+                path: missing_path.clone(),
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+            MediaAsset {
+                id: "m_img_ok".into(),
+                name: "frame.png".into(),
+                kind: MediaKind::Image,
+                role_hint: "image".into(),
+                path: img_file.to_string_lossy().to_string(),
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+            MediaAsset {
+                id: "m_img_blank".into(),
+                name: "blank.png".into(),
+                kind: MediaKind::Image,
+                role_hint: "image".into(),
+                path: "".into(),
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+            MediaAsset {
+                id: "m_img_missing".into(),
+                name: "missing.png".into(),
+                kind: MediaKind::Image,
+                role_hint: "image".into(),
+                path: missing_path.clone(),
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+            MediaAsset {
+                id: "m_vid_missing".into(),
+                name: "missing.mp4".into(),
+                kind: MediaKind::Video,
+                role_hint: "a_roll".into(),
+                path: missing_path.clone(),
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+            MediaAsset {
+                id: "m_aud_missing".into(),
+                name: "missing.mp3".into(),
+                kind: MediaKind::Audio,
+                role_hint: "music".into(),
+                path: missing_path,
+                added_at: Utc::now(),
+                intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+            },
+        ];
+
+        {
+            let mut guard = state.inner.projects.write().await;
+            let engine = guard.get_mut(&pid).expect("project exists");
+            for asset in assets {
+                engine
+                    .apply(TimelineCommand::AddMedia { asset }, CommandMeta::default())
+                    .expect("add media");
+            }
+        }
+
+        // 1. Strict callers: transcribe_media & extract_keyframes
+        for res in [
+            state
+                .transcribe_media("../bad", "m_doc_ok", None)
+                .await
+                .map(|_| ()),
+            state
+                .extract_keyframes("../bad", "m_doc_ok", vec![0.0])
+                .await
+                .map(|_| ()),
+        ] {
+            assert!(matches!(res, Err(AgentError::ToolError(_))));
+        }
+
+        for res in [
+            state
+                .transcribe_media("no_such_proj", "m_doc_ok", None)
+                .await
+                .map(|_| ()),
+            state
+                .extract_keyframes("no_such_proj", "m_doc_ok", vec![0.0])
+                .await
+                .map(|_| ()),
+        ] {
+            match res {
+                Err(AgentError::ToolError(msg)) => {
+                    assert_eq!(msg, "project 'no_such_proj' not found");
+                }
+                other => panic!("expected missing project ToolError, got {other:?}"),
+            }
+        }
+
+        for res in [
+            state
+                .transcribe_media(&pid, "no_such_media", None)
+                .await
+                .map(|_| ()),
+            state
+                .extract_keyframes(&pid, "no_such_media", vec![0.0])
+                .await
+                .map(|_| ()),
+        ] {
+            match res {
+                Err(AgentError::ToolError(msg)) => {
+                    assert_eq!(msg, "media 'no_such_media' not found");
+                }
+                other => panic!("expected missing media ToolError, got {other:?}"),
+            }
+        }
+
+        // Strict callers pass blank paths and unreadable paths to resolve_readable_path_async -> ToolError
+        for mid in ["m_doc_blank", "m_doc_missing"] {
+            assert!(matches!(
+                state.transcribe_media(&pid, mid, None).await,
+                Err(AgentError::ToolError(_))
+            ));
+            assert!(matches!(
+                state.extract_keyframes(&pid, mid, vec![0.0]).await,
+                Err(AgentError::ToolError(_))
+            ));
+        }
+
+        // 2. Document caller: read_document_excerpt
+        let excerpt = state
+            .read_document_excerpt(&pid, "m_doc_ok", 256)
+            .await
+            .expect("valid document excerpt");
+        assert!(
+            excerpt
+                .as_deref()
+                .is_some_and(|s| s.contains("Solaris brief content")),
+            "expected excerpt text, got {excerpt:?}"
+        );
+        assert_eq!(
+            state
+                .read_document_excerpt("no_such_proj", "m_doc_ok", 256)
+                .await
+                .expect("missing project -> Ok(None)"),
+            None
+        );
+        assert_eq!(
+            state
+                .read_document_excerpt(&pid, "m_img_ok", 256)
+                .await
+                .expect("kind mismatch -> Ok(None)"),
+            None
+        );
+        assert_eq!(
+            state
+                .read_document_excerpt(&pid, "m_doc_blank", 256)
+                .await
+                .expect("blank path -> Ok(None)"),
+            None
+        );
+        assert!(matches!(
+            state
+                .read_document_excerpt(&pid, "m_doc_missing", 256)
+                .await,
+            Err(AgentError::ToolError(_))
+        ));
+
+        // 3. Optional callers: read_media_image_base64, prepare_llm_video_proxy, read_media_audio_base64
+        let img = state
+            .read_media_image_base64(&pid, "m_img_ok")
+            .await
+            .expect("valid png");
+        assert!(
+            matches!(img, Some((ref mime, ref b64)) if mime == "image/png" && !b64.is_empty()),
+            "expected image/png base64, got {img:?}"
+        );
+        for (p, m) in [
+            ("no_such_proj", "m_img_ok"),
+            (pid.as_str(), "m_doc_ok"),
+            (pid.as_str(), "m_img_blank"),
+            (pid.as_str(), "m_img_missing"),
+        ] {
+            assert_eq!(
+                state
+                    .read_media_image_base64(p, m)
+                    .await
+                    .expect("image miss/unreadable -> Ok(None)"),
+                None
+            );
+        }
+
+        for (p, m) in [
+            ("no_such_proj", "m_vid_missing"),
+            (pid.as_str(), "m_doc_ok"),
+            (pid.as_str(), "m_doc_blank"),
+            (pid.as_str(), "m_vid_missing"),
+        ] {
+            assert_eq!(
+                state
+                    .prepare_llm_video_proxy(p, m, 1024 * 1024)
+                    .await
+                    .expect("video proxy miss/unreadable -> Ok(None)"),
+                None
+            );
+        }
+
+        for (p, m) in [
+            ("no_such_proj", "m_aud_missing"),
+            (pid.as_str(), "m_doc_ok"),
+            (pid.as_str(), "m_doc_blank"),
+            (pid.as_str(), "m_aud_missing"),
+            (pid.as_str(), "m_vid_missing"),
+        ] {
+            assert_eq!(
+                state
+                    .read_media_audio_base64(p, m, 10.0)
+                    .await
+                    .expect("audio miss/unreadable -> Ok(None)"),
+                None
+            );
+        }
     }
 }
