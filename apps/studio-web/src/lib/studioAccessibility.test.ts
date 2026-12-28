@@ -1321,3 +1321,37 @@ describe("contextual aria-label static naming guard (WCAG 2.4.6, 2.5.3, 4.1.2)",
     );
   });
 });
+
+describe("decorative thumbnail alt text guard (WCAG 1.1.1, H67, F39)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const readSrc = (...segments: string[]) =>
+    fs.readFileSync(path.join(srcRoot, ...segments), "utf8");
+
+  it("uses null alt text and no title attribute on BrandPlaybookDrawer reference media thumbnails", () => {
+    const source = readSrc("components", "BrandPlaybookDrawer.tsx");
+    const imgTags = extractJsxOpeningTags(source, ["img"]);
+    assert.ok(
+      imgTags.length >= 1,
+      "Expected BrandPlaybookDrawer.tsx to render at least one thumbnail <img>",
+    );
+
+    for (const { raw } of imgTags) {
+      assert.match(
+        raw,
+        /\balt=""/,
+        `Expected BrandPlaybookDrawer thumbnail <img> to use explicit alt="", got: ${raw}`,
+      );
+      assert.doesNotMatch(
+        raw,
+        /\btitle\s*=/,
+        `Expected BrandPlaybookDrawer thumbnail <img> to omit title attribute per WCAG H67, got: ${raw}`,
+      );
+    }
+
+    assert.doesNotMatch(
+      source,
+      /\balt=\{item\.name\}/,
+      "Expected BrandPlaybookDrawer.tsx not to duplicate adjacent item.name in img alt",
+    );
+  });
+});
