@@ -3398,7 +3398,7 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
     if (!el || el.nodeType !== 1) return 'body';
     if (el === document.body) return 'body';
     if (el.id) {
-      const esc = '#' + (window.CSS && CSS.escape ? CSS.escape(el.id) : el.id);
+      const esc = '#' + CSS.escape(el.id);
       try { if (document.querySelectorAll(esc).length === 1) return esc; } catch (_) {}
     }
     const tag = el.tagName.toLowerCase();
@@ -3410,7 +3410,7 @@ const GFX_AUDIT_PROBE_JS: &str = r##"(function() {
       }
     }
     if (el.classList && el.classList.length > 0) {
-      const cls = Array.from(el.classList).slice(0, 2).map(c => '.' + (window.CSS && CSS.escape ? CSS.escape(c) : c)).join('');
+      const cls = Array.from(el.classList).slice(0, 2).map(c => '.' + CSS.escape(c)).join('');
       const sel = tag + cls;
       try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
     }
