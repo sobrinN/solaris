@@ -796,6 +796,27 @@ fn build_composite_frame_filter_complex(
     filters.join(";")
 }
 
+fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), MediaError> {
+    if bytes.len() < 24 {
+        return Err(MediaError::ParseError(
+            "truncated PNG header (expected at least 24 bytes)".to_string(),
+        ));
+    }
+    if bytes[..8] != PNG_SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return Err(MediaError::ParseError(
+            "invalid PNG signature or missing IHDR chunk".to_string(),
+        ));
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if w == 0 || h == 0 || w > MAX_PNG_DIM || h > MAX_PNG_DIM {
+        return Err(MediaError::ParseError(format!(
+            "PNG has invalid dimensions {w}x{h}"
+        )));
+    }
+    Ok((w, h))
+}
+
 fn read_png_dimensions(path: &Path) -> Result<(u32, u32), MediaError> {
     let mut file = std::fs::File::open(path)?;
     let mut header = [0u8; 24];
@@ -805,21 +826,8 @@ fn read_png_dimensions(path: &Path) -> Result<(u32, u32), MediaError> {
             path.display()
         ))
     })?;
-    if header[..8] != PNG_SIGNATURE || &header[12..16] != b"IHDR" {
-        return Err(MediaError::ParseError(format!(
-            "'{}' is not a valid PNG file",
-            path.display()
-        )));
-    }
-    let w = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
-    let h = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
-    if w == 0 || h == 0 {
-        return Err(MediaError::ParseError(format!(
-            "PNG '{}' has invalid dimensions {w}x{h}",
-            path.display()
-        )));
-    }
-    Ok((w, h))
+    parse_png_dimensions(&header)
+        .map_err(|e| MediaError::ParseError(format!("invalid PNG '{}': {e}", path.display())))
 }
 
 pub fn extract_keyframes_png(
@@ -914,6 +922,13 @@ pub struct ReviewSheetTile {
 }
 
 #[derive(Debug, Clone)]
+pub struct DecodedReviewSheetTile {
+    pub label: String,
+    pub time_sec: f64,
+    pub rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ReviewSheetConfig {
     pub mode: ReviewSheetMode,
     pub columns: usize,
@@ -975,14 +990,28 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+const CRC32_IEEE_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
     for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_IEEE_TABLE[idx];
     }
     !crc
 }
@@ -1560,6 +1589,75 @@ impl RgbaCanvas<'_> {
     }
 }
 
+fn compose_review_sheet_canvas<'a, I>(
+    tile_meta: I,
+    resized_tiles: Vec<Option<Result<Option<Vec<u8>>, ()>>>,
+    cols: usize,
+    rows: usize,
+    tile_w: u32,
+    tile_h: u32,
+    config: &ReviewSheetConfig,
+) -> Result<(Vec<u8>, u32, u32), MediaError>
+where
+    I: IntoIterator<Item = (&'a str, f64)>,
+{
+    let pad = config.padding;
+    let sheet_w = (cols as u32) * tile_w + (cols as u32 + 1) * pad;
+    let sheet_h = (rows as u32) * (tile_h + SHEET_LABEL_HEIGHT) + (rows as u32 + 1) * pad;
+
+    let mut raw_canvas = vec![0u8; (sheet_w as usize) * (sheet_h as usize) * 4];
+    for px in raw_canvas.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&config.bg_rgba);
+    }
+    let mut canvas = RgbaCanvas {
+        buf: &mut raw_canvas,
+        w: sheet_w,
+        h: sheet_h,
+    };
+
+    for (idx, ((label, time_sec), slot)) in tile_meta.into_iter().zip(resized_tiles).enumerate() {
+        let col = (idx % cols) as u32;
+        let row = (idx / cols) as u32;
+        let x = pad + col * (tile_w + pad);
+        let y = pad + row * (tile_h + SHEET_LABEL_HEIGHT + pad);
+
+        // Header bar
+        canvas.fill_rect(x, y, tile_w, SHEET_LABEL_HEIGHT, [26, 26, 26, 255]);
+        let header_label = format!("{}. {}", idx + 1, label.trim());
+        canvas.draw_ascii_text_2x(
+            x + 8,
+            y + 6,
+            tile_w.saturating_sub(16),
+            &header_label,
+            [247, 245, 239, 255],
+        );
+
+        let img_y = y + SHEET_LABEL_HEIGHT;
+        // Dark canvas well behind frame so transparent G1 frames composite onto Void #080404
+        canvas.fill_rect(x, img_y, tile_w, tile_h, [8, 4, 4, 255]);
+
+        if let Some(Ok(Some(resized))) = slot {
+            canvas.blit(x, img_y, &resized, tile_w, tile_h);
+        } else {
+            // Missing/gap tile placeholder
+            canvas.fill_rect(x, img_y, tile_w, tile_h, [36, 24, 24, 255]);
+            canvas.fill_rect(x, img_y, tile_w, 2, [90, 46, 46, 255]);
+            if tile_h >= 16 {
+                canvas.draw_ascii_text_2x(
+                    x + 12,
+                    img_y + (tile_h / 2).saturating_sub(7),
+                    tile_w.saturating_sub(24),
+                    &format!("MISSING {time_sec:.2}s"),
+                    [247, 183, 51, 255],
+                );
+            }
+        }
+    }
+
+    let encoded = encode_png_rgba(sheet_w, sheet_h, &raw_canvas)?;
+    Ok((encoded, sheet_w, sheet_h))
+}
+
 /// Composes labeled PNG contact sheets across `CutSeams`, `Beats`, and `Phone360` modes
 /// purely in Rust without requiring FFmpeg or external image/font crates.
 pub fn compose_review_sheet_png(
@@ -1578,7 +1676,7 @@ pub fn compose_review_sheet_png(
     if tile_h == 0 {
         for tile in tiles {
             if let Some(bytes) = tile.png_bytes.as_deref()
-                && let Ok((sw, sh, _)) = decode_png_rgba(bytes)
+                && let Ok((sw, sh)) = parse_png_dimensions(bytes)
             {
                 tile_h =
                     ((f64::from(sh) * (f64::from(tile_w) / f64::from(sw))).round() as u32).max(2);
@@ -1590,66 +1688,84 @@ pub fn compose_review_sheet_png(
         }
     }
 
-    let pad = config.padding;
-    let sheet_w = (cols as u32) * tile_w + (cols as u32 + 1) * pad;
-    let sheet_h = (rows as u32) * (tile_h + SHEET_LABEL_HEIGHT) + (rows as u32 + 1) * pad;
+    let resized_tiles =
+        run_bounded_indexed(tiles.len(), false, |idx| -> Result<Option<Vec<u8>>, ()> {
+            let resized = tiles[idx]
+                .png_bytes
+                .as_deref()
+                .and_then(|bytes| decode_png_rgba(bytes).ok())
+                .map(|(sw, sh, rgba)| resize_rgba_area_bilinear(&rgba, sw, sh, tile_w, tile_h))
+                .filter(|buf| !buf.is_empty());
+            Ok(resized)
+        });
 
-    let mut raw_canvas = vec![0u8; (sheet_w as usize) * (sheet_h as usize) * 4];
-    for px in raw_canvas.as_chunks_mut::<4>().0 {
-        px.copy_from_slice(&config.bg_rgba);
+    compose_review_sheet_canvas(
+        tiles.iter().map(|t| (t.label.as_str(), t.time_sec)),
+        resized_tiles,
+        cols,
+        rows,
+        tile_w,
+        tile_h,
+        config,
+    )
+}
+
+/// Composes labeled PNG contact sheets from pre-decoded RGBA8 tiles without re-decoding PNG bytes.
+pub fn compose_review_sheet_from_rgba(
+    tiles: &[DecodedReviewSheetTile],
+    config: &ReviewSheetConfig,
+) -> Result<(Vec<u8>, u32, u32), MediaError> {
+    if tiles.is_empty() {
+        return Err(MediaError::ParseError(
+            "cannot compose review contact sheet with 0 tiles".to_string(),
+        ));
     }
-    let mut canvas = RgbaCanvas {
-        buf: &mut raw_canvas,
-        w: sheet_w,
-        h: sheet_h,
-    };
-
-    for (idx, tile) in tiles.iter().enumerate() {
-        let col = (idx % cols) as u32;
-        let row = (idx / cols) as u32;
-        let x = pad + col * (tile_w + pad);
-        let y = pad + row * (tile_h + SHEET_LABEL_HEIGHT + pad);
-
-        // Header bar
-        canvas.fill_rect(x, y, tile_w, SHEET_LABEL_HEIGHT, [26, 26, 26, 255]);
-        let header_label = format!("{}. {}", idx + 1, tile.label.trim());
-        canvas.draw_ascii_text_2x(
-            x + 8,
-            y + 6,
-            tile_w.saturating_sub(16),
-            &header_label,
-            [247, 245, 239, 255],
-        );
-
-        let img_y = y + SHEET_LABEL_HEIGHT;
-        // Dark canvas well behind frame so transparent G1 frames composite onto Void #080404
-        canvas.fill_rect(x, img_y, tile_w, tile_h, [8, 4, 4, 255]);
-
-        let decoded = tile
-            .png_bytes
-            .as_deref()
-            .and_then(|bytes| decode_png_rgba(bytes).ok());
-        if let Some((sw, sh, rgba)) = decoded {
-            let resized = resize_rgba_area_bilinear(&rgba, sw, sh, tile_w, tile_h);
-            canvas.blit(x, img_y, &resized, tile_w, tile_h);
-        } else {
-            // Missing/gap tile placeholder
-            canvas.fill_rect(x, img_y, tile_w, tile_h, [36, 24, 24, 255]);
-            canvas.fill_rect(x, img_y, tile_w, 2, [90, 46, 46, 255]);
-            if tile_h >= 16 {
-                canvas.draw_ascii_text_2x(
-                    x + 12,
-                    img_y + (tile_h / 2).saturating_sub(7),
-                    tile_w.saturating_sub(24),
-                    &format!("MISSING {:.2}s", tile.time_sec),
-                    [247, 183, 51, 255],
-                );
+    let cols = config.columns.max(1).min(tiles.len());
+    let rows = tiles.len().div_ceil(cols);
+    let tile_w = config.tile_width.max(64);
+    let mut tile_h = config.tile_height;
+    if tile_h == 0 {
+        for tile in tiles {
+            if let Some((sw, sh, ref rgba)) = tile.rgba
+                && sw > 0
+                && sh > 0
+                && (sw as usize)
+                    .checked_mul(sh as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .is_some_and(|expected| rgba.len() >= expected)
+            {
+                tile_h =
+                    ((f64::from(sh) * (f64::from(tile_w) / f64::from(sw))).round() as u32).max(2);
+                break;
             }
+        }
+        if tile_h == 0 {
+            tile_h = ((tile_w * 16) / 9).max(2);
         }
     }
 
-    let encoded = encode_png_rgba(sheet_w, sheet_h, &raw_canvas)?;
-    Ok((encoded, sheet_w, sheet_h))
+    let resized_tiles =
+        run_bounded_indexed(tiles.len(), false, |idx| -> Result<Option<Vec<u8>>, ()> {
+            let resized = tiles[idx].rgba.as_ref().and_then(|(sw, sh, rgba)| {
+                let expected = (*sw as usize).checked_mul(*sh as usize)?.checked_mul(4)?;
+                if *sw == 0 || *sh == 0 || rgba.len() < expected {
+                    return None;
+                }
+                let out = resize_rgba_area_bilinear(rgba, *sw, *sh, tile_w, tile_h);
+                (!out.is_empty()).then_some(out)
+            });
+            Ok(resized)
+        });
+
+    compose_review_sheet_canvas(
+        tiles.iter().map(|t| (t.label.as_str(), t.time_sec)),
+        resized_tiles,
+        cols,
+        rows,
+        tile_w,
+        tile_h,
+        config,
+    )
 }
 
 fn primary_visual_scenes(project: &Project) -> Vec<(String, f64, f64)> {
@@ -2332,6 +2448,166 @@ mod tests {
         let (beats_png, bw, bh) = compose_review_sheet_png(&tiles[..4], &cfg_beats).unwrap();
         let (bdw, bdh, _) = decode_png_rgba(&beats_png).unwrap();
         assert_eq!((bdw, bdh), (bw, bh));
+    }
+
+    #[test]
+    fn parse_png_dimensions_handles_valid_and_invalid_buffers() {
+        let valid_rgba = vec![255u8; 64 * 36 * 4];
+        let valid_png = encode_png_rgba(64, 36, &valid_rgba).unwrap();
+        assert_eq!(parse_png_dimensions(&valid_png).unwrap(), (64, 36));
+        // Only the 24-byte header is required
+        assert_eq!(parse_png_dimensions(&valid_png[..24]).unwrap(), (64, 36));
+
+        // Truncated header
+        assert!(parse_png_dimensions(&valid_png[..23]).is_err());
+        assert!(parse_png_dimensions(b"").is_err());
+
+        // Bad signature
+        let mut bad_sig = valid_png[..24].to_vec();
+        bad_sig[0] = 0;
+        assert!(parse_png_dimensions(&bad_sig).is_err());
+
+        // Missing IHDR chunk
+        let mut bad_ihdr = valid_png[..24].to_vec();
+        bad_ihdr[12..16].copy_from_slice(b"IDAT");
+        assert!(parse_png_dimensions(&bad_ihdr).is_err());
+
+        // Zero width / height
+        let mut zero_w = valid_png[..24].to_vec();
+        zero_w[16..20].copy_from_slice(&0u32.to_be_bytes());
+        assert!(parse_png_dimensions(&zero_w).is_err());
+
+        let mut zero_h = valid_png[..24].to_vec();
+        zero_h[20..24].copy_from_slice(&0u32.to_be_bytes());
+        assert!(parse_png_dimensions(&zero_h).is_err());
+    }
+
+    #[test]
+    fn crc32_ieee_matches_standard_vector_and_reference_bitwise() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+
+        let reference_bitwise = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        };
+
+        let payload: Vec<u8> = (0..1024usize)
+            .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+            .collect();
+        assert_eq!(crc32_ieee(&payload), reference_bitwise(&payload));
+    }
+
+    #[test]
+    fn compose_review_sheet_from_rgba_is_byte_identical_to_raw_png_and_skips_corrupt_tile0() {
+        let make_frame = |w: u32, h: u32, r: u8, g: u8, b: u8| -> (Vec<u8>, Vec<u8>) {
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px.copy_from_slice(&[
+                    r.wrapping_add((i % 17) as u8),
+                    g.wrapping_add(((i / 7) % 13) as u8),
+                    b,
+                    255,
+                ]);
+            }
+            let png = encode_png_rgba(w, h, &rgba).unwrap();
+            (rgba, png)
+        };
+
+        let (rgba1, png1) = make_frame(160, 90, 180, 40, 40);
+        let (rgba2, png2) = make_frame(160, 90, 40, 180, 40);
+        let (rgba3, png3) = make_frame(160, 90, 40, 40, 180);
+
+        // Include a corrupt tile 0 and a missing tile to verify tile_height == 0 probing and
+        // MISSING placeholder parity between raw PNG and pre-decoded RGBA paths.
+        let raw_tiles = vec![
+            ReviewSheetTile {
+                label: "corrupt".into(),
+                time_sec: 0.0,
+                png_bytes: Some(b"not-a-valid-png".to_vec()),
+            },
+            ReviewSheetTile {
+                label: "frame 1".into(),
+                time_sec: 1.0,
+                png_bytes: Some(png1),
+            },
+            ReviewSheetTile {
+                label: "missing".into(),
+                time_sec: 2.0,
+                png_bytes: None,
+            },
+            ReviewSheetTile {
+                label: "frame 2".into(),
+                time_sec: 3.0,
+                png_bytes: Some(png2),
+            },
+            ReviewSheetTile {
+                label: "frame 3".into(),
+                time_sec: 4.0,
+                png_bytes: Some(png3),
+            },
+        ];
+
+        let decoded_tiles = vec![
+            DecodedReviewSheetTile {
+                label: "corrupt".into(),
+                time_sec: 0.0,
+                rgba: None,
+            },
+            DecodedReviewSheetTile {
+                label: "frame 1".into(),
+                time_sec: 1.0,
+                rgba: Some((160, 90, rgba1)),
+            },
+            DecodedReviewSheetTile {
+                label: "missing".into(),
+                time_sec: 2.0,
+                rgba: None,
+            },
+            DecodedReviewSheetTile {
+                label: "frame 2".into(),
+                time_sec: 3.0,
+                rgba: Some((160, 90, rgba2)),
+            },
+            DecodedReviewSheetTile {
+                label: "frame 3".into(),
+                time_sec: 4.0,
+                rgba: Some((160, 90, rgba3)),
+            },
+        ];
+
+        let mut cfg =
+            ReviewSheetConfig::for_mode(ReviewSheetMode::Beats, raw_tiles.len(), 1920, 1080);
+        cfg.tile_height = 0;
+
+        let (raw_sheet, rw, rh) = compose_review_sheet_png(&raw_tiles, &cfg).unwrap();
+        let (rgba_sheet, dw, dh) = compose_review_sheet_from_rgba(&decoded_tiles, &cfg).unwrap();
+
+        assert_eq!((rw, rh), (dw, dh));
+        assert_eq!(raw_sheet, rgba_sheet);
+
+        // If all tiles are corrupt/missing and tile_height == 0, fallback to 16:9 ratio
+        let all_missing_raw = vec![ReviewSheetTile {
+            label: "bad".into(),
+            time_sec: 0.5,
+            png_bytes: Some(b"short".to_vec()),
+        }];
+        let all_missing_rgba = vec![DecodedReviewSheetTile {
+            label: "bad".into(),
+            time_sec: 0.5,
+            rgba: None,
+        }];
+        let (mr_png, mrw, mrh) = compose_review_sheet_png(&all_missing_raw, &cfg).unwrap();
+        let (md_png, mdw, mdh) = compose_review_sheet_from_rgba(&all_missing_rgba, &cfg).unwrap();
+        assert_eq!((mrw, mrh), (mdw, mdh));
+        assert_eq!(mr_png, md_png);
     }
 
     #[test]

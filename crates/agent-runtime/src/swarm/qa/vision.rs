@@ -9,7 +9,8 @@ use solaris_core_ir::{
     AgentRole, Clip, ClipKind, LogEntry, LogLevel, Project, QaCheckItem, QaSeverity, TrackKind,
 };
 use solaris_media_engine::{
-    ReviewSheetConfig, ReviewSheetMode, ReviewSheetTile, compose_review_sheet_png, decode_png_rgba,
+    DecodedReviewSheetTile, ReviewSheetConfig, ReviewSheetMode, compose_review_sheet_from_rgba,
+    decode_png_rgba,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -682,15 +683,15 @@ pub(super) async fn inspect_playback_frames(
             let canvas_width = project.canvas.width;
             let canvas_height = project.canvas.height;
             if let Ok(Some(sheet_b64)) = tokio::task::spawn_blocking(move || {
-                let tiles: Vec<ReviewSheetTile> = sheet_frames
+                let tiles: Vec<DecodedReviewSheetTile> = sheet_frames
                     .into_iter()
                     .filter_map(|(time_sec, png_base64)| {
                         let bytes = BASE64_STANDARD.decode(png_base64.trim()).ok()?;
-                        decode_png_rgba(&bytes).ok()?;
-                        Some(ReviewSheetTile {
+                        let (w, h, rgba) = decode_png_rgba(&bytes).ok()?;
+                        Some(DecodedReviewSheetTile {
                             label: format!("{time_sec:.2}s"),
                             time_sec,
-                            png_bytes: Some(bytes),
+                            rgba: Some((w, h, rgba)),
                         })
                     })
                     .collect();
@@ -703,7 +704,7 @@ pub(super) async fn inspect_playback_frames(
                     canvas_width,
                     canvas_height,
                 );
-                let (sheet_png, _, _) = compose_review_sheet_png(&tiles, &cfg).ok()?;
+                let (sheet_png, _, _) = compose_review_sheet_from_rgba(&tiles, &cfg).ok()?;
                 Some(BASE64_STANDARD.encode(&sheet_png))
             })
             .await
