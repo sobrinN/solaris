@@ -2641,247 +2641,6 @@ impl StaticHoldTracker {
     }
 }
 
-/// Renders unmuted `G1` (`Gfx`), `T1` (`Text`), and `T2` (`Text`) clips to transparent RGBA PNGs
-/// (or multi-frame RGBA sequences for animated GFX / word-synced captions) via Headless Chromium.
-/// Enforces bottom-to-top `G1 -> T1 -> T2` Z-order so `T2` renders cleanly on top of `T1`, and
-/// both render on top of `G1`.
-pub fn render_project_overlays_via_chromium_with_progress<F>(
-    toolchain: &MediaToolchain,
-    project: &Project,
-    brand_tokens: &BrandTokens,
-    assets: &[SavedCodeAsset],
-    brand_fonts: &[BrandFontData],
-    temp_dir: &Path,
-    mut on_progress: F,
-) -> Result<Vec<OverlayImageSpec>, MediaError>
-where
-    F: FnMut(OverlayRenderProgress),
-{
-    let overlay_clips = collect_overlay_clips_with_layer(project);
-    if overlay_clips.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let chrome = toolchain.chromium_path.as_ref().ok_or_else(|| {
-        MediaError::ToolchainUnavailable(
-            "headless Chromium not found; cannot render G1/T1/T2 overlays".to_string(),
-        )
-    })?;
-
-    if !temp_dir.as_os_str().is_empty() {
-        fs::create_dir_all(temp_dir)?;
-    }
-
-    let w = project.canvas.width.max(2);
-    let h = project.canvas.height.max(2);
-    let (gfx_w, gfx_h, gfx_dpr) = gfx_design_viewport(w, h);
-    let project_fps = (project.canvas.fps_num.max(1) as f64 / project.canvas.fps_den.max(1) as f64)
-        .clamp(1.0, 60.0);
-    let max_anim_frames = std::env::var("SOLARIS_GFX_MAX_FRAMES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_MAX_ANIMATED_FRAMES);
-
-    let overlay_fps = project_fps.min(30.0);
-    let total_frames: usize = overlay_clips
-        .iter()
-        .filter(|(_, c)| {
-            c.start_sec.is_finite() && c.duration_sec.is_finite() && c.duration_sec > 0.0
-        })
-        .map(|(_, clip)| match &clip.payload {
-            ClipKind::Gfx { .. } => {
-                let Some(body_html) = resolve_gfx_body_html(clip, assets) else {
-                    return 0;
-                };
-                if has_dynamic_gfx_animation(&body_html) && clip.duration_sec > 0.1 {
-                    let raw_frames = (clip.duration_sec * overlay_fps).ceil() as usize;
-                    raw_frames.clamp(2, max_anim_frames)
-                } else {
-                    1
-                }
-            }
-            ClipKind::Caption { caption } => {
-                if caption.words.len() > 1 {
-                    compute_caption_word_slices(clip, caption).len()
-                } else {
-                    1
-                }
-            }
-            _ => 0,
-        })
-        .sum::<usize>()
-        .max(1);
-
-    let env_workers = std::env::var("SOLARIS_GFX_WORKERS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    let worker_count = resolve_overlay_worker_count(overlay_clips.len(), total_frames, env_workers);
-
-    on_progress(OverlayRenderProgress {
-        completed_frames: 0,
-        total_frames,
-        stage_label: if worker_count > 1 {
-            format!("Launching {worker_count} Chromium workers for {total_frames} overlay frame(s)")
-        } else {
-            format!("Launching Chromium for {total_frames} overlay frame(s)")
-        },
-    });
-
-    let ctx = OverlayRenderContext {
-        chrome,
-        brand_tokens,
-        assets,
-        brand_fonts,
-        temp_dir,
-        canvas_w: w,
-        canvas_h: h,
-        gfx_w,
-        gfx_h,
-        gfx_dpr,
-        overlay_fps,
-        max_anim_frames,
-    };
-
-    if worker_count <= 1 {
-        let mut cdp = match ChromiumCdpSession::launch(chrome, w, h, temp_dir) {
-            Ok(session) => Some(session),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "persistent CDP Chromium session unavailable; falling back to single-shot CLI screenshots"
-                );
-                None
-            }
-        };
-        let mut completed_frames = 0usize;
-        let mut rendered_clips = Vec::with_capacity(overlay_clips.len());
-        for (clip_slot, (layer_idx, clip)) in overlay_clips.into_iter().enumerate() {
-            let is_caption = matches!(clip.payload, ClipKind::Caption { .. });
-            let clip_specs =
-                render_single_overlay_clip(&ctx, cdp.as_mut(), clip_slot + 1, clip, || {
-                    completed_frames += 1;
-                    on_progress(OverlayRenderProgress {
-                        completed_frames,
-                        total_frames,
-                        stage_label: format!(
-                            "Rendering GFX & captions ({completed_frames}/{total_frames} frames)"
-                        ),
-                    });
-                })?;
-            rendered_clips.push((layer_idx, is_caption, clip_specs));
-        }
-        return pack_rendered_overlay_runs(rendered_clips, temp_dir, w, h);
-    }
-
-    // Multi-worker parallel Chromium pool: each worker owns an isolated CDP session and pulls
-    // clips from a shared queue; results are sorted by original clip index to preserve Z-order.
-    let queue: Mutex<VecDeque<(usize, usize, &Clip)>> = Mutex::new(
-        overlay_clips
-            .into_iter()
-            .enumerate()
-            .map(|(i, (layer_idx, c))| (i + 1, layer_idx, c))
-            .collect(),
-    );
-    struct RenderedOverlayClip {
-        clip_slot: usize,
-        layer_idx: usize,
-        is_caption: bool,
-        specs: Vec<OverlayImageSpec>,
-    }
-    let results: Mutex<Vec<RenderedOverlayClip>> = Mutex::new(Vec::new());
-    let first_error: Mutex<Option<MediaError>> = Mutex::new(None);
-    let abort_flag = AtomicBool::new(false);
-    let completed_counter = AtomicUsize::new(0);
-    let (prog_tx, prog_rx) = mpsc::channel::<OverlayRenderProgress>();
-
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let ctx_ref = &ctx;
-            let queue_ref = &queue;
-            let results_ref = &results;
-            let err_ref = &first_error;
-            let abort_ref = &abort_flag;
-            let counter_ref = &completed_counter;
-            let tx = prog_tx.clone();
-            scope.spawn(move || {
-                let mut cdp = match ChromiumCdpSession::launch(
-                    ctx_ref.chrome,
-                    ctx_ref.canvas_w,
-                    ctx_ref.canvas_h,
-                    ctx_ref.temp_dir,
-                ) {
-                    Ok(session) => Some(session),
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "persistent CDP Chromium worker unavailable; falling back to single-shot CLI screenshots"
-                        );
-                        None
-                    }
-                };
-                loop {
-                    if abort_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let next_item = queue_ref.lock().ok().and_then(|mut q| q.pop_front());
-                    let Some((clip_slot, layer_idx, clip)) = next_item else {
-                        break;
-                    };
-                    let is_caption = matches!(clip.payload, ClipKind::Caption { .. });
-                    match render_single_overlay_clip(ctx_ref, cdp.as_mut(), clip_slot, clip, || {
-                        let done = counter_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                        let _ = tx.send(OverlayRenderProgress {
-                            completed_frames: done,
-                            total_frames,
-                            stage_label: format!(
-                                "Rendering GFX & captions ({done}/{total_frames} frames)"
-                            ),
-                        });
-                    }) {
-                        Ok(clip_specs) => {
-                            if let Ok(mut guard) = results_ref.lock() {
-                                guard.push(RenderedOverlayClip {
-                                    clip_slot,
-                                    layer_idx,
-                                    is_caption,
-                                    specs: clip_specs,
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            abort_ref.store(true, Ordering::Relaxed);
-                            if let Ok(mut guard) = err_ref.lock() && guard.is_none() {
-                                *guard = Some(err);
-                            }
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-        drop(prog_tx);
-        let mut max_completed = 0usize;
-        for prog in prog_rx {
-            if prog.completed_frames > max_completed {
-                max_completed = prog.completed_frames;
-                on_progress(prog);
-            }
-        }
-    });
-
-    if let Some(err) = first_error.into_inner().ok().flatten() {
-        return Err(err);
-    }
-    let mut ordered = results.into_inner().unwrap_or_default();
-    ordered.sort_by_key(|item| item.clip_slot);
-    let rendered_clips = ordered
-        .into_iter()
-        .map(|item| (item.layer_idx, item.is_caption, item.specs))
-        .collect();
-    pack_rendered_overlay_runs(rendered_clips, temp_dir, w, h)
-}
-
 struct BatchOverlayClipJob<'a> {
     clip_idx: usize,
     clip: &'a Clip,
@@ -3031,222 +2790,6 @@ fn render_batch_overlay_clip_job(
         _ => {}
     }
     Ok(rendered)
-}
-
-/// Renders all unmuted active `G1 -> T1 -> T2` clips across a batch of `timestamps_sec` into
-/// transparent RGBA PNGs, grouping renders by clip so Chromium navigates to each clip document
-/// once and seeks via `window.__solarisSeek` across active timestamps using a single persistent
-/// `ChromiumCdpSession` or a bounded worker pool.
-pub fn render_batch_frame_overlays_via_chromium(
-    toolchain: &MediaToolchain,
-    project: &Project,
-    timestamps_sec: &[f64],
-    brand_tokens: &BrandTokens,
-    saved_assets: &[SavedCodeAsset],
-    brand_fonts: &[BrandFontFace],
-    temp_dir: &Path,
-) -> Result<Vec<Result<Vec<PathBuf>, MediaError>>, MediaError> {
-    if timestamps_sec.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let valid_mask: Vec<bool> = timestamps_sec
-        .iter()
-        .map(|t| t.is_finite() && *t >= 0.0)
-        .collect();
-
-    let overlay_clips = collect_overlay_clips(project);
-    let mut clip_jobs: Vec<BatchOverlayClipJob<'_>> = Vec::new();
-    for (clip_idx, clip) in overlay_clips.into_iter().enumerate() {
-        if !clip.start_sec.is_finite() || !clip.duration_sec.is_finite() || clip.duration_sec <= 0.0
-        {
-            continue;
-        }
-        if matches!(clip.payload, ClipKind::Gfx { .. })
-            && resolve_gfx_body_html(clip, saved_assets).is_none()
-        {
-            continue;
-        }
-        let samples: Vec<(usize, f64, f64)> = timestamps_sec
-            .iter()
-            .enumerate()
-            .filter(|&(ts_idx, &time_sec)| {
-                valid_mask[ts_idx]
-                    && time_sec >= clip.start_sec
-                    && time_sec < clip.start_sec + clip.duration_sec
-            })
-            .map(|(ts_idx, &time_sec)| {
-                let local_t = (time_sec - clip.start_sec).clamp(0.0, clip.duration_sec);
-                (ts_idx, time_sec, local_t)
-            })
-            .collect();
-        if !samples.is_empty() {
-            clip_jobs.push(BatchOverlayClipJob {
-                clip_idx,
-                clip,
-                samples,
-            });
-        }
-    }
-
-    if clip_jobs.is_empty() {
-        return Ok(valid_mask
-            .into_iter()
-            .map(|valid| {
-                if valid {
-                    Ok(Vec::new())
-                } else {
-                    Err(MediaError::ParseError(
-                        "time_sec must be finite and >= 0".to_string(),
-                    ))
-                }
-            })
-            .collect());
-    }
-
-    let chrome = toolchain.chromium_path.as_ref().ok_or_else(|| {
-        MediaError::ToolchainUnavailable(
-            "headless Chromium not found; cannot render batch frame overlays".to_string(),
-        )
-    })?;
-
-    if !temp_dir.as_os_str().is_empty() {
-        fs::create_dir_all(temp_dir)?;
-    }
-
-    let w = project.canvas.width.max(2);
-    let h = project.canvas.height.max(2);
-    let (gfx_w, gfx_h, gfx_dpr) = gfx_design_viewport(w, h);
-    let total_renders: usize = clip_jobs.iter().map(|j| j.samples.len()).sum();
-    let env_workers = std::env::var("SOLARIS_GFX_WORKERS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    let worker_count = resolve_overlay_worker_count(clip_jobs.len(), total_renders, env_workers);
-
-    let ctx = BatchOverlayRenderContext {
-        chrome,
-        brand_tokens,
-        saved_assets,
-        brand_fonts,
-        temp_dir,
-        canvas_w: w,
-        canvas_h: h,
-        gfx_w,
-        gfx_h,
-        gfx_dpr,
-    };
-
-    let mut per_ts_layers: Vec<Vec<(usize, PathBuf)>> = vec![Vec::new(); timestamps_sec.len()];
-    let mut per_ts_errors: Vec<Option<String>> = vec![None; timestamps_sec.len()];
-
-    if worker_count <= 1 {
-        let mut cdp = match ChromiumCdpSession::launch(chrome, w, h, temp_dir) {
-            Ok(session) => Some(session),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "persistent CDP Chromium session unavailable for batch preview; falling back to CLI"
-                );
-                None
-            }
-        };
-        for job in &clip_jobs {
-            match render_batch_overlay_clip_job(&ctx, cdp.as_mut(), job) {
-                Ok(rendered) => {
-                    for (ts_idx, clip_idx, png_path) in rendered {
-                        per_ts_layers[ts_idx].push((clip_idx, png_path));
-                    }
-                }
-                Err(err) => {
-                    cdp = None;
-                    let msg = err.to_string();
-                    for &(ts_idx, _, _) in &job.samples {
-                        if per_ts_errors[ts_idx].is_none() {
-                            per_ts_errors[ts_idx] = Some(msg.clone());
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        let queue: Mutex<VecDeque<BatchOverlayClipJob<'_>>> = Mutex::new(clip_jobs.into());
-        let collected_layers: Mutex<Vec<(usize, usize, PathBuf)>> = Mutex::new(Vec::new());
-        let collected_errors: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
-
-        std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                let ctx_ref = &ctx;
-                let queue_ref = &queue;
-                let layers_ref = &collected_layers;
-                let errors_ref = &collected_errors;
-                scope.spawn(move || {
-                    let mut cdp = match ChromiumCdpSession::launch(
-                        ctx_ref.chrome,
-                        ctx_ref.canvas_w,
-                        ctx_ref.canvas_h,
-                        ctx_ref.temp_dir,
-                    ) {
-                        Ok(session) => Some(session),
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "persistent CDP Chromium worker unavailable for batch preview; falling back to CLI"
-                            );
-                            None
-                        }
-                    };
-                    loop {
-                        let next_job = queue_ref.lock().ok().and_then(|mut q| q.pop_front());
-                        let Some(job) = next_job else {
-                            break;
-                        };
-                        match render_batch_overlay_clip_job(ctx_ref, cdp.as_mut(), &job) {
-                            Ok(rendered) => {
-                                if let Ok(mut guard) = layers_ref.lock() {
-                                    guard.extend(rendered);
-                                }
-                            }
-                            Err(err) => {
-                                cdp = None;
-                                let msg = err.to_string();
-                                if let Ok(mut guard) = errors_ref.lock() {
-                                    for &(ts_idx, _, _) in &job.samples {
-                                        guard.push((ts_idx, msg.clone()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
-        for (ts_idx, clip_idx, png_path) in collected_layers.into_inner().unwrap_or_default() {
-            per_ts_layers[ts_idx].push((clip_idx, png_path));
-        }
-        for (ts_idx, msg) in collected_errors.into_inner().unwrap_or_default() {
-            if per_ts_errors[ts_idx].is_none() {
-                per_ts_errors[ts_idx] = Some(msg);
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(timestamps_sec.len());
-    for ((valid, err_opt), mut layers) in
-        valid_mask.into_iter().zip(per_ts_errors).zip(per_ts_layers)
-    {
-        if !valid {
-            out.push(Err(MediaError::ParseError(
-                "time_sec must be finite and >= 0".to_string(),
-            )));
-        } else if let Some(msg) = err_opt {
-            out.push(Err(MediaError::ProcessFailed(msg)));
-        } else {
-            layers.sort_by_key(|(clip_idx, _)| *clip_idx);
-            out.push(Ok(layers.into_iter().map(|(_, p)| p).collect()));
-        }
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -6437,39 +5980,6 @@ impl Drop for CdpAuditSessionPool {
     }
 }
 
-/// Runs a fast single-clip Chromium CDP preflight audit on an unsaved or newly placed GFX clip.
-pub fn audit_single_gfx_clip_via_chromium(
-    toolchain: &MediaToolchain,
-    project: &Project,
-    brand_tokens: &BrandTokens,
-    saved_assets: &[SavedCodeAsset],
-    brand_fonts: &[BrandFontData],
-    clip: &Clip,
-    fast_preflight: bool,
-) -> Result<Option<ClipGfxDomAudit>, MediaError> {
-    if !matches!(clip.payload, ClipKind::Gfx { .. })
-        || !clip.duration_sec.is_finite()
-        || clip.duration_sec <= 0.05
-    {
-        return Ok(None);
-    }
-    let env = prepare_cdp_audit_env(toolchain, project, brand_tokens)?;
-    let mut worker = env.launch_session()?;
-
-    let ctx = ClipAuditContext {
-        brand_tokens,
-        saved_assets,
-        brand_fonts,
-        brand_bg_rgb: env.brand_bg_rgb,
-        v_clips: &env.v_clips,
-        caption_clips: &env.caption_clips,
-        aspect_str: &env.aspect_str,
-        is_portrait: env.is_portrait,
-        fast_preflight,
-    };
-    audit_clip_with_session(&mut worker.session, &worker.profile_root, 0, clip, &ctx)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn audit_project_gfx_via_chromium_with_workers(
     toolchain: &MediaToolchain,
@@ -7318,8 +6828,8 @@ mod tests {
         assert!(shifted_html.contains("scale(1.000)"));
     }
 
-    #[test]
-    fn caption_word_slicing_never_panics_on_near_end_words_or_missing_chromium() {
+    #[tokio::test]
+    async fn caption_word_slicing_never_panics_on_near_end_words_or_missing_chromium() {
         let cap = CaptionBlock {
             words: std::sync::Arc::new(vec![
                 CaptionWord {
@@ -7365,46 +6875,53 @@ mod tests {
             whisper_cli_path: None,
         };
         let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let shutdown = CancellationToken::new();
+        let pool = CdpAuditSessionPool::new(CdpAuditSessionPoolConfig::default(), shutdown.clone());
         // No overlays -> Ok(empty)
         assert!(
-            render_project_overlays_via_chromium_with_progress(
-                &no_chrome,
-                &proj,
-                &tokens,
-                &[],
-                &[],
-                Path::new("/tmp"),
+            pool.render_project_overlays_with_progress(
+                no_chrome.clone(),
+                proj.clone(),
+                tokens.clone(),
+                vec![],
+                vec![],
+                PathBuf::from("/tmp"),
                 |_| {},
             )
+            .await
             .unwrap()
             .is_empty()
         );
         // With an active overlay -> Err(ToolchainUnavailable)
         track_mut(&mut proj, "t1").clips.push(clip);
         assert!(matches!(
-            render_project_overlays_via_chromium_with_progress(
-                &no_chrome,
-                &proj,
-                &tokens,
-                &[],
-                &[],
-                Path::new("/tmp"),
+            pool.render_project_overlays_with_progress(
+                no_chrome.clone(),
+                proj.clone(),
+                tokens.clone(),
+                vec![],
+                vec![],
+                PathBuf::from("/tmp"),
                 |_| {},
-            ),
+            )
+            .await,
             Err(MediaError::ToolchainUnavailable(_))
         ));
         assert!(matches!(
-            render_batch_frame_overlays_via_chromium(
-                &no_chrome,
-                &proj,
-                &[0.5],
-                &tokens,
-                &[],
-                &[],
-                Path::new("/tmp"),
-            ),
+            pool.render_batch_frame_overlays(
+                no_chrome,
+                proj,
+                vec![0.5],
+                tokens,
+                vec![],
+                vec![],
+                PathBuf::from("/tmp"),
+            )
+            .await,
             Err(MediaError::ToolchainUnavailable(_))
         ));
+        shutdown.cancel();
+        let _ = pool.drain_async().await;
         assert_eq!(
             parse_devtools_port("DevTools listening on ws://127.0.0.1:43210/devtools/browser/abc"),
             Some(43210)
@@ -8267,8 +7784,8 @@ try {{ window["location"] = "{secret_uri}"; }} catch (_) {{}}
         assert!(js.contains("getComputedTiming"));
     }
 
-    #[test]
-    fn static_hold_tracker_deduplicates_held_frames_in_live_chromium_cdp() {
+    #[tokio::test]
+    async fn static_hold_tracker_deduplicates_held_frames_in_live_chromium_cdp() {
         let tc = MediaToolchain::from_env();
         if tc.chromium_path.is_none() {
             return;
@@ -8329,16 +7846,22 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             font_display: "Sora".into(),
             font_body: "Sora".into(),
         };
-        let specs = render_project_overlays_via_chromium_with_progress(
-            &tc,
-            &p,
-            &tokens,
-            &[],
-            &[],
-            &tmp,
-            |_| {},
-        )
-        .expect("live CDP overlay render should succeed");
+        let shutdown = CancellationToken::new();
+        let pool = CdpAuditSessionPool::new(CdpAuditSessionPoolConfig::default(), shutdown.clone());
+        let specs = pool
+            .render_project_overlays_with_progress(
+                tc,
+                p,
+                tokens,
+                vec![],
+                vec![],
+                tmp.clone(),
+                |_| {},
+            )
+            .await
+            .expect("live CDP overlay render should succeed");
+        shutdown.cancel();
+        let _ = pool.drain_async().await;
         assert_eq!(specs.len(), 1);
         assert!(specs[0].is_sequence);
 
@@ -8556,8 +8079,8 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         );
     }
 
-    #[test]
-    fn paused_gsap_timeline_without_window_timelines_auto_seeks_in_chromium() {
+    #[tokio::test]
+    async fn paused_gsap_timeline_without_window_timelines_auto_seeks_in_chromium() {
         let toolchain = MediaToolchain::from_env();
         if toolchain.chromium_path.is_none() {
             return;
@@ -8597,10 +8120,15 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         };
         track_mut(&mut proj, "g1").clips.push(clip.clone());
 
-        let audit =
-            audit_single_gfx_clip_via_chromium(&toolchain, &proj, &tokens, &[], &[], &clip, true)
-                .expect("single-clip preflight should succeed")
-                .expect("audit expected");
+        let shutdown = CancellationToken::new();
+        let pool = CdpAuditSessionPool::new(CdpAuditSessionPoolConfig::default(), shutdown.clone());
+        let audit = pool
+            .audit_single_gfx_clip(toolchain, proj, tokens, vec![], vec![], clip, true)
+            .await
+            .expect("single-clip preflight should succeed")
+            .expect("audit expected");
+        shutdown.cancel();
+        let _ = pool.drain_async().await;
         assert!(
             !audit
                 .report
@@ -9086,8 +8614,8 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         );
     }
 
-    #[test]
-    fn batch_frame_overlays_match_single_frame_pixel_for_pixel_and_isolate_errors() {
+    #[tokio::test]
+    async fn batch_frame_overlays_match_single_frame_pixel_for_pixel_and_isolate_errors() {
         let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
         let no_chrome = MediaToolchain {
             ffmpeg_path: None,
@@ -9133,69 +8661,80 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             speed_ramp: None,
         });
 
+        let shutdown = CancellationToken::new();
+        let pool = CdpAuditSessionPool::new(CdpAuditSessionPoolConfig::default(), shutdown.clone());
+
         // Empty timestamps -> Ok(empty) even without Chromium
         assert!(
-            render_batch_frame_overlays_via_chromium(
-                &no_chrome,
-                &proj,
-                &[],
-                &tokens,
-                &[],
-                &[],
-                Path::new("/tmp"),
+            pool.render_batch_frame_overlays(
+                no_chrome.clone(),
+                proj.clone(),
+                vec![],
+                tokens.clone(),
+                vec![],
+                vec![],
+                PathBuf::from("/tmp"),
             )
+            .await
             .unwrap()
             .is_empty()
         );
 
         // No active overlays at requested timestamps -> Ok with error isolation for invalid timestamp
-        let no_ov_res = render_batch_frame_overlays_via_chromium(
-            &no_chrome,
-            &proj,
-            &[5.0, -1.0],
-            &tokens,
-            &[],
-            &[],
-            Path::new("/tmp"),
-        )
-        .unwrap();
+        let no_ov_res = pool
+            .render_batch_frame_overlays(
+                no_chrome.clone(),
+                proj.clone(),
+                vec![5.0, -1.0],
+                tokens.clone(),
+                vec![],
+                vec![],
+                PathBuf::from("/tmp"),
+            )
+            .await
+            .unwrap();
         assert_eq!(no_ov_res.len(), 2);
         assert!(no_ov_res[0].as_ref().unwrap().is_empty());
         assert!(matches!(no_ov_res[1], Err(MediaError::ParseError(_))));
 
         // Active overlays without Chromium -> Err(ToolchainUnavailable)
         assert!(matches!(
-            render_batch_frame_overlays_via_chromium(
-                &no_chrome,
-                &proj,
-                &[0.5, 2.0],
-                &tokens,
-                &[],
-                &[],
-                Path::new("/tmp"),
-            ),
+            pool.render_batch_frame_overlays(
+                no_chrome,
+                proj.clone(),
+                vec![0.5, 2.0],
+                tokens.clone(),
+                vec![],
+                vec![],
+                PathBuf::from("/tmp"),
+            )
+            .await,
             Err(MediaError::ToolchainUnavailable(_))
         ));
 
         // Live Chromium pixel-for-pixel equivalence & Z-order verification
         let toolchain = MediaToolchain::from_env();
         if toolchain.chromium_path.is_none() {
+            shutdown.cancel();
+            let _ = pool.drain_async().await;
             return;
         }
         let tmp_root =
             std::env::temp_dir().join(format!("solaris_batch_ov_test_{}", uuid::Uuid::new_v4()));
         let batch_dir = tmp_root.join("batch");
-        let query_times = [0.25, 1.0, 2.25, -0.5, 5.0];
-        let batch_res = render_batch_frame_overlays_via_chromium(
-            &toolchain,
-            &proj,
-            &query_times,
-            &tokens,
-            &[],
-            &[],
-            &batch_dir,
-        )
-        .expect("batch overlay render must succeed");
+        let query_times = vec![0.25, 1.0, 2.25, -0.5, 5.0];
+        let batch_res = pool
+            .render_batch_frame_overlays(
+                toolchain.clone(),
+                proj.clone(),
+                query_times.clone(),
+                tokens.clone(),
+                vec![],
+                vec![],
+                batch_dir,
+            )
+            .await
+            .expect("batch overlay render must succeed");
         assert_eq!(batch_res.len(), query_times.len());
         assert!(matches!(batch_res[3], Err(MediaError::ParseError(_))));
         assert!(batch_res[4].as_ref().unwrap().is_empty());
@@ -9205,20 +8744,22 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                 .as_ref()
                 .expect("valid timestamp must succeed");
             let single_dir = tmp_root.join(format!("single_{idx}"));
-            let single_paths = render_batch_frame_overlays_via_chromium(
-                &toolchain,
-                &proj,
-                &[ts],
-                &tokens,
-                &[],
-                &[],
-                &single_dir,
-            )
-            .expect("single-timestamp batch overlay render must succeed")
-            .into_iter()
-            .next()
-            .expect("single-timestamp batch must return one entry")
-            .expect("single-timestamp overlay render must succeed");
+            let single_paths = pool
+                .render_batch_frame_overlays(
+                    toolchain.clone(),
+                    proj.clone(),
+                    vec![ts],
+                    tokens.clone(),
+                    vec![],
+                    vec![],
+                    single_dir,
+                )
+                .await
+                .expect("single-timestamp batch overlay render must succeed")
+                .into_iter()
+                .next()
+                .expect("single-timestamp batch must return one entry")
+                .expect("single-timestamp overlay render must succeed");
             assert_eq!(
                 batch_paths.len(),
                 single_paths.len(),
@@ -9242,6 +8783,8 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             }
         }
 
+        shutdown.cancel();
+        let _ = pool.drain_async().await;
         let _ = fs::remove_dir_all(&tmp_root);
     }
 
@@ -9868,8 +9411,8 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn render_project_overlays_packs_multi_word_captions_into_concat_not_o_w_singles() {
+    #[tokio::test]
+    async fn render_project_overlays_packs_multi_word_captions_into_concat_not_o_w_singles() {
         let toolchain = MediaToolchain::from_env();
         if toolchain.chromium_path.is_none() {
             return;
@@ -9910,19 +9453,26 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         track_mut(&mut proj, "t1").clips.push(cap2);
 
         let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
-        let mut progress_events = 0usize;
-        let specs = render_project_overlays_via_chromium_with_progress(
-            &toolchain,
-            &proj,
-            &tokens,
-            &[],
-            &[],
-            &tmp,
-            |_| {
-                progress_events += 1;
-            },
-        )
-        .expect("Chromium overlay render must succeed");
+        let progress_events = Arc::new(AtomicUsize::new(0));
+        let progress_events_cb = Arc::clone(&progress_events);
+        let shutdown = CancellationToken::new();
+        let pool = CdpAuditSessionPool::new(CdpAuditSessionPoolConfig::default(), shutdown.clone());
+        let specs = pool
+            .render_project_overlays_with_progress(
+                toolchain,
+                proj,
+                tokens,
+                vec![],
+                vec![],
+                tmp.clone(),
+                move |_| {
+                    progress_events_cb.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .await
+            .expect("Chromium overlay render must succeed");
+        shutdown.cancel();
+        let _ = pool.drain_async().await;
 
         // Regression assertion: must emit 1 packed concat spec, NOT 8 single-image specs
         assert_eq!(
@@ -9933,7 +9483,7 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
         );
         assert!(specs[0].is_concat);
         assert!(!specs[0].is_sequence);
-        assert!(progress_events >= 8);
+        assert!(progress_events.load(Ordering::Relaxed) >= 8);
         assert!(specs[0].path.exists());
 
         let playlist = fs::read_to_string(&specs[0].path).unwrap();
@@ -10488,10 +10038,10 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             "solaris_cdp_pool_parity_{}",
             Uuid::new_v4().simple()
         ));
-        let unpooled_prev_dir = tmp.join("unpooled_prev");
-        let pooled_prev_dir = tmp.join("pooled_prev");
-        let unpooled_exp_dir = tmp.join("unpooled_exp");
-        let pooled_exp_dir = tmp.join("pooled_exp");
+        let cold_prev_dir = tmp.join("cold_prev");
+        let warm_prev_dir = tmp.join("warm_prev");
+        let cold_exp_dir = tmp.join("cold_exp");
+        let warm_exp_dir = tmp.join("warm_exp");
         fs::create_dir_all(&tmp).unwrap();
 
         let mut proj = Project::new_default("pool_parity", AspectPreset::Landscape16x9);
@@ -10511,17 +10061,15 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             .push(make_gfx_clip("t2-parity", 0.0, 3.0, t2_html));
 
         let tokens = solaris_core_ir::BrandPlaybook::solaris_default().tokens;
+        let pool_cfg = CdpAuditSessionPoolConfig {
+            max_sessions: 2,
+            idle_ttl: Duration::from_secs(60),
+            max_reuse_count: 100,
+        };
         let shutdown = CancellationToken::new();
-        let pool = CdpAuditSessionPool::new(
-            CdpAuditSessionPoolConfig {
-                max_sessions: 2,
-                idle_ttl: Duration::from_secs(60),
-                max_reuse_count: 100,
-            },
-            shutdown.clone(),
-        );
+        let pool = CdpAuditSessionPool::new(pool_cfg, shutdown.clone());
 
-        // 1. Project QA DOM audit parity
+        // 1. Project QA DOM audit parity against standalone `audit_project_gfx_via_chromium`
         let unpooled_audits =
             audit_project_gfx_via_chromium(&toolchain, &proj, &tokens, &[], &[], None)
                 .expect("unpooled QA audit");
@@ -10538,19 +10086,11 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
             .expect("pooled QA audit");
         assert_eq!(pooled_audits, unpooled_audits);
 
-        // 2. Preview batch overlay parity (including G1 -> T1 -> T2 Z-order)
-        let timestamps = vec![0.5, 1.5, 2.5];
-        let unpooled_batch = render_batch_frame_overlays_via_chromium(
-            &toolchain,
-            &proj,
-            &timestamps,
-            &tokens,
-            &[],
-            &[],
-            &unpooled_prev_dir,
-        )
-        .expect("unpooled batch preview");
-        let pooled_batch = pool
+        // 2. Pooled preview batch Z-order (G1 -> T1 -> T2), error isolation, and warm-vs-cold determinism
+        let timestamps = vec![0.5, 1.5, 2.5, -0.5, 5.0];
+        let cold_prev_shutdown = CancellationToken::new();
+        let cold_prev_pool = CdpAuditSessionPool::new(pool_cfg, cold_prev_shutdown.clone());
+        let cold_batch = cold_prev_pool
             .render_batch_frame_overlays(
                 toolchain.clone(),
                 proj.clone(),
@@ -10558,63 +10098,92 @@ tl.to("#badge", { opacity: 1, y: 0, duration: 0.5, ease: "power2.out" });
                 tokens.clone(),
                 vec![],
                 vec![],
-                pooled_prev_dir.clone(),
+                cold_prev_dir.clone(),
             )
             .await
-            .expect("pooled batch preview");
-        assert_eq!(pooled_batch.len(), unpooled_batch.len());
-        for (u_res, p_res) in unpooled_batch.iter().zip(pooled_batch.iter()) {
-            let u_paths = u_res.as_ref().expect("unpooled ts ok");
-            let p_paths = p_res.as_ref().expect("pooled ts ok");
-            assert_eq!(p_paths.len(), 3, "must emit G1, T1, T2 layers in Z-order");
-            assert_eq!(p_paths.len(), u_paths.len());
-            for (u_p, p_p) in u_paths.iter().zip(p_paths.iter()) {
+            .expect("cold pooled batch preview");
+        assert!(cold_prev_pool.stats().cold_launches > 0);
+        cold_prev_shutdown.cancel();
+        let _ = cold_prev_pool.drain_async().await;
+
+        let warm_batch = pool
+            .render_batch_frame_overlays(
+                toolchain.clone(),
+                proj.clone(),
+                timestamps.clone(),
+                tokens.clone(),
+                vec![],
+                vec![],
+                warm_prev_dir.clone(),
+            )
+            .await
+            .expect("warm pooled batch preview");
+        assert_eq!(warm_batch.len(), timestamps.len());
+        assert_eq!(warm_batch.len(), cold_batch.len());
+        assert!(matches!(cold_batch[3], Err(MediaError::ParseError(_))));
+        assert!(matches!(warm_batch[3], Err(MediaError::ParseError(_))));
+        assert!(cold_batch[4].as_ref().expect("out-of-range ok").is_empty());
+        assert!(warm_batch[4].as_ref().expect("out-of-range ok").is_empty());
+        for idx in 0..3 {
+            let c_paths = cold_batch[idx].as_ref().expect("cold valid ts ok");
+            let w_paths = warm_batch[idx].as_ref().expect("warm valid ts ok");
+            assert_eq!(w_paths.len(), 3, "must emit G1, T1, T2 layers in Z-order");
+            assert_eq!(w_paths.len(), c_paths.len());
+            for (c_p, w_p) in c_paths.iter().zip(w_paths.iter()) {
                 assert_eq!(
-                    fs::read(p_p).unwrap(),
-                    fs::read(u_p).unwrap(),
-                    "pooled preview PNG {:?} must match unpooled {:?}",
-                    p_p,
-                    u_p
+                    fs::read(w_p).unwrap(),
+                    fs::read(c_p).unwrap(),
+                    "warm pooled preview PNG {:?} must match cold pooled {:?}",
+                    w_p,
+                    c_p
                 );
             }
         }
 
-        // 3. Export overlay render parity (including G1 -> T1 -> T2 Z-order)
-        let unpooled_specs = render_project_overlays_via_chromium_with_progress(
-            &toolchain,
-            &proj,
-            &tokens,
-            &[],
-            &[],
-            &unpooled_exp_dir,
-            |_| {},
-        )
-        .expect("unpooled export overlay");
-        let pooled_specs = pool
+        // 3. Pooled export overlay Z-order (G1 -> T1 -> T2) and warm-vs-cold determinism
+        let cold_exp_shutdown = CancellationToken::new();
+        let cold_exp_pool = CdpAuditSessionPool::new(pool_cfg, cold_exp_shutdown.clone());
+        let cold_specs = cold_exp_pool
             .render_project_overlays_with_progress(
                 toolchain.clone(),
                 proj.clone(),
                 tokens.clone(),
                 vec![],
                 vec![],
-                pooled_exp_dir.clone(),
+                cold_exp_dir.clone(),
                 |_| {},
             )
             .await
-            .expect("pooled export overlay");
-        assert_eq!(pooled_specs.len(), 3, "must emit G1, T1, T2 export specs");
-        assert_eq!(pooled_specs.len(), unpooled_specs.len());
-        for (u_spec, p_spec) in unpooled_specs.iter().zip(pooled_specs.iter()) {
-            assert!((u_spec.start_sec - p_spec.start_sec).abs() < 1e-6);
-            assert!((u_spec.end_sec - p_spec.end_sec).abs() < 1e-6);
-            assert_eq!(u_spec.is_concat, p_spec.is_concat);
-            assert_eq!(u_spec.is_sequence, p_spec.is_sequence);
+            .expect("cold pooled export overlay");
+        assert!(cold_exp_pool.stats().cold_launches > 0);
+        cold_exp_shutdown.cancel();
+        let _ = cold_exp_pool.drain_async().await;
+
+        let warm_specs = pool
+            .render_project_overlays_with_progress(
+                toolchain.clone(),
+                proj.clone(),
+                tokens.clone(),
+                vec![],
+                vec![],
+                warm_exp_dir.clone(),
+                |_| {},
+            )
+            .await
+            .expect("warm pooled export overlay");
+        assert_eq!(warm_specs.len(), 3, "must emit G1, T1, T2 export specs");
+        assert_eq!(warm_specs.len(), cold_specs.len());
+        for (c_spec, w_spec) in cold_specs.iter().zip(warm_specs.iter()) {
+            assert!((c_spec.start_sec - w_spec.start_sec).abs() < 1e-6);
+            assert!((c_spec.end_sec - w_spec.end_sec).abs() < 1e-6);
+            assert_eq!(c_spec.is_concat, w_spec.is_concat);
+            assert_eq!(c_spec.is_sequence, w_spec.is_sequence);
             assert_eq!(
-                fs::read(&p_spec.path).unwrap(),
-                fs::read(&u_spec.path).unwrap(),
-                "pooled export PNG {:?} must match unpooled {:?}",
-                p_spec.path,
-                u_spec.path
+                fs::read(&w_spec.path).unwrap(),
+                fs::read(&c_spec.path).unwrap(),
+                "warm pooled export PNG {:?} must match cold pooled {:?}",
+                w_spec.path,
+                c_spec.path
             );
         }
 
