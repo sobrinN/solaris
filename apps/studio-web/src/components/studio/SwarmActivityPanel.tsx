@@ -26,6 +26,10 @@ import {
 import { REFINEMENT_CHIPS } from "../../lib/refinementChips";
 import { resolveSwarmProgress } from "../../lib/swarmProgress";
 import type { PlayheadStore } from "../../lib/playheadStore";
+import {
+  useStudioActivityLog,
+  type StudioEventStore,
+} from "../../lib/studioEventStore";
 import type { SelectedClip } from "../../lib/timelineSelection";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
@@ -67,7 +71,7 @@ interface SwarmActivityPanelProps {
   qaRunning: boolean;
   qaError?: string | null;
   swarmError?: string | null;
-  activityLog: ActivityEntry[];
+  studioEventStore: StudioEventStore;
   mediaTabContent?: React.ReactNode;
   mediaCount?: number;
   onAttachFiles?: (files: File[]) => void;
@@ -159,7 +163,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
   qaRunning,
   qaError,
   swarmError,
-  activityLog,
+  studioEventStore,
   mediaTabContent,
   mediaCount,
   onAttachFiles,
@@ -168,6 +172,7 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
   onCancelSwarm,
   onRunQa,
 }: SwarmActivityPanelProps) {
+  const activityLog = useStudioActivityLog(studioEventStore);
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const [activeTab, setActiveTab] = useState<"prompt" | "activity" | "media">("prompt");

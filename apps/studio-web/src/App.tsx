@@ -227,6 +227,7 @@ export function App() {
       const current = activeProjectRef.current;
       if (current && current.id === next.id && next.revision >= current.revision) {
         activeProjectRef.current = next;
+        studioEventStore.setProjectActivityLog(next.activity_log);
         launchCoordinator.notifyProjectUpdated(next.id);
       }
       setActiveProject((prev) => {
@@ -240,7 +241,7 @@ export function App() {
         return next;
       });
     },
-    [launchCoordinator],
+    [launchCoordinator, studioEventStore],
   );
 
   const refreshRecentProjects = useCallback(
@@ -476,6 +477,7 @@ export function App() {
             triggerActiveResync();
           } else if (project && project.id === pid) {
             activeProjectRef.current = project;
+            studioEventStore.setProjectActivityLog(project.activity_log);
             setActiveProject(project);
           }
         } else if (envelope.payload.event === "project_reset") {
@@ -600,10 +602,11 @@ export function App() {
       }
       activeProjectIdRef.current = project.id;
       activeProjectRef.current = project;
+      studioEventStore.setProjectActivityLog(project.activity_log);
       launchCoordinator.setActiveProject(project.id);
       setActiveProject(project);
     },
-    [resetProjectSessionState, clearDraftState, launchCoordinator],
+    [resetProjectSessionState, clearDraftState, launchCoordinator, studioEventStore],
   );
 
   const handleOpenExistingProject = useCallback(async (projectId: string) => {

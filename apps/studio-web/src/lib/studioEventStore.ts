@@ -19,15 +19,47 @@ export interface StudioActivityEntry {
 
 export interface StudioEventStore {
   push: (event: LightweightStudioEvent) => void;
+  setProjectActivityLog: (
+    projectActivityLog: readonly OpLogEntry[] | undefined,
+  ) => void;
   clear: () => void;
   getEvents: () => readonly LightweightStudioEvent[];
   getCommittedOps: () => readonly CommittedOpStudioEvent[];
+  getActivityLog: () => readonly StudioActivityEntry[];
+  getSwarmRoleCounts: () => Readonly<Record<string, number>>;
   subscribeEvents: (listener: StudioEventStoreListener) => () => void;
   subscribeCommittedOps: (listener: StudioEventStoreListener) => () => void;
+  subscribeActivityLog: (listener: StudioEventStoreListener) => () => void;
+  subscribeSwarmRoleCounts: (listener: StudioEventStoreListener) => () => void;
 }
+
+export const TRACKED_SWARM_ROLES = [
+  "caps",
+  "b_roll",
+  "grade",
+  "razor",
+  "gfx",
+  "mix",
+] as const;
 
 const EMPTY_EVENTS: readonly LightweightStudioEvent[] = Object.freeze([]);
 const EMPTY_COMMITTED_OPS: readonly CommittedOpStudioEvent[] = Object.freeze([]);
+const EMPTY_PROJECT_ACTIVITY_LOG: readonly OpLogEntry[] = Object.freeze([]);
+const EMPTY_ACTIVITY_LOG: readonly StudioActivityEntry[] = Object.freeze([]);
+const EMPTY_ROLE_COUNTS: Readonly<Record<string, number>> = Object.freeze({});
+
+function areTrackedRoleCountsEqual(
+  a: Readonly<Record<string, number>>,
+  b: Readonly<Record<string, number>>,
+): boolean {
+  for (let i = 0; i < TRACKED_SWARM_ROLES.length; i += 1) {
+    const role = TRACKED_SWARM_ROLES[i];
+    if ((a[role] ?? 0) !== (b[role] ?? 0)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function normalizeMaxEntries(maxEntries: number): number {
   return Number.isFinite(maxEntries) ? Math.max(0, Math.floor(maxEntries)) : 120;
@@ -36,13 +68,18 @@ function normalizeMaxEntries(maxEntries: number): number {
 /**
  * Zero-dependency external store for lightweight WebSocket studio events
  * (`op_committed`, `cursor_pulse`, `playhead_seek`) with bounded ring-buffer
- * retention and separate notification channels:
+ * retention, lazy derived telemetry caching, and separate notification channels:
  *
  * - `subscribeEvents` / `getEvents`: live cursor stream for `SwarmCursorLayer`
  *   (notified on every pushed event and on non-empty `clear`).
- * - `subscribeCommittedOps` / `getCommittedOps`: committed-op snapshot for
- *   `StudioWorkspace` activity log & role counts (notified ONLY on `op_committed`
- *   or when `clear` empties non-empty committed ops).
+ * - `subscribeCommittedOps` / `getCommittedOps`: committed-op snapshot
+ *   (notified ONLY on `op_committed` or when `clear` empties non-empty committed ops).
+ * - `subscribeActivityLog` / `getActivityLog`: lazily cached merged activity log
+ *   for `SwarmActivityPanel` (notified on `op_committed`, `setProjectActivityLog`,
+ *   and non-empty `clear`).
+ * - `subscribeSwarmRoleCounts` / `getSwarmRoleCounts`: lazily cached per-role
+ *   counts for `SwarmRolesSummary` in `InspectorPanel`, preserving referential
+ *   stability and suppressing notifications when the 6 tracked roles are unchanged.
  */
 export function createStudioEventStore(maxEntries = 120): StudioEventStore {
   const cap = normalizeMaxEntries(maxEntries);
@@ -60,6 +97,15 @@ export function createStudioEventStore(maxEntries = 120): StudioEventStore {
     EMPTY_COMMITTED_OPS;
   const committedListeners = new Set<StudioEventStoreListener>();
 
+  let projectActivityLog: readonly OpLogEntry[] = EMPTY_PROJECT_ACTIVITY_LOG;
+  let activityLogSnapshot: readonly StudioActivityEntry[] | null =
+    EMPTY_ACTIVITY_LOG;
+  const activityLogListeners = new Set<StudioEventStoreListener>();
+
+  let roleCountsSnapshot: Readonly<Record<string, number>> = EMPTY_ROLE_COUNTS;
+  let roleCountsDirty = false;
+  const roleCountListeners = new Set<StudioEventStoreListener>();
+
   const emitEvents = (): void => {
     for (const listener of eventListeners) {
       listener();
@@ -68,6 +114,18 @@ export function createStudioEventStore(maxEntries = 120): StudioEventStore {
 
   const emitCommittedOps = (): void => {
     for (const listener of committedListeners) {
+      listener();
+    }
+  };
+
+  const emitActivityLog = (): void => {
+    for (const listener of activityLogListeners) {
+      listener();
+    }
+  };
+
+  const emitRoleCounts = (): void => {
+    for (const listener of roleCountListeners) {
       listener();
     }
   };
@@ -104,6 +162,58 @@ export function createStudioEventStore(maxEntries = 120): StudioEventStore {
     return committedSnapshot;
   };
 
+  const getActivityLog = (): readonly StudioActivityEntry[] => {
+    if (activityLogSnapshot !== null) {
+      return activityLogSnapshot;
+    }
+    if (projectActivityLog.length === 0 && committedSize === 0) {
+      activityLogSnapshot = EMPTY_ACTIVITY_LOG;
+      return activityLogSnapshot;
+    }
+    const derived = deriveActivityLog(projectActivityLog, getCommittedOps());
+    activityLogSnapshot = derived.length === 0 ? EMPTY_ACTIVITY_LOG : derived;
+    return activityLogSnapshot;
+  };
+
+  const getSwarmRoleCounts = (): Readonly<Record<string, number>> => {
+    if (!roleCountsDirty) {
+      return roleCountsSnapshot;
+    }
+    const log = getActivityLog();
+    const nextCounts =
+      log.length === 0 ? EMPTY_ROLE_COUNTS : deriveSwarmRoleCounts(log);
+    if (!areTrackedRoleCountsEqual(roleCountsSnapshot, nextCounts)) {
+      roleCountsSnapshot = nextCounts;
+    }
+    roleCountsDirty = false;
+    return roleCountsSnapshot;
+  };
+
+  const notifyDerivedActivityChange = (): void => {
+    activityLogSnapshot = null;
+    roleCountsDirty = true;
+    emitActivityLog();
+    if (roleCountListeners.size > 0) {
+      const prevCounts = roleCountsSnapshot;
+      const nextCounts = getSwarmRoleCounts();
+      if (!Object.is(prevCounts, nextCounts)) {
+        emitRoleCounts();
+      }
+    }
+  };
+
+  const setProjectActivityLog = (
+    next: readonly OpLogEntry[] | undefined,
+  ): void => {
+    const normalized =
+      next && next.length > 0 ? next : EMPTY_PROJECT_ACTIVITY_LOG;
+    if (Object.is(normalized, projectActivityLog)) {
+      return;
+    }
+    projectActivityLog = normalized;
+    notifyDerivedActivityChange();
+  };
+
   const push = (event: LightweightStudioEvent): void => {
     if (cap === 0) {
       return;
@@ -129,6 +239,7 @@ export function createStudioEventStore(maxEntries = 120): StudioEventStore {
       committedSnapshot = null;
       emitEvents();
       emitCommittedOps();
+      notifyDerivedActivityChange();
       return;
     }
 
@@ -138,7 +249,8 @@ export function createStudioEventStore(maxEntries = 120): StudioEventStore {
   const clear = (): void => {
     const hadEvents = eventsSize > 0;
     const hadCommitted = committedSize > 0;
-    if (!hadEvents && !hadCommitted) {
+    const hadProjectActivity = projectActivityLog.length > 0;
+    if (!hadEvents && !hadCommitted && !hadProjectActivity) {
       return;
     }
 
@@ -156,11 +268,31 @@ export function createStudioEventStore(maxEntries = 120): StudioEventStore {
       committedSnapshot = EMPTY_COMMITTED_OPS;
     }
 
+    const hadActivityChange = hadCommitted || hadProjectActivity;
+    let roleCountsChanged = false;
+    if (hadActivityChange) {
+      projectActivityLog = EMPTY_PROJECT_ACTIVITY_LOG;
+      activityLogSnapshot = EMPTY_ACTIVITY_LOG;
+      const prevCounts = roleCountsSnapshot;
+      roleCountsSnapshot = EMPTY_ROLE_COUNTS;
+      roleCountsDirty = false;
+      roleCountsChanged = !areTrackedRoleCountsEqual(
+        prevCounts,
+        EMPTY_ROLE_COUNTS,
+      );
+    }
+
     if (hadEvents) {
       emitEvents();
     }
     if (hadCommitted) {
       emitCommittedOps();
+    }
+    if (hadActivityChange) {
+      emitActivityLog();
+    }
+    if (roleCountsChanged) {
+      emitRoleCounts();
     }
   };
 
@@ -182,13 +314,36 @@ export function createStudioEventStore(maxEntries = 120): StudioEventStore {
     };
   };
 
+  const subscribeActivityLog = (
+    listener: StudioEventStoreListener,
+  ): (() => void) => {
+    activityLogListeners.add(listener);
+    return () => {
+      activityLogListeners.delete(listener);
+    };
+  };
+
+  const subscribeSwarmRoleCounts = (
+    listener: StudioEventStoreListener,
+  ): (() => void) => {
+    roleCountListeners.add(listener);
+    return () => {
+      roleCountListeners.delete(listener);
+    };
+  };
+
   return {
     push,
+    setProjectActivityLog,
     clear,
     getEvents,
     getCommittedOps,
+    getActivityLog,
+    getSwarmRoleCounts,
     subscribeEvents,
     subscribeCommittedOps,
+    subscribeActivityLog,
+    subscribeSwarmRoleCounts,
   };
 }
 
@@ -218,6 +373,35 @@ export function useCommittedStudioOps(
     store.subscribeCommittedOps,
     store.getCommittedOps,
     store.getCommittedOps,
+  );
+}
+
+/**
+ * React hook subscribing to the lazily cached, deduplicated studio activity log.
+ * Intended for `SwarmActivityPanel`.
+ */
+export function useStudioActivityLog(
+  store: StudioEventStore,
+): readonly StudioActivityEntry[] {
+  return useSyncExternalStore(
+    store.subscribeActivityLog,
+    store.getActivityLog,
+    store.getActivityLog,
+  );
+}
+
+/**
+ * React hook subscribing to the lazily cached Swarm role counts. Preserves
+ * referential stability when counts for the 6 tracked summary roles do not change.
+ * Intended for `SwarmRolesSummary` inside `InspectorPanel`.
+ */
+export function useSwarmRoleCounts(
+  store: StudioEventStore,
+): Readonly<Record<string, number>> {
+  return useSyncExternalStore(
+    store.subscribeSwarmRoleCounts,
+    store.getSwarmRoleCounts,
+    store.getSwarmRoleCounts,
   );
 }
 
