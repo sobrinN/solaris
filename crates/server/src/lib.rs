@@ -67,10 +67,14 @@ pub async fn spawn_embedded_handle(
     config: ServerConfig,
 ) -> Result<(SocketAddr, EmbeddedServerHandle), std::io::Error> {
     validate_bind_auth(&config.host, config.auth_token.as_deref())?;
-    let state = AppState::initialize(&config)?;
+    let host = config.host.clone();
+    let port = config.port;
+    let state = tokio::task::spawn_blocking(move || AppState::initialize(&config))
+        .await
+        .map_err(|e| std::io::Error::other(format!("server initialization task failed: {e}")))??;
     let shutdown_token = state.inner.shutdown.clone();
     let app = build_router(state.clone());
-    let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
+    let listener = TcpListener::bind((host.as_str(), port)).await?;
     let bound_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let token_bg = shutdown_token.clone();
@@ -94,6 +98,10 @@ pub async fn spawn_embedded_handle(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use solaris_core_ir::{AspectPreset, BrandPlaybook, Project};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use uuid::Uuid;
@@ -145,11 +153,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_embedded_handle_does_not_block_async_worker_on_populated_workspace() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_embedded_nonblocking_boot_{}",
+            Uuid::new_v4()
+        ));
+        let projects_dir = dir.join("projects");
+        let brands_dir = dir.join("brands");
+        std::fs::create_dir_all(&projects_dir).expect("create projects dir");
+        std::fs::create_dir_all(&brands_dir).expect("create brands dir");
+
+        for i in 0..200 {
+            let mut project =
+                Project::new_default(format!("Boot Test Project {i}"), AspectPreset::Vertical9x16);
+            project.id = format!("boot-proj-{i:04}");
+            let raw = serde_json::to_string_pretty(&project).expect("serialize project");
+            std::fs::write(projects_dir.join(format!("{}.json", project.id)), raw)
+                .expect("write project json");
+        }
+        for i in 0..50 {
+            let mut brand = BrandPlaybook::solaris_default();
+            brand.id = format!("boot-brand-{i:04}");
+            brand.name = format!("Boot Test Brand {i}");
+            let raw = serde_json::to_string_pretty(&brand).expect("serialize brand");
+            std::fs::write(brands_dir.join(format!("{}.json", brand.id)), raw)
+                .expect("write brand json");
+        }
+
+        let config = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        };
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_bg = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                ticks_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let (addr, handle) = spawn_embedded_handle(config)
+            .await
+            .expect("spawn embedded server on populated workspace");
+        ticker.abort();
+
+        let observed_ticks = ticks.load(Ordering::SeqCst);
+        assert!(
+            observed_ticks > 0,
+            "concurrent async task should tick while spawn_embedded_handle loads populated workspace, got {observed_ticks}"
+        );
+        assert!(addr.ip().is_loopback());
+
+        handle.shutdown_with_timeout(Duration::from_secs(3)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn shutdown_with_timeout_cancels_export_jobs_and_waits_for_background_cleanup() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let dir =
             std::env::temp_dir().join(format!("solaris_embedded_shutdown_bg_{}", Uuid::new_v4()));
         let config = ServerConfig {
