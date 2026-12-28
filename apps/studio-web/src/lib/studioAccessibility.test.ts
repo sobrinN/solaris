@@ -4,6 +4,11 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  formatInlineConfirmAnnouncement,
+  handleInlineConfirmKeyDown,
+  resolveInlineConfirmState,
+} from "./inlineConfirm.ts";
+import {
   COLOR_WHEEL_MAX,
   COLOR_WHEEL_MIN,
   SINGLE_KEY_SPLIT_VISIBLE_LABEL,
@@ -2144,3 +2149,143 @@ describe("SolarSuspenseFallback and Suspense status message guard (WCAG 2.2 SC 4
     );
   });
 });
+
+describe("SolarInlineConfirm destructive error prevention (WCAG 2.2 SC 3.3.4 / G168 & G199)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const readSrc = (...segments: string[]) =>
+    fs.readFileSync(path.join(srcRoot, ...segments), "utf8");
+
+  it("resolves idle, armed, and busy states deterministically", () => {
+    assert.equal(resolveInlineConfirmState(false, false), "idle");
+    assert.equal(resolveInlineConfirmState(false, true), "idle");
+    assert.equal(resolveInlineConfirmState(true, false), "armed");
+    assert.equal(resolveInlineConfirmState(true, true), "busy");
+  });
+
+  it("intercepts Escape with preventDefault and stopPropagation only when armed and not busy", () => {
+    let cancelCount = 0;
+    let prevented = false;
+    let stopped = false;
+    const makeEvent = (key: string) => ({
+      key,
+      preventDefault: () => {
+        prevented = true;
+      },
+      stopPropagation: () => {
+        stopped = true;
+      },
+    });
+
+    // Armed and idle -> Escape cancels and stops propagation so parent SolarDialog stays open
+    assert.equal(
+      handleInlineConfirmKeyDown(makeEvent("Escape"), {
+        armed: true,
+        busy: false,
+        onCancel: () => {
+          cancelCount += 1;
+        },
+      }),
+      true,
+    );
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(cancelCount, 1);
+
+    // Non-Escape key -> ignored
+    prevented = false;
+    stopped = false;
+    assert.equal(
+      handleInlineConfirmKeyDown(makeEvent("Enter"), {
+        armed: true,
+        busy: false,
+        onCancel: () => {
+          cancelCount += 1;
+        },
+      }),
+      false,
+    );
+    assert.equal(prevented, false);
+    assert.equal(stopped, false);
+    assert.equal(cancelCount, 1);
+
+    // Busy -> Escape ignored while destructive request is in flight
+    assert.equal(
+      handleInlineConfirmKeyDown(makeEvent("Escape"), {
+        armed: true,
+        busy: true,
+        onCancel: () => {
+          cancelCount += 1;
+        },
+      }),
+      false,
+    );
+    assert.equal(cancelCount, 1);
+
+    // Idle -> Escape ignored
+    assert.equal(
+      handleInlineConfirmKeyDown(makeEvent("Escape"), {
+        armed: false,
+        busy: false,
+        onCancel: () => {
+          cancelCount += 1;
+        },
+      }),
+      false,
+    );
+    assert.equal(cancelCount, 1);
+  });
+
+  it("formats polite armed confirmation announcements with optional target names", () => {
+    assert.equal(
+      formatInlineConfirmAnnouncement("Delete", "hero-logo.png"),
+      'Confirm delete "hero-logo.png"? Choose Delete to continue or Cancel to dismiss.',
+    );
+    assert.equal(
+      formatInlineConfirmAnnouncement("Clear Key"),
+      "Confirm clear key? Choose Clear Key to continue or Cancel to dismiss.",
+    );
+  });
+
+  it("implements SolarInlineConfirm with focus handoff to Cancel, live announcements, 24px targets, and Escape interception", () => {
+    const source = readSrc("components", "ui", "SolarInlineConfirm.tsx");
+    assert.match(source, /export function SolarInlineConfirm\b/);
+    assert.match(source, /useRemovalFocusHandoff/);
+    assert.match(source, /useLiveAnnouncer/);
+    assert.match(source, /handleInlineConfirmKeyDown/);
+    assert.match(source, /role="group"/);
+    assert.match(source, /solaris-target-24/);
+    assert.match(source, /scheduleFocusHandoff\(\[\(\)\s*=>\s*cancelButtonRef\.current\]/);
+    assert.match(source, /scheduleFocusHandoff\(\[\(\)\s*=>\s*internalTriggerRef\.current\]/);
+  });
+
+  it("adopts SolarInlineConfirm in BrandPlaybookDrawer with single-row arming, reset on close/brand switch, and focus handoff", () => {
+    const source = readSrc("components", "BrandPlaybookDrawer.tsx");
+    assert.match(source, /import\s*\{\s*SolarInlineConfirm\s*\}\s*from\s*"\.\/ui\/SolarInlineConfirm"/);
+    assert.match(source, /<SolarInlineConfirm\b[\s\S]*?armed=\{armedDeleteAssetId === item\.id\}/);
+    assert.match(source, /confirmLabel="Delete"/);
+    assert.match(source, /cancelLabel="Cancel"/);
+    assert.match(source, /setArmedDeleteAssetId\(null\)/);
+    assert.match(source, /onConfirm=\{\(\) => handleDeleteRef\(item\.id\)\}/);
+    assert.match(source, /deleteButtonRefs\.current\.get\(nextId\)/);
+    assert.match(source, /attachButtonRef\.current/);
+    // Ensure no direct single-click delete button remains
+    assert.doesNotMatch(source, /onClick=\{\(\) => void handleDeleteRef\(item\.id\)\}/);
+  });
+
+  it("adopts SolarInlineConfirm in AiSettingsModal while preserving Tauri Keychain clear and focus handoff", () => {
+    const source = readSrc("components", "AiSettingsModal.tsx");
+    assert.match(source, /import\s*\{\s*SolarInlineConfirm\s*\}\s*from\s*"\.\/ui\/SolarInlineConfirm"/);
+    assert.match(source, /<SolarInlineConfirm\b[\s\S]*?armed=\{confirmClearKey\}/);
+    assert.match(source, /confirmLabel="Clear Key"/);
+    assert.match(source, /cancelLabel="Cancel"/);
+    assert.match(source, /onConfirm=\{handleClearKey\}/);
+    assert.match(source, /client\.clearAgentCredentials\(\)/);
+    assert.match(source, /deleteDesktopOpenRouterKey\(\)/);
+    assert.match(source, /apiKeyInputRef\.current/);
+    assert.match(source, /doneButtonRef\.current/);
+    assert.match(source, /setConfirmClearKey\(false\)/);
+    // Ensure no direct single-click clear button remains
+    assert.doesNotMatch(source, /onClick=\{\(\) => void handleClearKey\(\)\}/);
+  });
+});
+
