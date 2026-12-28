@@ -1706,3 +1706,110 @@ describe("contextual aria-label static naming guard (WCAG 2.4.6, 2.5.3, 4.1.2)",
     );
   });
 });
+
+describe("SolarToggleButton disclosure controlsId and DiagnosticLogList static rows (WCAG 4.1.2)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const readSrc = (...segments: string[]) =>
+    fs.readFileSync(path.join(srcRoot, ...segments), "utf8");
+
+  it("enforces required controlsId and active on mode='expanded' via discriminated SolarToggleButtonProps", () => {
+    const toggleGroupSrc = readSrc("components", "ui", "SolarToggleGroup.tsx");
+    assert.match(
+      toggleGroupSrc,
+      /export type SolarToggleButtonProps\s*=/,
+      "Expected SolarToggleButtonProps to be a discriminated union type",
+    );
+    assert.match(
+      toggleGroupSrc,
+      /mode:\s*"expanded";[\s\S]*?active:\s*boolean;[\s\S]*?controlsId:\s*string;/,
+      "Expected mode='expanded' union branch to require active: boolean and controlsId: string",
+    );
+    assert.match(
+      toggleGroupSrc,
+      /mode\?:\s*"pressed";[\s\S]*?controlsId\?:\s*never;/,
+      "Expected default/pressed mode branch to disallow controlsId",
+    );
+    assert.match(
+      toggleGroupSrc,
+      /mode:\s*"current";[\s\S]*?controlsId\?:\s*never;/,
+      "Expected current mode branch to disallow controlsId",
+    );
+  });
+
+  it("requires every SolarToggleButton with mode='expanded' across components/ to specify controlsId", () => {
+    const componentsRoot = path.join(srcRoot, "components");
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(componentsRoot)) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const relPath = path.relative(srcRoot, filePath);
+      const source = fs.readFileSync(filePath, "utf8");
+      for (const { startIdx, raw } of extractJsxOpeningTags(source, ["SolarToggleButton"])) {
+        if (/\bmode\s*=\s*(?:"expanded"|'expanded'|\{\s*["']expanded["']\s*\})/.test(raw)) {
+          if (!/\bcontrolsId\s*=/.test(raw)) {
+            const lineNo = source.slice(0, startIdx).split(/\r?\n/).length;
+            violations.push(`${relPath}:${lineNo}: <SolarToggleButton mode="expanded"> omits controlsId`);
+          }
+        }
+      }
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Found expanded SolarToggleButton controls missing controlsId:\n${violations.join("\n")}`,
+    );
+  });
+
+  it("wires matching controlsId and form id for the Blank project disclosure in ProjectManagerPopoverPanel", () => {
+    const panelSrc = readSrc("components", "studio", "ProjectManagerPopoverPanel.tsx");
+    assert.match(
+      panelSrc,
+      /const\s+blankFormId\s*=\s*`\$\{panelId\}-blank-form`/,
+      "Expected ProjectManagerPopoverPanel to derive blankFormId from panelId",
+    );
+    assert.match(
+      panelSrc,
+      /<SolarToggleButton[\s\S]*?mode="expanded"[\s\S]*?active=\{creatingBlank\}[\s\S]*?controlsId=\{blankFormId\}/,
+      "Expected Blank SolarToggleButton in ProjectManagerPopoverPanel to pass controlsId={blankFormId}",
+    );
+    assert.match(
+      panelSrc,
+      /\{creatingBlank\s*&&\s*\(\s*<form[\s\S]*?\bid=\{blankFormId\}/,
+      "Expected conditionally rendered blank project <form> to expose matching id={blankFormId}",
+    );
+  });
+
+  it("wires unique controlsId/pre id for expandable rows and renders static div rows without details in DiagnosticLogList", () => {
+    const logListSrc = readSrc("components", "studio", "DiagnosticLogList.tsx");
+    assert.match(
+      logListSrc,
+      /\buseId\s*\(/,
+      "Expected DiagnosticLogList to generate a unique ID prefix with useId()",
+    );
+    assert.match(
+      logListSrc,
+      /const\s+detailsId\s*=\s*`\$\{detailsIdPrefix\}-details-\$\{entry\.id\}`/,
+      "Expected DiagnosticLogList to derive detailsId from useId() and entry.id",
+    );
+    assert.match(
+      logListSrc,
+      /\{hasDetails\s*\?\s*\(\s*<>[\s\S]*?<SolarToggleButton[\s\S]*?mode="expanded"[\s\S]*?active=\{isExpanded\}[\s\S]*?controlsId=\{detailsId\}/,
+      "Expected expandable rows in DiagnosticLogList to render SolarToggleButton with active={isExpanded} and controlsId={detailsId}",
+    );
+    assert.match(
+      logListSrc,
+      /<pre[\s\S]*?\bid=\{detailsId\}/,
+      "Expected expanded <pre> details block in DiagnosticLogList to expose matching id={detailsId}",
+    );
+    assert.match(
+      logListSrc,
+      /:\s*\(\s*<div\s+className="flex w-full items-start gap-2 text-left">\s*\{rowContent\}\s*<\/div>\s*\)/,
+      "Expected non-expandable rows in DiagnosticLogList to render a static <div> container",
+    );
+    assert.doesNotMatch(
+      logListSrc,
+      /\bdisabled\s*=\s*\{!hasDetails\}/,
+      "Expected DiagnosticLogList to never render a disabled SolarToggleButton for static rows",
+    );
+  });
+});
