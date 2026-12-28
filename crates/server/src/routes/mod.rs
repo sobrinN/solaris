@@ -333,12 +333,14 @@ fn build_cors_layer(state: &AppState) -> CorsLayer {
             header::CONTENT_TYPE,
             header::RANGE,
             header::ACCEPT,
+            header::IF_NONE_MATCH,
             HeaderName::from_static("sec-websocket-protocol"),
             HeaderName::from_static("mcp-session-id"),
         ])
         .expose_headers([
             HeaderName::from_static("mcp-session-id"),
             header::CONTENT_DISPOSITION,
+            header::ETAG,
         ])
 }
 
@@ -4898,6 +4900,398 @@ mod tests {
         assert!(
             fonts.is_empty(),
             "delete_brand_media must invalidate cached fonts immediately"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn brand_lut_route_caches_payload_validates_etag_and_invalidates_on_mutations() {
+        let dir =
+            std::env::temp_dir().join(format!("solaris_brand_lut_cache_{}", uuid::Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let app = build_router(state.clone());
+
+        let lut_dir = dir.join("brands_media").join("lut-brand");
+        std::fs::create_dir_all(&lut_dir).unwrap();
+        let lut_a = lut_dir.join("LookA.cube");
+        let lut_b = lut_dir.join("LookB.cube");
+        let cube_a = "\
+TITLE \"Look A\"
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+1.0 0.0 0.0
+0.0 1.0 0.0
+1.0 1.0 0.0
+0.0 0.0 1.0
+1.0 0.0 1.0
+0.0 1.0 1.0
+1.0 1.0 1.0
+";
+        let cube_b = "\
+TITLE \"Look B\"
+LUT_3D_SIZE 2
+0.2 0.0 0.0
+1.0 0.0 0.0
+0.0 1.0 0.0
+1.0 1.0 0.0
+0.0 0.0 1.0
+1.0 0.0 1.0
+0.0 1.0 1.0
+1.0 1.0 0.8
+";
+        std::fs::write(&lut_a, cube_a).unwrap();
+        std::fs::write(&lut_b, cube_b).unwrap();
+
+        // 1) upsert_brand creates brand with LookA.cube
+        let mut brand = BrandPlaybook::solaris_default();
+        brand.id = "lut-brand".to_string();
+        brand.name = "LUT Brand".to_string();
+        brand.default_lut = Some(lut_a.to_string_lossy().to_string());
+        brand.reference_media = vec![solaris_core_ir::BrandReferenceAsset {
+            id: "lut-a".to_string(),
+            name: "LookA.cube".to_string(),
+            kind: BrandReferenceKind::LutCube,
+            path: lut_a.to_string_lossy().to_string(),
+            notes: String::new(),
+            added_at: Utc::now(),
+            intelligence: solaris_core_ir::MediaIntelligenceManifest::default(),
+        }];
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&brand).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Cold GET returns 200 OK with ETag, Cache-Control, CORS Expose-Headers, and disk_loads == 1
+        let res1 = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/brands/lut-brand/lut")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res1.status(), StatusCode::OK);
+        assert_eq!(
+            res1.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            res1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        let expose_headers = res1
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        assert!(
+            expose_headers.contains("etag"),
+            "CORS expose_headers must include etag, got: {expose_headers}"
+        );
+        let etag_a = res1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag header present")
+            .to_string();
+        assert!(etag_a.starts_with('"') && etag_a.ends_with('"'));
+        let body1 = axum::body::to_bytes(res1.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed1: solaris_media_engine::ParsedCubeLut = serde_json::from_slice(&body1).unwrap();
+        assert_eq!(parsed1.title.as_deref(), Some("Look A"));
+        assert_eq!(state.brand_lut_disk_loads(), 1);
+
+        // Repeat GET hits cache: identical JSON, identical ETag, disk_loads remains 1
+        let res2 = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/brands/lut-brand/lut")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.status(), StatusCode::OK);
+        assert_eq!(
+            res2.headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(etag_a.as_str())
+        );
+        let body2 = axum::body::to_bytes(res2.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body1, body2);
+        assert_eq!(
+            state.brand_lut_disk_loads(),
+            1,
+            "repeat GET /api/v1/brands/{{id}}/lut must hit cache with zero disk reads"
+        );
+
+        // Conditional GET with matching If-None-Match returns 304 Not Modified with empty body
+        let res_304 = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/brands/lut-brand/lut")
+                    .header(header::IF_NONE_MATCH, &etag_a)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            res_304
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(etag_a.as_str())
+        );
+        assert_eq!(
+            res_304
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        let body_304 = axum::body::to_bytes(res_304.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body_304.is_empty());
+        assert_eq!(state.brand_lut_disk_loads(), 1);
+
+        // Conditional GET with weak/multi-tag If-None-Match also returns 304 Not Modified
+        let res_304_weak = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/brands/lut-brand/lut")
+                    .header(header::IF_NONE_MATCH, format!("\"other\", W/{etag_a}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_304_weak.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(state.brand_lut_disk_loads(), 1);
+
+        // Conditional GET with non-matching If-None-Match returns 200 OK from cache
+        let res_miss_etag = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/brands/lut-brand/lut")
+                    .header(header::IF_NONE_MATCH, "\"stale-etag\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_miss_etag.status(), StatusCode::OK);
+        assert_eq!(state.brand_lut_disk_loads(), 1);
+
+        // 2) update_brand invalidates LUT cache even when default_lut path is unchanged
+        brand.name = "LUT Brand v2".to_string();
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PUT")
+                    .uri("/api/v1/brands/lut-brand")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&brand).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res_after_put = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/brands/lut-brand/lut")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_after_put.status(), StatusCode::OK);
+        assert_eq!(
+            state.brand_lut_disk_loads(),
+            2,
+            "update_brand must invalidate cached brand LUT"
+        );
+
+        // 3) upload_brand_media adds LookB.cube, updates default_lut, and invalidates cache
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/brands/lut-brand/media")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&serde_json::json!({
+                            "paths": [{ "path": lut_b.to_string_lossy() }]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let updated: BrandPlaybook = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let lut_b_id = updated
+            .reference_media
+            .iter()
+            .find(|r| r.name == "LookB.cube")
+            .expect("LookB.cube added")
+            .id
+            .clone();
+
+        // Request with old ETag now returns 200 OK with new ETag and Look B payload
+        let res_b = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/brands/lut-brand/lut")
+                    .header(header::IF_NONE_MATCH, &etag_a)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_b.status(), StatusCode::OK);
+        let etag_b = res_b
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag for Look B")
+            .to_string();
+        assert_ne!(etag_a, etag_b);
+        let body_b = axum::body::to_bytes(res_b.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed_b: solaris_media_engine::ParsedCubeLut =
+            serde_json::from_slice(&body_b).unwrap();
+        assert_eq!(parsed_b.title.as_deref(), Some("Look B"));
+        assert_eq!(state.brand_lut_disk_loads(), 3);
+
+        // 4) update_brand_media changes LookB kind away from LutCube -> falls back to LookA and invalidates cache
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/brands/lut-brand/media/{lut_b_id}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"document"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res_back_to_a = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/brands/lut-brand/lut")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_back_to_a.status(), StatusCode::OK);
+        assert_eq!(
+            res_back_to_a
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(etag_a.as_str())
+        );
+        assert_eq!(state.brand_lut_disk_loads(), 4);
+
+        // 5) delete_brand_media removes LookA -> invalidates cache and returns 404
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/brands/lut-brand/media/lut-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res_deleted = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/v1/brands/lut-brand/lut")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_deleted.status(), StatusCode::NOT_FOUND);
+
+        // 6) CORS preflight allows If-None-Match
+        let preflight = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/brands/lut-brand/lut")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "if-none-match")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::OK);
+        let allow_headers = preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        assert!(
+            allow_headers.contains("if-none-match"),
+            "CORS allow_headers must include if-none-match, got: {allow_headers}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::State;
+use axum::http::{Request as HttpRequest, StatusCode, header};
 use chrono::Utc;
 use solaris_agent_runtime::SolarisBackend;
 use solaris_core_ir::{
@@ -14,7 +16,8 @@ use solaris_core_ir::{
     build_asset_pack_manifest, starter_code_assets,
 };
 use solaris_server::routes::assets::{import_asset_pack, save_asset};
-use solaris_server::{AppState, ServerConfig};
+use solaris_server::{AppState, ServerConfig, build_router};
+use tower::ServiceExt;
 
 struct CountingAlloc;
 
@@ -83,6 +86,28 @@ fn build_analyzed_asset(idx: usize) -> MediaAsset {
             ..Default::default()
         }),
     }
+}
+
+fn build_cube_fixture(size: usize, title: &str) -> String {
+    let total = size * size * size;
+    let mut out = String::with_capacity(total * 24 + 128);
+    out.push_str(&format!("TITLE \"{title}\"\n"));
+    out.push_str(&format!("LUT_3D_SIZE {size}\n"));
+    out.push_str("DOMAIN_MIN 0.0 0.0 0.0\n");
+    out.push_str("DOMAIN_MAX 1.0 1.0 1.0\n");
+    let denom = (size - 1) as f32;
+    for b in 0..size {
+        let bf = b as f32 / denom;
+        for g in 0..size {
+            let gf = g as f32 / denom;
+            for r in 0..size {
+                let rf = r as f32 / denom;
+                use std::fmt::Write as _;
+                let _ = writeln!(&mut out, "{rf:.6} {gf:.6} {bf:.6}");
+            }
+        }
+    }
+    out
 }
 
 fn build_rich_project(asset_count: usize) -> Project {
@@ -528,7 +553,139 @@ fn main() {
              concurrent save_asset probes={} (p50={restore_probe_p50:.2} ms, p95={restore_probe_p95:.2} ms, max={restore_probe_max:.2} ms)",
             restore_probe_ms.len()
         );
+        // 6. Repeated GET /api/v1/brands/{id}/lut on 33^3 and 65^3 .cube fixtures
+        let app = build_router(state.clone());
+        let lut_dir = dir.join("brands_media").join("lut-bench");
+        std::fs::create_dir_all(&lut_dir).expect("create lut dir");
 
+        for (brand_id, size) in [("lut-bench-33", 33usize), ("lut-bench-65", 65usize)] {
+            let cube_path = lut_dir.join(format!("look_{size}.cube"));
+            std::fs::write(&cube_path, build_cube_fixture(size, brand_id))
+                .expect("write cube fixture");
+
+            let mut lut_brand = BrandPlaybook::solaris_default();
+            lut_brand.id = brand_id.to_string();
+            lut_brand.name = format!("LUT Bench {size}");
+            lut_brand.default_lut = Some(cube_path.to_string_lossy().to_string());
+            {
+                let mut guard = state.inner.brands.write().await;
+                guard.insert(lut_brand.id.clone(), lut_brand);
+            }
+
+            let uri = format!("/api/v1/brands/{brand_id}/lut");
+
+            // Cold call
+            reset_counters();
+            let lut_loads_before_cold = state.brand_lut_disk_loads();
+            let cold_start = Instant::now();
+            let cold_res = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .expect("build cold lut req"),
+                )
+                .await
+                .expect("cold lut resp");
+            assert_eq!(cold_res.status(), StatusCode::OK);
+            let etag = cold_res
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .expect("ETag header on brand LUT response")
+                .to_string();
+            let cold_body = axum::body::to_bytes(cold_res.into_body(), usize::MAX)
+                .await
+                .expect("read cold lut body");
+            let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+            let cold_disk_loads = state.brand_lut_disk_loads() - lut_loads_before_cold;
+            let (cold_allocs, cold_bytes) = read_counters();
+            assert_eq!(cold_disk_loads, 1);
+
+            // 50 repeat 200 cache-hit calls
+            const LUT_ITERS: usize = 50;
+            reset_counters();
+            let lut_loads_before_200 = state.brand_lut_disk_loads();
+            let mut hit_200_ms = Vec::with_capacity(LUT_ITERS);
+            for _ in 0..LUT_ITERS {
+                let t0 = Instant::now();
+                let res = app
+                    .clone()
+                    .oneshot(
+                        HttpRequest::builder()
+                            .uri(&uri)
+                            .body(Body::empty())
+                            .expect("build warm lut req"),
+                    )
+                    .await
+                    .expect("warm lut resp");
+                assert_eq!(res.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .expect("read warm lut body");
+                assert_eq!(body.len(), cold_body.len());
+                hit_200_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let hit_200_disk_loads = state.brand_lut_disk_loads() - lut_loads_before_200;
+            let (hit_200_allocs, hit_200_bytes) = read_counters();
+            assert_eq!(hit_200_disk_loads, 0);
+            hit_200_ms.sort_by(|a, b| a.total_cmp(b));
+            let hit_200_p50 = hit_200_ms[hit_200_ms.len() / 2];
+
+            // 50 repeat 304 conditional-hit calls
+            reset_counters();
+            let lut_loads_before_304 = state.brand_lut_disk_loads();
+            let mut hit_304_ms = Vec::with_capacity(LUT_ITERS);
+            for _ in 0..LUT_ITERS {
+                let t0 = Instant::now();
+                let res = app
+                    .clone()
+                    .oneshot(
+                        HttpRequest::builder()
+                            .uri(&uri)
+                            .header(header::IF_NONE_MATCH, &etag)
+                            .body(Body::empty())
+                            .expect("build 304 lut req"),
+                    )
+                    .await
+                    .expect("304 lut resp");
+                assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .expect("read 304 lut body");
+                assert!(body.is_empty());
+                hit_304_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let hit_304_disk_loads = state.brand_lut_disk_loads() - lut_loads_before_304;
+            let (hit_304_allocs, hit_304_bytes) = read_counters();
+            assert_eq!(hit_304_disk_loads, 0);
+            hit_304_ms.sort_by(|a, b| a.total_cmp(b));
+            let hit_304_p50 = hit_304_ms[hit_304_ms.len() / 2];
+
+            println!(
+                "[server] brand LUT {size}^3 cold (body={:.2} MiB): {:.2} ms | disk_loads={} | allocs={} | bytes={:.2} MiB",
+                cold_body.len() as f64 / (1024.0 * 1024.0),
+                cold_ms,
+                cold_disk_loads,
+                cold_allocs,
+                cold_bytes as f64 / (1024.0 * 1024.0)
+            );
+            println!(
+                "[server] brand LUT {size}^3 50x 200 cache hits: p50={:.3} ms | disk_loads={} | allocs={} | bytes={:.2} MiB",
+                hit_200_p50,
+                hit_200_disk_loads,
+                hit_200_allocs,
+                hit_200_bytes as f64 / (1024.0 * 1024.0)
+            );
+            println!(
+                "[server] brand LUT {size}^3 50x 304 conditional hits: p50={:.3} ms | disk_loads={} | allocs={} | bytes={:.2} MiB",
+                hit_304_p50,
+                hit_304_disk_loads,
+                hit_304_allocs,
+                hit_304_bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
