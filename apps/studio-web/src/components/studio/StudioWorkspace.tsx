@@ -1811,17 +1811,12 @@ export function StudioWorkspace({
     if (!applied) return;
     announce(formatDeleteAnnouncement(deletedIds.size, skipped), "polite");
 
-    const escapeAttr = (value: string) =>
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(value)
-        : value.replace(/"/g, '\\"');
-
     scheduleClipDeleteFocus(
       [
         ...candidateClipIds.map(
           (clipId) => () =>
             timelineContainerRef.current?.querySelector<HTMLElement>(
-              `[data-timeline-clip-id="${escapeAttr(clipId)}"]`,
+              `[data-timeline-clip-id="${CSS.escape(clipId)}"]`,
             ) ?? null,
         ),
         () =>
