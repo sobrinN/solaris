@@ -410,7 +410,7 @@ export function ProjectManagerPopoverPanel({
                   }}
                   title="Delete current project"
                   aria-label="Delete current project"
-                  className="border border-border-control text-icon-muted hover:border-vermelho-foco/60 hover:bg-vermelho-foco/15 hover:text-vermelho-foco"
+                  className="border border-border-control text-icon-muted hover:border-border-danger hover:bg-vermelho-foco/15 hover:text-vermelho-foco-fg"
                 >
                   <Trash2 className="h-2.5 w-2.5" />
                 </CompactIconButton>
@@ -657,7 +657,7 @@ export function ProjectManagerPopoverPanel({
                           }}
                           title={`Delete ${proj.name}`}
                           aria-label={`Delete ${proj.name}`}
-                          className="grid h-6 w-6 place-items-center rounded-lg text-icon-muted transition-colors hover:bg-vermelho-foco/15 hover:text-vermelho-foco disabled:opacity-30 motion-reduce:transition-none"
+                          className="grid h-6 w-6 place-items-center rounded-lg text-icon-muted transition-colors hover:bg-vermelho-foco/15 hover:text-vermelho-foco-fg disabled:opacity-30 motion-reduce:transition-none"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
