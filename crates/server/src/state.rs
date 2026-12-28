@@ -12,7 +12,9 @@ use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_P
 use chrono::{DateTime, Duration, Utc};
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
-use solaris_agent_runtime::{ModelAdvisor, OpenRouterClient, OpenRouterConfig, lint_gfx_html};
+use solaris_agent_runtime::{
+    AgentError, ModelAdvisor, OpenRouterClient, OpenRouterConfig, lint_gfx_html,
+};
 use solaris_mcp_server::McpSessionStore;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
@@ -381,6 +383,47 @@ impl Drop for ProjectEmitTicket {
         if !self.completed {
             self.finish(None);
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectPersistMode {
+    None,
+    Debounced,
+    Immediate,
+}
+
+#[derive(Debug)]
+pub(crate) enum ProjectMutationError {
+    NotFound(String),
+    Core(solaris_core_ir::CoreError),
+}
+
+impl ProjectMutationError {
+    pub(crate) fn into_http_error(self) -> (StatusCode, String) {
+        match self {
+            Self::NotFound(id) => (StatusCode::NOT_FOUND, format!("project '{id}' not found")),
+            Self::Core(err) => map_core_error(err),
+        }
+    }
+
+    pub(crate) fn into_agent_error(self) -> AgentError {
+        match self {
+            Self::NotFound(id) => AgentError::ToolError(format!("project '{id}' not found")),
+            Self::Core(err) => AgentError::ToolError(err.to_string()),
+        }
+    }
+}
+
+impl From<ProjectMutationError> for (StatusCode, String) {
+    fn from(err: ProjectMutationError) -> Self {
+        err.into_http_error()
+    }
+}
+
+impl From<ProjectMutationError> for AgentError {
+    fn from(err: ProjectMutationError) -> Self {
+        err.into_agent_error()
     }
 }
 
@@ -2031,6 +2074,96 @@ impl AppState {
             timestamp,
             completed: false,
         }
+    }
+
+    async fn finish_project_mutation(
+        &self,
+        persist_mode: ProjectPersistMode,
+        event: EngineEvent,
+        emit_ticket: ProjectEmitTicket,
+        persist: Option<(Arc<Mutex<ProjectPersistState>>, Arc<Project>)>,
+    ) {
+        emit_ticket.emit(event);
+        if let Some((persist_lock, project)) = persist {
+            match persist_mode {
+                ProjectPersistMode::None => {}
+                ProjectPersistMode::Debounced => {
+                    self.enqueue_project_persist(persist_lock, project).await;
+                }
+                ProjectPersistMode::Immediate => {
+                    self.persist_project_with_lock(persist_lock, project).await;
+                }
+            }
+        }
+    }
+
+    /// Runs a single-event project mutation under `projects.write().await`, reserves
+    /// an ordered emit ticket (and persistence lock when `persist_mode != None`),
+    /// drops the write lock, broadcasts the event, and persists according to `persist_mode`.
+    pub(crate) async fn mutate_project<T, F>(
+        &self,
+        project_id: &str,
+        persist_mode: ProjectPersistMode,
+        mutate: F,
+    ) -> Result<T, ProjectMutationError>
+    where
+        F: FnOnce(&mut ProjectEngine) -> Result<(T, EngineEvent), solaris_core_ir::CoreError>,
+    {
+        let (value, event, emit_ticket, persist) = {
+            let mut guard = self.inner.projects.write().await;
+            let engine = guard
+                .get_mut(project_id)
+                .ok_or_else(|| ProjectMutationError::NotFound(project_id.to_string()))?;
+            let (value, event) = mutate(engine).map_err(ProjectMutationError::Core)?;
+            let persist = match persist_mode {
+                ProjectPersistMode::None => None,
+                ProjectPersistMode::Debounced | ProjectPersistMode::Immediate => {
+                    Some((self.project_persist_lock(project_id), engine.project_arc()))
+                }
+            };
+            let emit_ticket = self.reserve_project_emit(project_id);
+            (value, event, emit_ticket, persist)
+        };
+        self.finish_project_mutation(persist_mode, event, emit_ticket, persist)
+            .await;
+        Ok(value)
+    }
+
+    /// Best-effort single-event project mutation for background writebacks.
+    /// Returns `false` without emitting or persisting if the project is missing
+    /// or `mutate` returns `None`.
+    pub(crate) async fn try_mutate_project<F>(
+        &self,
+        project_id: &str,
+        persist_mode: ProjectPersistMode,
+        mutate: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut ProjectEngine) -> Option<EngineEvent>,
+    {
+        let pending = {
+            let mut guard = self.inner.projects.write().await;
+            if let Some(engine) = guard.get_mut(project_id)
+                && let Some(event) = mutate(engine)
+            {
+                let persist = match persist_mode {
+                    ProjectPersistMode::None => None,
+                    ProjectPersistMode::Debounced | ProjectPersistMode::Immediate => {
+                        Some((self.project_persist_lock(project_id), engine.project_arc()))
+                    }
+                };
+                let emit_ticket = self.reserve_project_emit(project_id);
+                Some((event, emit_ticket, persist))
+            } else {
+                None
+            }
+        };
+        let Some((event, emit_ticket, persist)) = pending else {
+            return false;
+        };
+        self.finish_project_mutation(persist_mode, event, emit_ticket, persist)
+            .await;
+        true
     }
 
     pub fn emit(&self, event: EngineEvent) {

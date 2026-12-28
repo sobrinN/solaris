@@ -11,7 +11,7 @@ use solaris_core_ir::{
     SavedCodeAsset, TimelineCommand, builtin_templates, instantiate_template,
 };
 
-use crate::state::{AppState, map_core_error, validate_safe_id};
+use crate::state::{AppState, ProjectPersistMode, validate_safe_id};
 
 #[derive(Serialize)]
 pub struct ProjectSummary {
@@ -127,25 +127,12 @@ pub async fn update_project_metadata(
     Json(req): Json<UpdateProjectMetadataRequest>,
 ) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let (project, persist_lock, event, emit_ticket) = {
-        let mut guard = state.inner.projects.write().await;
-        let engine = guard
-            .get_mut(&id)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-        let event = engine
-            .update_metadata(req.name, req.prompt)
-            .map_err(map_core_error)?;
-        let project = event
-            .project_snapshot()
-            .expect("update_metadata emits ProjectReset with project snapshot");
-        let persist_lock = state.project_persist_lock(&id);
-        let emit_ticket = state.reserve_project_emit(&id);
-        (project, persist_lock, event, emit_ticket)
-    };
-    emit_ticket.emit(event);
-    state
-        .persist_project_with_lock(persist_lock, Arc::clone(&project))
-        .await;
+    let project = state
+        .mutate_project(&id, ProjectPersistMode::Immediate, |engine| {
+            let event = engine.update_metadata(req.name, req.prompt)?;
+            Ok((engine.project_arc(), event))
+        })
+        .await?;
     Ok(Json(project))
 }
 
@@ -259,26 +246,12 @@ pub async fn apply_op(
     validate_safe_id(&id)?;
     state.validate_timeline_command(&req.command).await?;
 
-    let (result, project, persist_lock, event, emit_ticket) = {
-        let mut guard = state.inner.projects.write().await;
-        let engine = guard
-            .get_mut(&id)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-
-        let (result, event) = engine
-            .apply(req.command, req.meta)
-            .map_err(map_core_error)?;
-
-        let project = engine.project_arc();
-        let persist_lock = state.project_persist_lock(&id);
-        let emit_ticket = state.reserve_project_emit(&id);
-        (result, project, persist_lock, event, emit_ticket)
-    };
-
-    emit_ticket.emit(event);
-    state
-        .enqueue_project_persist(persist_lock, Arc::clone(&project))
-        .await;
+    let (result, project) = state
+        .mutate_project(&id, ProjectPersistMode::Debounced, |engine| {
+            let (result, event) = engine.apply(req.command, req.meta)?;
+            Ok(((result, engine.project_arc()), event))
+        })
+        .await?;
     Ok(Json(ApplyOpResponse { result, project }))
 }
 
@@ -287,25 +260,12 @@ pub async fn undo_project(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let (project, persist_lock, event, emit_ticket) = {
-        let mut guard = state.inner.projects.write().await;
-        let engine = guard
-            .get_mut(&id)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-
-        let event = engine.undo().map_err(map_core_error)?;
-        let project = event
-            .project_snapshot()
-            .expect("undo emits ProjectReset with project snapshot");
-        let persist_lock = state.project_persist_lock(&id);
-        let emit_ticket = state.reserve_project_emit(&id);
-        (project, persist_lock, event, emit_ticket)
-    };
-
-    emit_ticket.emit(event);
-    state
-        .enqueue_project_persist(persist_lock, Arc::clone(&project))
-        .await;
+    let project = state
+        .mutate_project(&id, ProjectPersistMode::Debounced, |engine| {
+            let event = engine.undo()?;
+            Ok((engine.project_arc(), event))
+        })
+        .await?;
     Ok(Json(project))
 }
 
@@ -314,25 +274,12 @@ pub async fn redo_project(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Arc<Project>>, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let (project, persist_lock, event, emit_ticket) = {
-        let mut guard = state.inner.projects.write().await;
-        let engine = guard
-            .get_mut(&id)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-
-        let event = engine.redo().map_err(map_core_error)?;
-        let project = event
-            .project_snapshot()
-            .expect("redo emits ProjectReset with project snapshot");
-        let persist_lock = state.project_persist_lock(&id);
-        let emit_ticket = state.reserve_project_emit(&id);
-        (project, persist_lock, event, emit_ticket)
-    };
-
-    emit_ticket.emit(event);
-    state
-        .enqueue_project_persist(persist_lock, Arc::clone(&project))
-        .await;
+    let project = state
+        .mutate_project(&id, ProjectPersistMode::Debounced, |engine| {
+            let event = engine.redo()?;
+            Ok((engine.project_arc(), event))
+        })
+        .await?;
     Ok(Json(project))
 }
 
@@ -348,18 +295,14 @@ pub async fn acquire_track_lock(
     Json(req): Json<TrackLockRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let (event, emit_ticket) = {
-        let mut guard = state.inner.projects.write().await;
-        let engine = guard
-            .get_mut(&id)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-        let event = engine
-            .acquire_track_lock(&track_id, req.agent_id, req.role)
-            .map_err(map_core_error)?;
-        let emit_ticket = state.reserve_project_emit(&id);
-        (event, emit_ticket)
-    };
-    emit_ticket.emit(event);
+    state
+        .mutate_project(&id, ProjectPersistMode::None, |engine| {
+            Ok((
+                (),
+                engine.acquire_track_lock(&track_id, req.agent_id, req.role)?,
+            ))
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -374,17 +317,10 @@ pub async fn release_track_lock(
     Query(query): Query<ReleaseLockQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     validate_safe_id(&id)?;
-    let (event, emit_ticket) = {
-        let mut guard = state.inner.projects.write().await;
-        let engine = guard
-            .get_mut(&id)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-        let event = engine
-            .release_track_lock(&track_id, &query.agent_id)
-            .map_err(map_core_error)?;
-        let emit_ticket = state.reserve_project_emit(&id);
-        (event, emit_ticket)
-    };
-    emit_ticket.emit(event);
+    state
+        .mutate_project(&id, ProjectPersistMode::None, |engine| {
+            Ok(((), engine.release_track_lock(&track_id, &query.agent_id)?))
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -7,6 +7,8 @@ use tokio::sync::oneshot;
 pub mod backend;
 #[cfg(test)]
 mod concurrent_storage_tests;
+#[cfg(test)]
+mod project_mutation_tests;
 pub mod routes;
 pub mod state;
 
