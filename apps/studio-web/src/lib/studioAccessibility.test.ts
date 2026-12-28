@@ -1320,4 +1320,151 @@ describe("contextual aria-label static naming guard (WCAG 2.4.6, 2.5.3, 4.1.2)",
       `Found repeated action buttons without contextual aria-label or aria-labelledby:\n${violations.join("\n")}`,
     );
   });
+
+  const interactiveButtonTags = [
+    "button",
+    "CompactIconButton",
+    "CompactTabButton",
+    "SolarButton",
+    "SolarToggleButton",
+  ] as const;
+  const ariaNameAttrRe = /\baria-(?:label|labelledby)\s*=/;
+  const responsiveHiddenSpanRe = /<span\b([^>]*)>[\s\S]*?<\/span>/g;
+  const hasResponsiveHiddenClass = (attrs: string): boolean => {
+    const classAttrMatch = attrs.match(/\bclassName\s*=\s*(?:"([^"]*)"|'([^']*)'|\{`([^`]*)`\})/);
+    if (!classAttrMatch) return false;
+    const classValue = classAttrMatch[1] ?? classAttrMatch[2] ?? classAttrMatch[3] ?? "";
+    return /\bhidden\b/.test(classValue) && /\b(?:sm|md|lg|xl|2xl):inline\b/.test(classValue);
+  };
+
+  const findResponsiveHiddenLabelViolations = (source: string, relPath: string): string[] => {
+    const violations: string[] = [];
+    for (const { tag, startIdx, raw } of extractJsxOpeningTags(source, interactiveButtonTags)) {
+      if (raw.endsWith("/>")) continue;
+      const bodyStart = startIdx + raw.length;
+      const closeIdx = source.indexOf(`</${tag}>`, bodyStart);
+      if (closeIdx === -1) continue;
+
+      const inner = source.slice(bodyStart, closeIdx);
+      let hasResponsiveHiddenSpan = false;
+      const withoutHiddenSpans = inner.replace(responsiveHiddenSpanRe, (fullMatch, attrs: string) => {
+        if (hasResponsiveHiddenClass(attrs)) {
+          hasResponsiveHiddenSpan = true;
+          return " ";
+        }
+        return fullMatch;
+      });
+
+      if (!hasResponsiveHiddenSpan) continue;
+
+      // Exclude buttons that keep primary visible text outside responsive hidden spans
+      // (e.g., ProjectManagerPopover.tsx where only secondary metadata hides).
+      const remainingVisibleText = withoutHiddenSpans
+        .replace(/\{\/\*[\s\S]*?\*\/\}/g, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (remainingVisibleText.length > 0) continue;
+
+      if (!ariaNameAttrRe.test(raw)) {
+        const lineNo = source.slice(0, startIdx).split(/\r?\n/).length;
+        violations.push(
+          `${relPath}:${lineNo}: <${tag}> hides its only label span below a responsive breakpoint without aria-label or aria-labelledby`,
+        );
+      }
+    }
+    return violations;
+  };
+
+  it("forbids responsive icon buttons that hide their only label span without aria-label or aria-labelledby", () => {
+    const componentsRoot = path.join(srcRoot, "components");
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(componentsRoot)) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const relPath = path.relative(srcRoot, filePath);
+      const source = fs.readFileSync(filePath, "utf8");
+      violations.push(...findResponsiveHiddenLabelViolations(source, relPath));
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Found responsive hidden-label buttons without aria-label or aria-labelledby (WCAG 2.2 SC 4.1.2 / 2.5.3):\n${violations.join("\n")}`,
+    );
+  });
+
+  it("catches missing aria-label on responsive hidden-label buttons while allowing buttons with always-visible primary text", () => {
+    const missingSnapAria = `
+      <SolarToggleButton active={snapEnabled} title="Snapping enabled">
+        <Magnet className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span className="hidden sm:inline">Snap</span>
+      </SolarToggleButton>
+    `;
+    assert.equal(
+      findResponsiveHiddenLabelViolations(missingSnapAria, "TimelinePanel.tsx").length,
+      1,
+    );
+
+    const missingAiSettingsAria = `
+      <button type="button" title="Configure OpenRouter API Key">
+        <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+        <span className="hidden sm:inline">{aiStatusLabel}</span>
+      </button>
+    `;
+    assert.equal(
+      findResponsiveHiddenLabelViolations(missingAiSettingsAria, "PreEditorChat.tsx").length,
+      1,
+    );
+
+    const withAriaLabel = `
+      <SolarToggleButton active={snapEnabled} aria-label="Snap" title="Snapping enabled">
+        <Magnet className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span className="hidden sm:inline">Snap</span>
+      </SolarToggleButton>
+    `;
+    assert.deepEqual(findResponsiveHiddenLabelViolations(withAriaLabel, "TimelinePanel.tsx"), []);
+
+    const withPrimaryVisibleText = `
+      <SolarToggleButton active={open} title="Switch projects">
+        <FolderKanban className="h-3 w-3 shrink-0" />
+        <span className="truncate font-medium">{currentProject.name}</span>
+        <span className="hidden shrink-0 sm:inline">{currentAspectLabel}</span>
+        <span className="hidden shrink-0 md:inline">r{currentProject.revision}</span>
+      </SolarToggleButton>
+    `;
+    assert.deepEqual(
+      findResponsiveHiddenLabelViolations(withPrimaryVisibleText, "ProjectManagerPopover.tsx"),
+      [],
+    );
+  });
+
+  it("ensures TimelinePanel Snap toggle and PreEditorChat AI settings button expose stable aria-label and decorative icons", () => {
+    const timelineSrc = fs.readFileSync(
+      path.join(srcRoot, "components", "studio", "TimelinePanel.tsx"),
+      "utf8",
+    );
+    const snapMatch = timelineSrc.match(
+      /<SolarToggleButton\b[^>]*ref=\{snapButtonRef\}[\s\S]*?<\/SolarToggleButton>/,
+    );
+    assert.ok(snapMatch, "Expected Snap SolarToggleButton in TimelinePanel.tsx");
+    assert.match(snapMatch[0], /\baria-label="Snap"/);
+    assert.match(snapMatch[0], /\bactive=\{snapEnabled\}/);
+    assert.match(snapMatch[0], /<Magnet\b[^>]*\baria-hidden="true"/);
+
+    const preEditorSrc = fs.readFileSync(
+      path.join(srcRoot, "components", "chat", "PreEditorChat.tsx"),
+      "utf8",
+    );
+    assert.match(
+      preEditorSrc,
+      /const aiStatusLabel = agentStatus\?\.openrouter_configured \? "AI Connected" : "AI & Keys";/,
+    );
+    const aiSettingsMatch = preEditorSrc.match(
+      /<button\b[^>]*ref=\{aiSettingsButtonRef\}[\s\S]*?<\/button>/,
+    );
+    assert.ok(aiSettingsMatch, "Expected AI settings button in PreEditorChat.tsx");
+    assert.match(aiSettingsMatch[0], /\baria-label=\{`\$\{aiStatusLabel\}[^`]*`\}/);
+    assert.match(aiSettingsMatch[0], /<KeyRound\b[^>]*\baria-hidden="true"/);
+    assert.match(aiSettingsMatch[0], /<span className="hidden sm:inline">\{aiStatusLabel\}<\/span>/);
+  });
 });

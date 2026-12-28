@@ -1270,6 +1270,7 @@ export const TimelinePanel = memo(function TimelinePanel({
             active={snapEnabled}
             accentTone="gold"
             onClick={() => setSnapEnabled((v) => !v)}
+            aria-label="Snap"
             title={snapEnabled ? "Snapping enabled (0.1s grid)" : "Snapping disabled"}
             className={`solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
               snapEnabled
@@ -1277,7 +1278,7 @@ export const TimelinePanel = memo(function TimelinePanel({
                 : "border-border-control bg-void/65 text-areia/55 hover:bg-accent hover:text-areia"
             }`}
           >
-            <Magnet className="h-3 w-3 shrink-0" />
+            <Magnet className="h-3 w-3 shrink-0" aria-hidden="true" />
             <span className="hidden sm:inline">Snap</span>
           </SolarToggleButton>
 

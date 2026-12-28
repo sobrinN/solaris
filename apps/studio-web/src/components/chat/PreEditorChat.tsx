@@ -327,6 +327,8 @@ export function PreEditorChat({
     }
   };
 
+  const aiStatusLabel = agentStatus?.openrouter_configured ? "AI Connected" : "AI & Keys";
+
   return (
     <div className="relative flex min-h-dvh flex-col overflow-y-auto bg-void text-areia">
       <SolarSkipLink targetId="pre-editor-main-content" />
@@ -382,12 +384,11 @@ export function PreEditorChat({
             type="button"
             onClick={onOpenAiSettings}
             className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-border-control bg-carbono/70 px-3 text-xs text-areia/85 transition-colors hover:border-amarelo-ideias/45 hover:bg-accent motion-reduce:transition-none"
+            aria-label={`${aiStatusLabel} — AI Settings`}
             title="Configure OpenRouter API Key, Model Advisor & External MCP Agent"
           >
-            <KeyRound className="h-3.5 w-3.5 text-amarelo-ideias" />
-            <span className="hidden sm:inline">
-              {agentStatus?.openrouter_configured ? "AI Connected" : "AI & Keys"}
-            </span>
+            <KeyRound className="h-3.5 w-3.5 text-amarelo-ideias" aria-hidden="true" />
+            <span className="hidden sm:inline">{aiStatusLabel}</span>
           </button>
 
           {recentProjects.length > 0 && (
