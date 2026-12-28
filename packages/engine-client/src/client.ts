@@ -46,6 +46,7 @@ export class EngineApiError extends Error {
 }
 
 export const MAX_GFX_SANDBOX_CACHE_ENTRIES = 128;
+export const MAX_BRAND_LUT_CACHE_ENTRIES = MAX_GFX_SANDBOX_CACHE_ENTRIES;
 
 export function hashGfxHtml(html: string): string {
   let h1 = 0x811c9dc5;
@@ -75,6 +76,8 @@ export class SolarisEngineClient {
     { id: string; html: string; token?: string; expiresAt: number }
   >();
   private readonly gfxLintCache = new Map<string, { html: string; report: GfxLintReport }>();
+  private readonly brandLutCache = new Map<string, ParsedCubeLut>();
+  private readonly brandLutInFlight = new Map<string, Promise<ParsedCubeLut>>();
 
   constructor(options: EngineClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:41731").replace(/\/+$/, "");
@@ -101,6 +104,17 @@ export class SolarisEngineClient {
     this.ticketListeners.clear();
     this.gfxSandboxCache.clear();
     this.gfxLintCache.clear();
+    this.clearBrandLutCache();
+  }
+
+  private invalidateBrandLut(brandId: string): void {
+    this.brandLutCache.delete(brandId);
+    this.brandLutInFlight.delete(brandId);
+  }
+
+  private clearBrandLutCache(): void {
+    this.brandLutCache.clear();
+    this.brandLutInFlight.clear();
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
@@ -134,6 +148,7 @@ export class SolarisEngineClient {
     try {
       await this.establishSession(true);
       this.gfxSandboxCache.clear();
+      this.clearBrandLutCache();
     } catch (err) {
       this.authToken = prevToken;
       throw err;
@@ -162,6 +177,7 @@ export class SolarisEngineClient {
       this.refreshRetryMs = 5_000;
       this.gfxSandboxCache.clear();
       this.gfxLintCache.clear();
+      this.clearBrandLutCache();
       for (const listener of this.ticketListeners) listener();
     }
   }
@@ -431,8 +447,8 @@ export class SolarisEngineClient {
     });
   }
 
-  saveBrand(brand: BrandPlaybook): Promise<BrandPlaybook> {
-    return this.request<BrandPlaybook>(
+  async saveBrand(brand: BrandPlaybook): Promise<BrandPlaybook> {
+    const saved = await this.request<BrandPlaybook>(
       `/api/v1/brands/${encodeURIComponent(brand.id)}`,
       {
         method: "PUT",
@@ -440,9 +456,14 @@ export class SolarisEngineClient {
         body: JSON.stringify(brand),
       },
     );
+    this.invalidateBrandLut(brand.id);
+    if (saved.id && saved.id !== brand.id) {
+      this.invalidateBrandLut(saved.id);
+    }
+    return saved;
   }
 
-  uploadBrandMedia(
+  async uploadBrandMedia(
     brandId: string,
     files: File[],
     notes = "",
@@ -454,21 +475,23 @@ export class SolarisEngineClient {
     for (const file of files) {
       form.append("file", file, file.name);
     }
-    return this.request<BrandPlaybook>(
+    const updated = await this.request<BrandPlaybook>(
       `/api/v1/brands/${encodeURIComponent(brandId)}/media`,
       {
         method: "POST",
         body: form,
       },
     );
+    this.invalidateBrandLut(brandId);
+    return updated;
   }
 
-  updateBrandMedia(
+  async updateBrandMedia(
     brandId: string,
     assetId: string,
     updates: { notes?: string; kind?: BrandReferenceKind },
   ): Promise<BrandPlaybook> {
-    return this.request<BrandPlaybook>(
+    const updated = await this.request<BrandPlaybook>(
       `/api/v1/brands/${encodeURIComponent(brandId)}/media/${encodeURIComponent(assetId)}`,
       {
         method: "PATCH",
@@ -476,15 +499,19 @@ export class SolarisEngineClient {
         body: JSON.stringify(updates),
       },
     );
+    this.invalidateBrandLut(brandId);
+    return updated;
   }
 
-  deleteBrandMedia(brandId: string, assetId: string): Promise<BrandPlaybook> {
-    return this.request<BrandPlaybook>(
+  async deleteBrandMedia(brandId: string, assetId: string): Promise<BrandPlaybook> {
+    const updated = await this.request<BrandPlaybook>(
       `/api/v1/brands/${encodeURIComponent(brandId)}/media/${encodeURIComponent(assetId)}`,
       {
         method: "DELETE",
       },
     );
+    this.invalidateBrandLut(brandId);
+    return updated;
   }
 
   getBrandMediaStreamUrl(brandId: string, assetId: string): string {
@@ -516,9 +543,43 @@ export class SolarisEngineClient {
   }
 
   getBrandLut(brandId: string): Promise<ParsedCubeLut> {
-    return this.request<ParsedCubeLut>(
+    const cached = this.brandLutCache.get(brandId);
+    if (cached) {
+      this.brandLutCache.delete(brandId);
+      this.brandLutCache.set(brandId, cached);
+      return Promise.resolve(cached);
+    }
+
+    const inFlight = this.brandLutInFlight.get(brandId);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const req = this.request<ParsedCubeLut>(
       `/api/v1/brands/${encodeURIComponent(brandId)}/lut`,
+    ).then(
+      (lut) => {
+        if (this.brandLutInFlight.get(brandId) === req) {
+          this.brandLutInFlight.delete(brandId);
+          if (this.brandLutCache.size >= MAX_BRAND_LUT_CACHE_ENTRIES) {
+            const oldestKey = this.brandLutCache.keys().next().value;
+            if (oldestKey !== undefined) {
+              this.brandLutCache.delete(oldestKey);
+            }
+          }
+          this.brandLutCache.set(brandId, lut);
+        }
+        return lut;
+      },
+      (err) => {
+        if (this.brandLutInFlight.get(brandId) === req) {
+          this.brandLutInFlight.delete(brandId);
+        }
+        throw err;
+      },
     );
+    this.brandLutInFlight.set(brandId, req);
+    return req;
   }
 
   startExport(projectId: string, req: ExportRequest): Promise<ExportJobStatus> {

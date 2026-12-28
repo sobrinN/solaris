@@ -30,6 +30,7 @@ import {
 } from "../../lib/studioAccessibility";
 import { WebGLScopeReadbackController } from "../../lib/webglScopeReadback";
 import { WebGLTexturePool } from "../../lib/webglTexturePool";
+import { syncWebGLLutTexture } from "../../lib/webglLutUpload";
 import type { SampledPixelFrame } from "./BroadcastScopes";
 import { SandboxedGfxFrame } from "./SandboxedGfxFrame";
 
@@ -230,6 +231,7 @@ interface CachedGL {
   lutSize: number;
   domainMin: [number, number, number];
   domainMax: [number, number, number];
+  uploadedLut: ParsedCubeLut | null;
   uniforms: Record<string, WebGLUniformLocation | null>;
 }
 
@@ -484,6 +486,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
       lutSize: 1,
       domainMin: [0, 0, 0],
       domainMax: [1, 1, 1],
+      uploadedLut: null,
       uniforms,
     };
 
@@ -796,42 +799,10 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
   useEffect(() => {
     const state = glStateRef.current;
     if (!state) return;
-    const { gl, lutTex } = state;
-    if (!brandLut || brandLut.size < 2) {
-      state.hasLut = false;
-      state.lutSize = 1;
+    const result = syncWebGLLutTexture(state, brandLut);
+    if (result.shouldRedraw) {
       drawCurrentFrameRef.current();
-      return;
     }
-    const s = brandLut.size;
-    const total = s * s * s;
-    const rgba = new Uint8Array(total * 4);
-    for (let i = 0; i < total; i++) {
-      const srcIdx = i * 3;
-      const dstIdx = i * 4;
-      rgba[dstIdx] = Math.round(Math.max(0, Math.min(1, brandLut.data[srcIdx])) * 255);
-      rgba[dstIdx + 1] = Math.round(Math.max(0, Math.min(1, brandLut.data[srcIdx + 1])) * 255);
-      rgba[dstIdx + 2] = Math.round(Math.max(0, Math.min(1, brandLut.data[srcIdx + 2])) * 255);
-      rgba[dstIdx + 3] = 255;
-    }
-    gl.bindTexture(gl.TEXTURE_3D, lutTex);
-    gl.texImage3D(
-      gl.TEXTURE_3D,
-      0,
-      gl.RGBA,
-      s,
-      s,
-      s,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      rgba,
-    );
-    state.hasLut = true;
-    state.lutSize = s;
-    state.domainMin = brandLut.domain_min;
-    state.domainMax = brandLut.domain_max;
-    drawCurrentFrameRef.current();
   }, [brandLut, glRestoreSeq]);
 
   const syncVideosAt = useCallback((sec: number) => {
