@@ -338,7 +338,7 @@ export function BrandPlaybookDrawer({
                         {isImage ? (
                           <img
                             src={client.getBrandMediaStreamUrl(draft.id, item.id)}
-                            alt={item.name}
+                            alt=""
                             className="h-full w-full object-cover"
                           />
                         ) : (
