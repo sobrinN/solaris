@@ -5,6 +5,13 @@ import {
   useStudioEvents,
   type StudioEventStore,
 } from "../../lib/studioEventStore";
+import {
+  buildParallelGfxIndex,
+  createCursorAnchorCache,
+  deduplicateBatchCursorUpdates,
+  selectChoreographyActorsToResolve,
+  type CursorAnchorCache,
+} from "../../lib/cursorAnchorCache";
 import { isReducedMotionPreferred } from "../../lib/swarmCursorPreference";
 
 export interface ActiveCursorState {
@@ -68,69 +75,6 @@ const CHOREOGRAPHY_ACTORS: Array<{
   { agentId: "broll-01", role: "b_roll", anchors: ["timeline.track.v2", "media.pool"], xBias: 0.62, label: "syncing insert" },
   { agentId: "mix-01", role: "mix", anchors: ["timeline.track.a2", "audio.mixer"], xBias: 0.72, label: "ducking -18 dB" },
 ];
-
-function resolveAnchorCoordinates(
-  anchor: string,
-  xBias = 0.5,
-  totalDurationSec = 24,
-  microJitter = false,
-): { x: number; y: number } | null {
-  const [baseAnchor, secStr] = anchor.split("@");
-  const parsedSec = secStr !== undefined ? Number.parseFloat(secStr) : Number.NaN;
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
-  const vh = typeof window !== "undefined" ? window.innerHeight : 900;
-
-  // Exact timecode positioning on a timeline track lane (`timeline.track.g1@6.50`)
-  if (baseAnchor.startsWith("timeline.track.") && Number.isFinite(parsedSec) && parsedSec >= 0) {
-    const trackEl = document.querySelector<HTMLElement>(
-      `[data-cursor-anchor="${CSS.escape(baseAnchor)}"]`,
-    );
-    const laneEl = trackEl?.querySelector<HTMLElement>("[data-timeline-lane]") ?? trackEl;
-    if (laneEl) {
-      const rect = laneEl.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const timelineSpan =
-          totalDurationSec > 0 ? Math.max(12, Math.ceil(totalDurationSec + 2)) : 20;
-        const ratio = Math.max(0.02, Math.min(0.95, parsedSec / timelineSpan));
-        const minX = Math.max(12, rect.left + 6);
-        const maxX = Math.max(minX, Math.min(rect.right - 140, vw - 200));
-        const minY = Math.max(56, rect.top + 4);
-        const maxY = Math.max(minY, Math.min(rect.bottom - 24, vh - 54));
-        const dx = microJitter ? (Math.random() - 0.5) * 28 : 0;
-        const dy = microJitter ? (Math.random() - 0.5) * 10 : 0;
-        return {
-          x: Math.max(minX, Math.min(maxX, rect.left + rect.width * ratio + dx)),
-          y: Math.max(minY, Math.min(maxY, rect.top + rect.height * 0.45 + dy)),
-        };
-      }
-    }
-  }
-
-  const prefix = baseAnchor.split(".").slice(0, 2).join(".");
-  const rawEl =
-    document.querySelector<HTMLElement>(`[data-cursor-anchor="${CSS.escape(baseAnchor)}"]`) ??
-    document.querySelector<HTMLElement>(`[data-cursor-anchor="${CSS.escape(prefix)}"]`) ??
-    document.querySelector<HTMLElement>(`[data-cursor-anchor="timeline"]`);
-  if (!rawEl) return null;
-  // Target the timeline lane directly when anchoring to a track row so cursors never cover mute/solo/lock headers
-  const el = baseAnchor.startsWith("timeline.track.")
-    ? (rawEl.querySelector<HTMLElement>("[data-timeline-lane]") ?? rawEl)
-    : rawEl;
-  const rect = el.getBoundingClientRect();
-  if (rect.width === 0 || rect.height === 0) return null;
-
-  const spreadX = rect.width * (0.1 + xBias * 0.6);
-  const jitterX = microJitter ? (Math.random() - 0.5) * Math.min(rect.width * 0.16, 56) : 0;
-  const jitterY = microJitter ? (Math.random() - 0.5) * Math.min(rect.height * 0.35, 22) : 0;
-  const minX = Math.max(12, rect.left + 8);
-  const maxX = Math.max(minX, Math.min(rect.right - 150, vw - 210));
-  const minY = Math.max(56, rect.top + 8);
-  const maxY = Math.max(minY, Math.min(rect.bottom - 34, vh - 54));
-  return {
-    x: Math.max(minX, Math.min(maxX, rect.left + spreadX + jitterX)),
-    y: Math.max(minY, Math.min(maxY, rect.top + rect.height * 0.5 + jitterY)),
-  };
-}
 
 interface SwarmCursorLayerProps {
   enabled: boolean;
@@ -204,7 +148,54 @@ function SwarmCursorLayerActive({
   const [cursors, setCursors] = useState<Record<string, ActiveCursorState>>({});
   const cursorsRef = useRef<Record<string, ActiveCursorState>>(cursors);
   cursorsRef.current = cursors;
+  const totalDurationSecRef = useRef(totalDurationSec);
+  totalDurationSecRef.current = totalDurationSec;
   const lastProcessedEventRef = useRef<LightweightStudioEvent | null>(null);
+  const anchorCacheRef = useRef<CursorAnchorCache | null>(null);
+
+  useEffect(() => {
+    const cache = createCursorAnchorCache({
+      onGeometryRefresh: () => {
+        const snapshot = cursorsRef.current;
+        const entries = Object.entries(snapshot);
+        if (entries.length === 0) return;
+
+        const duration = totalDurationSecRef.current;
+        const realigned: Record<string, { x: number; y: number }> = {};
+        let hasUpdates = false;
+        for (const [id, cur] of entries) {
+          const actorBias =
+            CHOREOGRAPHY_ACTORS.find((a) => a.role === cur.role)?.xBias ?? 0.5;
+          const coords = cache.resolveAnchorCoordinates(cur.anchor, actorBias, duration, false);
+          if (!coords) continue;
+          if (Math.round(coords.x) !== Math.round(cur.x) || Math.round(coords.y) !== Math.round(cur.y)) {
+            realigned[id] = coords;
+            hasUpdates = true;
+          }
+        }
+        if (!hasUpdates) return;
+
+        setCursors((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const [id, coords] of Object.entries(realigned)) {
+            const cur = prev[id];
+            if (!cur) continue;
+            next[id] = { ...cur, x: coords.x, y: coords.y };
+            changed = true;
+          }
+          return changed ? next : prev;
+        });
+      },
+    });
+    anchorCacheRef.current = cache;
+    return () => {
+      cache.dispose();
+      if (anchorCacheRef.current === cache) {
+        anchorCacheRef.current = null;
+      }
+    };
+  }, []);
 
   // Drain EVERY newly arrived op_committed & cursor_pulse event in the batch so all
   // parallel micro-agents update simultaneously instead of dropping sibling events.
@@ -287,12 +278,16 @@ function SwarmCursorLayerActive({
 
     if (batchUpdates.length === 0) return;
 
+    const anchorCache = anchorCacheRef.current;
+    if (!anchorCache) return;
+
+    const deduplicatedUpdates = deduplicateBatchCursorUpdates(batchUpdates);
     const resolvedUpdates: ActiveCursorState[] = [];
-    for (const upd of batchUpdates) {
+    for (const upd of deduplicatedUpdates) {
       const actorBias =
         CHOREOGRAPHY_ACTORS.find((a) => a.role === upd.role)?.xBias ?? 0.5;
       // Add subtle live work micro-motion on streaming pulses while snapping accurately on commits
-      const coords = resolveAnchorCoordinates(
+      const coords = anchorCache.resolveAnchorCoordinates(
         upd.anchor,
         actorBias,
         totalDurationSec,
@@ -351,16 +346,29 @@ function SwarmCursorLayerActive({
             ];
 
       // Resolve DOM coordinates outside setCursors so state updaters remain pure in React StrictMode
+      const anchorCache = anchorCacheRef.current;
+      if (!anchorCache) return;
+
       const snapshot = cursorsRef.current;
       const driftPatches: Record<string, { x: number; y: number }> = {};
+      const driftedAgentIds = new Set<string>();
       for (const [id, cur] of Object.entries(snapshot)) {
         if (now - cur.lastUpdated >= 520 && now - cur.lastRealEventAt < CURSOR_IDLE_TTL_MS) {
-          const coords = resolveAnchorCoordinates(cur.anchor, 0.5, totalDurationSec, true);
+          const coords = anchorCache.resolveAnchorCoordinates(cur.anchor, 0.5, totalDurationSec, true);
           if (coords) {
             driftPatches[id] = coords;
+            driftedAgentIds.add(id);
           }
         }
       }
+
+      const actorsToResolve = selectChoreographyActorsToResolve(
+        targetActors,
+        snapshot,
+        driftedAgentIds,
+        now,
+        520,
+      );
 
       const resolvedActors: Array<{
         agentId: string;
@@ -371,9 +379,9 @@ function SwarmCursorLayerActive({
         x: number;
         y: number;
       }> = [];
-      for (const actor of targetActors) {
+      for (const actor of actorsToResolve) {
         const anchor = actor.anchors[Math.floor(Math.random() * actor.anchors.length)];
-        const coords = resolveAnchorCoordinates(anchor, actor.xBias, totalDurationSec, true);
+        const coords = anchorCache.resolveAnchorCoordinates(anchor, actor.xBias, totalDurationSec, true);
         if (!coords) continue;
         resolvedActors.push({
           agentId: actor.agentId,
@@ -385,6 +393,8 @@ function SwarmCursorLayerActive({
           y: coords.y,
         });
       }
+
+      if (driftedAgentIds.size === 0 && resolvedActors.length === 0) return;
 
       setCursors((prev) => {
         const next: Record<string, ActiveCursorState> = { ...prev };
@@ -404,12 +414,10 @@ function SwarmCursorLayerActive({
             };
           }
         }
+        const gfxIndex = buildParallelGfxIndex(next);
         for (const actor of resolvedActors) {
           // If parallel scene micro-agents (gfx-02+) are already live, don't duplicate a synthetic gfx-01
-          if (
-            actor.role === "gfx" &&
-            Object.keys(next).some((k) => k.startsWith("gfx-") && k !== actor.agentId)
-          ) {
+          if (actor.role === "gfx" && gfxIndex.hasParallelGfxFor(actor.agentId)) {
             continue;
           }
           const existing = next[actor.agentId];
@@ -438,8 +446,11 @@ function SwarmCursorLayerActive({
     };
   }, [swarmActive, activeRolesKey, totalDurationSec, prefersReducedMotion]);
 
+  const hasActiveCursors = Object.keys(cursors).length > 0;
+
   // Expire idle cursors cleanly after inactivity (tracked via lastRealEventAt)
   useEffect(() => {
+    if (!hasActiveCursors) return;
     const timer = setInterval(() => {
       const now = Date.now();
       setCursors((prev) => {
@@ -456,7 +467,7 @@ function SwarmCursorLayerActive({
       });
     }, 1200);
     return () => clearInterval(timer);
-  }, []);
+  }, [hasActiveCursors]);
 
   return (
     <div
