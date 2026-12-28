@@ -206,8 +206,8 @@ describe("scopeRasterizer", () => {
       "utf8",
     );
     assert.ok(
-      workspaceSrc.includes("areScopesVisible("),
-      "StudioWorkspace.tsx must derive scope visibility via shared areScopesVisible predicate",
+      workspaceSrc.includes("isScopesDocked(") && workspaceSrc.includes("isScopesOverlay("),
+      "StudioWorkspace.tsx must derive docked and overlay scope visibility via shared isScopesDocked/isScopesOverlay predicates",
     );
     assert.equal(
       /onPixelFrame=\{handlePixelFrame\}/.test(workspaceSrc),
@@ -219,8 +219,8 @@ describe("scopeRasterizer", () => {
       "StudioWorkspace.tsx must gate 90ms getLiveLevels() audio polling on isPlaying && scopesVisible",
     );
     assert.ok(
-      workspaceSrc.includes("{scopesVisible && ("),
-      "StudioWorkspace.tsx must mount BroadcastScopes only when scopesVisible is true",
+      workspaceSrc.includes("{scopesDocked && (") && workspaceSrc.includes("{scopesOverlay && ("),
+      "StudioWorkspace.tsx must mount BroadcastScopes only when scopesDocked or scopesOverlay is true",
     );
   });
 });

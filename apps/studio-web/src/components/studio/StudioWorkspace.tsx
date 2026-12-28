@@ -8,7 +8,7 @@ import {
   useState,
   type FocusEvent,
 } from "react";
-import { Activity } from "lucide-react";
+import { Activity, X } from "lucide-react";
 import type {
   AgentRole,
   AgentStatusResponse,
@@ -60,7 +60,12 @@ import {
   compileWorkspaceBoundaryIndex,
   createPlayheadStore,
 } from "../../lib/playheadStore";
-import { areScopesVisible, computeStudioGridLayout } from "../../lib/studioLayout";
+import {
+  computeStudioGridLayout,
+  isScopesDocked,
+  isScopesOverlay,
+  SCOPES_MIN_VIEWPORT_WIDTH,
+} from "../../lib/studioLayout";
 import {
   isReducedMotionPreferred,
   nextSwarmCursorPreference,
@@ -123,11 +128,18 @@ import type {
   SampledPixelFrame,
 } from "./BroadcastScopes";
 import { InspectorPanel } from "./InspectorPanel";
+import { CompactIconButton } from "../ui/CompactIconButton";
 import { SolarButton } from "../ui/SolarButton";
+import {
+  SolarDialog,
+  SolarDialogBody,
+  SolarDialogHeader,
+} from "../ui/SolarDialog";
 import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
 import { SolarPane } from "../ui/SolarPane";
 import { SolarSkipLink } from "../ui/SolarSkipLink";
+import { SolarStatusDot } from "../ui/SolarStatusDot";
 import { SolarToast } from "../ui/SolarToast";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { MediaBinPanel } from "./MediaBinPanel";
@@ -266,7 +278,9 @@ export function StudioWorkspace({
     });
   }, []);
   const [projectManagerOpen, setProjectManagerOpen] = useState(false);
-  const [scopesOpen, setScopesOpen] = useState(true);
+  const [scopesOpen, setScopesOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= SCOPES_MIN_VIEWPORT_WIDTH,
+  );
   const [timelineHeight, setTimelineHeight] = useState(248);
   const timelineResizeRef = useRef<{ originY: number; originH: number } | null>(null);
   const timelineResizeCoalescerRef = useRef<RafCoalescer<number> | null>(null);
@@ -365,7 +379,22 @@ export function StudioWorkspace({
     viewportW: typeof window !== "undefined" ? window.innerWidth : 0,
     gapPx: 8,
   }));
-  const scopesVisible = areScopesVisible(scopesOpen, studioGridSize.viewportW);
+  const scopesDocked = isScopesDocked(scopesOpen, studioGridSize.viewportW);
+  const scopesOverlay = isScopesOverlay(scopesOpen, studioGridSize.viewportW);
+  const scopesVisible = scopesDocked || scopesOverlay;
+  const prevViewportWRef = useRef(studioGridSize.viewportW);
+  useEffect(() => {
+    const prevW = prevViewportWRef.current;
+    const nextW = studioGridSize.viewportW;
+    prevViewportWRef.current = nextW;
+    if (
+      prevW >= SCOPES_MIN_VIEWPORT_WIDTH &&
+      nextW > 0 &&
+      nextW < SCOPES_MIN_VIEWPORT_WIDTH
+    ) {
+      setScopesOpen(false);
+    }
+  }, [studioGridSize.viewportW]);
   const scopesRef = useRef<BroadcastScopesHandle | null>(null);
   const audioEngineRef = useRef<SolarisAudioEngine | null>(null);
   const toastSequenceRef = useRef(0);
@@ -2418,6 +2447,52 @@ export function StudioWorkspace({
         </Suspense>
       )}
 
+      <SolarDialog
+        open={scopesOverlay}
+        onClose={() => setScopesOpen(false)}
+        variant="drawer"
+        aria-labelledby="broadcast-scopes-drawer-title"
+        className="bg-void/70 backdrop-blur-sm"
+      >
+        <div className="@container flex h-full min-h-0 w-[min(92vw,24rem)] flex-col overflow-hidden border-l border-areia/12 bg-carbono shadow-2xl">
+          <SolarDialogHeader className="px-4 py-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <SolarStatusDot tone="warning" halo />
+              <h2
+                id="broadcast-scopes-drawer-title"
+                className="text-xs font-semibold uppercase tracking-[0.14em] text-areia"
+              >
+                Scopes · Rec.709
+              </h2>
+            </div>
+            <CompactIconButton
+              shape="pill"
+              outlined
+              onClick={() => setScopesOpen(false)}
+              aria-label="Close Broadcast Scopes"
+              className="text-areia/75 hover:border-areia/50 hover:bg-accent hover:text-areia"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </CompactIconButton>
+          </SolarDialogHeader>
+          <SolarDialogBody className="flex flex-col p-3.5">
+            {scopesOverlay && (
+              <Suspense fallback={null}>
+                <BroadcastScopes
+                  embedded
+                  scopesRef={scopesRef}
+                  grade={effectiveStageGrade}
+                  playheadStore={playheadStore}
+                  integratedLufs={avgLufs}
+                  voiceLevelPct={voiceLevelPct}
+                  musicLevelPct={musicLevelPct}
+                />
+              </Suspense>
+            )}
+          </SolarDialogBody>
+        </div>
+      </SolarDialog>
+
       {statusToast && !opErrorToast && (
         <SolarToast
           ref={statusToastRef}
@@ -2572,13 +2647,13 @@ export function StudioWorkspace({
                 accentTone="gold"
                 onClick={() => setScopesOpen((v) => !v)}
                 title={scopesOpen ? "Hide Broadcast Scopes" : "Show Broadcast Scopes"}
-                className={`solaris-target-24 hidden min-h-6 shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs leading-tight font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
+                className={`solaris-target-24 flex min-h-6 shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs leading-tight font-medium normal-case tracking-normal transition-colors motion-reduce:transition-none ${
                   scopesOpen
                     ? "bg-amarelo-ideias/12 text-amarelo-ideias"
                     : "bg-void/65 text-areia/65 hover:bg-accent hover:text-areia"
                 }`}
               >
-                <Activity className="h-3 w-3 shrink-0" />
+                <Activity className="h-3 w-3 shrink-0" aria-hidden="true" />
                 <span>Scopes</span>
               </SolarToggleButton>
             </FluidBarGroup>
@@ -2605,7 +2680,7 @@ export function StudioWorkspace({
               brandFontCss={brandFontCss}
               brandLut={brandLut}
               onPixelFrame={
-                scopesVisible && viewerMode === "program"
+                scopesOpen && viewerMode === "program"
                   ? handlePixelFrame
                   : undefined
               }
@@ -2642,8 +2717,8 @@ export function StudioWorkspace({
           )}
         </SolarPane>
 
-        {/* Optional Broadcast Scopes Column (mounted only when visible on xl+) */}
-        {scopesVisible && (
+        {/* Optional Broadcast Scopes Column (mounted only when docked on xl+) */}
+        {scopesDocked && (
           <div className="hidden min-h-0 xl:block">
             <Suspense fallback={null}>
               <BroadcastScopes

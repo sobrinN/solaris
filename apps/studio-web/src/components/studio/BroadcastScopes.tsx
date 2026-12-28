@@ -200,6 +200,8 @@ interface BroadcastScopesProps {
   integratedLufs?: number | null;
   voiceLevelPct?: number;
   musicLevelPct?: number;
+  /** When true, omits the outer SolarPane header/border for embedding inside SolarDialogBody. */
+  embedded?: boolean;
 }
 
 export const BroadcastScopes = memo(function BroadcastScopes({
@@ -209,12 +211,16 @@ export const BroadcastScopes = memo(function BroadcastScopes({
   integratedLufs,
   voiceLevelPct = 0,
   musicLevelPct = 0,
+  embedded = false,
 }: BroadcastScopesProps) {
+  const waveContainerRef = useRef<HTMLDivElement | null>(null);
+  const vecContainerRef = useRef<HTMLDivElement | null>(null);
   const waveRef = useRef<HTMLCanvasElement | null>(null);
   const vecRef = useRef<HTMLCanvasElement | null>(null);
   const waveCacheRef = useRef<ScopeRenderCache | null>(null);
   const vecCacheRef = useRef<ScopeRenderCache | null>(null);
   const hasLiveFrameRef = useRef<boolean>(false);
+  const lastLiveFrameRef = useRef<SampledPixelFrame | null>(null);
   const workerClientRef = useRef<ScopeRasterizerWorkerClient | null>(null);
   const gradeRef = useRef<ColorGrade>(grade);
   gradeRef.current = grade;
@@ -321,6 +327,7 @@ export const BroadcastScopes = memo(function BroadcastScopes({
       drawPixelFrame: (frame: SampledPixelFrame | null) => {
         const live = Boolean(frame && frame.data.length > 0);
         hasLiveFrameRef.current = live;
+        lastLiveFrameRef.current = live ? frame : null;
         setHasLiveFrame((prev) => (prev === live ? prev : live));
 
         if (!live || !frame) {
@@ -393,6 +400,66 @@ export const BroadcastScopes = memo(function BroadcastScopes({
     drawVectorscope(null);
   }, [grade, drawWaveform, drawVectorscope]);
 
+  // Keep canvas backing dimensions synchronized with layout size (including when mounted inside SolarDialogBody)
+  useEffect(() => {
+    const syncCanvasSizes = () => {
+      let resized = false;
+      const waveContainer = waveContainerRef.current;
+      const waveCanvas = waveRef.current;
+      if (waveContainer && waveCanvas) {
+        const rect = waveContainer.getBoundingClientRect();
+        const nextW = Math.max(180, Math.round(rect.width));
+        const nextH = Math.max(100, Math.round(rect.height));
+        if (rect.width > 0 && rect.height > 0 && (waveCanvas.width !== nextW || waveCanvas.height !== nextH)) {
+          waveCanvas.width = nextW;
+          waveCanvas.height = nextH;
+          resized = true;
+        }
+      }
+
+      const vecContainer = vecContainerRef.current;
+      const vecCanvas = vecRef.current;
+      if (vecContainer && vecCanvas) {
+        const rect = vecContainer.getBoundingClientRect();
+        const available = Math.min(rect.width, rect.height, 220);
+        const nextSize = Math.max(140, Math.round(available));
+        if (rect.width > 0 && rect.height > 0 && (vecCanvas.width !== nextSize || vecCanvas.height !== nextSize)) {
+          vecCanvas.width = nextSize;
+          vecCanvas.height = nextSize;
+          resized = true;
+        }
+      }
+
+      if (resized) {
+        drawWaveform(lastLiveFrameRef.current);
+        drawVectorscope(lastLiveFrameRef.current);
+      }
+    };
+
+    const rafId = typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame(syncCanvasSizes)
+      : 0;
+
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        if (rafId && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafId);
+        }
+      };
+    }
+
+    const ro = new ResizeObserver(syncCanvasSizes);
+    if (waveContainerRef.current) ro.observe(waveContainerRef.current);
+    if (vecContainerRef.current) ro.observe(vecContainerRef.current);
+
+    return () => {
+      if (rafId && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      ro.disconnect();
+    };
+  }, [drawWaveform, drawVectorscope]);
+
   const hasLiveMeters = liveMeters !== null;
   const displayLufs = hasLiveMeters
     ? (liveMeters?.momentaryLufs ?? integratedLufs)
@@ -405,33 +472,8 @@ export const BroadcastScopes = memo(function BroadcastScopes({
   const clampedVoice = Math.max(0, Math.min(100, Math.round(displayVoice)));
   const clampedMusic = Math.max(0, Math.min(100, Math.round(displayMusic)));
 
-  return (
-    <SolarPane
-      as="aside"
-      data-cursor-anchor="scopes.panel"
-      className="@container solaris-panel flex h-full min-h-0 flex-col overflow-hidden rounded-xl"
-    >
-      {({ headingId }) => (
-        <>
-      {/* Fluid Panel Header */}
-      <FluidBar size="panel" className="border-b border-areia/[0.08]">
-        <div className="flex min-w-0 items-center gap-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/75">
-          <Activity className="h-3 w-3 shrink-0 text-amarelo-ideias" aria-hidden="true" />
-          <h2 id={headingId}>Scopes</h2>
-        </div>
-        <span
-          className={`tabular-nums rounded-full border px-2 py-0.5 text-3xs leading-tight font-semibold uppercase tracking-wider ${
-            hasLiveFrame
-              ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
-              : "border-areia/12 bg-void/70 text-areia/55"
-          }`}
-          title={hasLiveFrame ? "Live WebGL2 graded pixel feed" : "Rec.709 / 0–100 IRE reference"}
-        >
-          {hasLiveFrame ? "LIVE" : "REC.709"}
-        </span>
-      </FluidBar>
-
-      <div className="solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
+  const scopesBody = (
+      <div className={embedded ? "flex min-h-0 flex-1 flex-col gap-3" : "solaris-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2"}>
         <SolarSection
           title="Waveform · Luma"
           titleClassName="break-words"
@@ -439,7 +481,10 @@ export const BroadcastScopes = memo(function BroadcastScopes({
           actions={<span className="tabular-nums text-text-muted">IRE</span>}
           className="flex min-h-[6rem] flex-1 flex-col gap-1"
         >
-          <div className="min-h-[3.5rem] flex-1 overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95">
+          <div
+            ref={waveContainerRef}
+            className="min-h-[3.5rem] flex-1 overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95"
+          >
             <canvas
               ref={waveRef}
               width={320}
@@ -465,7 +510,10 @@ export const BroadcastScopes = memo(function BroadcastScopes({
           }
           className="flex min-h-[6.5rem] flex-1 flex-col gap-1"
         >
-          <div className="flex min-h-[4rem] flex-1 items-center justify-center overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95 p-1">
+          <div
+            ref={vecContainerRef}
+            className="flex min-h-[4rem] flex-1 items-center justify-center overflow-hidden rounded-lg border border-areia/[0.08] bg-void/95 p-1"
+          >
             <canvas
               ref={vecRef}
               width={200}
@@ -547,6 +595,45 @@ export const BroadcastScopes = memo(function BroadcastScopes({
           </div>
         </SolarSection>
       </div>
+  );
+
+  if (embedded) {
+    return (
+      <div
+        data-cursor-anchor="scopes.panel"
+        className="@container flex h-full min-h-0 flex-col"
+      >
+        {scopesBody}
+      </div>
+    );
+  }
+
+  return (
+    <SolarPane
+      as="aside"
+      data-cursor-anchor="scopes.panel"
+      className="@container solaris-panel flex h-full min-h-0 flex-col overflow-hidden rounded-xl"
+    >
+      {({ headingId }) => (
+        <>
+      {/* Fluid Panel Header */}
+      <FluidBar size="panel" className="border-b border-areia/[0.08]">
+        <div className="flex min-w-0 items-center gap-1.5 text-2xs font-semibold uppercase tracking-[0.14em] text-areia/75">
+          <Activity className="h-3 w-3 shrink-0 text-amarelo-ideias" aria-hidden="true" />
+          <h2 id={headingId}>Scopes</h2>
+        </div>
+        <span
+          className={`tabular-nums rounded-full border px-2 py-0.5 text-3xs leading-tight font-semibold uppercase tracking-wider ${
+            hasLiveFrame
+              ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
+              : "border-areia/12 bg-void/70 text-areia/55"
+          }`}
+          title={hasLiveFrame ? "Live WebGL2 graded pixel feed" : "Rec.709 / 0–100 IRE reference"}
+        >
+          {hasLiveFrame ? "LIVE" : "REC.709"}
+        </span>
+      </FluidBar>
+      {scopesBody}
         </>
       )}
     </SolarPane>

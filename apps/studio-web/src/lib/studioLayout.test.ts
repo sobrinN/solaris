@@ -4,9 +4,44 @@ import {
   SCOPES_MIN_VIEWPORT_WIDTH,
   areScopesVisible,
   computeStudioGridLayout,
+  isScopesDocked,
+  isScopesOverlay,
 } from "./studioLayout.ts";
 
 describe("studioLayout", () => {
+  it("isScopesDocked requires scopesOpen and viewportWidth >= 1280", () => {
+    assert.equal(SCOPES_MIN_VIEWPORT_WIDTH, 1280);
+    assert.equal(isScopesDocked(false, 1920), false);
+    assert.equal(isScopesDocked(false, 1280), false);
+    assert.equal(isScopesDocked(true, 0), false);
+    assert.equal(isScopesDocked(true, 320), false);
+    assert.equal(isScopesDocked(true, 768), false);
+    assert.equal(isScopesDocked(true, 1024), false);
+    assert.equal(isScopesDocked(true, 1279), false);
+    assert.equal(isScopesDocked(true, Number.NaN), false);
+    assert.equal(isScopesDocked(true, Number.POSITIVE_INFINITY), false);
+    assert.equal(isScopesDocked(true, 1280), true);
+    assert.equal(isScopesDocked(true, 1440), true);
+    assert.equal(isScopesDocked(true, 1920), true);
+  });
+
+  it("isScopesOverlay requires scopesOpen and 0 < viewportWidth < 1280", () => {
+    assert.equal(isScopesOverlay(false, 320), false);
+    assert.equal(isScopesOverlay(false, 1024), false);
+    assert.equal(isScopesOverlay(false, 1279), false);
+    assert.equal(isScopesOverlay(true, 0), false);
+    assert.equal(isScopesOverlay(true, -320), false);
+    assert.equal(isScopesOverlay(true, Number.NaN), false);
+    assert.equal(isScopesOverlay(true, Number.POSITIVE_INFINITY), false);
+    assert.equal(isScopesOverlay(true, 320), true);
+    assert.equal(isScopesOverlay(true, 768), true);
+    assert.equal(isScopesOverlay(true, 1023), true);
+    assert.equal(isScopesOverlay(true, 1024), true);
+    assert.equal(isScopesOverlay(true, 1279), true);
+    assert.equal(isScopesOverlay(true, 1280), false);
+    assert.equal(isScopesOverlay(true, 1440), false);
+  });
+
   it("areScopesVisible requires scopesOpen and viewportWidth >= 1280", () => {
     assert.equal(SCOPES_MIN_VIEWPORT_WIDTH, 1280);
     assert.equal(areScopesVisible(false, 1920), false);

@@ -21,10 +21,10 @@ export interface StudioGridLayout {
 export const SCOPES_MIN_VIEWPORT_WIDTH = 1280;
 
 /**
- * Single source of truth for whether the Broadcast Scopes column is visible.
+ * Whether Broadcast Scopes renders as the docked 4th desktop grid column.
  * Matches the Tailwind `xl:` breakpoint (>= 1280px) used by `StudioWorkspace`.
  */
-export function areScopesVisible(
+export function isScopesDocked(
   scopesOpen: boolean,
   viewportWidth: number,
 ): boolean {
@@ -33,6 +33,32 @@ export function areScopesVisible(
     Number.isFinite(viewportWidth) &&
     viewportWidth >= SCOPES_MIN_VIEWPORT_WIDTH
   );
+}
+
+/**
+ * Whether Broadcast Scopes renders inside a slide-over `SolarDialog` drawer
+ * on narrow/tablet viewports (< 1280px).
+ */
+export function isScopesOverlay(
+  scopesOpen: boolean,
+  viewportWidth: number,
+): boolean {
+  return (
+    scopesOpen &&
+    Number.isFinite(viewportWidth) &&
+    viewportWidth > 0 &&
+    viewportWidth < SCOPES_MIN_VIEWPORT_WIDTH
+  );
+}
+
+/**
+ * Backwards-compatible alias for `isScopesDocked`.
+ */
+export function areScopesVisible(
+  scopesOpen: boolean,
+  viewportWidth: number,
+): boolean {
+  return isScopesDocked(scopesOpen, viewportWidth);
 }
 
 /**
@@ -57,7 +83,7 @@ export function computeStudioGridLayout(
   }
 
   const isXl = bpWidth >= SCOPES_MIN_VIEWPORT_WIDTH;
-  const showScopes = areScopesVisible(scopesOpen, bpWidth);
+  const showScopes = isScopesDocked(scopesOpen, bpWidth);
   const safeGapPx =
     gapPx !== undefined && Number.isFinite(gapPx) && gapPx >= 0 ? gapPx : 8;
   const gapsTotal = safeGapPx * (showScopes ? 3 : 2);
