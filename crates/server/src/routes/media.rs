@@ -62,11 +62,6 @@ impl Drop for UploadedFilesGuard {
 }
 
 #[derive(Deserialize)]
-pub struct LocalMediaPathImport {
-    pub paths: Vec<LocalPathItem>,
-}
-
-#[derive(Deserialize)]
 pub struct LocalPathItem {
     pub path: String,
     #[serde(default)]
