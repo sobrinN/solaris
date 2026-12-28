@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_STATUS_TOAST_DURATION_MS,
+  shouldDismissToastOnWindowEscape,
   ToastTimerController,
   type ToastTimerHandle,
   type ToastTimerScheduler,
@@ -296,4 +297,84 @@ test("ToastTimerController does not fire after dispose", () => {
 
   clock.advanceBy(10000);
   assert.equal(expiredCount, 0);
+});
+
+test("shouldDismissToastOnWindowEscape returns true for unmodified Escape outside dialogs", () => {
+  const doc = { querySelector: () => null };
+  const target = { closest: () => null };
+
+  assert.equal(
+    shouldDismissToastOnWindowEscape(
+      {
+        key: "Escape",
+        defaultPrevented: false,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        target,
+      },
+      doc,
+    ),
+    true,
+  );
+  assert.equal(shouldDismissToastOnWindowEscape({ key: "Escape", target: null }, doc), true);
+  assert.equal(shouldDismissToastOnWindowEscape({ key: "Enter", target }, doc), false);
+});
+
+test("shouldDismissToastOnWindowEscape ignores modifier keys and defaultPrevented events", () => {
+  const doc = { querySelector: () => null };
+  const target = { closest: () => null };
+
+  assert.equal(
+    shouldDismissToastOnWindowEscape({ key: "Escape", altKey: true, target }, doc),
+    false,
+  );
+  assert.equal(
+    shouldDismissToastOnWindowEscape({ key: "Escape", ctrlKey: true, target }, doc),
+    false,
+  );
+  assert.equal(
+    shouldDismissToastOnWindowEscape({ key: "Escape", metaKey: true, target }, doc),
+    false,
+  );
+  assert.equal(
+    shouldDismissToastOnWindowEscape({ key: "Escape", shiftKey: true, target }, doc),
+    false,
+  );
+  assert.equal(
+    shouldDismissToastOnWindowEscape({ key: "Escape", defaultPrevented: true, target }, doc),
+    false,
+  );
+});
+
+test("shouldDismissToastOnWindowEscape suppresses dismissal when an open modal dialog or dialog target owns the event", () => {
+  const openModalDoc = {
+    querySelector: (selector: string) => (selector === "dialog[open]" ? {} : null),
+  };
+  const noDialogDoc = { querySelector: () => null };
+
+  assert.equal(
+    shouldDismissToastOnWindowEscape(
+      { key: "Escape", target: { closest: () => null } },
+      openModalDoc,
+    ),
+    false,
+  );
+
+  const roleDialogTarget = {
+    closest: (selector: string) => (selector.includes('[role="dialog"]') ? {} : null),
+  };
+  assert.equal(
+    shouldDismissToastOnWindowEscape({ key: "Escape", target: roleDialogTarget }, noDialogDoc),
+    false,
+  );
+
+  const ariaModalTarget = {
+    closest: (selector: string) => (selector.includes('[aria-modal="true"]') ? {} : null),
+  };
+  assert.equal(
+    shouldDismissToastOnWindowEscape({ key: "Escape", target: ariaModalTarget }, noDialogDoc),
+    false,
+  );
 });

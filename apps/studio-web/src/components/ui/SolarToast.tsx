@@ -10,6 +10,7 @@ import {
 import { Pin, X } from "lucide-react";
 import {
   DEFAULT_STATUS_TOAST_DURATION_MS,
+  shouldDismissToastOnWindowEscape,
   ToastTimerController,
 } from "../../lib/toastTimer";
 import { CompactIconButton } from "./CompactIconButton";
@@ -102,6 +103,16 @@ export function SolarToast({
     setPinned(false);
     timerRef.current?.reset(effectiveDurationMs);
   }, [toastKey, message, variant, effectiveDurationMs]);
+
+  useEffect(() => {
+    const handleWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (!shouldDismissToastOnWindowEscape(event)) return;
+      event.preventDefault();
+      onDismissRef.current();
+    };
+    window.addEventListener("keydown", handleWindowKeyDown);
+    return () => window.removeEventListener("keydown", handleWindowKeyDown);
+  }, []);
 
   const handleMouseEnter = useCallback(() => {
     timerRef.current?.pause("hover");

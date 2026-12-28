@@ -1,5 +1,47 @@
 export const DEFAULT_STATUS_TOAST_DURATION_MS = 6000;
 
+export interface WindowEscapeEventTargetLike {
+  closest?: (selector: string) => unknown;
+}
+
+export interface WindowEscapeEventLike {
+  key: string;
+  defaultPrevented?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  target?: EventTarget | WindowEscapeEventTargetLike | null;
+}
+
+export interface WindowEscapeDocumentLike {
+  querySelector?: (selector: string) => unknown;
+}
+
+const DIALOG_TARGET_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog[open]';
+
+/**
+ * Pure guard for global `window` Escape dismissal of `SolarToast` (WCAG 2.2 SC 2.4.11 Note 2).
+ *
+ * Returns true only for an unmodified Escape keydown event that has not already
+ * been handled (`defaultPrevented === false`) and is not owned by an open modal
+ * dialog (`dialog[open]`) or dialog target (`[role="dialog"]`, `[aria-modal="true"]`).
+ */
+export function shouldDismissToastOnWindowEscape(
+  event: WindowEscapeEventLike,
+  doc: WindowEscapeDocumentLike | null = typeof document !== "undefined" ? document : null,
+): boolean {
+  if (event.key !== "Escape") return false;
+  if (event.defaultPrevented) return false;
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+  if (doc?.querySelector?.("dialog[open]")) return false;
+  const target = event.target as WindowEscapeEventTargetLike | null | undefined;
+  if (target && typeof target.closest === "function" && target.closest(DIALOG_TARGET_SELECTOR)) {
+    return false;
+  }
+  return true;
+}
+
 export type ToastPauseReason = "hover" | "focus";
 
 export type ToastTimerHandle = ReturnType<typeof setTimeout>;

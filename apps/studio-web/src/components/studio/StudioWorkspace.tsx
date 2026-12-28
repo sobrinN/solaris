@@ -1854,7 +1854,12 @@ export function StudioWorkspace({
         );
         setSelectedClipIds(allIds);
         setSelectionAnchorId(allIds[0] ?? null);
-      } else if (e.key === "Escape" && selectedClipIds.length > 0) {
+      } else if (
+        e.key === "Escape" &&
+        selectedClipIds.length > 0 &&
+        !opErrorToast &&
+        !statusToast
+      ) {
         e.preventDefault();
         setSelectedClipIds([]);
         setSelectionAnchorId(null);
@@ -1885,6 +1890,8 @@ export function StudioWorkspace({
     modalsOpen,
     project.tracks,
     selectedClipIds,
+    opErrorToast,
+    statusToast,
     singleKeyShortcuts,
     handleTogglePlay,
     handleUndo,
