@@ -98,8 +98,10 @@ where
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(test)]
 struct TempDirGuard(PathBuf);
 
+#[cfg(test)]
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -303,31 +305,143 @@ fn resolve_look_comparison_clip(
     .map(|resolved| (resolved.asset, resolved.local_time_sec)))
 }
 
-/// Render a horizontal contact-sheet PNG comparing candidate look presets at `time_sec`.
-/// Degrades cleanly with `MediaError::ToolchainUnavailable` if FFmpeg is absent.
-pub fn render_look_comparison_sheet(
-    toolchain: &MediaToolchain,
-    project: &Project,
-    time_sec: f64,
+fn build_look_comparison_filter_complex(
+    active_grade: &ColorGrade,
     presets: &[String],
-    output_png: &Path,
     tile_width: u32,
-) -> Result<PathBuf, MediaError> {
-    let temp_root = std::env::temp_dir();
-    render_look_comparison_sheet_in_temp_root(
-        toolchain, project, time_sec, presets, output_png, tile_width, &temp_root,
-    )
+) -> String {
+    let even_w = ensure_even(tile_width.max(160));
+    let mut filters: Vec<String> = Vec::with_capacity(presets.len() + 2);
+
+    if presets.len() == 1 {
+        filters.push(format!(
+            "[0:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale='min({even_w},iw)':-2,format=rgb24[base]"
+        ));
+        let mut g = active_grade.clone();
+        g.look_preset = Some(presets[0].clone());
+        append_color_grade_filters(
+            &mut filters,
+            "[base]",
+            "[out]",
+            "look0",
+            &g,
+            None,
+            false,
+            None,
+        );
+        return filters.join(";");
+    }
+
+    let split_outs: String = (0..presets.len()).map(|i| format!("[b{i}]")).collect();
+    filters.push(format!(
+        "[0:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale='min({even_w},iw)':-2,format=rgb24,split={}{split_outs}",
+        presets.len()
+    ));
+
+    for (idx, preset_id) in presets.iter().enumerate() {
+        let mut g = active_grade.clone();
+        g.look_preset = Some(preset_id.clone());
+        let in_tag = format!("[b{idx}]");
+        let out_tag = format!("[t{idx}]");
+        let prefix = format!("look{idx}");
+        append_color_grade_filters(
+            &mut filters,
+            &in_tag,
+            &out_tag,
+            &prefix,
+            &g,
+            None,
+            false,
+            None,
+        );
+    }
+
+    let concat_ins: String = (0..presets.len()).map(|i| format!("[t{i}]")).collect();
+    filters.push(format!(
+        "{concat_ins}concat=n={}:v=1:a=0[out]",
+        presets.len()
+    ));
+    filters.join(";")
 }
 
-fn render_look_comparison_sheet_in_temp_root(
+fn split_png_stream(stream: &[u8]) -> Result<Vec<Vec<u8>>, MediaError> {
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < stream.len() {
+        let frame_start = pos;
+        if pos + 8 > stream.len() || stream[pos..pos + 8] != PNG_SIGNATURE {
+            return Err(MediaError::ParseError(format!(
+                "invalid PNG signature at byte offset {pos}"
+            )));
+        }
+        pos += 8;
+
+        let mut saw_ihdr = false;
+        let mut saw_iend = false;
+        while pos + 12 <= stream.len() {
+            let chunk_len = u32::from_be_bytes([
+                stream[pos],
+                stream[pos + 1],
+                stream[pos + 2],
+                stream[pos + 3],
+            ]) as usize;
+            let chunk_type = &stream[pos + 4..pos + 8];
+            let Some(next_pos) = pos
+                .checked_add(8)
+                .and_then(|p| p.checked_add(chunk_len))
+                .and_then(|p| p.checked_add(4))
+            else {
+                return Err(MediaError::ParseError(
+                    "PNG chunk length overflow in stream".to_string(),
+                ));
+            };
+            if next_pos > stream.len() {
+                return Err(MediaError::ParseError(
+                    "truncated PNG chunk in stream".to_string(),
+                ));
+            }
+            if !saw_ihdr {
+                if chunk_type != b"IHDR" || chunk_len != 13 {
+                    return Err(MediaError::ParseError(
+                        "PNG frame in stream missing valid 13-byte IHDR chunk".to_string(),
+                    ));
+                }
+                saw_ihdr = true;
+            }
+            pos = next_pos;
+            if chunk_type == b"IEND" {
+                if chunk_len != 0 {
+                    return Err(MediaError::ParseError(
+                        "invalid PNG IEND chunk length in stream".to_string(),
+                    ));
+                }
+                saw_iend = true;
+                break;
+            }
+        }
+
+        if !saw_ihdr || !saw_iend {
+            return Err(MediaError::ParseError(
+                "truncated PNG frame in stream (missing IEND)".to_string(),
+            ));
+        }
+        frames.push(stream[frame_start..pos].to_vec());
+    }
+
+    Ok(frames)
+}
+
+/// Renders a horizontal contact-sheet PNG comparing candidate look presets at `time_sec`
+/// in memory using a single FFmpeg invocation and returns the encoded PNG bytes.
+/// Degrades cleanly with `MediaError::ToolchainUnavailable` if FFmpeg is absent.
+pub fn render_look_comparison_sheet_bytes(
     toolchain: &MediaToolchain,
     project: &Project,
     time_sec: f64,
     presets: &[String],
-    output_png: &Path,
     tile_width: u32,
-    temp_root: &Path,
-) -> Result<PathBuf, MediaError> {
+) -> Result<Vec<u8>, MediaError> {
     let ffmpeg = toolchain
         .ffmpeg_path
         .as_ref()
@@ -345,96 +459,72 @@ fn render_look_comparison_sheet_in_temp_root(
         ));
     }
 
-    let tmp_dir = temp_root.join(format!("solaris_looks_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp_dir)?;
-    let _tmp_guard = TempDirGuard(tmp_dir.clone());
-    let base_png = tmp_dir.join("base.png");
-
     // Locate an active visual clip at `time_sec` on V2 or V1 (falling back to any visual clip)
     let selected = resolve_look_comparison_clip(project, time_sec)?;
 
     let tw = tile_width.max(160);
+    let even_w = ensure_even(tw);
+    let filter_complex = build_look_comparison_filter_complex(&project.active_grade, presets, tw);
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-v", "error"]);
     if let Some((asset, local_t)) = selected {
-        capture_frame_png(
-            toolchain,
-            Path::new(&asset.path),
-            local_t,
-            &base_png,
-            Some(tw),
-        )?;
+        cmd.arg("-ss")
+            .arg(format!("{local_t:.3}"))
+            .arg("-i")
+            .arg(&asset.path);
     } else {
         // Generate a neutral SMPTE/color gradient fallback frame if no clip is at time_sec
-        let out = Command::new(ffmpeg)
-            .args([
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("testsrc2=s={tw}x{}", ensure_even((tw * 9) / 16)),
-                "-frames:v",
-                "1",
-                base_png.to_string_lossy().as_ref(),
-            ])
-            .output()?;
-        if !out.status.success() {
-            return Err(MediaError::ProcessFailed(format!(
-                "ffmpeg fallback base frame failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            )));
-        }
+        let even_h = ensure_even((even_w * 9) / 16);
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc2=s={even_w}x{even_h}"),
+        ]);
+    }
+    cmd.args([
+        "-filter_complex",
+        &filter_complex,
+        "-map",
+        "[out]",
+        "-frames:v",
+        &presets.len().to_string(),
+        "-c:v",
+        "png",
+        "-f",
+        "image2pipe",
+        "pipe:1",
+    ]);
+
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(MediaError::ProcessFailed(format!(
+            "ffmpeg look comparison render failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
     }
 
-    let tile_results = run_bounded_indexed(presets.len(), true, |idx| {
-        let preset_id = &presets[idx];
-        let tile_png = tmp_dir.join(format!("tile_{idx}.png"));
-        let mut g = project.active_grade.clone();
-        g.look_preset = Some(preset_id.clone());
-        let vf =
-            build_grade_preview_vf(Some(&g), None, Some(tw)).unwrap_or_else(|| "null".to_string());
-        let out = Command::new(ffmpeg)
-            .args([
-                "-y",
-                "-i",
-                base_png.to_string_lossy().as_ref(),
-                "-vf",
-                &vf,
-                "-frames:v",
-                "1",
-                tile_png.to_string_lossy().as_ref(),
-            ])
-            .output()?;
-        if !out.status.success() {
-            return Err(MediaError::ProcessFailed(format!(
-                "ffmpeg look tile render failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            )));
-        }
-        let png_bytes = std::fs::read(&tile_png)?;
-        Ok(ReviewSheetTile {
+    let png_frames = split_png_stream(&out.stdout).map_err(|e| {
+        MediaError::ProcessFailed(format!("ffmpeg look comparison PNG stream invalid: {e}"))
+    })?;
+    if png_frames.len() != presets.len() {
+        return Err(MediaError::ProcessFailed(format!(
+            "ffmpeg look comparison emitted {} PNG frame(s), expected {}",
+            png_frames.len(),
+            presets.len()
+        )));
+    }
+
+    let tiles: Vec<ReviewSheetTile> = presets
+        .iter()
+        .zip(png_frames)
+        .map(|(preset_id, png_bytes)| ReviewSheetTile {
             label: preset_id.clone(),
             time_sec,
             png_bytes: Some(png_bytes),
         })
-    });
-
-    let mut first_err: Option<MediaError> = None;
-    let mut tiles = Vec::with_capacity(presets.len());
-    for slot in tile_results {
-        match slot {
-            Some(Ok(tile)) if first_err.is_none() => tiles.push(tile),
-            Some(Ok(_)) => {}
-            Some(Err(err)) if first_err.is_none() => first_err = Some(err),
-            Some(Err(_)) | None => {}
-        }
-    }
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    if tiles.len() != presets.len() {
-        return Err(MediaError::ProcessFailed(
-            "ffmpeg look tile render incomplete".to_string(),
-        ));
-    }
+        .collect();
 
     let mut config = ReviewSheetConfig::for_mode(
         ReviewSheetMode::CutSeams,
@@ -446,6 +536,21 @@ fn render_look_comparison_sheet_in_temp_root(
     config.tile_width = tw;
     config.tile_height = 0;
     let (sheet_bytes, _, _) = compose_review_sheet_png(&tiles, &config)?;
+    Ok(sheet_bytes)
+}
+
+/// Render a horizontal contact-sheet PNG comparing candidate look presets at `time_sec`.
+/// Degrades cleanly with `MediaError::ToolchainUnavailable` if FFmpeg is absent.
+pub fn render_look_comparison_sheet(
+    toolchain: &MediaToolchain,
+    project: &Project,
+    time_sec: f64,
+    presets: &[String],
+    output_png: &Path,
+    tile_width: u32,
+) -> Result<PathBuf, MediaError> {
+    let sheet_bytes =
+        render_look_comparison_sheet_bytes(toolchain, project, time_sec, presets, tile_width)?;
     ensure_output_parent_dir(output_png)?;
     std::fs::write(output_png, sheet_bytes)?;
     Ok(output_png.to_path_buf())
@@ -796,6 +901,28 @@ fn build_composite_frame_filter_complex(
     filters.join(";")
 }
 
+fn read_png_dimensions_from_bytes(png_bytes: &[u8]) -> Result<(u32, u32), MediaError> {
+    if png_bytes.len() < 24 || png_bytes[..8] != PNG_SIGNATURE {
+        return Err(MediaError::ParseError(
+            "invalid PNG signature or truncated header".to_string(),
+        ));
+    }
+    let ihdr_len = u32::from_be_bytes([png_bytes[8], png_bytes[9], png_bytes[10], png_bytes[11]]);
+    if ihdr_len != 13 || &png_bytes[12..16] != b"IHDR" {
+        return Err(MediaError::ParseError(
+            "PNG missing valid 13-byte IHDR chunk".to_string(),
+        ));
+    }
+    let w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    if w == 0 || h == 0 || w > MAX_PNG_DIM || h > MAX_PNG_DIM {
+        return Err(MediaError::ParseError(format!(
+            "PNG has invalid dimensions {w}x{h}"
+        )));
+    }
+    Ok((w, h))
+}
+
 fn read_png_dimensions(path: &Path) -> Result<(u32, u32), MediaError> {
     let mut file = std::fs::File::open(path)?;
     let mut header = [0u8; 24];
@@ -805,21 +932,9 @@ fn read_png_dimensions(path: &Path) -> Result<(u32, u32), MediaError> {
             path.display()
         ))
     })?;
-    if header[..8] != PNG_SIGNATURE || &header[12..16] != b"IHDR" {
-        return Err(MediaError::ParseError(format!(
-            "'{}' is not a valid PNG file",
-            path.display()
-        )));
-    }
-    let w = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
-    let h = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
-    if w == 0 || h == 0 {
-        return Err(MediaError::ParseError(format!(
-            "PNG '{}' has invalid dimensions {w}x{h}",
-            path.display()
-        )));
-    }
-    Ok((w, h))
+    read_png_dimensions_from_bytes(&header).map_err(|e| {
+        MediaError::ParseError(format!("invalid PNG header in '{}': {e}", path.display()))
+    })
 }
 
 pub fn extract_keyframes_png(
@@ -1585,7 +1700,7 @@ pub fn compose_review_sheet_png(
     if tile_h == 0 {
         for tile in tiles {
             if let Some(bytes) = tile.png_bytes.as_deref()
-                && let Ok((sw, sh, _)) = decode_png_rgba(bytes)
+                && let Ok((sw, sh)) = read_png_dimensions_from_bytes(bytes)
             {
                 tile_h =
                     ((f64::from(sh) * (f64::from(tile_w) / f64::from(sw))).round() as u32).max(2);
@@ -2567,43 +2682,16 @@ mod tests {
             );
         }
 
-        // Verify render_look_comparison_sheet validation and zero leaked temp dirs on error
-        let isolated_tmp_root = std::env::temp_dir().join(format!(
-            "solaris_look_validation_tmp_{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&isolated_tmp_root).unwrap();
-        let _tmp_root_guard = TempDirGuard(isolated_tmp_root.clone());
-
+        // Verify render_look_comparison_sheet_bytes validation
         let fake_tc = MediaToolchain::with_paths(Some(PathBuf::from("/nonexistent/ffmpeg")), None);
-        let err = render_look_comparison_sheet_in_temp_root(
-            &fake_tc,
-            &p,
-            2.5,
-            &["solar-warm".into()],
-            Path::new("sheet.png"),
-            320,
-            &isolated_tmp_root,
-        );
+        let err =
+            render_look_comparison_sheet_bytes(&fake_tc, &p, 2.5, &["solar-warm".into()], 320);
         assert!(err.is_err());
-        let bad_t = render_look_comparison_sheet_in_temp_root(
-            &fake_tc,
-            &p,
-            -1.0,
-            &["solar-warm".into()],
-            Path::new("sheet.png"),
-            320,
-            &isolated_tmp_root,
-        );
+        let bad_t =
+            render_look_comparison_sheet_bytes(&fake_tc, &p, -1.0, &["solar-warm".into()], 320);
         assert!(matches!(bad_t, Err(MediaError::ParseError(_))));
-        let leaked_count = std::fs::read_dir(&isolated_tmp_root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .count();
-        assert_eq!(
-            leaked_count, 0,
-            "failed look comparison validation leaked temp directory"
-        );
+        let empty_presets = render_look_comparison_sheet_bytes(&fake_tc, &p, 0.5, &[], 320);
+        assert!(matches!(empty_presets, Err(MediaError::ParseError(_))));
     }
 
     #[test]
@@ -3168,18 +3256,141 @@ rmdir "$lock"
         }
     }
 
+    #[test]
+    fn build_look_comparison_filter_complex_handles_single_and_multi_presets() {
+        let grade = ColorGrade::default();
+
+        let single = build_look_comparison_filter_complex(&grade, &["solar-warm".into()], 320);
+        assert!(
+            single.starts_with(
+                "[0:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale='min(320,iw)':-2,format=rgb24[base];"
+            ),
+            "unexpected single-preset prefix: {single}"
+        );
+        assert!(
+            !single.contains("split="),
+            "single preset must omit split: {single}"
+        );
+        assert!(
+            !single.contains("concat="),
+            "single preset must omit concat: {single}"
+        );
+        assert!(
+            single.ends_with("[out]"),
+            "single preset must map directly to [out]: {single}"
+        );
+
+        let presets: Vec<String> = vec![
+            "solar-warm".into(),
+            "teal-orange".into(),
+            "noir-contrast".into(),
+            "clean-editorial".into(),
+            "vintage-film".into(),
+        ];
+        let multi = build_look_comparison_filter_complex(&grade, &presets, 321);
+        assert!(
+            multi.starts_with(
+                "[0:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale='min(320,iw)':-2,format=rgb24,split=5[b0][b1][b2][b3][b4];"
+            ),
+            "unexpected multi-preset prefix: {multi}"
+        );
+        for idx in 0..5 {
+            assert!(
+                multi.contains(&format!("[b{idx}]")),
+                "missing split input [b{idx}]: {multi}"
+            );
+            assert!(
+                multi.contains(&format!("[t{idx}]")),
+                "missing graded output [t{idx}]: {multi}"
+            );
+        }
+        assert!(
+            multi.ends_with("[t0][t1][t2][t3][t4]concat=n=5:v=1:a=0[out]"),
+            "missing concat tail: {multi}"
+        );
+    }
+
+    #[test]
+    fn read_png_dimensions_from_bytes_validates_ihdr_without_zlib() {
+        let mut header_only = Vec::new();
+        header_only.extend_from_slice(&PNG_SIGNATURE);
+        header_only.extend_from_slice(&13u32.to_be_bytes());
+        header_only.extend_from_slice(b"IHDR");
+        header_only.extend_from_slice(&320u32.to_be_bytes());
+        header_only.extend_from_slice(&180u32.to_be_bytes());
+        assert_eq!(
+            read_png_dimensions_from_bytes(&header_only).unwrap(),
+            (320, 180)
+        );
+
+        // Truncated header
+        assert!(read_png_dimensions_from_bytes(&header_only[..23]).is_err());
+
+        // Bad signature
+        let mut bad_sig = header_only.clone();
+        bad_sig[0] = 0;
+        assert!(read_png_dimensions_from_bytes(&bad_sig).is_err());
+
+        // Wrong IHDR length
+        let mut bad_len = header_only.clone();
+        bad_len[11] = 12;
+        assert!(read_png_dimensions_from_bytes(&bad_len).is_err());
+
+        // Wrong chunk type
+        let mut bad_type = header_only.clone();
+        bad_type[12..16].copy_from_slice(b"IDAT");
+        assert!(read_png_dimensions_from_bytes(&bad_type).is_err());
+
+        // Zero or oversized dimensions
+        let mut zero_w = header_only.clone();
+        zero_w[16..20].copy_from_slice(&0u32.to_be_bytes());
+        assert!(read_png_dimensions_from_bytes(&zero_w).is_err());
+
+        let mut huge_h = header_only;
+        huge_h[20..24].copy_from_slice(&(MAX_PNG_DIM + 1).to_be_bytes());
+        assert!(read_png_dimensions_from_bytes(&huge_h).is_err());
+    }
+
+    #[test]
+    fn split_png_stream_parses_concatenated_frames_and_rejects_truncation() {
+        let png_a = encode_png_rgba(2, 2, &[255, 0, 0, 255].repeat(4)).unwrap();
+        let png_b = encode_png_rgba(2, 2, &[0, 255, 0, 255].repeat(4)).unwrap();
+        let png_c = encode_png_rgba(2, 2, &[0, 0, 255, 255].repeat(4)).unwrap();
+
+        assert!(split_png_stream(&[]).unwrap().is_empty());
+
+        let single = split_png_stream(&png_a).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0], png_a);
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&png_a);
+        stream.extend_from_slice(&png_b);
+        stream.extend_from_slice(&png_c);
+        let parsed = split_png_stream(&stream).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], png_a);
+        assert_eq!(parsed[1], png_b);
+        assert_eq!(parsed[2], png_c);
+
+        // Truncated second frame (missing IEND / bytes)
+        assert!(split_png_stream(&stream[..stream.len() - 5]).is_err());
+        // Trailing garbage after valid PNG
+        let mut trailing = png_a.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(split_png_stream(&trailing).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
-    fn render_look_comparison_sheet_parallel_preserves_order_and_bounds_concurrency() {
+    fn render_look_comparison_sheet_invokes_ffmpeg_once_and_preserves_tile_order() {
         use solaris_core_ir::AspectPreset;
 
-        let root = std::env::temp_dir().join(format!("solaris_look_conc_{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("solaris_look_single_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let _guard = TempDirGuard(root.clone());
 
-        let fixtures = root.join("fixtures");
-        std::fs::create_dir_all(&fixtures).unwrap();
-        write_solid_png_fixture(&fixtures.join("base.png"), [128, 128, 128, 255]);
         let tile_colors: [[u8; 4]; 5] = [
             [220, 40, 40, 255],
             [40, 220, 40, 255],
@@ -3187,53 +3398,35 @@ rmdir "$lock"
             [220, 220, 40, 255],
             [40, 220, 220, 255],
         ];
-        for (idx, color) in tile_colors.iter().enumerate() {
-            write_solid_png_fixture(&fixtures.join(format!("tile_{idx}.png")), *color);
+        let stream_fixture = root.join("stream.bin");
+        let mut stream_bytes = Vec::new();
+        for color in &tile_colors {
+            let mut rgba = Vec::with_capacity(160 * 90 * 4);
+            for _ in 0..(160 * 90) {
+                rgba.extend_from_slice(color);
+            }
+            stream_bytes.extend_from_slice(&encode_png_rgba(160, 90, &rgba).unwrap());
         }
+        std::fs::write(&stream_fixture, &stream_bytes).unwrap();
 
-        let track_dir = root.join("track");
-        std::fs::create_dir_all(&track_dir).unwrap();
-
-        let stub = root.join("ffmpeg_looks.sh");
+        let count_file = root.join("invocations.log");
+        let args_file = root.join("args.log");
+        let stub = root.join("ffmpeg_single_look.sh");
         write_executable_stub(
             &stub,
             &format!(
                 r#"#!/bin/sh
-for arg in "$@"; do out="$arg"; done
-base=$(basename "$out")
-if [ "$base" = "base.png" ]; then
-  cp "{fixtures}/base.png" "$out"
-  exit 0
-fi
-
-track="{track}"
-lock="$track/lock"
-while ! mkdir "$lock" 2>/dev/null; do sleep 0.005; done
-cur=$(cat "$track/cur" 2>/dev/null || echo 0)
-cur=$((cur + 1))
-echo "$cur" > "$track/cur"
-max=$(cat "$track/max" 2>/dev/null || echo 0)
-if [ "$cur" -gt "$max" ]; then echo "$cur" > "$track/max"; fi
-rmdir "$lock"
-
-case "$base" in
-  tile_0.png) sleep 0.20 ;;
-  *) sleep 0.12 ;;
-esac
-cp "{fixtures}/$base" "$out"
-
-while ! mkdir "$lock" 2>/dev/null; do sleep 0.005; done
-cur=$(cat "$track/cur" 2>/dev/null || echo 1)
-cur=$((cur - 1))
-echo "$cur" > "$track/cur"
-rmdir "$lock"
+echo "call" >> "{count_file}"
+printf '%s\n' "$@" > "{args_file}"
+cat "{stream_fixture}"
 "#,
-                fixtures = fixtures.display(),
-                track = track_dir.display()
+                count_file = count_file.display(),
+                args_file = args_file.display(),
+                stream_fixture = stream_fixture.display()
             ),
         );
 
-        let project = Project::new_default("look_parallel", AspectPreset::Landscape16x9);
+        let project = Project::new_default("look_single", AspectPreset::Landscape16x9);
         let presets: Vec<String> = vec![
             "solar-warm".into(),
             "teal-orange".into(),
@@ -3248,24 +3441,22 @@ rmdir "$lock"
             render_look_comparison_sheet(&tc, &project, 0.5, &presets, &out_sheet, 160).unwrap();
         assert_eq!(rendered, out_sheet);
 
-        let max_conc: usize = std::fs::read_to_string(track_dir.join("max"))
+        let invocations = std::fs::read_to_string(&count_file)
             .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert!(
-            max_conc <= MAX_FRAME_FFMPEG_CONCURRENCY,
-            "look-sheet max concurrency {max_conc} exceeded cap {MAX_FRAME_FFMPEG_CONCURRENCY}"
+            .lines()
+            .count();
+        assert_eq!(
+            invocations, 1,
+            "expected exactly 1 FFmpeg invocation per sheet, got {invocations}"
         );
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        if cpus >= 2 {
-            assert!(
-                max_conc >= 2,
-                "expected concurrent look-sheet rendering on {cpus}-core host, got max concurrency {max_conc}"
-            );
-        }
+
+        let recorded_args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(recorded_args.contains("-filter_complex"));
+        assert!(recorded_args.contains("testsrc2=s=160x90"));
+        assert!(recorded_args.contains("split=5[b0][b1][b2][b3][b4]"));
+        assert!(recorded_args.contains("concat=n=5:v=1:a=0[out]"));
+        assert!(recorded_args.contains("image2pipe"));
+        assert!(recorded_args.contains("pipe:1"));
 
         // Verify tiles were composed in exact input preset order [0, 1, 2, 3, 4]
         let sheet_bytes = std::fs::read(&out_sheet).unwrap();
@@ -3286,84 +3477,76 @@ rmdir "$lock"
 
     #[cfg(unix)]
     #[test]
-    fn render_look_comparison_sheet_fail_fast_aborts_returns_first_index_error_and_cleans_up() {
+    fn render_look_comparison_sheet_fails_cleanly_on_nonzero_exit_and_truncated_stdout() {
         use solaris_core_ir::AspectPreset;
 
         let root =
-            std::env::temp_dir().join(format!("solaris_look_failfast_{}", uuid::Uuid::new_v4()));
-        let isolated_tmp_root = root.join("tmp");
-        std::fs::create_dir_all(&isolated_tmp_root).unwrap();
+            std::env::temp_dir().join(format!("solaris_look_errors_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
         let _guard = TempDirGuard(root.clone());
 
-        let base_fixture = root.join("base.png");
-        write_solid_png_fixture(&base_fixture, [90, 90, 90, 255]);
-        let count_file = root.join("invocations.log");
+        let project = Project::new_default("look_errors", AspectPreset::Landscape16x9);
+        let presets: Vec<String> = vec!["solar-warm".into(), "teal-orange".into()];
 
-        // Case 1: tile_0 sleeps and fails (err_tile_0), tile_1 fails immediately (err_tile_1),
-        // remaining tiles sleep so abort prevents claiming later indices.
-        let stub = root.join("ffmpeg_failfast.sh");
+        // Case 1: Non-zero FFmpeg exit
+        let fail_stub = root.join("ffmpeg_fail.sh");
         write_executable_stub(
-            &stub,
-            &format!(
-                r#"#!/bin/sh
-for arg in "$@"; do out="$arg"; done
-base=$(basename "$out")
-if [ "$base" = "base.png" ]; then
-  cp "{base_fixture}" "$out"
-  exit 0
-fi
-echo "$base" >> "{count_file}"
-case "$base" in
-  tile_0.png) sleep 0.12; echo "err_tile_0" >&2; exit 1 ;;
-  tile_1.png) echo "err_tile_1" >&2; exit 1 ;;
-  *) sleep 0.15; cp "{base_fixture}" "$out" ;;
-esac
-"#,
-                base_fixture = base_fixture.display(),
-                count_file = count_file.display()
-            ),
+            &fail_stub,
+            "#!/bin/sh\necho 'simulated filter error' >&2\nexit 1\n",
         );
+        let tc_fail = MediaToolchain::with_paths(Some(fail_stub), None);
+        let out_fail = root.join("sheet_fail.png");
+        let err = render_look_comparison_sheet(&tc_fail, &project, 0.5, &presets, &out_fail, 160)
+            .unwrap_err();
+        assert!(
+            matches!(err, MediaError::ProcessFailed(ref msg) if msg.contains("simulated filter error")),
+            "expected ProcessFailed with stderr, got: {err:?}"
+        );
+        assert!(!out_fail.exists());
 
-        let project = Project::new_default("look_failfast", AspectPreset::Landscape16x9);
-        let presets: Vec<String> = (0..8).map(|i| format!("preset-{i}")).collect();
-        let tc = MediaToolchain::with_paths(Some(stub), None);
-        let out_sheet = root.join("sheet_fail.png");
+        // Case 2: Fewer than N PNG frames emitted on stdout
+        let single_png = root.join("one.png");
+        write_solid_png_fixture(&single_png, [100, 120, 140, 255]);
+        let short_stub = root.join("ffmpeg_short.sh");
+        write_executable_stub(
+            &short_stub,
+            &format!("#!/bin/sh\ncat \"{}\"\n", single_png.display()),
+        );
+        let tc_short = MediaToolchain::with_paths(Some(short_stub), None);
+        let out_short = root.join("sheet_short.png");
+        let err = render_look_comparison_sheet(&tc_short, &project, 0.5, &presets, &out_short, 160)
+            .unwrap_err();
+        assert!(
+            matches!(err, MediaError::ProcessFailed(_)),
+            "expected ProcessFailed on short PNG stream, got: {err:?}"
+        );
+        assert!(!out_short.exists());
 
-        let err = render_look_comparison_sheet_in_temp_root(
-            &tc,
+        // Case 3: Truncated PNG bytes on stdout
+        let trunc_png = root.join("trunc.png");
+        let full_bytes = std::fs::read(&single_png).unwrap();
+        std::fs::write(&trunc_png, &full_bytes[..full_bytes.len() - 6]).unwrap();
+        let trunc_stub = root.join("ffmpeg_trunc.sh");
+        write_executable_stub(
+            &trunc_stub,
+            &format!("#!/bin/sh\ncat \"{}\"\n", trunc_png.display()),
+        );
+        let tc_trunc = MediaToolchain::with_paths(Some(trunc_stub), None);
+        let out_trunc = root.join("sheet_trunc.png");
+        let err = render_look_comparison_sheet(
+            &tc_trunc,
             &project,
             0.5,
-            &presets,
-            &out_sheet,
+            &["solar-warm".into()],
+            &out_trunc,
             160,
-            &isolated_tmp_root,
         )
         .unwrap_err();
-        let leaked_count = std::fs::read_dir(&isolated_tmp_root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .count();
-
-        // Must return first error in index order (tile_0), even though tile_1 failed first in wall-clock time
-        let msg = err.to_string();
         assert!(
-            msg.contains("err_tile_0"),
-            "expected first error in index order (err_tile_0), got: {msg}"
+            matches!(err, MediaError::ProcessFailed(_)),
+            "expected ProcessFailed on truncated PNG stream, got: {err:?}"
         );
-        // Abort flag must prevent claiming all 8 presets
-        let invoked = std::fs::read_to_string(&count_file)
-            .unwrap()
-            .lines()
-            .count();
-        assert!(
-            invoked < presets.len(),
-            "expected fail-fast abort to skip remaining presets, but all {invoked} were invoked"
-        );
-        assert!(!out_sheet.exists());
-        assert_eq!(
-            leaked_count, 0,
-            "failed look comparison render leaked solaris_looks_* temp directory"
-        );
+        assert!(!out_trunc.exists());
     }
 
     #[test]

@@ -1459,20 +1459,14 @@ pub async fn execute_tool(
                 .map(|v| (v as u32).clamp(120, 640))
                 .unwrap_or(320);
 
-            let tmp_png = std::env::temp_dir().join(format!(
-                "solaris_compare_looks_{}.png",
-                uuid::Uuid::new_v4()
-            ));
             let toolchain = solaris_media_engine::MediaToolchain::from_env();
             let presets_clone = presets.clone();
-            let tmp_png_clone = tmp_png.clone();
             let render_res = tokio::task::spawn_blocking(move || {
-                solaris_media_engine::render_look_comparison_sheet(
+                solaris_media_engine::render_look_comparison_sheet_bytes(
                     &toolchain,
                     &proj,
                     time_sec,
                     &presets_clone,
-                    &tmp_png_clone,
                     tile_width,
                 )
             })
@@ -1480,11 +1474,7 @@ pub async fn execute_tool(
             .map_err(|e| AgentError::ToolError(format!("compare_looks task failed: {e}")))?;
 
             match render_res {
-                Ok(out_path) => {
-                    let bytes = std::fs::read(&out_path).map_err(|e| {
-                        AgentError::ToolError(format!("failed to read look sheet: {e}"))
-                    })?;
-                    let _ = std::fs::remove_file(&out_path);
+                Ok(bytes) => {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     Ok(ToolOutput {
                         text: format!(
