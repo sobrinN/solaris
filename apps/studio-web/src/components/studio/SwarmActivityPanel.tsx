@@ -555,18 +555,20 @@ export const SwarmActivityPanel = memo(function SwarmActivityPanel({
                 ))}
               </div>
             ) : (
-              <div className="flex h-full min-h-[72px] flex-col items-center justify-center rounded-lg border border-dashed border-areia/[0.08] bg-void/30 px-4 text-center">
-                <Sparkles className="mb-1.5 h-4 w-4 text-laranja-criacao/80" />
-                <p className="text-caption font-medium text-areia/75">
-                  {effectiveMode === "refine"
-                    ? "Select clips or type a direction to refine this cut"
-                    : "Describe the video to direct the Solaris swarm"}
-                </p>
-                <p className="mt-0.5 text-2xs text-text-muted">
-                  {agentStatus?.openrouter_configured
-                    ? `Model: ${activeModelLabel ?? "OpenRouter"}`
-                    : "Local fallback mode"}
-                </p>
+              <div className="flex min-h-full flex-col">
+                <div className="my-auto flex min-h-[72px] flex-col items-center rounded-lg border border-dashed border-areia/[0.08] bg-void/30 px-4 py-3 text-center">
+                  <Sparkles className="mb-1.5 h-4 w-4 shrink-0 text-laranja-criacao/80" />
+                  <p className="text-caption font-medium text-areia/75">
+                    {effectiveMode === "refine"
+                      ? "Select clips or type a direction to refine this cut"
+                      : "Describe the video to direct the Solaris swarm"}
+                  </p>
+                  <p className="mt-0.5 text-2xs text-text-muted">
+                    {agentStatus?.openrouter_configured
+                      ? `Model: ${activeModelLabel ?? "OpenRouter"}`
+                      : "Local fallback mode"}
+                  </p>
+                </div>
               </div>
             )}
           </SolarLiveRegion>

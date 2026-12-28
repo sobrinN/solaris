@@ -1031,7 +1031,7 @@ export const InspectorPanel = memo(function InspectorPanel({
       {showTimingControls && selectedClip && (
         <SolarSection
           title="Timing"
-          headerClassName="flex items-center justify-between gap-2"
+          headerClassName="flex flex-wrap items-center justify-between gap-2"
           titleClassName="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65"
           actions={
             <span className="flex min-w-0 items-center gap-1 truncate text-2xs font-medium text-amarelo-ideias/90">
@@ -1085,7 +1085,7 @@ export const InspectorPanel = memo(function InspectorPanel({
             </SolarField>
           )}
 
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-1 gap-1.5 @[18rem]:grid-cols-3">
             {(
               [
                 ["start", "Start", 0],
@@ -1095,7 +1095,7 @@ export const InspectorPanel = memo(function InspectorPanel({
             ).map(([field, label, minVal]) => {
               const isActive = activeTimingField === field;
               return (
-                <label key={field} className="block space-y-1">
+                <label key={field} className="block min-w-0 space-y-1">
                   <span
                     className={`block text-2xs ${
                       isActive ? "font-medium text-amarelo-ideias" : "text-text-muted"
@@ -1136,7 +1136,7 @@ export const InspectorPanel = memo(function InspectorPanel({
             })}
           </div>
 
-          <div className="grid grid-cols-4 gap-1 pt-0.5">
+          <div className="grid grid-cols-2 gap-1 pt-0.5 @[17rem]:grid-cols-4">
             {TIMING_STEP_DELTAS.map(({ delta, label }) => (
               <button
                 key={label}
@@ -1145,7 +1145,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                 onClick={() => stepTimingField(activeTimingField, delta)}
                 aria-label={`Adjust ${TIMING_FIELD_LABELS[activeTimingField]} by ${label}`}
                 title={`Adjust ${TIMING_FIELD_LABELS[activeTimingField]} by ${label}`}
-                className="tabular-nums rounded-lg border border-border-control bg-carbono px-1.5 py-1 text-2xs text-areia/85 transition-colors hover:border-laranja-criacao/55 hover:bg-accent disabled:opacity-40 motion-reduce:transition-none"
+                className="solaris-focus-ring tabular-nums min-w-0 rounded-lg border border-border-control bg-carbono px-1.5 py-1 text-2xs text-areia/85 transition-colors hover:border-laranja-criacao/55 hover:bg-accent disabled:opacity-40 motion-reduce:transition-none"
               >
                 {label}
               </button>
@@ -1235,7 +1235,7 @@ export const InspectorPanel = memo(function InspectorPanel({
       {selectedClip && selectedCaption && onUpdateCaptionClip && (
         <SolarSection
           title={`Caption Clip · ${selectedClip.trackId.toUpperCase()}`}
-          headerClassName="flex items-center justify-between gap-2"
+          headerClassName="flex flex-wrap items-center justify-between gap-2"
           titleClassName={`text-2xs font-semibold uppercase tracking-[0.14em] ${
             selectedClip.trackId === "t2" ? "text-track-t2" : "text-track-t1"
           }`}
@@ -1296,8 +1296,7 @@ export const InspectorPanel = memo(function InspectorPanel({
       {showTransformControls && selectedClip && effectiveTransform && (
         <SolarSection
           title={`Transform · ${selectedClip.clip.label}`}
-          titleClassName="truncate"
-          headerClassName="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65"
+          titleClassName="min-w-0 truncate"
           actions={
             <CompactTabButton
               shape="rounded"
@@ -1319,7 +1318,7 @@ export const InspectorPanel = memo(function InspectorPanel({
           }
           className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5"
         >
-          <div className="grid grid-cols-2 gap-1.5 text-2xs">
+          <div className="grid grid-cols-1 gap-1.5 text-2xs @[16rem]:grid-cols-2">
             {(
               [
                 ["x", "Pos X", -0.5, 0.5, 0.02],
@@ -1329,8 +1328,8 @@ export const InspectorPanel = memo(function InspectorPanel({
                 ["opacity", "Opacity", 0, 1, 0.02],
               ] as const
             ).map(([field, label, min, max, step]) => (
-              <label key={field} className="flex flex-col gap-0.5">
-                <div className="flex justify-between text-areia/55">
+              <label key={field} className="flex min-w-0 flex-col gap-0.5">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 text-areia/55">
                   <span>{label}</span>
                   <span className="tabular-nums text-areia/80">
                     {field === "rotation_deg"
@@ -1501,7 +1500,6 @@ export const InspectorPanel = memo(function InspectorPanel({
         return (
           <SolarSection
             title="Transition In"
-            headerClassName="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65"
             actions={
               trans ? (
                 <CompactTabButton
@@ -1631,7 +1629,6 @@ export const InspectorPanel = memo(function InspectorPanel({
         return (
           <SolarSection
             title="Speed & Ramp"
-            headerClassName="flex items-center justify-between text-2xs font-semibold uppercase tracking-[0.14em] text-areia/65"
             actions={
               isSpeedModified ? (
                 <CompactTabButton

@@ -30,6 +30,7 @@ import {
 import { formatCompactDuration } from "../../lib/timelineFormat";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { CompactIconButton } from "../ui/CompactIconButton";
+import { FluidBar } from "../ui/FluidBar";
 import { SolarButton } from "../ui/SolarButton";
 import { TargetTrackSelect } from "./TargetTrackSelect";
 
@@ -160,7 +161,10 @@ export const MediaBinPanel = memo(function MediaBinPanel({
         }}
       />
 
-      <div className="flex items-center justify-between gap-2 border-b border-areia/[0.08] px-3 py-2">
+      <FluidBar
+        size="panel"
+        className="gap-y-1.5 border-b border-areia/[0.08] px-3 py-2"
+      >
         <h3 className="text-2xs font-semibold uppercase tracking-[0.14em] text-areia/60">
           Project Media ({mediaPool.length})
         </h3>
@@ -169,19 +173,22 @@ export const MediaBinPanel = memo(function MediaBinPanel({
           type="button"
           disabled={importing}
           onClick={() => fileInputRef.current?.click()}
-          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-border-accent-orange bg-laranja-criacao/15 px-2.5 text-2xs font-semibold text-areia transition-colors hover:border-laranja-criacao hover:bg-laranja-criacao/25 disabled:opacity-45 motion-reduce:transition-none"
+          className="solaris-focus-ring inline-flex min-h-7 max-w-full items-center justify-center gap-1.5 rounded-lg border border-border-accent-orange bg-laranja-criacao/15 px-2.5 py-1 text-2xs font-semibold text-areia transition-colors hover:border-laranja-criacao hover:bg-laranja-criacao/25 disabled:opacity-45 motion-reduce:transition-none"
         >
           {importing ? (
-            <LoaderCircle className="h-3 w-3 animate-spin motion-reduce:animate-none" />
+            <LoaderCircle className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />
           ) : (
-            <Upload className="h-3 w-3 text-amarelo-ideias" />
+            <Upload className="h-3 w-3 shrink-0 text-amarelo-ideias" />
           )}
           <span>Import Media</span>
         </button>
-      </div>
+      </FluidBar>
 
       {tracks && onTargetTrackChange && (
-        <div className="flex items-center justify-between gap-2 border-b border-areia/[0.08] px-3 py-1.5">
+        <FluidBar
+          size="panel"
+          className="gap-y-1.5 border-b border-areia/[0.08] px-3 py-1.5"
+        >
           <span className="text-2xs font-medium text-areia/65">Route to</span>
           <TargetTrackSelect
             tracks={tracks}
@@ -189,7 +196,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
             targetTracks={targetTracks}
             onTargetTrackChange={onTargetTrackChange}
           />
-        </div>
+        </FluidBar>
       )}
 
       <div
@@ -238,7 +245,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                     : "border-areia/[0.09] bg-void/65 hover:border-areia/20 hover:bg-carbono/70"
                 }`}
               >
-                <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
                     aria-pressed={isSelected}
@@ -251,23 +258,8 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                     <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-areia/10 bg-carbono">
                       <KindIcon kind={media.kind} roleHint={media.role_hint} />
                     </span>
-                    <span className="min-w-0">
-                      <span className="block truncate text-caption font-semibold text-areia">
-                        {media.name}
-                      </span>
-                      <span className="flex flex-wrap items-center gap-1.5 text-2xs tabular-nums text-areia/55">
-                        {dims && <span>{dims}</span>}
-                        {fpsLabel && <span>· {fpsLabel}</span>}
-                        {durLabel && <span>· {durLabel}</span>}
-                        {!intel.analyzed && (
-                          <span className="text-amarelo-ideias">Analyzing…</span>
-                        )}
-                        {intel.is_log_footage && (
-                          <span className="rounded bg-amarelo-ideias/15 px-1 text-3xs font-semibold text-amarelo-ideias">
-                            LOG
-                          </span>
-                        )}
-                      </span>
+                    <span className="min-w-0 flex-1 truncate text-caption font-semibold text-areia">
+                      {media.name}
                     </span>
                   </button>
 
@@ -285,11 +277,27 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                     }}
                     aria-label={`Remove ${media.name} from project`}
                     title="Remove media from project"
-                    className="rounded-md text-icon-muted hover:bg-vermelho-foco/20 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao"
+                    className="shrink-0 rounded-md text-icon-muted hover:bg-vermelho-foco/20 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   </CompactIconButton>
                 </div>
+
+                {(dims || fpsLabel || durLabel || !intel.analyzed || intel.is_log_footage) && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-2xs tabular-nums text-areia/55">
+                    {dims && <span>{dims}</span>}
+                    {fpsLabel && <span>· {fpsLabel}</span>}
+                    {durLabel && <span>· {durLabel}</span>}
+                    {!intel.analyzed && (
+                      <span className="text-amarelo-ideias">Analyzing…</span>
+                    )}
+                    {intel.is_log_footage && (
+                      <span className="rounded bg-amarelo-ideias/15 px-1 text-3xs font-semibold text-amarelo-ideias">
+                        LOG
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
                   <select
