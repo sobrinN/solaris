@@ -434,9 +434,17 @@ function extractFontFamiliesFromShorthand(rawValue: string, flags: BundledFontFl
     tokens.push({ start, end: i, text: cleaned.slice(start, i) });
   }
 
-  for (let idx = 0; idx < tokens.length; idx++) {
-    const tok = tokens[idx];
-    if (!isCssFontSizeToken(tok.text, idx + 1 < tokens.length)) continue;
+    for (let idx = 0; idx < tokens.length; idx++) {
+      const tok = tokens[idx];
+      if (
+        tok.text.toLowerCase().startsWith("var(") &&
+        findTopLevelSlash(tok.text) === -1 &&
+        idx + 1 < tokens.length &&
+        isCssFontSizeToken(tokens[idx + 1].text, idx + 2 < tokens.length)
+      ) {
+        continue;
+      }
+      if (!isCssFontSizeToken(tok.text, idx + 1 < tokens.length)) continue;
 
     let familyTokIdx = idx + 1;
     const slashIdx = findTopLevelSlash(tok.text);
@@ -664,10 +672,13 @@ function scanScriptFontAssignments(js: string, flags: BundledFontFlags): void {
       while (i < len && isJsIdentChar(js.charCodeAt(i))) i++;
       if (js.slice(start, i) === "fontFamily") {
         let j = skipJsWsAndComments(js, i);
+        let prev = start;
+        while (prev > 0 && isAsciiWhitespace(js.charCodeAt(prev - 1))) prev--;
+        const isTernaryBranch = prev > 0 && js.charCodeAt(prev - 1) === 63; // '?'
         if (
           j < len &&
           ((js.charCodeAt(j) === 61 && (j + 1 >= len || js.charCodeAt(j + 1) !== 61)) ||
-            js.charCodeAt(j) === 58)
+            (!isTernaryBranch && js.charCodeAt(j) === 58))
         ) {
           j = skipJsWsAndComments(js, j + 1);
           const rhs = readJsStringLiteral(js, j);

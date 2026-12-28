@@ -850,6 +850,7 @@ export const TimelinePanel = memo(function TimelinePanel({
       const result = controller.finish(e.clientX, e.clientY);
       if (!result) return;
       if (result.committed) {
+        applyPlayheadTransformRef.current(result.finalTimeSec);
         latestStateRef.current.onSeek(result.finalTimeSec);
         syncPlayheadAriaRef.current(result.finalTimeSec, true);
       } else {
@@ -1094,12 +1095,18 @@ export const TimelinePanel = memo(function TimelinePanel({
         e.clientY <= rect.bottom;
       if (!releasedInside && (st.mode === "move" || st.mode === "group-move")) {
         suppressNextClipClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClipClickRef.current = false;
+        }, 120);
       }
       return;
     }
 
     if (st.mode === "move" || st.mode === "group-move") {
       suppressNextClipClickRef.current = true;
+      window.setTimeout(() => {
+        suppressNextClipClickRef.current = false;
+      }, 120);
     }
 
     const {
@@ -1140,9 +1147,7 @@ export const TimelinePanel = memo(function TimelinePanel({
       targetEl.releasePointerCapture(e.pointerId);
     }
     clipDragPointerRef.current = null;
-    if (activeDrag.mode === "move" || activeDrag.mode === "group-move") {
-      suppressNextClipClickRef.current = true;
-    }
+    suppressNextClipClickRef.current = false;
     controller.cancel();
   }, []);
 
@@ -1552,7 +1557,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           }
         }}
         onDrop={() => setDraggingPayload(null)}
-        className={`relative flex min-h-[160px] flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-48 scroll-pt-6 scroll-pb-24 lg:min-h-0 ${
+        className={`relative flex min-h-[160px] flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-48 scroll-pt-6 scroll-pb-24 pb-24 lg:min-h-0 ${
           zoom > 1 ? "overflow-x-auto" : "overflow-x-hidden"
         }`}
       >

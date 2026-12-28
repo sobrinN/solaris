@@ -123,11 +123,12 @@ export const StudioStatusBar = memo(function StudioStatusBar({
             active={shortcutsOpen}
             controlsId={SHORTCUTS_PANEL_ID}
             outlined
+            accentTone="gold"
             aria-haspopup="dialog"
             onClick={() => setShortcutsOpen((v) => !v)}
             className={`solaris-target-24 inline-flex min-h-6 items-center gap-1 rounded-full px-2 py-0.5 text-2xs leading-tight font-medium transition-colors motion-reduce:transition-none ${
               shortcutsOpen
-                ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
+                ? "bg-amarelo-ideias/12 text-amarelo-ideias"
                 : "bg-void/70 text-areia/80 hover:bg-accent hover:text-areia"
             }`}
           >
@@ -141,7 +142,7 @@ export const StudioStatusBar = memo(function StudioStatusBar({
               role="dialog"
               aria-labelledby={SHORTCUTS_HEADING_ID}
               tabIndex={-1}
-              className="fixed inset-x-3 bottom-16 z-40 max-w-[calc(100vw-1.5rem)] rounded-xl border border-areia/15 bg-carbono/95 p-3 text-areia shadow-2xl backdrop-blur-xl sm:absolute sm:inset-x-auto sm:right-0 sm:bottom-full sm:mb-2 sm:w-64"
+              className="fixed inset-x-3 bottom-16 z-[60] max-w-[calc(100vw-1.5rem)] rounded-xl border border-areia/15 bg-carbono/95 p-3 text-areia shadow-2xl backdrop-blur-xl sm:absolute sm:inset-x-auto sm:right-0 sm:bottom-full sm:mb-2 sm:w-64"
             >
               <div className="mb-2 flex items-center justify-between gap-2 border-b border-areia/10 pb-2">
                 <h2

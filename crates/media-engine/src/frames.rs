@@ -358,7 +358,7 @@ fn build_look_comparison_filter_complex(
 
     let concat_ins: String = (0..presets.len()).map(|i| format!("[t{i}]")).collect();
     filters.push(format!(
-        "{concat_ins}concat=n={}:v=1:a=0[out]",
+        "{concat_ins}concat=n={}:v=1:a=0,setpts=N/TB[out]",
         presets.len()
     ));
     filters.join(";")
@@ -2561,32 +2561,43 @@ mod tests {
     fn parse_png_dimensions_handles_valid_and_invalid_buffers() {
         let valid_rgba = vec![255u8; 64 * 36 * 4];
         let valid_png = encode_png_rgba(64, 36, &valid_rgba).unwrap();
-        assert_eq!(parse_png_dimensions(&valid_png).unwrap(), (64, 36));
+        assert_eq!(
+            read_png_dimensions_from_bytes(&valid_png).unwrap(),
+            (64, 36)
+        );
         // Only the 24-byte header is required
-        assert_eq!(parse_png_dimensions(&valid_png[..24]).unwrap(), (64, 36));
+        assert_eq!(
+            read_png_dimensions_from_bytes(&valid_png[..24]).unwrap(),
+            (64, 36)
+        );
 
         // Truncated header
-        assert!(parse_png_dimensions(&valid_png[..23]).is_err());
-        assert!(parse_png_dimensions(b"").is_err());
+        assert!(read_png_dimensions_from_bytes(&valid_png[..23]).is_err());
+        assert!(read_png_dimensions_from_bytes(b"").is_err());
 
         // Bad signature
         let mut bad_sig = valid_png[..24].to_vec();
         bad_sig[0] = 0;
-        assert!(parse_png_dimensions(&bad_sig).is_err());
+        assert!(read_png_dimensions_from_bytes(&bad_sig).is_err());
+
+        // Invalid IHDR length
+        let mut bad_ihdr_len = valid_png[..24].to_vec();
+        bad_ihdr_len[8..12].copy_from_slice(&12u32.to_be_bytes());
+        assert!(read_png_dimensions_from_bytes(&bad_ihdr_len).is_err());
 
         // Missing IHDR chunk
         let mut bad_ihdr = valid_png[..24].to_vec();
         bad_ihdr[12..16].copy_from_slice(b"IDAT");
-        assert!(parse_png_dimensions(&bad_ihdr).is_err());
+        assert!(read_png_dimensions_from_bytes(&bad_ihdr).is_err());
 
         // Zero width / height
         let mut zero_w = valid_png[..24].to_vec();
         zero_w[16..20].copy_from_slice(&0u32.to_be_bytes());
-        assert!(parse_png_dimensions(&zero_w).is_err());
+        assert!(read_png_dimensions_from_bytes(&zero_w).is_err());
 
         let mut zero_h = valid_png[..24].to_vec();
         zero_h[20..24].copy_from_slice(&0u32.to_be_bytes());
-        assert!(parse_png_dimensions(&zero_h).is_err());
+        assert!(read_png_dimensions_from_bytes(&zero_h).is_err());
     }
 
     #[test]
@@ -3545,9 +3556,20 @@ rmdir "$lock"
             );
         }
         assert!(
-            multi.ends_with("[t0][t1][t2][t3][t4]concat=n=5:v=1:a=0[out]"),
+            multi.ends_with("[t0][t1][t2][t3][t4]concat=n=5:v=1:a=0,setpts=N/TB[out]"),
             "missing concat tail: {multi}"
         );
+
+        let tc = MediaToolchain::from_env();
+        if tc.ffmpeg_path.is_some() {
+            let mut project =
+                Project::new_default("look-cmp-live", solaris_core_ir::AspectPreset::Vertical9x16);
+            project.active_grade = grade;
+            let bytes = render_look_comparison_sheet_bytes(&tc, &project, 0.0, &presets, 160)
+                .expect("live ffmpeg look comparison must emit all 5 presets");
+            let (w, h, _) = decode_png_rgba(&bytes).expect("valid PNG sheet");
+            assert!(w >= 800 && h > 0, "expected 5-tile sheet, got {w}x{h}");
+        }
     }
 
     #[test]
@@ -3694,7 +3716,7 @@ cat "{stream_fixture}"
         assert!(recorded_args.contains("-filter_complex"));
         assert!(recorded_args.contains("testsrc2=s=160x90"));
         assert!(recorded_args.contains("split=5[b0][b1][b2][b3][b4]"));
-        assert!(recorded_args.contains("concat=n=5:v=1:a=0[out]"));
+        assert!(recorded_args.contains("concat=n=5:v=1:a=0,setpts=N/TB[out]"));
         assert!(recorded_args.contains("image2pipe"));
         assert!(recorded_args.contains("pipe:1"));
 

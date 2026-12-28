@@ -476,6 +476,8 @@ pub(crate) async fn remove_unreferenced_media_files(
         return;
     }
 
+    const MAX_CACHE_REFRESH_ATTEMPTS: usize = 4;
+    let mut attempts = 0usize;
     let (upload_referenced, proxy_referenced) = loop {
         let dirty_projects = {
             let projects_guard = state.inner.projects.read().await;
@@ -570,14 +572,38 @@ pub(crate) async fn remove_unreferenced_media_files(
         let projects_guard = state.inner.projects.read().await;
         let mut cache_guard = state.inner.media_canonical_path_cache.write().await;
         cache_guard.retain(|pid, _| projects_guard.contains_key(pid));
-        for (pid, entry) in entries {
-            if let Some(engine) = projects_guard.get(&pid) {
+        for (pid, entry) in &entries {
+            if let Some(engine) = projects_guard.get(pid) {
                 let proj = engine.project();
                 let current_ptr = proj as *const Project as usize;
                 if proj.revision == entry.revision && current_ptr == entry.project_ptr {
-                    cache_guard.insert(pid, entry);
+                    cache_guard.insert(pid.clone(), entry.clone());
                 }
             }
+        }
+        attempts += 1;
+        if attempts >= MAX_CACHE_REFRESH_ATTEMPTS {
+            let mut upload_ref = false;
+            let mut proxy_ref = false;
+            for entry in cache_guard.values().chain(entries.iter().map(|(_, e)| e)) {
+                if !upload_ref
+                    && let Some(ref target) = upload_target
+                    && entry.canonical_paths.contains(target)
+                {
+                    upload_ref = true;
+                }
+                if !proxy_ref
+                    && let Some(ref target) = proxy_target
+                    && entry.canonical_paths.contains(target)
+                {
+                    proxy_ref = true;
+                }
+                if (upload_target.is_none() || upload_ref) && (proxy_target.is_none() || proxy_ref)
+                {
+                    break;
+                }
+            }
+            break (upload_ref, proxy_ref);
         }
     };
 

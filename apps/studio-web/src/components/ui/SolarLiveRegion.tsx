@@ -490,6 +490,8 @@ export interface SolarSuspenseFallbackProps {
   label?: string;
   /** Presentation mode: full viewport ("screen"), inline pane ("panel"), or speech-only ("sr-only"). */
   variant?: SolarSuspenseFallbackVariant;
+  /** Surface styling for "panel" variant: default Solar panel chrome or bare container without `.solaris-panel`. */
+  surface?: "panel" | "bare";
   /** Explicit opt-out for non-essential decorative chunks (e.g. SwarmCursorLayer). Renders null and emits zero announcements. */
   silent?: boolean;
   /** Optional announcement delay override in milliseconds. Defaults to 0ms for "screen" and 180ms for "panel"/"sr-only". */
@@ -508,6 +510,9 @@ const SUSPENSE_VARIANT_CLASSES: Record<
     "solaris-panel pointer-events-none flex h-full min-h-0 w-full select-none items-center justify-center rounded-xl px-3 py-4 text-xs text-areia/65",
 };
 
+const BARE_PANEL_FALLBACK_CLASS =
+  "pointer-events-none flex h-full min-h-0 w-full select-none items-center justify-center px-3 py-4 text-xs text-areia/65";
+
 /**
  * Shared accessible Suspense and startup loading fallback (WCAG 2.2 SC 4.1.3 / ARIA22).
  *
@@ -523,6 +528,7 @@ const SUSPENSE_VARIANT_CLASSES: Record<
 export function SolarSuspenseFallback({
   label,
   variant = "sr-only",
+  surface = "panel",
   silent = false,
   delayMs,
   className = "",
@@ -557,12 +563,17 @@ export function SolarSuspenseFallback({
     return null;
   }
 
+  const baseClass =
+    variant === "panel" && surface === "bare"
+      ? BARE_PANEL_FALLBACK_CLASS
+      : SUSPENSE_VARIANT_CLASSES[variant];
+
   return (
     <SolarLiveRegion
       variant="status"
       aria-live="off"
       data-suspense-fallback={variant}
-      className={`${SUSPENSE_VARIANT_CLASSES[variant]}${className ? ` ${className}` : ""}`}
+      className={`${baseClass}${className ? ` ${className}` : ""}`}
     >
       {visibleLabel}
     </SolarLiveRegion>

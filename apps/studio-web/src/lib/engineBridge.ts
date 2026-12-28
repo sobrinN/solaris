@@ -60,21 +60,18 @@ export async function saveDesktopExportFile(
 
 export async function createEngineClient(): Promise<SolarisEngineClient> {
   if (isDesktopTauri()) {
-    try {
-      const conn = await window.__TAURI_INTERNALS__!.invoke<TauriEngineConnection>(
-        "get_engine_connection",
-      );
-      if (conn?.url) {
-        const client = new SolarisEngineClient({
-          baseUrl: conn.url,
-          authToken: conn.token,
-        });
-        await client.establishSession().catch(() => {});
-        return client;
-      }
-    } catch {
-      // Fallback to default HTTP engine URL if Tauri command is unavailable
+    const conn = await window.__TAURI_INTERNALS__!.invoke<TauriEngineConnection>(
+      "get_engine_connection",
+    );
+    if (!conn?.url) {
+      throw new Error("Desktop engine returned an invalid connection address.");
     }
+    const client = new SolarisEngineClient({
+      baseUrl: conn.url,
+      authToken: conn.token,
+    });
+    await client.establishSession().catch(() => {});
+    return client;
   }
 
   const configured = import.meta.env.VITE_SOLARIS_ENGINE_URL?.trim();

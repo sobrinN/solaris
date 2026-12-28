@@ -148,6 +148,12 @@ pub async fn delete_project(
     if !existed {
         return Err((StatusCode::NOT_FOUND, format!("project '{id}' not found")));
     }
+    state
+        .inner
+        .media_canonical_path_cache
+        .write()
+        .await
+        .remove(&id);
 
     // Cancel and remove any swarm runs associated with this project
     let run_ids: Vec<String> = {

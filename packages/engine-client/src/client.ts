@@ -46,7 +46,7 @@ export class EngineApiError extends Error {
 }
 
 export const MAX_GFX_SANDBOX_CACHE_ENTRIES = 128;
-export const MAX_BRAND_LUT_CACHE_ENTRIES = MAX_GFX_SANDBOX_CACHE_ENTRIES;
+export const MAX_BRAND_LUT_CACHE_ENTRIES = 16;
 
 export function hashGfxHtml(html: string): string {
   let h1 = 0x811c9dc5;
@@ -77,6 +77,7 @@ export class SolarisEngineClient {
   >();
   private readonly gfxLintCache = new Map<string, { html: string; report: GfxLintReport }>();
   private readonly brandLutCache = new Map<string, ParsedCubeLut>();
+  private readonly brandLutVersions = new Map<string, string | undefined>();
   private readonly brandLutInFlight = new Map<string, Promise<ParsedCubeLut>>();
 
   constructor(options: EngineClientOptions = {}) {
@@ -109,11 +110,13 @@ export class SolarisEngineClient {
 
   private invalidateBrandLut(brandId: string): void {
     this.brandLutCache.delete(brandId);
+    this.brandLutVersions.delete(brandId);
     this.brandLutInFlight.delete(brandId);
   }
 
   private clearBrandLutCache(): void {
     this.brandLutCache.clear();
+    this.brandLutVersions.clear();
     this.brandLutInFlight.clear();
   }
 
@@ -439,12 +442,17 @@ export class SolarisEngineClient {
     return this.request<BrandPlaybook[]>("/api/v1/brands");
   }
 
-  createBrand(brand: BrandPlaybook): Promise<BrandPlaybook> {
-    return this.request<BrandPlaybook>("/api/v1/brands", {
+  async createBrand(brand: BrandPlaybook): Promise<BrandPlaybook> {
+    const saved = await this.request<BrandPlaybook>("/api/v1/brands", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(brand),
     });
+    this.invalidateBrandLut(brand.id);
+    if (saved.id && saved.id !== brand.id) {
+      this.invalidateBrandLut(saved.id);
+    }
+    return saved;
   }
 
   async saveBrand(brand: BrandPlaybook): Promise<BrandPlaybook> {
@@ -542,12 +550,17 @@ export class SolarisEngineClient {
     return res;
   }
 
-  getBrandLut(brandId: string): Promise<ParsedCubeLut> {
+  getBrandLut(brandId: string, versionKey?: string): Promise<ParsedCubeLut> {
     const cached = this.brandLutCache.get(brandId);
-    if (cached) {
+    if (cached && this.brandLutVersions.get(brandId) === versionKey) {
       this.brandLutCache.delete(brandId);
       this.brandLutCache.set(brandId, cached);
       return Promise.resolve(cached);
+    }
+    if (cached) {
+      this.brandLutCache.delete(brandId);
+      this.brandLutVersions.delete(brandId);
+      this.brandLutInFlight.delete(brandId);
     }
 
     const inFlight = this.brandLutInFlight.get(brandId);
@@ -565,9 +578,11 @@ export class SolarisEngineClient {
             const oldestKey = this.brandLutCache.keys().next().value;
             if (oldestKey !== undefined) {
               this.brandLutCache.delete(oldestKey);
+              this.brandLutVersions.delete(oldestKey);
             }
           }
           this.brandLutCache.set(brandId, lut);
+          this.brandLutVersions.set(brandId, versionKey);
         }
         return lut;
       },

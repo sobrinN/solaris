@@ -202,6 +202,8 @@ interface BroadcastScopesProps {
   musicLevelPct?: number;
   /** When true, omits the outer SolarPane header/border for embedding inside SolarDialogBody. */
   embedded?: boolean;
+  /** Optional callback fired once after mount so lazy-loaded scopes can flush a pending frame. */
+  onReady?: () => void;
 }
 
 export const BroadcastScopes = memo(function BroadcastScopes({
@@ -212,6 +214,7 @@ export const BroadcastScopes = memo(function BroadcastScopes({
   voiceLevelPct = 0,
   musicLevelPct = 0,
   embedded = false,
+  onReady,
 }: BroadcastScopesProps) {
   const waveContainerRef = useRef<HTMLDivElement | null>(null);
   const vecContainerRef = useRef<HTMLDivElement | null>(null);
@@ -327,7 +330,9 @@ export const BroadcastScopes = memo(function BroadcastScopes({
       drawPixelFrame: (frame: SampledPixelFrame | null) => {
         const live = Boolean(frame && frame.data.length > 0);
         hasLiveFrameRef.current = live;
-        lastLiveFrameRef.current = live ? frame : null;
+        // Clone pixels before worker transfer detaches frame.data.buffer so ResizeObserver redraws stay live.
+        lastLiveFrameRef.current =
+          live && frame ? { ...frame, data: frame.data.slice() } : null;
         setHasLiveFrame((prev) => (prev === live ? prev : live));
 
         if (!live || !frame) {
@@ -399,6 +404,10 @@ export const BroadcastScopes = memo(function BroadcastScopes({
     drawWaveform(null);
     drawVectorscope(null);
   }, [grade, drawWaveform, drawVectorscope]);
+
+  useEffect(() => {
+    onReady?.();
+  }, [onReady]);
 
   // Keep canvas backing dimensions synchronized with layout size (including when mounted inside SolarDialogBody)
   useEffect(() => {

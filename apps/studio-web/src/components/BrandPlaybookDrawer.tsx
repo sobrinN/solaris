@@ -71,6 +71,8 @@ export function BrandPlaybookDrawer({
   const brand = brands.find((b) => b.id === selectedBrandId) ?? brands[0] ?? null;
   const brandRef = useRef<BrandPlaybook | null>(brand);
   brandRef.current = brand;
+  const activeBrandIdRef = useRef<string | null>(brand?.id ?? null);
+  activeBrandIdRef.current = open ? (brand?.id ?? null) : null;
   const [draft, setDraft] = useState<BrandPlaybook | null>(brand);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -172,6 +174,7 @@ export function BrandPlaybookDrawer({
 
   const handleDeleteRef = async (assetId: string): Promise<boolean> => {
     if (!draft || deletingAssetId !== null) return false;
+    const targetBrandId = draft.id;
     const removedControl =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const items = draft.reference_media ?? [];
@@ -181,7 +184,11 @@ export function BrandPlaybookDrawer({
     setDeletingAssetId(assetId);
     setErrorMsg(null);
     try {
-      const updated = await client.deleteBrandMedia(draft.id, assetId);
+      const updated = await client.deleteBrandMedia(targetBrandId, assetId);
+      if (activeBrandIdRef.current !== targetBrandId) {
+        onBrandRefreshed(updated);
+        return true;
+      }
       setArmedDeleteAssetId(null);
       mergeServerMediaFields(updated);
       scheduleFocusHandoff(
@@ -194,10 +201,14 @@ export function BrandPlaybookDrawer({
       );
       return true;
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to delete reference asset");
+      if (activeBrandIdRef.current === targetBrandId) {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to delete reference asset");
+      }
       return false;
     } finally {
-      setDeletingAssetId(null);
+      if (activeBrandIdRef.current === targetBrandId) {
+        setDeletingAssetId(null);
+      }
     }
   };
 

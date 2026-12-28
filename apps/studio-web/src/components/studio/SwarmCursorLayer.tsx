@@ -220,6 +220,9 @@ function SwarmCursorLayerActive({
       }
       newEvents = foundIdx >= 0 ? events.slice(foundIdx + 1) : events.slice(-24);
     }
+    const anchorCache = anchorCacheRef.current;
+    if (!anchorCache) return;
+
     lastProcessedEventRef.current = events[events.length - 1] ?? null;
     if (newEvents.length === 0) return;
 
@@ -277,9 +280,6 @@ function SwarmCursorLayerActive({
     }
 
     if (batchUpdates.length === 0) return;
-
-    const anchorCache = anchorCacheRef.current;
-    if (!anchorCache) return;
 
     const deduplicatedUpdates = deduplicateBatchCursorUpdates(batchUpdates);
     const resolvedUpdates: ActiveCursorState[] = [];

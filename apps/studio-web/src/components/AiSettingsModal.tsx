@@ -415,7 +415,6 @@ export function AiSettingsModal({
                         cancelAriaLabel="Cancel clearing OpenRouter API key"
                         groupAriaLabel="Confirm clearing OpenRouter API key"
                         armedAnnouncement="Confirm clearing saved OpenRouter API key? Choose Clear Key to continue or Cancel to dismiss."
-                        completedAnnouncement="OpenRouter API key cleared from memory and local storage."
                         onConfirm={handleClearKey}
                       />
                     )}

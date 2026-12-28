@@ -340,6 +340,30 @@ export function createCursorAnchorCache(
     markAllDirty(true);
   };
 
+  let domGeneration = 0;
+  let lastMutationRefreshGen = 0;
+  const mutationObserver =
+    typeof MutationObserver !== "undefined" &&
+    doc &&
+    typeof Node !== "undefined" &&
+    (doc.body instanceof Node || doc.documentElement instanceof Node)
+      ? new MutationObserver(() => {
+          domGeneration += 1;
+          if (entries.size > 0) {
+            markAllDirty(false);
+          }
+        })
+      : null;
+  if (mutationObserver && doc) {
+    const rootNode = doc.body instanceof Node ? doc.body : (doc.documentElement as Node);
+    mutationObserver.observe(rootNode, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "style", "hidden", "data-cursor-anchor"],
+    });
+  }
+
   const handleCaptureScroll = (event?: { target?: unknown }) => {
     if (disposed || entries.size === 0) return;
     const target = event?.target;
@@ -420,6 +444,11 @@ export function createCursorAnchorCache(
   const getEntry = (baseAnchor: string): CachedAnchorEntry | null => {
     const cached = entries.get(baseAnchor);
     if (cached) {
+      if (cached.matchKind === "fallback" && (!mutationObserver || domGeneration !== lastMutationRefreshGen)) {
+        lastMutationRefreshGen = domGeneration;
+        evictEntry(baseAnchor);
+        return queryAndCacheEntry(baseAnchor);
+      }
       if (cached.rawEl.isConnected && cached.targetEl.isConnected) {
         return cached;
       }
@@ -496,6 +525,7 @@ export function createCursorAnchorCache(
     if (disposed) return;
     disposed = true;
     refreshCoalescer?.cancel();
+    mutationObserver?.disconnect();
     resizeObserver?.disconnect();
     if (win) {
       win.removeEventListener("resize", handleWindowResize);

@@ -396,6 +396,7 @@ export function StudioWorkspace({
     }
   }, [studioGridSize.viewportW]);
   const scopesRef = useRef<BroadcastScopesHandle | null>(null);
+  const pendingPixelFrameRef = useRef<SampledPixelFrame | null>(null);
   const audioEngineRef = useRef<SolarisAudioEngine | null>(null);
   const toastSequenceRef = useRef(0);
   const exportModalOpenRef = useRef(false);
@@ -1002,7 +1003,7 @@ export function StudioWorkspace({
     }
     let cancelled = false;
     void client
-      .getBrandLut(brandId)
+      .getBrandLut(brandId, activeBrand?.updated_at)
       .then((lut) => {
         if (!cancelled) setBrandLut(lut);
       })
@@ -1076,7 +1077,20 @@ export function StudioWorkspace({
   }, [project.tracks, boundaryVersion, isPlaying, playheadStore]);
 
   const handlePixelFrame = useCallback((frame: SampledPixelFrame | null) => {
-    scopesRef.current?.drawPixelFrame(frame);
+    if (!scopesRef.current) {
+      pendingPixelFrameRef.current = frame;
+      return;
+    }
+    pendingPixelFrameRef.current = null;
+    scopesRef.current.drawPixelFrame(frame);
+  }, []);
+
+  const handleScopesReady = useCallback(() => {
+    const pending = pendingPixelFrameRef.current;
+    if (pending && scopesRef.current) {
+      pendingPixelFrameRef.current = null;
+      scopesRef.current.drawPixelFrame(pending);
+    }
   }, []);
 
   const handleTogglePlay = useCallback(() => {
@@ -2498,10 +2512,19 @@ export function StudioWorkspace({
           </SolarDialogHeader>
           <SolarDialogBody className="flex flex-col p-3.5">
             {scopesOverlay && (
-              <Suspense fallback={null}>
+              <Suspense
+                fallback={
+                  <SolarSuspenseFallback
+                    variant="panel"
+                    surface="bare"
+                    label="Loading Broadcast Scopes"
+                  />
+                }
+              >
                 <BroadcastScopes
                   embedded
                   scopesRef={scopesRef}
+                  onReady={handleScopesReady}
                   grade={effectiveStageGrade}
                   playheadStore={playheadStore}
                   integratedLufs={avgLufs}
@@ -2701,7 +2724,7 @@ export function StudioWorkspace({
               brandFontCss={brandFontCss}
               brandLut={brandLut}
               onPixelFrame={
-                scopesOpen && viewerMode === "program"
+                scopesVisible && viewerMode === "program"
                   ? handlePixelFrame
                   : undefined
               }
@@ -2716,8 +2739,9 @@ export function StudioWorkspace({
                 fallback={
                   <SolarSuspenseFallback
                     variant="panel"
+                    surface="bare"
                     label="Loading Source Monitor"
-                    className="rounded-lg border-0 bg-transparent"
+                    className="rounded-lg bg-transparent"
                   />
                 }
               >
@@ -2759,6 +2783,7 @@ export function StudioWorkspace({
             >
               <BroadcastScopes
                 scopesRef={scopesRef}
+                onReady={handleScopesReady}
                 grade={effectiveStageGrade}
                 playheadStore={playheadStore}
                 integratedLufs={avgLufs}

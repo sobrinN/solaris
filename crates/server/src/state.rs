@@ -2756,9 +2756,9 @@ impl AppState {
         let path_for_blocking = safe_path.clone();
         let (json_bytes, etag, file_len, file_modified) =
             tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
-                let parsed = parse_cube_file(&path_for_blocking)
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
                 let meta = fs::metadata(&path_for_blocking)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                let parsed = parse_cube_file(&path_for_blocking)
                     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
                 let json_vec = serde_json::to_vec(&parsed)
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -3679,12 +3679,22 @@ pub const ASSET_STAGE_MAX_CONCURRENCY: usize = 8;
 pub struct StagedJsonFile {
     pub tmp_path: PathBuf,
     pub target_path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for StagedJsonFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 impl StagedJsonFile {
     /// Atomically renames the synced temporary file into its target path.
     /// Removes the temporary file if the rename fails.
-    pub fn commit(self) -> Result<(), String> {
+    pub fn commit(mut self) -> Result<(), String> {
+        self.committed = true;
         if let Err(err) = fs::rename(&self.tmp_path, &self.target_path) {
             let _ = fs::remove_file(&self.tmp_path);
             return Err(err.to_string());
@@ -3693,7 +3703,8 @@ impl StagedJsonFile {
     }
 
     /// Removes the staged temporary file without committing it.
-    pub fn discard(self) {
+    pub fn discard(mut self) {
+        self.committed = true;
         let _ = fs::remove_file(&self.tmp_path);
     }
 }
@@ -3726,6 +3737,7 @@ pub fn stage_json_file<T: serde::Serialize>(
     Ok(StagedJsonFile {
         tmp_path: tmp,
         target_path: path.to_path_buf(),
+        committed: false,
     })
 }
 

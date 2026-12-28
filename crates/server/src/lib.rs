@@ -21,6 +21,14 @@ pub struct EmbeddedServerHandle {
     handle: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for EmbeddedServerHandle {
+    fn drop(&mut self) {
+        if self.shutdown_tx.is_some() {
+            self.trigger_shutdown();
+        }
+    }
+}
+
 impl EmbeddedServerHandle {
     pub fn trigger_shutdown(&mut self) {
         self.state.inner.shutdown.cancel();

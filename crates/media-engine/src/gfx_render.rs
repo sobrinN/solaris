@@ -1477,6 +1477,14 @@ fn extract_font_families_from_shorthand(raw_value: &str, flags: &mut BundledFont
     }
 
     for (idx, &(_, tok)) in tokens.iter().enumerate() {
+        if tok.to_ascii_lowercase().starts_with("var(")
+            && find_top_level_slash(tok).is_none()
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|&(_, next)| is_css_font_size_token(next, idx + 2 < tokens.len()))
+        {
+            continue;
+        }
         if !is_css_font_size_token(tok, idx + 1 < tokens.len()) {
             continue;
         }
@@ -1681,13 +1689,15 @@ fn read_js_string_literal(js: &str, pos: usize) -> Option<(String, usize)> {
         let b = bytes[i];
         if b == b'\\' && i + 1 < len {
             out.push_str(&js[seg_start..i]);
+            let ch_len = js[i + 1..].chars().next().map_or(1, char::len_utf8);
+            let esc_end = i + 1 + ch_len;
             let esc = bytes[i + 1];
             if matches!(esc, b'"' | b'\'' | b'`' | b'\\') {
                 out.push(esc as char);
             } else {
-                out.push_str(&js[i..i + 2]);
+                out.push_str(&js[i..esc_end]);
             }
-            i += 2;
+            i = esc_end;
             seg_start = i;
             continue;
         }
@@ -1748,9 +1758,14 @@ fn scan_script_font_assignments(js: &str, flags: &mut BundledFontFlags) {
             }
             if &js[start..i] == "fontFamily" {
                 let mut j = skip_js_ws_and_comments(bytes, i);
+                let mut prev = start;
+                while prev > 0 && is_css_ws(bytes[prev - 1]) {
+                    prev -= 1;
+                }
+                let is_ternary_branch = prev > 0 && bytes[prev - 1] == b'?';
                 if j < len
                     && ((bytes[j] == b'=' && (j + 1 >= len || bytes[j + 1] != b'='))
-                        || bytes[j] == b':')
+                        || (!is_ternary_branch && bytes[j] == b':'))
                 {
                     j = skip_js_ws_and_comments(bytes, j + 1);
                     if let Some((rhs, rhs_next)) = read_js_string_literal(js, j) {

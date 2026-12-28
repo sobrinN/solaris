@@ -7,6 +7,7 @@ export interface WindowEscapeEventTargetLike {
 export interface WindowEscapeEventLike {
   key: string;
   defaultPrevented?: boolean;
+  isComposing?: boolean;
   altKey?: boolean;
   ctrlKey?: boolean;
   metaKey?: boolean;
@@ -32,7 +33,7 @@ export function shouldDismissToastOnWindowEscape(
   doc: WindowEscapeDocumentLike | null = typeof document !== "undefined" ? document : null,
 ): boolean {
   if (event.key !== "Escape") return false;
-  if (event.defaultPrevented) return false;
+  if (event.defaultPrevented || event.isComposing) return false;
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
   if (doc?.querySelector?.("dialog[open]")) return false;
   const target = event.target as WindowEscapeEventTargetLike | null | undefined;

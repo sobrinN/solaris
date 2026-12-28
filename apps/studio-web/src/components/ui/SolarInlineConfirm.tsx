@@ -221,6 +221,8 @@ export function SolarInlineConfirm({
         if (mountedRef.current) {
           setArmed(false);
         }
+      } else if (mountedRef.current) {
+        scheduleFocusHandoff([() => cancelButtonRef.current]);
       }
     } finally {
       if (mountedRef.current) {
@@ -258,6 +260,7 @@ export function SolarInlineConfirm({
       <button
         type="button"
         disabled={disabled || isBusy}
+        aria-busy={state === "busy" ? true : undefined}
         onClick={(e) => void handleConfirmClick(e)}
         aria-label={confirmAriaLabel}
         className={`solaris-target-24 solaris-focus-ring inline-flex items-center justify-center whitespace-nowrap rounded-full bg-vermelho-foco leading-tight text-areia transition-[filter,opacity] hover:brightness-110 disabled:opacity-45 motion-reduce:transition-none ${sizeStyles.confirm} ${confirmClassName}`.trim()}

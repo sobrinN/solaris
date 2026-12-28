@@ -70,13 +70,14 @@ export function syncWebGLLutTexture(
   cache: WeakMap<ParsedCubeLut, Uint8Array> = packedLutRgbaCache,
 ): SyncWebGLLutResult {
   if (!brandLut || brandLut.size < 2) {
+    const changed = state.hasLut || state.lutSize !== 1 || state.uploadedLut !== null;
     state.hasLut = false;
     state.lutSize = 1;
     state.uploadedLut = null;
     return {
       action: "cleared",
       reusedPackedBytes: false,
-      shouldRedraw: true,
+      shouldRedraw: changed,
     };
   }
 

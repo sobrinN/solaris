@@ -305,7 +305,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                     value={media.role_hint}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) => void onUpdateRole(media.id, e.target.value)}
-                    className="solaris-focus-ring h-6 rounded-md border border-border-control bg-carbono px-1.5 text-2xs text-areia/85"
+                    className="solaris-focus-ring min-h-6 rounded-md border border-border-control bg-carbono px-1.5 py-0.5 text-2xs text-areia/85"
                   >
                     {ROLE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -322,7 +322,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                         onPreviewInSource(media.id);
                       }}
                       title="Inspect clip & IN/OUT trim"
-                      className="h-6 rounded-md bg-void/70 px-2 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia"
+                      className="min-h-6 rounded-md bg-void/70 px-2 py-0.5 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia"
                     >
                       Inspect
                     </SolarButton>
@@ -338,7 +338,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                         : undefined;
                       void onAddToTimeline(media, resolvedTrackId);
                     }}
-                    className="inline-flex h-6 items-center gap-1 rounded-md bg-carbono px-2 text-2xs font-medium text-areia hover:border-laranja-criacao/50 hover:bg-accent"
+                    className="inline-flex min-h-6 items-center gap-1 rounded-md bg-carbono px-2 py-0.5 text-2xs font-medium text-areia hover:border-laranja-criacao/50 hover:bg-accent"
                   >
                     <Plus className="h-3 w-3 text-amarelo-ideias" />
                     <span>Timeline</span>
@@ -357,7 +357,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                           void onTranscribe(media.id);
                         }}
                         title="Run Whisper / STT transcription"
-                        className="inline-flex h-6 items-center gap-1 rounded-md bg-void/70 px-2 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia disabled:opacity-45"
+                        className="inline-flex min-h-6 items-center gap-1 rounded-md bg-void/70 px-2 py-0.5 text-2xs font-medium text-areia/80 hover:bg-accent hover:text-areia disabled:opacity-45"
                       >
                         {isTranscribing ? (
                           <LoaderCircle className="h-3 w-3 animate-spin motion-reduce:animate-none" />
@@ -380,7 +380,7 @@ export const MediaBinPanel = memo(function MediaBinPanel({
                           void onAutoCaptions(media);
                         }}
                         title="Transcribe if needed and place word-synced captions on T1"
-                        className="inline-flex h-6 items-center gap-1 rounded-md border border-border-track-t1 bg-track-t1/15 px-2 text-2xs font-medium text-areia transition-colors hover:border-track-t1 hover:bg-track-t1/25 disabled:opacity-45 motion-reduce:transition-none"
+                        className="inline-flex min-h-6 items-center gap-1 rounded-md border border-border-track-t1 bg-track-t1/15 px-2 py-0.5 text-2xs font-medium text-areia transition-colors hover:border-track-t1 hover:bg-track-t1/25 disabled:opacity-45 motion-reduce:transition-none"
                       >
                         <Captions className="h-3 w-3 text-amarelo-ideias" />
                         <span>Captions</span>

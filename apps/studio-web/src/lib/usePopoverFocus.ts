@@ -256,16 +256,22 @@ export function usePopoverFocus({
       });
     };
 
+    const handleWindowBlur = () => {
+      dismissController.reset();
+    };
+
     container.addEventListener("focusout", handleFocusOut);
     window.addEventListener("pointerdown", handlePointerDown, true);
     window.addEventListener("pointerup", handlePointerUp, true);
     window.addEventListener("pointercancel", handlePointerCancel, true);
+    window.addEventListener("blur", handleWindowBlur);
     return () => {
       dismissController.reset();
       container.removeEventListener("focusout", handleFocusOut);
       window.removeEventListener("pointerdown", handlePointerDown, true);
       window.removeEventListener("pointerup", handlePointerUp, true);
       window.removeEventListener("pointercancel", handlePointerCancel, true);
+      window.removeEventListener("blur", handleWindowBlur);
     };
   }, [open, containerRef]);
 }
