@@ -371,7 +371,10 @@ export function SourceMonitor({
                       className="flex h-6 items-center gap-1 rounded-full bg-laranja-criacao/15 px-2.5 text-2xs font-medium text-areia hover:border-laranja-criacao hover:bg-laranja-criacao/25 disabled:opacity-60"
                     >
                       {isTranscribing ? (
-                        <LoaderCircle className="h-3 w-3 animate-spin text-amarelo-ideias" />
+                        <LoaderCircle
+                          aria-hidden="true"
+                          className="h-3 w-3 animate-spin text-amarelo-ideias motion-reduce:animate-none"
+                        />
                       ) : (
                         <Sparkles className="h-3 w-3 text-amarelo-ideias" />
                       )}
