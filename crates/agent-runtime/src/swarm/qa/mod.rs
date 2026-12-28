@@ -1754,6 +1754,43 @@ mod tests {
             assert!(pair[1] > pair[0]);
         }
         assert!(*short_ts.last().unwrap() < 0.15);
+
+        // Verify 0.4s cap for default span sampling vs 0.5s cap for footage anchor sampling
+        let default_ts = vision::compute_sample_timestamps(0.0, 10.0);
+        assert_eq!(default_ts.len(), 3);
+        assert!((default_ts[0] - 0.4).abs() < 1e-9);
+        assert!((default_ts[1] - 5.0).abs() < 1e-9);
+        assert!((default_ts[2] - 8.5).abs() < 1e-9);
+
+        let mut footage_proj = Project::new_default("footage_anchors", AspectPreset::Vertical9x16);
+        let v1 = std::sync::Arc::make_mut(
+            footage_proj
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == "v1")
+                .unwrap(),
+        );
+        v1.clips.push(Clip {
+            id: "v1-anchor".into(),
+            label: "Footage".into(),
+            start_sec: 0.0,
+            duration_sec: 10.0,
+            source_in_sec: 0.0,
+            transform: Transform2D::default(),
+            audio: AudioSettings::default(),
+            payload: ClipKind::Media {
+                media_id: "m1".into(),
+                ken_burns: false,
+            },
+            transition_in: None,
+            playback_rate: None,
+            speed_ramp: None,
+        });
+        let footage_ts = vision::compute_project_sample_timestamps(&footage_proj, 0.0, 10.0);
+        assert_eq!(footage_ts.len(), 3);
+        assert!((footage_ts[0] - 0.5).abs() < 1e-9);
+        assert!((footage_ts[1] - 5.0).abs() < 1e-9);
+        assert!((footage_ts[2] - 8.5).abs() < 1e-9);
     }
 
     #[tokio::test]
@@ -1867,9 +1904,46 @@ mod tests {
         )
         .await;
         assert_eq!(report_blocked.auto_fixes_applied, 0);
-        assert!(report_blocked.checks.iter().any(|c| {
-            c.id == "overlap-gfx-blocked" && c.severity == QaSeverity::Warning && !c.auto_fixed
-        }));
+        let blocked_check = report_blocked
+            .checks
+            .iter()
+            .find(|c| c.id == "overlap-gfx-blocked")
+            .expect("overlap-gfx-blocked check should exist");
+        assert_eq!(blocked_check.severity, QaSeverity::Warning);
+        assert!(!blocked_check.auto_fixed);
+        assert!(
+            blocked_check
+                .message
+                .contains("(no collision-free vertical band available)"),
+            "expected no-band suffix when auto_fix=true, got: {}",
+            blocked_check.message
+        );
+
+        let report_blocked_no_autofix = run_qa_pass(
+            &backend2,
+            None,
+            None,
+            &pid2,
+            false,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert_eq!(report_blocked_no_autofix.auto_fixes_applied, 0);
+        let blocked_check_no_autofix = report_blocked_no_autofix
+            .checks
+            .iter()
+            .find(|c| c.id == "overlap-gfx-blocked")
+            .expect("overlap-gfx-blocked check should exist when auto_fix=false");
+        assert_eq!(blocked_check_no_autofix.severity, QaSeverity::Warning);
+        assert!(!blocked_check_no_autofix.auto_fixed);
+        assert!(
+            !blocked_check_no_autofix
+                .message
+                .contains("(no collision-free vertical band available)"),
+            "did not expect no-band suffix when auto_fix=false, got: {}",
+            blocked_check_no_autofix.message
+        );
     }
 
     #[test]

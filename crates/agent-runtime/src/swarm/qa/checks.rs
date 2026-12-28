@@ -474,24 +474,21 @@ pub(super) async fn check_and_fix_audio(
                 || music.audio.duck_target_db > -12.0
                 || music.audio.gain_db > -8.0;
             if needs_duck {
+                let check_idx = checks.len();
+                checks.push(QaCheckItem {
+                    id: format!("ducking-{}", music.id),
+                    category: "audio".to_string(),
+                    severity: QaSeverity::Warning,
+                    message: format!("Music '{}' lacks -18 dB ducking under speech.", music.label),
+                    time_sec: Some(music.start_sec),
+                    auto_fixed: false,
+                    ..Default::default()
+                });
                 if auto_fix {
                     let mut next_audio = music.audio.clone();
                     next_audio.ducking_enabled = true;
                     next_audio.duck_target_db = -18.0;
                     next_audio.gain_db = next_audio.gain_db.min(-12.0);
-                    let check_idx = checks.len();
-                    checks.push(QaCheckItem {
-                        id: format!("ducking-{}", music.id),
-                        category: "audio".to_string(),
-                        severity: QaSeverity::Warning,
-                        message: format!(
-                            "Music '{}' lacks -18 dB ducking under speech.",
-                            music.label
-                        ),
-                        time_sec: Some(music.start_sec),
-                        auto_fixed: false,
-                        ..Default::default()
-                    });
                     pending_fixes.push(PendingQaFix {
                         check_idx,
                         fixed_message: format!(
@@ -506,19 +503,6 @@ pub(super) async fn check_and_fix_audio(
                                 audio: next_audio,
                             },
                         },
-                    });
-                } else {
-                    checks.push(QaCheckItem {
-                        id: format!("ducking-{}", music.id),
-                        category: "audio".to_string(),
-                        severity: QaSeverity::Warning,
-                        message: format!(
-                            "Music '{}' lacks -18 dB ducking under speech.",
-                            music.label
-                        ),
-                        time_sec: Some(music.start_sec),
-                        auto_fixed: false,
-                        ..Default::default()
                     });
                 }
             }
@@ -596,25 +580,22 @@ pub(super) async fn check_and_fix_safe_zones(
                 || cap.transform.opacity < 0.85;
 
             if out_of_bounds {
+                let check_idx = checks.len();
+                checks.push(QaCheckItem {
+                    id: format!("safezone-{}", cap.id),
+                    category: "safe_zone".to_string(),
+                    severity: QaSeverity::Warning,
+                    message: format!("Caption '{}' sits outside 80% social safe zone.", cap.label),
+                    time_sec: Some(cap.start_sec),
+                    auto_fixed: false,
+                    ..Default::default()
+                });
                 if auto_fix {
                     let mut next = cap.transform.clone();
                     next.y = next.y.clamp(-0.32, 0.32);
                     next.x = next.x.clamp(-x_limit, x_limit);
                     next.scale = next.scale.clamp(0.85, 1.25);
                     next.opacity = next.opacity.max(0.95);
-                    let check_idx = checks.len();
-                    checks.push(QaCheckItem {
-                        id: format!("safezone-{}", cap.id),
-                        category: "safe_zone".to_string(),
-                        severity: QaSeverity::Warning,
-                        message: format!(
-                            "Caption '{}' sits outside 80% social safe zone.",
-                            cap.label
-                        ),
-                        time_sec: Some(cap.start_sec),
-                        auto_fixed: false,
-                        ..Default::default()
-                    });
                     pass1_pending.push(PendingQaFix {
                         check_idx,
                         fixed_message: format!(
@@ -629,19 +610,6 @@ pub(super) async fn check_and_fix_safe_zones(
                                 transform: next,
                             },
                         },
-                    });
-                } else {
-                    checks.push(QaCheckItem {
-                        id: format!("safezone-{}", cap.id),
-                        category: "safe_zone".to_string(),
-                        severity: QaSeverity::Warning,
-                        message: format!(
-                            "Caption '{}' sits outside 80% social safe zone.",
-                            cap.label
-                        ),
-                        time_sec: Some(cap.start_sec),
-                        auto_fixed: false,
-                        ..Default::default()
                     });
                 }
             }
@@ -667,21 +635,21 @@ pub(super) async fn check_and_fix_safe_zones(
                 || gfx.transform.scale < 0.5
                 || gfx.transform.scale > 1.5;
             if out_of_bounds {
+                let check_idx = checks.len();
+                checks.push(QaCheckItem {
+                    id: format!("safezone-gfx-{}", gfx.id),
+                    category: "safe_zone".to_string(),
+                    severity: QaSeverity::Warning,
+                    message: format!("GFX '{}' sits outside 80% social safe zone.", gfx.label),
+                    time_sec: Some(gfx.start_sec),
+                    auto_fixed: false,
+                    ..Default::default()
+                });
                 if auto_fix {
                     let mut next = gfx.transform.clone();
                     next.y = next.y.clamp(-0.32, 0.32);
                     next.x = next.x.clamp(-x_limit, x_limit);
                     next.scale = next.scale.clamp(0.6, 1.35);
-                    let check_idx = checks.len();
-                    checks.push(QaCheckItem {
-                        id: format!("safezone-gfx-{}", gfx.id),
-                        category: "safe_zone".to_string(),
-                        severity: QaSeverity::Warning,
-                        message: format!("GFX '{}' sits outside 80% social safe zone.", gfx.label),
-                        time_sec: Some(gfx.start_sec),
-                        auto_fixed: false,
-                        ..Default::default()
-                    });
                     pass1_pending.push(PendingQaFix {
                         check_idx,
                         fixed_message: format!(
@@ -696,16 +664,6 @@ pub(super) async fn check_and_fix_safe_zones(
                                 transform: next,
                             },
                         },
-                    });
-                } else {
-                    checks.push(QaCheckItem {
-                        id: format!("safezone-gfx-{}", gfx.id),
-                        category: "safe_zone".to_string(),
-                        severity: QaSeverity::Warning,
-                        message: format!("GFX '{}' sits outside 80% social safe zone.", gfx.label),
-                        time_sec: Some(gfx.start_sec),
-                        auto_fixed: false,
-                        ..Default::default()
                     });
                 }
             }
@@ -778,25 +736,30 @@ pub(super) async fn check_and_fix_safe_zones(
                             .iter()
                             .all(|other| (cand - other.transform.y).abs() >= 0.08)
                     });
+                    let mut message = format!(
+                        "GFX '{}' overlaps caption band at {:.2}s",
+                        gfx.label, gfx.start_sec
+                    );
+                    if auto_fix && target_y.is_none() {
+                        message.push_str(" (no collision-free vertical band available)");
+                    }
+                    message.push('.');
+                    let check_idx = checks.len();
+                    checks.push(QaCheckItem {
+                        id: format!("overlap-{}", gfx.id),
+                        category: "safe_zone".to_string(),
+                        severity: QaSeverity::Warning,
+                        message,
+                        time_sec: Some(gfx.start_sec),
+                        auto_fixed: false,
+                        ..Default::default()
+                    });
                     if auto_fix
                         && let Some(target_y) = target_y
                         && (gfx.transform.y - target_y).abs() >= 1e-4
                     {
                         let mut next = gfx.transform.clone();
                         next.y = target_y;
-                        let check_idx = checks.len();
-                        checks.push(QaCheckItem {
-                            id: format!("overlap-{}", gfx.id),
-                            category: "safe_zone".to_string(),
-                            severity: QaSeverity::Warning,
-                            message: format!(
-                                "GFX '{}' overlaps caption band at {:.2}s.",
-                                gfx.label, gfx.start_sec
-                            ),
-                            time_sec: Some(gfx.start_sec),
-                            auto_fixed: false,
-                            ..Default::default()
-                        });
                         pass2_pending.push(PendingQaFix {
                             check_idx,
                             fixed_message: format!(
@@ -811,26 +774,6 @@ pub(super) async fn check_and_fix_safe_zones(
                                     transform: next,
                                 },
                             },
-                        });
-                    } else {
-                        checks.push(QaCheckItem {
-                            id: format!("overlap-{}", gfx.id),
-                            category: "safe_zone".to_string(),
-                            severity: QaSeverity::Warning,
-                            message: if auto_fix && target_y.is_none() {
-                                format!(
-                                    "GFX '{}' overlaps caption band at {:.2}s (no collision-free vertical band available).",
-                                    gfx.label, gfx.start_sec
-                                )
-                            } else {
-                                format!(
-                                    "GFX '{}' overlaps caption band at {:.2}s.",
-                                    gfx.label, gfx.start_sec
-                                )
-                            },
-                            time_sec: Some(gfx.start_sec),
-                            auto_fixed: false,
-                            ..Default::default()
                         });
                     }
                 }
