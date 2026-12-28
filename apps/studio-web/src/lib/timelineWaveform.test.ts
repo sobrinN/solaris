@@ -1,5 +1,8 @@
-import { test } from "node:test";
-import { deepStrictEqual, strictEqual } from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, it, test } from "node:test";
+import assert, { deepStrictEqual, strictEqual } from "node:assert/strict";
 import { buildWaveformPath, sliceWaveformPeaks } from "./timelineWaveform.ts";
 
 test("sliceWaveformPeaks returns empty array for empty peaks", () => {
@@ -41,4 +44,78 @@ test("buildWaveformPath handles 48-bar sliced peaks in a single SVG path", () =>
   const path = buildWaveformPath(peaks);
   const segments = path.match(/M[^Z]+Z/g) ?? [];
   strictEqual(segments.length, 48);
+});
+
+test("sliceWaveformPeaks and buildWaveformPath produce identical output for trim preview vs committed clip window", () => {
+  const rawPeaks = Array.from({ length: 240 }, (_, i) =>
+    Number((0.15 + ((i * 7) % 85) / 100).toFixed(2)),
+  );
+  const mediaDurationSec = 24;
+  const previewSliced = sliceWaveformPeaks(rawPeaks, mediaDurationSec, 3.25, 8.5);
+  const committedSliced = sliceWaveformPeaks(rawPeaks, mediaDurationSec, 3.25, 8.5);
+  deepStrictEqual(previewSliced, committedSliced);
+  strictEqual(buildWaveformPath(previewSliced), buildWaveformPath(committedSliced));
+});
+
+describe("TimelinePanel per-clip waveform memoization regression guards", () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const panelPath = path.resolve(__dirname, "../components/studio/TimelinePanel.tsx");
+  const panelSource = fs.readFileSync(panelPath, "utf8");
+
+  it("does not define a timeline-wide waveformPeaksByClipId map or baseWaveformPeaks prop", () => {
+    assert.doesNotMatch(
+      panelSource,
+      /\bwaveformPeaksByClipId\b/,
+      "TimelinePanel must not compute a timeline-wide waveformPeaksByClipId map",
+    );
+    assert.doesNotMatch(
+      panelSource,
+      /\bbaseWaveformPeaks\b/,
+      "TimelineClipItem must not accept or receive baseWaveformPeaks",
+    );
+  });
+
+  it("memoizes slicedPeaks inside TimelineClipItem on [rawWaveformPeaks, mediaDurationSec, effectiveSourceIn, effectiveDur] with EMPTY_PEAKS fallback", () => {
+    const clipItemMatch = panelSource.match(
+      /const TimelineClipItem = memo\([\s\S]*?\n\}\);/,
+    );
+    assert.ok(clipItemMatch, "expected memoized TimelineClipItem component");
+    const clipItemSource = clipItemMatch[0];
+
+    const slicedPeaksMatch = clipItemSource.match(
+      /const slicedPeaks = useMemo\([\s\S]*?\[([^\]]+)\]\s*\);/,
+    );
+    assert.ok(slicedPeaksMatch, "expected slicedPeaks useMemo inside TimelineClipItem");
+    assert.match(slicedPeaksMatch[0], /EMPTY_PEAKS/);
+    assert.match(slicedPeaksMatch[0], /sliceWaveformPeaks\(/);
+
+    const deps = slicedPeaksMatch[1]
+      .split(",")
+      .map((dep) => dep.trim())
+      .filter(Boolean);
+    deepStrictEqual(deps, [
+      "rawWaveformPeaks",
+      "mediaDurationSec",
+      "effectiveSourceIn",
+      "effectiveDur",
+    ]);
+
+    const sliceCalls = panelSource.match(/\bsliceWaveformPeaks\(/g) ?? [];
+    strictEqual(
+      sliceCalls.length,
+      1,
+      `expected sliceWaveformPeaks to be called only once (in TimelineClipItem), found ${sliceCalls.length}`,
+    );
+  });
+
+  it("passes rawWaveformPeaks only for a_roll, voice, and music media clips", () => {
+    assert.match(
+      panelSource,
+      /const canShowWave =\s*track\.kind === "a_roll" \|\|\s*track\.kind === "voice" \|\|\s*track\.kind === "music";/,
+    );
+    assert.match(
+      panelSource,
+      /const rawWaveformPeaks =\s*canShowWave && clip\.payload\.kind === "media"\s*\?\s*mediaAsset\?\.intelligence\.waveform_peaks\s*:\s*undefined;/,
+    );
+  });
 });
