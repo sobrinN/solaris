@@ -36,6 +36,10 @@ import {
   SLIDER_COMMIT_KEYS,
 } from "../../lib/inspectorConstants";
 import type { SelectedClip } from "../../lib/timelineSelection";
+import {
+  useSwarmRoleCounts,
+  type StudioEventStore,
+} from "../../lib/studioEventStore";
 import { clampClipTimingEdit } from "../../lib/timelineKeyboard";
 import {
   restoreFocusAfterRemoval,
@@ -133,7 +137,7 @@ interface InspectorPanelProps {
   autoCaptionsBusy?: boolean;
   onAddFxGradeClip?: () => void;
   selectedMediaKind?: MediaKind | null;
-  swarmRoleCounts: Record<string, number>;
+  studioEventStore: StudioEventStore;
 }
 
 const TRANSITION_KINDS: Array<{ id: TransitionKind; label: string }> = [
@@ -422,6 +426,56 @@ function ColorGradeSliderRow({
   );
 }
 
+const SWARM_ROLE_SUMMARY_ROWS: ReadonlyArray<readonly [string, string]> = [
+  ["caps", "bg-track-t1"],
+  ["b_roll", "bg-track-v2"],
+  ["grade", "bg-track-fx"],
+  ["razor", "bg-track-v1"],
+  ["gfx", "bg-track-g1"],
+  ["mix", "bg-track-a1"],
+];
+
+const SwarmRolesSummary = memo(function SwarmRolesSummary({
+  studioEventStore,
+}: {
+  studioEventStore: StudioEventStore;
+}) {
+  const swarmRoleCounts = useSwarmRoleCounts(studioEventStore);
+
+  return (
+    <SolarSection
+      title="Swarm Roles"
+      headerClassName="flex items-center justify-between text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55"
+      actions={<span className="tabular-nums text-amarelo-ideias/85">6 roles</span>}
+      className="mt-auto space-y-1.5 border-t border-areia/[0.08] pt-2.5"
+    >
+      <div className="grid grid-cols-1 gap-x-2.5 gap-y-1.5 text-2xs @[14rem]:grid-cols-2">
+        {SWARM_ROLE_SUMMARY_ROWS.map(([role, colorClass]) => {
+          const count = swarmRoleCounts[role] ?? 0;
+          const widthPct = count === 0 ? 0 : Math.min(100, 24 + count * 18);
+          return (
+            <div key={role} className="flex min-w-0 items-center gap-1.5">
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${count > 0 ? colorClass : "bg-areia/20"}`}
+              />
+              <span className="min-w-[2.75rem] shrink-0 text-areia/70">{role}</span>
+              <div className="h-1 flex-1 overflow-hidden rounded-full bg-grafite">
+                <div
+                  className={`h-full rounded-full ${colorClass}`}
+                  style={{ width: `${widthPct}%` }}
+                />
+              </div>
+              <span className="min-w-[1rem] shrink-0 text-right tabular-nums text-3xs text-areia/60">
+                {count}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </SolarSection>
+  );
+});
+
 export const InspectorPanel = memo(function InspectorPanel({
   client,
   grade,
@@ -454,7 +508,7 @@ export const InspectorPanel = memo(function InspectorPanel({
   autoCaptionsBusy = false,
   onAddFxGradeClip,
   selectedMediaKind = null,
-  swarmRoleCounts,
+  studioEventStore,
 }: InspectorPanelProps) {
   const [captionPreset, setCaptionPreset] = useState<CaptionPreset>(
     activeCaptionPreset ?? "neon_glow",
@@ -2115,43 +2169,7 @@ export const InspectorPanel = memo(function InspectorPanel({
       </SolarTabPanel>
 
       {/* Swarm Telemetry */}
-      <SolarSection
-        title="Swarm Roles"
-        headerClassName="flex items-center justify-between text-3xs font-semibold uppercase tracking-[0.14em] text-areia/55"
-        actions={<span className="tabular-nums text-amarelo-ideias/85">6 roles</span>}
-        className="mt-auto space-y-1.5 border-t border-areia/[0.08] pt-2.5"
-      >
-          <div className="grid grid-cols-1 gap-x-2.5 gap-y-1.5 text-2xs @[14rem]:grid-cols-2">
-            {[
-              ["caps", "bg-track-t1"],
-              ["b_roll", "bg-track-v2"],
-              ["grade", "bg-track-fx"],
-              ["razor", "bg-track-v1"],
-              ["gfx", "bg-track-g1"],
-              ["mix", "bg-track-a1"],
-            ].map(([role, colorClass]) => {
-              const count = swarmRoleCounts[role] ?? 0;
-              const widthPct = count === 0 ? 0 : Math.min(100, 24 + count * 18);
-              return (
-                <div key={role} className="flex min-w-0 items-center gap-1.5">
-                  <span
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${count > 0 ? colorClass : "bg-areia/20"}`}
-                  />
-                  <span className="min-w-[2.75rem] shrink-0 text-areia/70">{role}</span>
-                  <div className="h-1 flex-1 overflow-hidden rounded-full bg-grafite">
-                    <div
-                      className={`h-full rounded-full ${colorClass}`}
-                      style={{ width: `${widthPct}%` }}
-                    />
-                  </div>
-                  <span className="min-w-[1rem] shrink-0 text-right tabular-nums text-3xs text-areia/60">
-                    {count}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-      </SolarSection>
+      <SwarmRolesSummary studioEventStore={studioEventStore} />
       </div>
     </SolarPane>
     </SolarTabs>

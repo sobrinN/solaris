@@ -46,12 +46,7 @@ import { computePostDeleteClipOrder } from "../../lib/focusManagement";
 import { useRemovalFocusHandoff } from "../../lib/useRemovalFocusHandoff";
 import { resolveCaptionFontForPreset } from "../../lib/inspectorConstants";
 import type { LogStore } from "../../lib/logStore";
-import {
-  deriveActivityLog,
-  deriveSwarmRoleCounts,
-  useCommittedStudioOps,
-  type StudioEventStore,
-} from "../../lib/studioEventStore";
+import type { StudioEventStore } from "../../lib/studioEventStore";
 import {
   collectActiveCaptionOverlays,
   collectActiveGfxOverlays,
@@ -140,7 +135,6 @@ import { StudioHeader } from "./StudioHeader";
 import { StudioStatusBar } from "./StudioStatusBar";
 import {
   SwarmActivityPanel,
-  type ActivityEntry,
   type StartSwarmOptions,
 } from "./SwarmActivityPanel";
 import { TimelinePanel } from "./TimelinePanel";
@@ -717,18 +711,6 @@ export function StudioWorkspace({
     }, 90);
     return () => clearInterval(timer);
   }, [isPlaying, scopesVisible]);
-
-  const committedOps = useCommittedStudioOps(studioEventStore);
-
-  const activityLog = useMemo<ActivityEntry[]>(
-    () => deriveActivityLog(project.activity_log, committedOps),
-    [project.activity_log, committedOps],
-  );
-
-  const swarmRoleCounts = useMemo(
-    () => deriveSwarmRoleCounts(activityLog),
-    [activityLog],
-  );
 
   const selectedMedia = useMemo(
     () =>
@@ -2514,7 +2496,7 @@ export function StudioWorkspace({
             qaRunning={qaRunning}
             qaError={qaError}
             swarmError={swarmError}
-            activityLog={activityLog}
+            studioEventStore={studioEventStore}
             mediaCount={project.media_pool.length}
             mediaTabContent={mediaTabContent}
             onAttachFiles={handleAttachFiles}
@@ -2702,7 +2684,7 @@ export function StudioWorkspace({
             autoCaptionsBusy={autoCaptionsBusy}
             onAddFxGradeClip={handleAddFxGradeClip}
             selectedMediaKind={selectedMediaKind}
-            swarmRoleCounts={swarmRoleCounts}
+            studioEventStore={studioEventStore}
           />
         </div>
       </div>

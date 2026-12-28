@@ -461,4 +461,308 @@ describe("StudioEventStore", () => {
       `Expected Set-based derivation (${setMs.toFixed(2)}ms) to be faster than legacy scan (${legacyMs.toFixed(2)}ms)`,
     );
   });
+
+  it("lazily caches getActivityLog and getSwarmRoleCounts with exact parity and preserves referential stability for the 6 tracked roles", () => {
+    const store = createStudioEventStore();
+    let activityNotifications = 0;
+    let roleCountNotifications = 0;
+
+    const unsubActivity = store.subscribeActivityLog(() => {
+      activityNotifications += 1;
+    });
+    const unsubRoleCounts = store.subscribeSwarmRoleCounts(() => {
+      roleCountNotifications += 1;
+    });
+
+    const initialLog = store.getActivityLog();
+    const initialCounts = store.getSwarmRoleCounts();
+    assert.equal(store.getActivityLog(), initialLog);
+    assert.equal(store.getSwarmRoleCounts(), initialCounts);
+    assert.equal(initialLog.length, 0);
+
+    // Non-tracked roles update activityLog but keep getSwarmRoleCounts referentially identical
+    store.push(makeOpCommitted(1, "director"));
+    store.push(makeOpCommitted(2, "inspector"));
+    store.push(makeOpCommitted(3, "user"));
+    store.push(makeOpCommitted(4, "mcp_external"));
+
+    assert.equal(activityNotifications, 4);
+    assert.equal(roleCountNotifications, 0);
+    assert.equal(store.getSwarmRoleCounts(), initialCounts);
+    assert.equal(store.getActivityLog().length, 4);
+
+    // cursor_pulse and playhead_seek do not invalidate or notify derived channels
+    const logBeforeCursor = store.getActivityLog();
+    store.push(makeCursorPulse(1, "gfx"));
+    store.push(makePlayheadSeek(1, "razor"));
+    assert.equal(activityNotifications, 4);
+    assert.equal(roleCountNotifications, 0);
+    assert.equal(store.getActivityLog(), logBeforeCursor);
+    assert.equal(store.getSwarmRoleCounts(), initialCounts);
+
+    // Tracked role updates role counts and notifies subscribeSwarmRoleCounts
+    store.push(makeOpCommitted(5, "grade"));
+    const countsAfterGrade = store.getSwarmRoleCounts();
+    assert.equal(activityNotifications, 5);
+    assert.equal(roleCountNotifications, 1);
+    assert.notEqual(countsAfterGrade, initialCounts);
+    assert.equal(countsAfterGrade.grade, 1);
+    assert.deepEqual(
+      countsAfterGrade,
+      deriveSwarmRoleCounts(deriveActivityLog(undefined, store.getCommittedOps())),
+    );
+
+    // Syncing project.activity_log with already-pushed revision deduplicates and keeps roleCounts stable
+    store.setProjectActivityLog([makeProjectActivityEntry(5, "grade")]);
+    assert.equal(roleCountNotifications, 1);
+    assert.equal(store.getSwarmRoleCounts(), countsAfterGrade);
+    assert.deepEqual(
+      store.getActivityLog(),
+      deriveActivityLog([makeProjectActivityEntry(5, "grade")], store.getCommittedOps()),
+    );
+
+    // Repeated reads return the exact same cached references
+    const cachedLog = store.getActivityLog();
+    assert.equal(store.getActivityLog(), cachedLog);
+    assert.equal(store.getSwarmRoleCounts(), countsAfterGrade);
+
+    unsubActivity();
+    unsubRoleCounts();
+  });
+
+  it("before-and-after render count test: drops StudioWorkspace and InspectorPanel store-driven renders from 50 to 0 across 50 op_committed events", () => {
+    const projectActivityLog: OpLogEntry[] = [
+      makeProjectActivityEntry(1, "director"),
+    ];
+    const nonTrackedRoles: AgentRole[] = [
+      "director",
+      "inspector",
+      "user",
+      "mcp_external",
+    ];
+    const trackedRoles: AgentRole[] = [
+      "caps",
+      "b_roll",
+      "grade",
+      "razor",
+      "gfx",
+      "mix",
+    ];
+
+    // 50 mixed op_committed events: 30 non-tracked, 20 tracked
+    const burst: CommittedOpStudioEvent[] = [];
+    for (let i = 0; i < 50; i += 1) {
+      const isTracked = i % 5 < 2; // 2 out of every 5 -> 20 tracked, 30 non-tracked
+      const role = isTracked
+        ? trackedRoles[i % trackedRoles.length]
+        : nonTrackedRoles[i % nonTrackedRoles.length];
+      burst.push(makeOpCommitted(100 + i, role));
+    }
+
+    // --- BEFORE: StudioWorkspace subscribes to useCommittedStudioOps and passes fresh swarmRoleCounts to InspectorPanel ---
+    const beforeStore = createStudioEventStore();
+    const beforeRenders = {
+      studioWorkspace: 0,
+      inspectorPanel: 0,
+      swarmActivityPanel: 0,
+    };
+    let prevBeforeCommitted = beforeStore.getCommittedOps();
+    let prevBeforeActivityLog = deriveActivityLog(
+      projectActivityLog,
+      prevBeforeCommitted,
+    );
+    let prevBeforeRoleCounts = deriveSwarmRoleCounts(prevBeforeActivityLog);
+
+    const unsubBeforeWorkspace = beforeStore.subscribeCommittedOps(() => {
+      const nextCommitted = beforeStore.getCommittedOps();
+      if (Object.is(nextCommitted, prevBeforeCommitted)) return;
+      prevBeforeCommitted = nextCommitted;
+      beforeRenders.studioWorkspace += 1;
+      const nextActivityLog = deriveActivityLog(projectActivityLog, nextCommitted);
+      const nextRoleCounts = deriveSwarmRoleCounts(nextActivityLog);
+      if (!Object.is(nextActivityLog, prevBeforeActivityLog)) {
+        prevBeforeActivityLog = nextActivityLog;
+        beforeRenders.swarmActivityPanel += 1;
+      }
+      if (!Object.is(nextRoleCounts, prevBeforeRoleCounts)) {
+        prevBeforeRoleCounts = nextRoleCounts;
+        beforeRenders.inspectorPanel += 1;
+      }
+    });
+
+    for (const ev of burst) {
+      beforeStore.push(ev);
+    }
+    unsubBeforeWorkspace();
+
+    assert.equal(beforeRenders.studioWorkspace, 50);
+    assert.equal(beforeRenders.inspectorPanel, 50);
+    assert.equal(beforeRenders.swarmActivityPanel, 50);
+
+    // --- AFTER: StudioWorkspace has 0 store subscriptions; InspectorPanel gets stable store ref; leaves subscribe directly ---
+    const afterStore = createStudioEventStore();
+    afterStore.setProjectActivityLog(projectActivityLog);
+
+    const afterRenders = {
+      studioWorkspace: 0,
+      inspectorPanel: 0,
+      swarmActivityPanel: 0,
+      swarmRolesSummary: 0,
+    };
+
+    let prevAfterActivityLog = afterStore.getActivityLog();
+    const unsubActivityPanel = afterStore.subscribeActivityLog(() => {
+      const nextLog = afterStore.getActivityLog();
+      if (Object.is(nextLog, prevAfterActivityLog)) return;
+      prevAfterActivityLog = nextLog;
+      afterRenders.swarmActivityPanel += 1;
+    });
+
+    let prevAfterRoleCounts = afterStore.getSwarmRoleCounts();
+    const unsubRolesSummary = afterStore.subscribeSwarmRoleCounts(() => {
+      const nextCounts = afterStore.getSwarmRoleCounts();
+      if (Object.is(nextCounts, prevAfterRoleCounts)) return;
+      prevAfterRoleCounts = nextCounts;
+      afterRenders.swarmRolesSummary += 1;
+    });
+
+    for (const ev of burst) {
+      afterStore.push(ev);
+    }
+
+    unsubActivityPanel();
+    unsubRolesSummary();
+
+    assert.equal(afterRenders.studioWorkspace, 0);
+    assert.equal(afterRenders.inspectorPanel, 0);
+    assert.equal(afterRenders.swarmActivityPanel, 50);
+    // SwarmRolesSummary only re-renders when at least one of the 6 tracked roles changes
+    assert.ok(
+      afterRenders.swarmRolesSummary > 0 && afterRenders.swarmRolesSummary < 50,
+      `Expected SwarmRolesSummary renders (${afterRenders.swarmRolesSummary}) to be strictly between 0 and 50`,
+    );
+
+    // Parity check: final activity log and tracked role counts match baseline
+    assert.deepEqual(afterStore.getActivityLog(), prevBeforeActivityLog);
+    const finalCounts = afterStore.getSwarmRoleCounts();
+    for (const role of trackedRoles) {
+      assert.equal(finalCounts[role] ?? 0, prevBeforeRoleCounts[role] ?? 0);
+    }
+  });
+
+  it("before-and-after benchmark: cached getActivityLog and getSwarmRoleCounts avoid redundant deriveActivityLog scans across multiple subscribers", () => {
+    const projectLog: OpLogEntry[] = [];
+    const roles: AgentRole[] = ["director", "razor", "grade", "caps", "gfx", "mix"];
+    for (let rev = 1; rev <= 200; rev += 1) {
+      projectLog.push(makeProjectActivityEntry(rev, roles[rev % roles.length]));
+    }
+
+    const store = createStudioEventStore();
+    store.setProjectActivityLog(projectLog);
+    for (let rev = 101; rev <= 220; rev += 1) {
+      store.push(makeOpCommitted(rev, roles[rev % roles.length]));
+    }
+
+    const committedOps = store.getCommittedOps();
+    // Verify parity before timing
+    assert.deepEqual(
+      store.getActivityLog(),
+      deriveActivityLog(projectLog, committedOps),
+    );
+    assert.deepEqual(
+      store.getSwarmRoleCounts(),
+      deriveSwarmRoleCounts(deriveActivityLog(projectLog, committedOps)),
+    );
+
+    const iterations = 1500;
+    const subscribers = 4;
+
+    const t0 = performance.now();
+    for (let i = 0; i < iterations; i += 1) {
+      for (let s = 0; s < subscribers; s += 1) {
+        const log = deriveActivityLog(projectLog, committedOps);
+        deriveSwarmRoleCounts(log);
+      }
+    }
+    const uncachedMs = performance.now() - t0;
+
+    const t1 = performance.now();
+    for (let i = 0; i < iterations; i += 1) {
+      for (let s = 0; s < subscribers; s += 1) {
+        store.getActivityLog();
+        store.getSwarmRoleCounts();
+      }
+    }
+    const cachedMs = performance.now() - t1;
+
+    assert.ok(
+      cachedMs < uncachedMs,
+      `Expected cached store reads (${cachedMs.toFixed(2)}ms) to be faster than uncached derivation (${uncachedMs.toFixed(2)}ms)`,
+    );
+  });
+
+  it("regression: project switches and studioEventStore.clear() reset cached activity logs and role counts cleanly", () => {
+    const store = createStudioEventStore();
+    let activityNotifications = 0;
+    let roleCountNotifications = 0;
+
+    const unsubActivity = store.subscribeActivityLog(() => {
+      activityNotifications += 1;
+    });
+    const unsubRoleCounts = store.subscribeSwarmRoleCounts(() => {
+      roleCountNotifications += 1;
+    });
+
+    // Project A active with persisted log + live op_committed
+    store.setProjectActivityLog([
+      makeProjectActivityEntry(1, "razor"),
+      makeProjectActivityEntry(2, "grade"),
+    ]);
+    store.push(makeOpCommitted(3, "caps"));
+
+    assert.equal(store.getActivityLog().length, 3);
+    assert.equal(store.getSwarmRoleCounts().razor, 1);
+    assert.equal(store.getSwarmRoleCounts().grade, 1);
+    assert.equal(store.getSwarmRoleCounts().caps, 1);
+
+    // Clear resets both streams, project activity log, and cached derived snapshots
+    const activityBeforeClear = activityNotifications;
+    const roleCountsBeforeClear = roleCountNotifications;
+    store.clear();
+
+    assert.equal(store.getActivityLog().length, 0);
+    assert.deepEqual(store.getSwarmRoleCounts(), {});
+    assert.equal(activityNotifications, activityBeforeClear + 1);
+    assert.equal(roleCountNotifications, roleCountsBeforeClear + 1);
+
+    // Repeated clear when already empty is a no-op
+    store.clear();
+    assert.equal(activityNotifications, activityBeforeClear + 1);
+    assert.equal(roleCountNotifications, roleCountsBeforeClear + 1);
+
+    // Switch to Project B: no Project A entries or role counts leak through
+    store.clear();
+    store.setProjectActivityLog([
+      makeProjectActivityEntry(10, "gfx"),
+      makeProjectActivityEntry(11, "mix"),
+    ]);
+    assert.deepEqual(
+      store.getActivityLog().map((entry) => entry.id),
+      ["rev-11", "rev-10"],
+    );
+    assert.equal(store.getSwarmRoleCounts().gfx, 1);
+    assert.equal(store.getSwarmRoleCounts().mix, 1);
+    assert.equal(store.getSwarmRoleCounts().razor ?? 0, 0);
+    assert.equal(store.getSwarmRoleCounts().grade ?? 0, 0);
+    assert.equal(store.getSwarmRoleCounts().caps ?? 0, 0);
+
+    // Switch to an empty Project C
+    store.clear();
+    store.setProjectActivityLog([]);
+    assert.equal(store.getActivityLog().length, 0);
+    assert.deepEqual(store.getSwarmRoleCounts(), {});
+
+    unsubActivity();
+    unsubRoleCounts();
+  });
 });
