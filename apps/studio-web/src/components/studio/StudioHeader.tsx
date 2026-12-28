@@ -20,6 +20,7 @@ import type {
 import { useLogErrorCount, type LogStore } from "../../lib/logStore";
 import { formatDiagnosticLogsAriaLabel } from "../../lib/studioAccessibility";
 import { SolarisWordmark } from "../SolarisBrand";
+import { CompactIconButton } from "../ui/CompactIconButton";
 import { SolarStatusDot } from "../ui/SolarStatusDot";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 import { StudioToolbar, StudioToolbarGroup } from "../ui/StudioToolbar";
@@ -156,26 +157,26 @@ export const StudioHeader = memo(function StudioHeader({
       </StudioToolbarGroup>
 
       {/* Center Zone: History & Multi-Agent Swarm Presence */}
-      <StudioToolbarGroup className="hidden gap-x-2 gap-y-1.5 lg:flex">
+      <StudioToolbarGroup className="w-full justify-between gap-x-2 gap-y-1.5 sm:w-auto sm:justify-start">
         <div className="flex items-center rounded-full border border-border-control bg-void/70 p-0.5">
-          <button
-            type="button"
+          <CompactIconButton
+            shape="pill"
             onClick={() => void onUndo()}
-            className="solaris-target-24 grid min-h-6 min-w-6 place-items-center rounded-full text-areia/80 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            className="text-areia/80 hover:bg-accent hover:text-areia"
             title="Undo (⌘Z)"
             aria-label="Undo"
           >
-            <Undo2 className="h-3 w-3" />
-          </button>
-          <button
-            type="button"
+            <Undo2 className="h-3 w-3" aria-hidden="true" />
+          </CompactIconButton>
+          <CompactIconButton
+            shape="pill"
             onClick={() => void onRedo()}
-            className="solaris-target-24 grid min-h-6 min-w-6 place-items-center rounded-full text-areia/80 transition-colors hover:bg-accent hover:text-areia motion-reduce:transition-none"
+            className="text-areia/80 hover:bg-accent hover:text-areia"
             title="Redo (⇧⌘Z)"
             aria-label="Redo"
           >
-            <Redo2 className="h-3 w-3" />
-          </button>
+            <Redo2 className="h-3 w-3" aria-hidden="true" />
+          </CompactIconButton>
         </div>
 
         <SolarToggleButton

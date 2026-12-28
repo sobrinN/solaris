@@ -355,7 +355,7 @@ export function PreEditorChat({
                   ? `Solaris Core v${health.version} · FFmpeg not found on PATH or SOLARIS_FFMPEG_PATH`
                   : "Connecting to local Solaris engine"
             }
-            className="hidden h-8 items-center gap-2 whitespace-nowrap rounded-full border border-areia/10 bg-carbono/65 px-3 text-caption text-areia/75 lg:flex"
+            className="flex h-8 items-center gap-2 whitespace-nowrap rounded-full border border-areia/10 bg-carbono/65 px-3 text-caption text-areia/75"
           >
             <SolarStatusDot
               tone={
