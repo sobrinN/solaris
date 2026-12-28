@@ -510,9 +510,18 @@ pub struct CachedWhisperModel {
     pub checked_at: std::time::Instant,
 }
 
+#[derive(Clone, Debug)]
+pub struct ProjectCanonicalPathsEntry {
+    pub revision: u64,
+    pub project_ptr: usize,
+    pub canonical_paths: HashSet<PathBuf>,
+}
+
 pub struct AppStateInner {
     pub workspace_dir: PathBuf,
     pub projects: RwLock<HashMap<String, ProjectEngine>>,
+    pub media_canonical_path_cache: RwLock<HashMap<String, ProjectCanonicalPathsEntry>>,
+    pub media_canonicalize_calls: AtomicU64,
     pub brands: RwLock<HashMap<String, BrandPlaybook>>,
     pub brand_font_cache: RwLock<BrandFontCache>,
     pub brand_font_disk_loads: AtomicU64,
@@ -837,6 +846,8 @@ impl AppState {
             inner: Arc::new(AppStateInner {
                 workspace_dir,
                 projects: RwLock::new(projects),
+                media_canonical_path_cache: RwLock::new(HashMap::new()),
+                media_canonicalize_calls: AtomicU64::new(0),
                 brands: RwLock::new(brands),
                 brand_font_cache: RwLock::new(BrandFontCache::new(
                     MAX_BRAND_FONT_CACHE_ENTRIES,
@@ -2354,6 +2365,10 @@ impl AppState {
         self.inner
             .whisper_model_discovery_scans
             .load(Ordering::Relaxed)
+    }
+
+    pub fn media_canonicalize_calls(&self) -> u64 {
+        self.inner.media_canonicalize_calls.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
