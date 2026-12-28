@@ -5,9 +5,9 @@ use serde_json::{Value, json};
 use solaris_core_ir::{
     AgentRole, AspectPreset, AudioSettings, BrandPlaybook, CaptionBlock, CaptionPreset,
     CaptionWord, Clip, ClipKind, ColorGrade, CommandMeta, ExportFormat, ExportQuality,
-    ExportRequest, GfxInstance, MediaAsset, MediaKind, MotionAssertion, Project, RgbTriplet,
-    SavedCodeAsset, TimelineCommand, Track, TrackKind, TranscriptWord, Transform2D,
-    validate_single_asset,
+    ExportRequest, GfxInstance, MAX_BATCH_COMMANDS, MediaAsset, MediaKind, MotionAssertion,
+    OpResult, Project, RgbTriplet, SavedCodeAsset, TimelineCommand, Track, TrackKind,
+    TranscriptWord, Transform2D, validate_single_asset,
 };
 
 use crate::backend::SolarisBackend;
@@ -690,6 +690,99 @@ fn split_caption_bursts(
     bursts
 }
 
+fn op_result_to_tool_output(res: &OpResult) -> ToolOutput {
+    ToolOutput {
+        text: res.summary.clone(),
+        structured: serde_json::to_value(res).unwrap_or_default(),
+        image_png_base64: None,
+        images_png_base64: Vec::new(),
+    }
+}
+
+async fn apply_chunked_batch(
+    backend: &dyn SolarisBackend,
+    project_id: &str,
+    commands: &[TimelineCommand],
+    summary: &str,
+    meta: &CommandMeta,
+) -> Result<(), AgentError> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    for chunk in commands.chunks(MAX_BATCH_COMMANDS) {
+        backend
+            .apply_op(
+                project_id,
+                TimelineCommand::Batch {
+                    commands: chunk.to_vec(),
+                    summary: Some(summary.to_string()),
+                },
+                meta.clone(),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+struct CaptionPlacementConfig {
+    track_id: String,
+    preset: CaptionPreset,
+    words_per_burst: usize,
+}
+
+fn parse_caption_placement_config(args: &Value) -> Result<CaptionPlacementConfig, AgentError> {
+    let track_id = optional_non_empty_str(args, "track_id")?
+        .unwrap_or("t1")
+        .to_string();
+    let preset: CaptionPreset =
+        parse_optional_enum(args, "preset")?.unwrap_or(CaptionPreset::NeonGlow);
+    let words_per_burst = args
+        .get("words_per_burst")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3)
+        .clamp(1, 6) as usize;
+    Ok(CaptionPlacementConfig {
+        track_id,
+        preset,
+        words_per_burst,
+    })
+}
+
+async fn replace_and_place_caption_clips(
+    backend: &dyn SolarisBackend,
+    project_id: &str,
+    target_track: &Track,
+    clips: Vec<Clip>,
+    replace_existing: bool,
+    summary: &str,
+    meta: &CommandMeta,
+) -> Result<(), AgentError> {
+    let track_id = &target_track.id;
+    let mut batch_cmds: Vec<TimelineCommand> = Vec::new();
+    if replace_existing {
+        // Replace existing caption clips on the target text track so regenerating never stacks duplicates
+        for old_id in target_track
+            .clips
+            .iter()
+            .filter(|c| matches!(c.payload, ClipKind::Caption { .. }))
+            .map(|c| c.id.clone())
+        {
+            batch_cmds.push(TimelineCommand::DeleteClip {
+                track_id: track_id.clone(),
+                clip_id: old_id,
+            });
+        }
+    }
+
+    for clip in clips {
+        batch_cmds.push(TimelineCommand::PlaceClip {
+            track_id: track_id.clone(),
+            clip,
+        });
+    }
+    apply_chunked_batch(backend, project_id, &batch_cmds, summary, meta).await
+}
+
 pub async fn execute_tool(
     backend: &dyn SolarisBackend,
     raw_name: &str,
@@ -1009,12 +1102,7 @@ pub async fn execute_tool(
             let (res, _) = backend
                 .apply_op(pid, TimelineCommand::PlaceClip { track_id, clip }, meta)
                 .await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "timeline.split_clip" => {
             let pid = req_str(&args, "project_id")?;
@@ -1034,12 +1122,7 @@ pub async fn execute_tool(
                     meta,
                 )
                 .await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "timeline.trim_clip" => {
             let pid = req_str(&args, "project_id")?;
@@ -1058,12 +1141,7 @@ pub async fn execute_tool(
                     meta,
                 )
                 .await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "timeline.delete_clip" => {
             let pid = req_str(&args, "project_id")?;
@@ -1072,12 +1150,7 @@ pub async fn execute_tool(
             let (res, _) = backend
                 .apply_op(pid, TimelineCommand::DeleteClip { track_id, clip_id }, meta)
                 .await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "timeline.set_transform" => {
             let pid = req_str(&args, "project_id")?;
@@ -1179,12 +1252,7 @@ pub async fn execute_tool(
                     meta,
                 )
                 .await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "timeline.set_speed" => {
             let pid = req_str(&args, "project_id")?;
@@ -1214,12 +1282,7 @@ pub async fn execute_tool(
                     meta,
                 )
                 .await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "timeline.batch" => {
             let pid = req_str(&args, "project_id")?;
@@ -1305,12 +1368,7 @@ pub async fn execute_tool(
                     meta,
                 )
                 .await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "timeline.inspect_clip" => {
             let pid = req_str(&args, "project_id")?;
@@ -1420,12 +1478,7 @@ pub async fn execute_tool(
                     meta,
                 )
                 .await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "color.compare_looks" => {
             let pid = req_str(&args, "project_id")?;
@@ -1554,12 +1607,7 @@ pub async fn execute_tool(
                     meta,
                 )
                 .await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "color.get_scope_stats" => {
             let pid = req_str(&args, "project_id")?;
@@ -1585,20 +1633,15 @@ pub async fn execute_tool(
         }
         "captions.generate_from_transcript" => {
             let pid = req_str(&args, "project_id")?;
-            let track_id = optional_non_empty_str(&args, "track_id")?
-                .unwrap_or("t1")
-                .to_string();
+            let CaptionPlacementConfig {
+                track_id,
+                preset,
+                words_per_burst,
+            } = parse_caption_placement_config(&args)?;
             let proj = backend.get_project(pid).await?;
             let target_track = resolve_text_track(&proj, &track_id)?;
             let track_code = target_track.code.clone();
             let brand = backend.get_brand(&proj.brand_playbook_id).await.ok();
-            let preset: CaptionPreset =
-                parse_optional_enum(&args, "preset")?.unwrap_or(CaptionPreset::NeonGlow);
-            let words_per_burst = args
-                .get("words_per_burst")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(3)
-                .clamp(1, 6) as usize;
 
             // Map against BOTH V1 (A-Roll) and A1 (Voiceover) tracks, deduplicating identical
             // (media_id, start_sec, source_in_sec) spans so words are never double-emitted.
@@ -1700,44 +1743,21 @@ pub async fn execute_tool(
                 )));
             }
 
-            let mut batch_cmds: Vec<TimelineCommand> = Vec::new();
-            // Replace existing caption clips on the target text track so regenerating never stacks duplicates
-            for old_id in target_track
-                .clips
-                .iter()
-                .filter(|c| matches!(c.payload, ClipKind::Caption { .. }))
-                .map(|c| c.id.clone())
-            {
-                batch_cmds.push(TimelineCommand::DeleteClip {
-                    track_id: track_id.clone(),
-                    clip_id: old_id,
-                });
-            }
-
             let placed = clips.len();
-            for clip in clips {
-                batch_cmds.push(TimelineCommand::PlaceClip {
-                    track_id: track_id.clone(),
-                    clip,
-                });
-            }
-            for chunk in batch_cmds.chunks(256) {
-                backend
-                    .apply_op(
-                        pid,
-                        TimelineCommand::Batch {
-                            commands: chunk.to_vec(),
-                            summary: Some(format!(
-                                "Placed {placed} caption burst(s) on {track_code}"
-                            )),
-                        },
-                        meta.clone(),
-                    )
-                    .await?;
-            }
+            let summary = format!("Placed {placed} caption burst(s) on {track_code}");
+            replace_and_place_caption_clips(
+                backend,
+                pid,
+                target_track,
+                clips,
+                true,
+                &summary,
+                &meta,
+            )
+            .await?;
 
             Ok(ToolOutput {
-                text: format!("Placed {placed} caption burst(s) on {track_code}"),
+                text: summary,
                 structured: json!({ "placed_count": placed, "track_id": track_id }),
                 image_png_base64: None,
                 images_png_base64: Vec::new(),
@@ -1770,24 +1790,10 @@ pub async fn execute_tool(
                 }
             }
             let updated = batch_cmds.len();
-            if !batch_cmds.is_empty() {
-                for chunk in batch_cmds.chunks(256) {
-                    backend
-                        .apply_op(
-                            pid,
-                            TimelineCommand::Batch {
-                                commands: chunk.to_vec(),
-                                summary: Some(format!(
-                                    "Updated style on {updated} caption clip(s) on {track_code}"
-                                )),
-                            },
-                            meta.clone(),
-                        )
-                        .await?;
-                }
-            }
+            let summary = format!("Updated style on {updated} caption clip(s) on {track_code}");
+            apply_chunked_batch(backend, pid, &batch_cmds, &summary, &meta).await?;
             Ok(ToolOutput {
-                text: format!("Updated style on {updated} caption clip(s) on {track_code}"),
+                text: summary,
                 structured: json!({ "updated_count": updated, "track_id": track_id }),
                 image_png_base64: None,
                 images_png_base64: Vec::new(),
@@ -1795,20 +1801,15 @@ pub async fn execute_tool(
         }
         "captions.place_script" => {
             let pid = req_str(&args, "project_id")?;
-            let track_id = optional_non_empty_str(&args, "track_id")?
-                .unwrap_or("t1")
-                .to_string();
+            let CaptionPlacementConfig {
+                track_id,
+                preset,
+                words_per_burst,
+            } = parse_caption_placement_config(&args)?;
             let proj = backend.get_project(pid).await?;
             let target_track = resolve_text_track(&proj, &track_id)?;
             let track_code = target_track.code.clone();
             let brand = backend.get_brand(&proj.brand_playbook_id).await.ok();
-            let preset: CaptionPreset =
-                parse_optional_enum(&args, "preset")?.unwrap_or(CaptionPreset::NeonGlow);
-            let words_per_burst = args
-                .get("words_per_burst")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(3)
-                .clamp(1, 6) as usize;
             let cap_y = args
                 .get("y")
                 .and_then(|v| v.as_f64())
@@ -1955,45 +1956,21 @@ pub async fn execute_tool(
                 ));
             }
 
-            let mut batch_cmds: Vec<TimelineCommand> = Vec::new();
-            if replace_existing {
-                for old_id in target_track
-                    .clips
-                    .iter()
-                    .filter(|c| matches!(c.payload, ClipKind::Caption { .. }))
-                    .map(|c| c.id.clone())
-                {
-                    batch_cmds.push(TimelineCommand::DeleteClip {
-                        track_id: track_id.clone(),
-                        clip_id: old_id,
-                    });
-                }
-            }
-
             let placed = clips.len();
-            for clip in clips {
-                batch_cmds.push(TimelineCommand::PlaceClip {
-                    track_id: track_id.clone(),
-                    clip,
-                });
-            }
-            for chunk in batch_cmds.chunks(256) {
-                backend
-                    .apply_op(
-                        pid,
-                        TimelineCommand::Batch {
-                            commands: chunk.to_vec(),
-                            summary: Some(format!(
-                                "Placed {placed} scripted caption burst(s) on {track_code}"
-                            )),
-                        },
-                        meta.clone(),
-                    )
-                    .await?;
-            }
+            let summary = format!("Placed {placed} scripted caption burst(s) on {track_code}");
+            replace_and_place_caption_clips(
+                backend,
+                pid,
+                target_track,
+                clips,
+                replace_existing,
+                &summary,
+                &meta,
+            )
+            .await?;
 
             Ok(ToolOutput {
-                text: format!("Placed {placed} scripted caption burst(s) on {track_code}"),
+                text: summary,
                 structured: json!({
                     "placed_count": placed,
                     "truncated_segments": truncated_segments,
@@ -2272,12 +2249,7 @@ pub async fn execute_tool(
                 caption: next,
             });
             let (res, _) = backend.apply_op(pid, batch_cmds.remove(0), meta).await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "gfx.place" => {
             let pid = req_str(&args, "project_id")?;
@@ -2432,12 +2404,7 @@ pub async fn execute_tool(
                     meta,
                 )
                 .await?;
-            Ok(ToolOutput {
-                text: res.summary.clone(),
-                structured: serde_json::to_value(&res).unwrap_or_default(),
-                image_png_base64: None,
-                images_png_base64: Vec::new(),
-            })
+            Ok(op_result_to_tool_output(&res))
         }
         "audio.normalize_lufs" => {
             let pid = req_str(&args, "project_id")?;
@@ -2472,24 +2439,10 @@ pub async fn execute_tool(
                 }
             }
             let updated = batch_cmds.len();
-            if !batch_cmds.is_empty() {
-                for chunk in batch_cmds.chunks(256) {
-                    backend
-                        .apply_op(
-                            pid,
-                            TimelineCommand::Batch {
-                                commands: chunk.to_vec(),
-                                summary: Some(format!(
-                                    "Normalized {updated} speech clip(s) toward {target:.1} LUFS"
-                                )),
-                            },
-                            meta.clone(),
-                        )
-                        .await?;
-                }
-            }
+            let summary = format!("Normalized {updated} speech clip(s) toward {target:.1} LUFS");
+            apply_chunked_batch(backend, pid, &batch_cmds, &summary, &meta).await?;
             Ok(ToolOutput {
-                text: format!("Normalized {updated} speech clip(s) toward {target:.1} LUFS"),
+                text: summary,
                 structured: json!({ "normalized_clips": updated, "target_lufs": target }),
                 image_png_base64: None,
                 images_png_base64: Vec::new(),
@@ -2516,24 +2469,10 @@ pub async fn execute_tool(
                 }
             }
             let updated = batch_cmds.len();
-            if !batch_cmds.is_empty() {
-                for chunk in batch_cmds.chunks(256) {
-                    backend
-                        .apply_op(
-                            pid,
-                            TimelineCommand::Batch {
-                                commands: chunk.to_vec(),
-                                summary: Some(format!(
-                                    "Enabled {duck_target_db:.1} dB ducking on {updated} A2 clip(s)"
-                                )),
-                            },
-                            meta.clone(),
-                        )
-                        .await?;
-                }
-            }
+            let summary = format!("Enabled {duck_target_db:.1} dB ducking on {updated} A2 clip(s)");
+            apply_chunked_batch(backend, pid, &batch_cmds, &summary, &meta).await?;
             Ok(ToolOutput {
-                text: format!("Enabled {duck_target_db:.1} dB ducking on {updated} A2 clip(s)"),
+                text: summary,
                 structured: json!({ "updated_clips": updated, "duck_target_db": duck_target_db }),
                 image_png_base64: None,
                 images_png_base64: Vec::new(),
@@ -3137,7 +3076,7 @@ mod tests {
     use super::*;
     use crate::backend::{BoxFuture, CapturedFrame, KeyframeResult};
     use crate::test_support::{TestBackendAdapter, TestBackendDelegate};
-    use solaris_core_ir::{MediaIntelligenceManifest, OpResult, ProjectEngine};
+    use solaris_core_ir::{MediaIntelligenceManifest, ProjectEngine};
     use tokio::sync::RwLock;
 
     struct ExecMockBackend {
@@ -5860,5 +5799,99 @@ mod tests {
         assert_eq!(clip.playback_rate, Some(1.25));
         assert_eq!(clip.speed_ramp, Some(SpeedRampPreset::EaseOut));
         assert_eq!(clip.audio, expected_audio);
+    }
+
+    #[tokio::test]
+    async fn apply_chunked_batch_skips_backend_when_commands_empty() {
+        let proj = Project::new_default("empty_batch", AspectPreset::Vertical9x16);
+        let pid = proj.id.clone();
+        let initial_rev = proj.revision;
+        let backend = TestBackendAdapter(ExecMockBackend {
+            engine: RwLock::new(ProjectEngine::new(proj)),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        });
+
+        apply_chunked_batch(&backend, &pid, &[], "No-op batch", &CommandMeta::default())
+            .await
+            .expect("empty batch should succeed without invoking backend");
+
+        let updated = backend.get_project(&pid).await.unwrap();
+        assert_eq!(
+            updated.revision, initial_rev,
+            "empty batch must not mutate project revision"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_chunked_batch_splits_commands_above_max_batch_commands() {
+        let proj = Project::new_default("multi_chunk_batch", AspectPreset::Vertical9x16);
+        let pid = proj.id.clone();
+        let initial_rev = proj.revision;
+        let backend = TestBackendAdapter(ExecMockBackend {
+            engine: RwLock::new(ProjectEngine::new(proj)),
+            keyframes: Vec::new(),
+            assets: Vec::new(),
+        });
+
+        let total = MAX_BATCH_COMMANDS + 3;
+        let commands: Vec<TimelineCommand> = (0..total)
+            .map(|i| TimelineCommand::PlaceClip {
+                track_id: "t1".to_string(),
+                clip: Clip {
+                    id: format!("chunk-cap-{i}"),
+                    label: format!("Burst {i}"),
+                    start_sec: i as f64,
+                    duration_sec: 0.5,
+                    source_in_sec: 0.0,
+                    transform: Transform2D::default(),
+                    audio: AudioSettings::default(),
+                    payload: ClipKind::Caption {
+                        caption: CaptionBlock {
+                            words: std::sync::Arc::new(Vec::new()),
+                            preset: CaptionPreset::NeonGlow,
+                            font_family: "Sora".to_string(),
+                            highlight_color: "#F7B733".to_string(),
+                        },
+                    },
+                    transition_in: None,
+                    playback_rate: None,
+                    speed_ramp: None,
+                },
+            })
+            .collect();
+
+        apply_chunked_batch(
+            &backend,
+            &pid,
+            &commands,
+            "Placed multi-chunk captions",
+            &CommandMeta::default(),
+        )
+        .await
+        .expect("multi-chunk batch should succeed");
+
+        let updated = backend.get_project(&pid).await.unwrap();
+        assert_eq!(
+            updated.revision,
+            initial_rev + 2,
+            "MAX_BATCH_COMMANDS + 3 commands should split into exactly 2 batch ops"
+        );
+        let t1 = updated.tracks.iter().find(|t| t.id == "t1").unwrap();
+        assert_eq!(t1.clips.len(), total);
+    }
+
+    #[test]
+    fn op_result_to_tool_output_maps_summary_and_structured_payload() {
+        let res = OpResult {
+            revision: 7,
+            summary: "Placed clip c1 on v1".to_string(),
+            ui_anchor: "timeline:v1:c1".to_string(),
+        };
+        let out = op_result_to_tool_output(&res);
+        assert_eq!(out.text, res.summary);
+        assert_eq!(out.structured, serde_json::to_value(&res).unwrap());
+        assert!(out.image_png_base64.is_none());
+        assert!(out.images_png_base64.is_empty());
     }
 }
