@@ -5,10 +5,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Clip, MediaAsset } from "@solaris/engine-client";
 import {
+  CLIP_DRAG_ACTIVATION_THRESHOLD_PX,
+  PLAYHEAD_SCRUB_VERTICAL_ABORT_PX,
   computeClipDragStep,
   computeClipMaxDurationSec,
   createClipDragController,
   createMarqueeController,
+  createPlayheadScrubController,
   type ClipDragPreview,
   type MarqueeDraft,
 } from "./timelinePointer.ts";
@@ -115,6 +118,7 @@ function makeDragPreview(
     curSourceIn: 1,
     groupDeltaSec: 0,
     groupMoved: false,
+    active: false,
     ...overrides,
   };
 }
@@ -129,7 +133,7 @@ describe("createClipDragController", () => {
     });
 
     controller.begin(makeDragPreview({ originX: 100, laneWidth: 1000, origStart: 2, curStart: 2 }));
-    assert.equal(previews.length, 1);
+    assert.equal(previews.length, 0, "pointerdown must not mutate preview state before drag threshold");
 
     // 4 raw pointer moves within a single animation frame (timelineSpan = 20s => 50px = 1s)
     const stepOpts = { timelineSpan: 20, snapEnabled: true, unlockedSelectedClips: [] };
@@ -139,11 +143,12 @@ describe("createClipDragController", () => {
     controller.move(150, stepOpts); // +1.0s -> 3.0
 
     assert.equal(raf.pendingCount(), 1, "should schedule at most one rAF per frame");
-    assert.equal(previews.length, 1, "should not commit synchronously before rAF");
+    assert.equal(previews.length, 0, "should not commit synchronously before rAF");
 
     raf.runFrame();
-    assert.equal(previews.length, 2, "should commit once on rAF");
-    assert.equal(previews[1]?.curStart, 3);
+    assert.equal(previews.length, 1, "should commit once on rAF");
+    assert.equal(previews[0]?.active, true);
+    assert.equal(previews[0]?.curStart, 3);
 
     // Move again and release pointer before the next rAF fires
     controller.move(200, stepOpts); // +2.0s -> 4.0
@@ -151,9 +156,34 @@ describe("createClipDragController", () => {
     const finalState = controller.finish();
 
     assert.equal(raf.pendingCount(), 0, "finish should cancel pending rAF");
+    assert.equal(finalState?.active, true);
     assert.equal(finalState?.curStart, 4, "finish should flush final pointer coordinates");
-    assert.equal(previews[2]?.curStart, 4, "flush should emit final preview synchronously");
-    assert.equal(previews[3], null, "finish should clear preview to null");
+    assert.equal(previews[1]?.curStart, 4, "flush should emit final preview synchronously");
+    assert.equal(previews[2], null, "finish should clear preview to null");
+  });
+
+  it("does not activate drag for micro-movements within threshold so taps resolve on up-event", () => {
+    const raf = makeFakeRaf();
+    const previews: Array<ClipDragPreview | null> = [];
+    const controller = createClipDragController({
+      onPreviewChange: (p) => previews.push(p),
+      schedulers: raf.schedulers,
+    });
+
+    const stepOpts = { timelineSpan: 20, snapEnabled: false, unlockedSelectedClips: [] };
+    controller.begin(makeDragPreview({ originX: 100, laneWidth: 1000, origStart: 2, curStart: 2 }));
+
+    // Movements within 4px threshold must not activate drag even with snap disabled
+    assert.equal(controller.move(102, stepOpts), false);
+    assert.equal(controller.move(100 + CLIP_DRAG_ACTIVATION_THRESHOLD_PX, stepOpts), false);
+    assert.equal(controller.move(100 - CLIP_DRAG_ACTIVATION_THRESHOLD_PX, stepOpts), false);
+    assert.equal(raf.pendingCount(), 0);
+    assert.equal(previews.length, 0);
+
+    const tapFinal = controller.finish();
+    assert.equal(tapFinal?.active, false, "micro-movement release stays inactive for click selection");
+    assert.equal(tapFinal?.curStart, 2);
+    assert.equal(previews.length, 0, "tap without drag emits zero preview state updates");
   });
 
   it("cancels pending frames without emitting on pointercancel and dispose", () => {
@@ -179,7 +209,7 @@ describe("createClipDragController", () => {
     raf.runFrame();
     assert.deepEqual(
       previews.map((p) => p?.curStart ?? null),
-      [2, null],
+      [null],
     );
 
     // Verify unmount dispose cancels pending rAF without emitting
@@ -190,7 +220,7 @@ describe("createClipDragController", () => {
     assert.equal(raf.pendingCount(), 0);
     raf.runFrame();
     assert.equal(controller.getCurrent(), null);
-    assert.equal(previews.length, 3); // only begin's initial emit, no stale rAF emit
+    assert.equal(previews.length, 1);
   });
 
   it("suppresses duplicate state updates when snapped values do not change", () => {
@@ -204,17 +234,17 @@ describe("createClipDragController", () => {
     const stepOpts = { timelineSpan: 20, snapEnabled: true, unlockedSelectedClips: [] };
     controller.begin(makeDragPreview({ originX: 100, laneWidth: 1000, origStart: 2, curStart: 2 }));
 
-    // Tiny sub-grid movements (1px = 0.02s, snaps to 2.0s) must not schedule rAF
+    // Tiny sub-threshold movements (1px..4px) must not schedule rAF
     assert.equal(controller.move(101, stepOpts), false);
     assert.equal(controller.move(102, stepOpts), false);
     assert.equal(raf.pendingCount(), 0);
 
-    // Cross the 0.1s snap grid (5px = 0.1s -> 2.1s)
+    // Cross the 4px threshold and 0.1s snap grid (5px = 0.1s -> 2.1s)
     assert.equal(controller.move(105, stepOpts), true);
     assert.equal(raf.pendingCount(), 1);
     raf.runFrame();
-    assert.equal(previews.length, 2);
-    assert.equal(previews[1]?.curStart, 2.1);
+    assert.equal(previews.length, 1);
+    assert.equal(previews[0]?.curStart, 2.1);
 
     // Further movements within the same 2.1s snap bucket do not schedule
     assert.equal(controller.move(106, stepOpts), false);
@@ -240,13 +270,101 @@ describe("createClipDragController", () => {
     // Drag left past 0 -> clamps to -1s
     assert.equal(controller.move(100, stepOpts), true); // -2s -> clamped -1s
     raf.runFrame();
-    assert.equal(previews.length, 2);
-    assert.equal(previews[1]?.groupDeltaSec, -1);
+    assert.equal(previews.length, 1);
+    assert.equal(previews[0]?.groupDeltaSec, -1);
 
     // Dragging further left stays clamped at -1s -> suppressed
     assert.equal(controller.move(50, stepOpts), false);
     assert.equal(controller.move(10, stepOpts), false);
     assert.equal(raf.pendingCount(), 0);
+  });
+});
+
+describe("createPlayheadScrubController", () => {
+  const rulerRect = { left: 100, top: 500, width: 1000, height: 24 };
+
+  it("defers seek on pointerdown and commits on pointerup inside the vertical tolerance band", () => {
+    const raf = makeFakeRaf();
+    const previewTimes: number[] = [];
+    const controller = createPlayheadScrubController({
+      onPreviewTime: (sec) => previewTimes.push(sec),
+      schedulers: raf.schedulers,
+    });
+
+    assert.equal(controller.begin(rulerRect, 2.5, 600, 512, 20), true);
+    assert.equal(previewTimes.length, 0, "pointerdown must not emit preview or seek");
+    assert.equal(controller.isActive(), true);
+    assert.equal(controller.isScrubbing(), false);
+
+    // Micro-movement stays below 4px threshold
+    assert.equal(controller.move(602, 512), false);
+    assert.equal(raf.pendingCount(), 0);
+
+    // Releasing inside the ruler commits seek to the release timestamp
+    const result = controller.finish(600, 512);
+    assert.deepEqual(result, {
+      committed: true,
+      aborted: false,
+      initialTimeSec: 2.5,
+      finalTimeSec: 10,
+      wasScrubbing: false,
+    });
+    assert.equal(controller.isActive(), false);
+  });
+
+  it("coalesces horizontal scrub preview to one update per frame and aborts when released outside vertical band", () => {
+    const raf = makeFakeRaf();
+    const previewTimes: number[] = [];
+    const controller = createPlayheadScrubController({
+      onPreviewTime: (sec) => previewTimes.push(sec),
+      schedulers: raf.schedulers,
+    });
+
+    controller.begin(rulerRect, 3, 200, 512, 20);
+    // Burst horizontal moves beyond 4px threshold
+    controller.move(250, 512);
+    controller.move(350, 512);
+    controller.move(600, 512); // (600-100)/1000 * 20 = 10s
+    assert.equal(controller.isScrubbing(), true);
+    assert.equal(raf.pendingCount(), 1, "should coalesce to one rAF per frame");
+    raf.runFrame();
+    assert.deepEqual(previewTimes, [10]);
+
+    // Drag outside vertical abort band -> previews initial time (3s)
+    const outsideY = rulerRect.top - PLAYHEAD_SCRUB_VERTICAL_ABORT_PX - 10;
+    assert.equal(controller.move(700, outsideY), true);
+    raf.runFrame();
+    assert.deepEqual(previewTimes, [10, 3]);
+
+    // Release outside vertical band -> aborts without committing seek
+    const result = controller.finish(700, outsideY);
+    assert.deepEqual(result, {
+      committed: false,
+      aborted: true,
+      initialTimeSec: 3,
+      finalTimeSec: 3,
+      wasScrubbing: true,
+    });
+  });
+
+  it("cancels pending frames and returns initial time on cancel (pointercancel / Escape)", () => {
+    const raf = makeFakeRaf();
+    const previewTimes: number[] = [];
+    const controller = createPlayheadScrubController({
+      onPreviewTime: (sec) => previewTimes.push(sec),
+      schedulers: raf.schedulers,
+    });
+
+    controller.begin(rulerRect, 4.25, 200, 512, 20);
+    controller.move(500, 512);
+    assert.equal(raf.pendingCount(), 1);
+
+    const restored = controller.cancel();
+    assert.equal(restored, 4.25);
+    assert.equal(raf.pendingCount(), 0);
+    assert.equal(controller.isActive(), false);
+    raf.runFrame();
+    assert.equal(previewTimes.length, 0, "cancelled scrub must not emit stale preview");
   });
 });
 
@@ -441,11 +559,25 @@ describe("TimelinePanel optimization regression guards", () => {
 
   it("uses rAF-coalesced controllers and cancels on pointercancel and unmount", () => {
     assert.match(panelSource, /createClipDragController/);
+    assert.match(panelSource, /createPlayheadScrubController/);
     assert.match(panelSource, /createMarqueeController/);
     assert.match(panelSource, /dragControllerRef\.current\?\.dispose\(\)/);
+    assert.match(panelSource, /playheadScrubControllerRef\.current\?\.dispose\(\)/);
     assert.match(panelSource, /marqueeControllerRef\.current\?\.dispose\(\)/);
     assert.match(panelSource, /onPointerCancel=\{cancelLanePointer\}/);
     assert.match(panelSource, /onPointerCancel=\{onCancelClipDrag\}/);
+    assert.match(panelSource, /onPointerUp=\{finishPlayheadScrub\}/);
+    assert.match(panelSource, /onPointerCancel=\{cancelPlayheadScrub\}/);
+
+    const beginClipDragMatch = panelSource.match(
+      /const beginClipDrag = useCallback\([\s\S]*?\n\s*\);/,
+    );
+    assert.ok(beginClipDragMatch, "expected beginClipDrag callback");
+    assert.doesNotMatch(
+      beginClipDragMatch[0],
+      /emitSelection\(/,
+      "beginClipDrag must not mutate clip selection on pointerdown",
+    );
   });
 
   it("does not perform linear tracks.find scans in updateClipDrag or getBoundingClientRect in updateLanePointerMove", () => {

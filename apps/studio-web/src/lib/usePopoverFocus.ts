@@ -67,6 +67,78 @@ export function observeAndFocusPopoverPanel({
   };
 }
 
+export interface PopoverOutsideDismissOptions {
+  isInside: (target: EventTarget | null) => boolean;
+  onDismiss: () => void;
+}
+
+export interface PopoverOutsideDismissController {
+  handlePointerDown: (event: Pick<PointerEvent, "target" | "pointerId">) => void;
+  handlePointerUp: (event: Pick<PointerEvent, "target" | "pointerId">) => void;
+  handlePointerCancel: (event: Pick<PointerEvent, "pointerId">) => void;
+  isOutsidePointerActive: () => boolean;
+  reset: () => void;
+}
+
+/**
+ * Tracks outside pointer presses for a popover so dismissal occurs only on the
+ * up-event when both `pointerdown` and `pointerup` land outside the container
+ * (WCAG 2.2 SC 2.5.2 Pointer Cancellation / G212). Sliding back inside before
+ * release or firing `pointercancel` aborts dismissal cleanly.
+ */
+export function createPopoverOutsideDismissController({
+  isInside,
+  onDismiss,
+}: PopoverOutsideDismissOptions): PopoverOutsideDismissController {
+  let pendingPointerId: number | null = null;
+  let pendingOutside = false;
+
+  const reset = () => {
+    pendingPointerId = null;
+    pendingOutside = false;
+  };
+
+  const matchesPendingPointer = (pointerId: number | undefined): boolean =>
+    pendingPointerId === null || pointerId === undefined || pointerId === pendingPointerId;
+
+  const handlePointerDown = (event: Pick<PointerEvent, "target" | "pointerId">) => {
+    if (event.target !== null && !isInside(event.target)) {
+      pendingOutside = true;
+      pendingPointerId = event.pointerId ?? null;
+    } else {
+      reset();
+    }
+  };
+
+  const handlePointerUp = (event: Pick<PointerEvent, "target" | "pointerId">) => {
+    if (!pendingOutside || !matchesPendingPointer(event.pointerId)) {
+      return;
+    }
+    const releasedOutside = event.target !== null && !isInside(event.target);
+    reset();
+    if (releasedOutside) {
+      onDismiss();
+    }
+  };
+
+  const handlePointerCancel = (event: Pick<PointerEvent, "pointerId">) => {
+    if (!pendingOutside || !matchesPendingPointer(event.pointerId)) {
+      return;
+    }
+    reset();
+  };
+
+  const isOutsidePointerActive = () => pendingOutside;
+
+  return {
+    handlePointerDown,
+    handlePointerUp,
+    handlePointerCancel,
+    isOutsidePointerActive,
+    reset,
+  };
+}
+
 export interface UsePopoverFocusOptions {
   open: boolean;
   onClose: () => void;
@@ -133,14 +205,31 @@ export function usePopoverFocus({
     const container = containerRef.current;
     if (!container) return;
 
-    const handlePointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && !container.contains(event.target)) {
+    const dismissController = createPopoverOutsideDismissController({
+      isInside: (target) => target instanceof Node && container.contains(target),
+      onDismiss: () => {
         closedByOutsideInteractionRef.current = true;
         onCloseRef.current();
-      }
+      },
+    });
+
+    const handlePointerDown = (event: PointerEvent) => {
+      dismissController.handlePointerDown(event);
+    };
+
+    const handlePointerUp = (event: PointerEvent) => {
+      dismissController.handlePointerUp(event);
+    };
+
+    const handlePointerCancel = (event: PointerEvent) => {
+      dismissController.handlePointerCancel(event);
     };
 
     const handleFocusOut = (event: FocusEvent) => {
+      // Do not dismiss on focusout while an outside pointer press is active;
+      // the user may drag back inside before releasing to abort dismissal.
+      if (dismissController.isOutsidePointerActive()) return;
+
       const nextTarget = event.relatedTarget;
       if (nextTarget instanceof Node) {
         if (!container.contains(nextTarget)) {
@@ -153,7 +242,7 @@ export function usePopoverFocus({
       // Defer when relatedTarget is null (e.g. inline DOM swaps or button disable)
       // so we only close if focus actually moved to an external element.
       queueMicrotask(() => {
-        if (!wasOpenRef.current) return;
+        if (!wasOpenRef.current || dismissController.isOutsidePointerActive()) return;
         const active = document.activeElement;
         if (
           active instanceof HTMLElement &&
@@ -168,10 +257,15 @@ export function usePopoverFocus({
     };
 
     container.addEventListener("focusout", handleFocusOut);
-    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("pointerdown", handlePointerDown, true);
+    window.addEventListener("pointerup", handlePointerUp, true);
+    window.addEventListener("pointercancel", handlePointerCancel, true);
     return () => {
+      dismissController.reset();
       container.removeEventListener("focusout", handleFocusOut);
-      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("pointerup", handlePointerUp, true);
+      window.removeEventListener("pointercancel", handlePointerCancel, true);
     };
   }, [open, containerRef]);
 }

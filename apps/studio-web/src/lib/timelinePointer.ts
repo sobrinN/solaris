@@ -23,6 +23,7 @@ export interface ClipDragPreview {
   curSourceIn: number;
   groupDeltaSec: number;
   groupMoved: boolean;
+  active: boolean;
 }
 
 export interface MarqueeDraft {
@@ -49,7 +50,10 @@ export interface ClipDragStepOptions {
 }
 
 const MIN_CLIP_DURATION_SEC = 0.15;
-const MARQUEE_ACTIVATION_THRESHOLD_PX = 4;
+export const MARQUEE_ACTIVATION_THRESHOLD_PX = 4;
+export const CLIP_DRAG_ACTIVATION_THRESHOLD_PX = MARQUEE_ACTIVATION_THRESHOLD_PX;
+export const PLAYHEAD_SCRUB_ACTIVATION_THRESHOLD_PX = MARQUEE_ACTIVATION_THRESHOLD_PX;
+export const PLAYHEAD_SCRUB_VERTICAL_ABORT_PX = 80;
 
 /**
  * Snapshots a clip's maximum allowed trim-right duration from its media asset
@@ -77,7 +81,9 @@ export function computeClipMaxDurationSec(
 /**
  * Computes the next snapped/clamped drag preview state for a pointer move and
  * reports whether any rendered preview value (`curStart`, `curDur`,
- * `curSourceIn`, or `groupDeltaSec`) actually changed.
+ * `curSourceIn`, `groupDeltaSec`, or drag `active` state) actually changed.
+ * Micro-movements within `CLIP_DRAG_ACTIVATION_THRESHOLD_PX` do not activate
+ * a drag.
  */
 export function computeClipDragStep(
   st: ClipDragPreview,
@@ -85,7 +91,13 @@ export function computeClipDragStep(
   options: ClipDragStepOptions,
 ): { next: ClipDragPreview; changed: boolean } {
   const dx = clientX - st.originX;
+  const isNowActive = st.active || Math.abs(dx) > CLIP_DRAG_ACTIVATION_THRESHOLD_PX;
+  if (!isNowActive) {
+    return { next: st, changed: false };
+  }
+
   const deltaSec = (dx / st.laneWidth) * options.timelineSpan;
+  const activatedNow = !st.active && isNowActive;
 
   if (st.mode === "group-move") {
     const snappedDelta = options.snapEnabled
@@ -94,13 +106,15 @@ export function computeClipDragStep(
     const clamped = clampGroupDelta(options.unlockedSelectedClips, snappedDelta);
     const rounded = Math.round(clamped * 1000) / 1000;
     const nextGroupMoved = st.groupMoved || Math.abs(dx) > 3;
-    const changed = rounded !== st.groupDeltaSec;
+    const valueChanged = rounded !== st.groupDeltaSec;
+    const changed = activatedNow || valueChanged;
     if (!changed && nextGroupMoved === st.groupMoved) {
       return { next: st, changed: false };
     }
     return {
       next: {
         ...st,
+        active: true,
         groupDeltaSec: rounded,
         groupMoved: nextGroupMoved,
       },
@@ -137,10 +151,11 @@ export function computeClipDragStep(
   const curStart = Number(nextStart.toFixed(3));
   const curDur = Number(nextDur.toFixed(3));
   const curSourceIn = Number(nextSourceIn.toFixed(3));
-  const changed =
+  const valueChanged =
     curStart !== st.curStart ||
     curDur !== st.curDur ||
     curSourceIn !== st.curSourceIn;
+  const changed = activatedNow || valueChanged;
 
   if (!changed) {
     return { next: st, changed: false };
@@ -149,6 +164,7 @@ export function computeClipDragStep(
   return {
     next: {
       ...st,
+      active: true,
       curStart,
       curDur,
       curSourceIn,
@@ -173,9 +189,10 @@ export interface ClipDragController {
 
 /**
  * Coalesces clip drag/trim/group-move preview updates to at most one React
- * state commit per animation frame, skips unchanged snapped values, flushes
- * synchronously on pointerup, and cancels pending frames on pointercancel or
- * unmount.
+ * state commit per animation frame, defers activation until pointer movement
+ * exceeds `CLIP_DRAG_ACTIVATION_THRESHOLD_PX`, skips unchanged snapped values,
+ * flushes synchronously on pointerup, and cancels pending frames on
+ * pointercancel, Escape, or unmount.
  */
 export function createClipDragController(
   options: ClipDragControllerOptions,
@@ -190,8 +207,7 @@ export function createClipDragController(
 
   const begin = (initial: ClipDragPreview) => {
     coalescer.cancel();
-    active = initial;
-    options.onPreviewChange(initial);
+    active = { ...initial, active: false };
   };
 
   const move = (clientX: number, stepOptions: ClipDragStepOptions): boolean => {
@@ -207,8 +223,11 @@ export function createClipDragController(
     if (!active) return null;
     const flushed = coalescer.flush();
     const finalState = flushed ?? active;
+    const wasActive = finalState.active;
     active = null;
-    options.onPreviewChange(null);
+    if (wasActive) {
+      options.onPreviewChange(null);
+    }
     return finalState;
   };
 
@@ -217,9 +236,12 @@ export function createClipDragController(
       coalescer.cancel();
       return false;
     }
+    const wasActive = active.active;
     coalescer.cancel();
     active = null;
-    options.onPreviewChange(null);
+    if (wasActive) {
+      options.onPreviewChange(null);
+    }
     return true;
   };
 
@@ -231,6 +253,214 @@ export function createClipDragController(
   const getCurrent = () => active;
 
   return { begin, move, finish, cancel, dispose, getCurrent };
+}
+
+export interface PlayheadScrubState {
+  initialTimeSec: number;
+  previewTimeSec: number;
+  originX: number;
+  originY: number;
+  rect: CachedContainerRect;
+  timelineSpan: number;
+  active: boolean;
+  outOfBand: boolean;
+}
+
+export interface PlayheadScrubFinishResult {
+  committed: boolean;
+  aborted: boolean;
+  initialTimeSec: number;
+  finalTimeSec: number;
+  wasScrubbing: boolean;
+}
+
+export interface PlayheadScrubControllerOptions {
+  onPreviewTime: (timeSec: number) => void;
+  verticalAbortPx?: number;
+  schedulers?: RafSchedulers;
+}
+
+export interface PlayheadScrubController {
+  begin: (
+    rect: CachedContainerRect,
+    initialTimeSec: number,
+    clientX: number,
+    clientY: number,
+    timelineSpan: number,
+  ) => boolean;
+  move: (clientX: number, clientY: number) => boolean;
+  finish: (clientX: number, clientY: number) => PlayheadScrubFinishResult | null;
+  cancel: () => number | null;
+  dispose: () => void;
+  isActive: () => boolean;
+  isScrubbing: () => boolean;
+  getCurrent: () => PlayheadScrubState | null;
+}
+
+function computeTimeSecFromRulerRect(
+  rect: CachedContainerRect,
+  clientX: number,
+  timelineSpan: number,
+): number {
+  if (rect.width <= 0 || timelineSpan <= 0) return 0;
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  return Math.min(timelineSpan, ratio * timelineSpan);
+}
+
+/**
+ * Pure rAF-coalesced playhead scrub controller that defers `onSeek` from
+ * `pointerdown` to `pointerup`, promotes drags past 4px to smooth compositor
+ * preview with zero per-move layout reads, and supports aborting via vertical
+ * off-band release, `pointercancel`, or `Escape`.
+ */
+export function createPlayheadScrubController(
+  options: PlayheadScrubControllerOptions,
+): PlayheadScrubController {
+  const verticalAbortPx =
+    options.verticalAbortPx !== undefined &&
+    Number.isFinite(options.verticalAbortPx) &&
+    options.verticalAbortPx >= 0
+      ? options.verticalAbortPx
+      : PLAYHEAD_SCRUB_VERTICAL_ABORT_PX;
+
+  let current: PlayheadScrubState | null = null;
+  const coalescer = createRafCoalescer<number>(
+    (sec) => {
+      options.onPreviewTime(sec);
+    },
+    options.schedulers,
+  );
+
+  const isWithinVerticalBand = (rect: CachedContainerRect, clientY: number): boolean =>
+    clientY >= rect.top - verticalAbortPx &&
+    clientY <= rect.top + rect.height + verticalAbortPx;
+
+  const begin = (
+    rect: CachedContainerRect,
+    initialTimeSec: number,
+    clientX: number,
+    clientY: number,
+    timelineSpan: number,
+  ): boolean => {
+    coalescer.cancel();
+    if (rect.width <= 0) {
+      current = null;
+      return false;
+    }
+    current = {
+      initialTimeSec,
+      previewTimeSec: initialTimeSec,
+      originX: clientX,
+      originY: clientY,
+      rect: {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      },
+      timelineSpan,
+      active: false,
+      outOfBand: false,
+    };
+    return true;
+  };
+
+  const move = (clientX: number, clientY: number): boolean => {
+    if (!current) return false;
+    const isNowActive =
+      current.active ||
+      Math.hypot(clientX - current.originX, clientY - current.originY) >
+        PLAYHEAD_SCRUB_ACTIVATION_THRESHOLD_PX;
+    if (!isNowActive) {
+      return false;
+    }
+
+    const outOfBand = !isWithinVerticalBand(current.rect, clientY);
+    const nextPreviewSec = outOfBand
+      ? current.initialTimeSec
+      : computeTimeSecFromRulerRect(current.rect, clientX, current.timelineSpan);
+
+    const changed =
+      !current.active ||
+      outOfBand !== current.outOfBand ||
+      nextPreviewSec !== current.previewTimeSec;
+    if (!changed) {
+      return false;
+    }
+
+    current = {
+      ...current,
+      active: true,
+      outOfBand,
+      previewTimeSec: nextPreviewSec,
+    };
+    coalescer.schedule(nextPreviewSec);
+    return true;
+  };
+
+  const finish = (
+    clientX: number,
+    clientY: number,
+  ): PlayheadScrubFinishResult | null => {
+    if (!current) return null;
+    coalescer.cancel();
+    const snapshot = current;
+    current = null;
+
+    if (!isWithinVerticalBand(snapshot.rect, clientY)) {
+      return {
+        committed: false,
+        aborted: true,
+        initialTimeSec: snapshot.initialTimeSec,
+        finalTimeSec: snapshot.initialTimeSec,
+        wasScrubbing: snapshot.active,
+      };
+    }
+
+    const finalTimeSec = computeTimeSecFromRulerRect(
+      snapshot.rect,
+      clientX,
+      snapshot.timelineSpan,
+    );
+    return {
+      committed: true,
+      aborted: false,
+      initialTimeSec: snapshot.initialTimeSec,
+      finalTimeSec,
+      wasScrubbing: snapshot.active,
+    };
+  };
+
+  const cancel = (): number | null => {
+    if (!current) {
+      coalescer.cancel();
+      return null;
+    }
+    const initialTimeSec = current.initialTimeSec;
+    coalescer.cancel();
+    current = null;
+    return initialTimeSec;
+  };
+
+  const dispose = () => {
+    coalescer.cancel();
+    current = null;
+  };
+
+  const isActive = () => current !== null;
+  const isScrubbing = () => current !== null && current.active;
+  const getCurrent = () => current;
+
+  return {
+    begin,
+    move,
+    finish,
+    cancel,
+    dispose,
+    isActive,
+    isScrubbing,
+    getCurrent,
+  };
 }
 
 export interface MarqueeControllerOptions {

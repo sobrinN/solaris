@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  createPopoverOutsideDismissController,
   observeAndFocusPopoverPanel,
   type PopoverFocusObserverLike,
 } from "./usePopoverFocus.ts";
@@ -126,5 +127,99 @@ describe("usePopoverFocus - observeAndFocusPopoverPanel", () => {
     mountedPanel = {} as HTMLElement;
     mutationCallback!();
     assert.equal(focusCalls, 0);
+  });
+});
+
+describe("usePopoverFocus - createPopoverOutsideDismissController", () => {
+  it("keeps popover open on outside pointerdown and closes only on outside pointerup", () => {
+    const insideTarget = { id: "inside" } as unknown as EventTarget;
+    const outsideTarget = { id: "outside" } as unknown as EventTarget;
+    let dismissCount = 0;
+
+    const controller = createPopoverOutsideDismissController({
+      isInside: (target) => target === insideTarget,
+      onDismiss: () => {
+        dismissCount += 1;
+      },
+    });
+
+    controller.handlePointerDown({ target: outsideTarget, pointerId: 1 });
+    assert.equal(dismissCount, 0, "pointerdown outside must not close immediately");
+    assert.equal(controller.isOutsidePointerActive(), true);
+
+    controller.handlePointerUp({ target: outsideTarget, pointerId: 1 });
+    assert.equal(dismissCount, 1, "pointerup outside should close");
+    assert.equal(controller.isOutsidePointerActive(), false);
+  });
+
+  it("aborts dismissal when pointer slides back inside before pointerup", () => {
+    const insideTarget = { id: "inside" } as unknown as EventTarget;
+    const outsideTarget = { id: "outside" } as unknown as EventTarget;
+    let dismissCount = 0;
+
+    const controller = createPopoverOutsideDismissController({
+      isInside: (target) => target === insideTarget,
+      onDismiss: () => {
+        dismissCount += 1;
+      },
+    });
+
+    controller.handlePointerDown({ target: outsideTarget, pointerId: 1 });
+    assert.equal(controller.isOutsidePointerActive(), true);
+
+    controller.handlePointerUp({ target: insideTarget, pointerId: 1 });
+    assert.equal(dismissCount, 0, "releasing inside must abort outside dismissal");
+    assert.equal(controller.isOutsidePointerActive(), false);
+  });
+
+  it("aborts dismissal on pointercancel and ignores inside-to-outside drags", () => {
+    const insideTarget = { id: "inside" } as unknown as EventTarget;
+    const outsideTarget = { id: "outside" } as unknown as EventTarget;
+    let dismissCount = 0;
+
+    const controller = createPopoverOutsideDismissController({
+      isInside: (target) => target === insideTarget,
+      onDismiss: () => {
+        dismissCount += 1;
+      },
+    });
+
+    // pointercancel clears pending outside press without dismissing
+    controller.handlePointerDown({ target: outsideTarget, pointerId: 2 });
+    controller.handlePointerCancel({ pointerId: 2 });
+    assert.equal(controller.isOutsidePointerActive(), false);
+    controller.handlePointerUp({ target: outsideTarget, pointerId: 2 });
+    assert.equal(dismissCount, 0);
+
+    // Dragging from inside the popover to outside (e.g. text selection) does not dismiss
+    controller.handlePointerDown({ target: insideTarget, pointerId: 3 });
+    assert.equal(controller.isOutsidePointerActive(), false);
+    controller.handlePointerUp({ target: outsideTarget, pointerId: 3 });
+    assert.equal(dismissCount, 0);
+  });
+
+  it("ignores mismatched pointerIds so secondary touches cannot cancel or commit primary press", () => {
+    const insideTarget = { id: "inside" } as unknown as EventTarget;
+    const outsideTarget = { id: "outside" } as unknown as EventTarget;
+    let dismissCount = 0;
+
+    const controller = createPopoverOutsideDismissController({
+      isInside: (target) => target === insideTarget,
+      onDismiss: () => {
+        dismissCount += 1;
+      },
+    });
+
+    controller.handlePointerDown({ target: outsideTarget, pointerId: 10 });
+    controller.handlePointerUp({ target: outsideTarget, pointerId: 11 });
+    assert.equal(dismissCount, 0);
+    assert.equal(controller.isOutsidePointerActive(), true);
+
+    controller.handlePointerCancel({ pointerId: 11 });
+    assert.equal(controller.isOutsidePointerActive(), true);
+
+    controller.handlePointerUp({ target: outsideTarget, pointerId: 10 });
+    assert.equal(dismissCount, 1);
+    assert.equal(controller.isOutsidePointerActive(), false);
   });
 });
