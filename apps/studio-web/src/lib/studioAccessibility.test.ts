@@ -1994,3 +1994,153 @@ describe("decorative thumbnail alt text guard (WCAG 1.1.1, H67, F39)", () => {
     );
   });
 });
+
+describe("SolarSuspenseFallback and Suspense status message guard (WCAG 2.2 SC 4.1.3 / ARIA22 / F103)", () => {
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const readSrc = (...segments: string[]) =>
+    fs.readFileSync(path.join(srcRoot, ...segments), "utf8");
+
+  it("defines shared SolarSuspenseFallback in SolarLiveRegion.tsx with screen/panel/sr-only/silent support and debounced announcer wiring", () => {
+    const source = readSrc("components", "ui", "SolarLiveRegion.tsx");
+    const blockStart = source.indexOf("export function SolarSuspenseFallback");
+    assert.ok(blockStart !== -1, "Expected SolarSuspenseFallback export in SolarLiveRegion.tsx");
+    const block = source.slice(blockStart);
+
+    assert.match(source, /export type SolarSuspenseFallbackVariant\b/);
+    assert.match(source, /variant\?:\s*SolarSuspenseFallbackVariant/);
+    assert.match(source, /silent\?:\s*boolean/);
+    assert.match(block, /useLiveAnnouncer\(\)/);
+    assert.match(block, /announceDebounced\(/);
+    assert.match(block, /cancelDebounced\(/);
+    assert.match(block, /resolveSuspenseAnnouncement\(/);
+    assert.match(block, /<SolarLiveRegion[\s\S]*?variant="status"[\s\S]*?aria-live="off"/);
+    assert.match(source, /"pointer-events-none[\s\S]*?h-dvh/);
+    assert.match(source, /panel:\s*"solaris-panel pointer-events-none/);
+  });
+
+  it("forbids bare <Suspense fallback={null}>, fallback={undefined}, or missing fallback anywhere in apps/studio-web/src", () => {
+    const findSuspenseViolations = (
+      source: string,
+      relPath: string,
+    ): { scanned: number; violations: string[] } => {
+      const tags = extractJsxOpeningTags(source, ["Suspense"]);
+      const found: string[] = [];
+      for (const { startIdx, raw } of tags) {
+        const lineNo = source.slice(0, startIdx).split(/\r?\n/).length;
+        if (!/\bfallback\s*=/.test(raw)) {
+          found.push(`${relPath}:${lineNo}: <Suspense> is missing a fallback prop`);
+        } else if (/\bfallback\s*=\s*\{\s*(?:null|undefined|false|"")\s*\}/.test(raw)) {
+          found.push(
+            `${relPath}:${lineNo}: <Suspense> uses bare empty fallback (${raw.replace(/\s+/g, " ")}) — use <SolarSuspenseFallback /> instead`,
+          );
+        }
+      }
+      return { scanned: tags.length, violations: found };
+    };
+
+    // Guard self-check on synthetic samples
+    assert.equal(
+      findSuspenseViolations("<Suspense fallback={null}><Foo /></Suspense>", "synthetic.tsx")
+        .violations.length,
+      1,
+    );
+    assert.equal(
+      findSuspenseViolations("<Suspense fallback={ undefined }><Foo /></Suspense>", "synthetic.tsx")
+        .violations.length,
+      1,
+    );
+    assert.equal(
+      findSuspenseViolations("<Suspense><Foo /></Suspense>", "synthetic.tsx").violations.length,
+      1,
+    );
+    assert.equal(
+      findSuspenseViolations(
+        '<Suspense fallback={<SolarSuspenseFallback variant="sr-only" label="Loading dialog" />}><Foo /></Suspense>',
+        "synthetic.tsx",
+      ).violations.length,
+      0,
+    );
+    assert.equal(
+      findSuspenseViolations(
+        '<Suspense fallback={<SolarSuspenseFallback silent={true} label="Decorative" />}><Foo /></Suspense>',
+        "synthetic.tsx",
+      ).violations.length,
+      0,
+    );
+
+    let totalScanned = 0;
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(srcRoot)) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const relPath = path.relative(srcRoot, filePath);
+      const source = fs.readFileSync(filePath, "utf8");
+      const result = findSuspenseViolations(source, relPath);
+      totalScanned += result.scanned;
+      violations.push(...result.violations);
+    }
+
+    assert.ok(
+      totalScanned >= 10,
+      `Expected at least 10 production <Suspense> boundaries in apps/studio-web/src, found ${totalScanned}`,
+    );
+    assert.deepEqual(
+      violations,
+      [],
+      `Found production <Suspense> boundaries without SolarSuspenseFallback (WCAG 2.2 SC 4.1.3 / F103):\n${violations.join("\n")}`,
+    );
+  });
+
+  it("uses SolarSuspenseFallback for startup screens and all nine lazy boundaries", () => {
+    const appSrc = readSrc("App.tsx");
+    assert.match(
+      appSrc,
+      /<SolarSuspenseFallback[\s\S]*?variant="screen"[\s\S]*?label="Initializing Solaris Engine\.\.\."/,
+    );
+    assert.match(
+      appSrc,
+      /<SolarSuspenseFallback[\s\S]*?variant="screen"[\s\S]*?label="Loading Solaris Studio\.\.\."/,
+    );
+    assert.match(
+      appSrc,
+      /<SolarSuspenseFallback[\s\S]*?variant="sr-only"[\s\S]*?label="Loading Brand Playbook drawer"/,
+    );
+    assert.match(
+      appSrc,
+      /<SolarSuspenseFallback[\s\S]*?variant="sr-only"[\s\S]*?label="Loading AI Settings dialog"/,
+    );
+
+    const workspaceSrc = readSrc("components", "studio", "StudioWorkspace.tsx");
+    assert.match(
+      workspaceSrc,
+      /<SolarSuspenseFallback[\s\S]*?silent=\{true\}[\s\S]*?\/>[\s\S]*?<SwarmCursorLayer\b/,
+    );
+    assert.match(
+      workspaceSrc,
+      /<SolarSuspenseFallback[\s\S]*?variant="sr-only"[\s\S]*?label="Loading Export dialog"/,
+    );
+    assert.match(
+      workspaceSrc,
+      /<SolarSuspenseFallback[\s\S]*?variant="sr-only"[\s\S]*?label="Loading Diagnostic Logs drawer"/,
+    );
+    assert.match(
+      workspaceSrc,
+      /<SolarSuspenseFallback[\s\S]*?variant="panel"[\s\S]*?label="Loading Source Monitor"/,
+    );
+    assert.match(
+      workspaceSrc,
+      /<SolarSuspenseFallback[\s\S]*?variant="panel"[\s\S]*?label="Loading Broadcast Scopes"/,
+    );
+
+    const inspectorSrc = readSrc("components", "studio", "InspectorPanel.tsx");
+    assert.match(
+      inspectorSrc,
+      /<SolarSuspenseFallback[\s\S]*?variant="panel"[\s\S]*?label="Loading Batch Inspector"/,
+    );
+
+    const popoverSrc = readSrc("components", "studio", "ProjectManagerPopover.tsx");
+    assert.match(
+      popoverSrc,
+      /<SolarSuspenseFallback[\s\S]*?variant="sr-only"[\s\S]*?label="Loading Project Manager"/,
+    );
+  });
+});
