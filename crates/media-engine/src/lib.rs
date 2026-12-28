@@ -29,10 +29,9 @@ pub use frames::{
     ReviewSheetTile, build_grade_preview_vf, capture_composited_frame_png, capture_frame_png,
     capture_graded_frame_png, capture_overlay_only_frame_png, collect_beat_timestamps,
     collect_cut_seam_timestamps, collect_phone_360_timestamps, compare_rgba_frames,
-    compose_review_sheet_from_rgba,
-    compose_review_sheet_png, decode_png_rgba, encode_png_rgba, extract_keyframes_png,
-    has_any_visual_solo, render_look_comparison_sheet, resize_rgba_area_bilinear,
-    resolve_active_visual_clip,
+    compose_review_sheet_from_rgba, compose_review_sheet_png, decode_png_rgba, encode_png_rgba,
+    extract_keyframes_png, has_any_visual_solo, render_look_comparison_sheet,
+    render_look_comparison_sheet_bytes, resize_rgba_area_bilinear, resolve_active_visual_clip,
 };
 pub use gfx_render::{
     BrandFontData, BrandFontFace, CdpAuditSessionPool, CdpAuditSessionPoolConfig,
