@@ -374,9 +374,9 @@ export function AiSettingsModal({
                         type="button"
                         disabled={savingKey}
                         onClick={() => void handleClearKey()}
-                        className="solaris-target-24 flex min-h-9 items-center gap-1 rounded-full border border-vermelho-foco px-3 py-1.5 text-xs leading-tight text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
+                        className="solaris-target-24 flex min-h-9 items-center gap-1 rounded-full border border-vermelho-foco px-3 py-1.5 text-xs leading-tight text-areia/85 hover:border-border-danger hover:bg-vermelho-foco/20 disabled:opacity-45"
                       >
-                        <Trash2 className="h-3.5 w-3.5 shrink-0 text-vermelho-foco" />
+                        <Trash2 className="h-3.5 w-3.5 shrink-0 text-vermelho-foco-fg" />
                         <span>Clear</span>
                       </button>
                     )}

@@ -1090,6 +1090,222 @@ describe("semantic border tokens and WCAG 2.2 SC 1.4.11 non-text contrast", () =
       "Expected Lock button to render <Lock /> when locked and <LockOpen /> when unlocked",
     );
   });
+
+  it("verifies --color-vermelho-foco-fg and --color-border-danger contrast across dark Studio surfaces and stacked destructive hover tints", () => {
+    const voidRgb = parseHexRgb(getThemeHex("--color-void"));
+    const carbonoRgb = parseHexRgb(getThemeHex("--color-carbono"));
+    const laranjaRgb = parseHexRgb(getThemeHex("--color-laranja-criacao"));
+    const vermelhoRgb = parseHexRgb(getThemeHex("--color-vermelho-foco"));
+    const vermelhoFgRgb = parseHexRgb(getThemeHex("--color-vermelho-foco-fg"));
+    const borderDangerRgb = parseHexRgb(getThemeHex("--color-border-danger"));
+    const borderControlRgb = parseHexRgb(getThemeHex("--color-border-control"));
+    const borderAccentGoldRgb = parseHexRgb(getThemeHex("--color-border-accent-gold"));
+
+    const panelTopRgb = compositeRgbaOverRgb([26, 14, 14, 0.78], voidRgb);
+    const panelBottomRgb = compositeRgbaOverRgb([14, 8, 8, 0.92], voidRgb);
+    // --color-accent: color-mix(in srgb, #f05a00 16%, #1a0e0e)
+    const accentRgb = compositeRgbaOverRgb([laranjaRgb[0], laranjaRgb[1], laranjaRgb[2], 0.16], carbonoRgb);
+    const void60OverCarbono = compositeRgbaOverRgb([voidRgb[0], voidRgb[1], voidRgb[2], 0.6], carbonoRgb);
+    const void75OverCarbono = compositeRgbaOverRgb([voidRgb[0], voidRgb[1], voidRgb[2], 0.75], carbonoRgb);
+
+    const red15OverAccent = compositeRgbaOverRgb([vermelhoRgb[0], vermelhoRgb[1], vermelhoRgb[2], 0.15], accentRgb);
+    const red20OverCarbono = compositeRgbaOverRgb([vermelhoRgb[0], vermelhoRgb[1], vermelhoRgb[2], 0.2], carbonoRgb);
+    const red20OverVoid60 = compositeRgbaOverRgb([vermelhoRgb[0], vermelhoRgb[1], vermelhoRgb[2], 0.2], void60OverCarbono);
+    const red15OverVoid75 = compositeRgbaOverRgb([vermelhoRgb[0], vermelhoRgb[1], vermelhoRgb[2], 0.15], void75OverCarbono);
+
+    const fgSurfaces: Array<[string, [number, number, number]]> = [
+      ["--color-void", voidRgb],
+      ["--color-carbono", carbonoRgb],
+      [".solaris-panel top stop", panelTopRgb],
+      [".solaris-panel bottom stop", panelBottomRgb],
+      ["bg-vermelho-foco/15 over --color-accent", red15OverAccent],
+      ["bg-vermelho-foco/20 over --color-carbono", red20OverCarbono],
+      ["bg-vermelho-foco/20 over bg-void/60 on --color-carbono", red20OverVoid60],
+      ["bg-vermelho-foco/15 over bg-void/75 on --color-carbono", red15OverVoid75],
+    ];
+
+    for (const [surfaceName, surfaceRgb] of fgSurfaces) {
+      const ratio = contrastRatio(vermelhoFgRgb, surfaceRgb);
+      assert.ok(
+        ratio >= 4.5,
+        `Expected --color-vermelho-foco-fg on ${surfaceName} to be >= 4.5:1 (WCAG 1.4.3 & 1.4.11), got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    const borderSurfaces: Array<[string, [number, number, number]]> = [
+      ["--color-void", voidRgb],
+      ["--color-carbono", carbonoRgb],
+      [".solaris-panel top stop", panelTopRgb],
+      [".solaris-panel bottom stop", panelBottomRgb],
+      ["bg-void/75 over --color-carbono", void75OverCarbono],
+    ];
+
+    for (const [surfaceName, surfaceRgb] of borderSurfaces) {
+      const ratio = contrastRatio(borderDangerRgb, surfaceRgb);
+      assert.ok(
+        ratio >= 5.0,
+        `Expected --color-border-danger on ${surfaceName} to be >= 5.0:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    // Border luminance hierarchy: --color-border-control < --color-border-danger < --color-vermelho-foco-fg
+    const controlLum = relativeLuminance(borderControlRgb);
+    const dangerBorderLum = relativeLuminance(borderDangerRgb);
+    const dangerFgLum = relativeLuminance(vermelhoFgRgb);
+    assert.ok(
+      controlLum < dangerBorderLum && dangerBorderLum < dangerFgLum,
+      `Expected luminance hierarchy border-control (${controlLum.toFixed(4)}) < border-danger (${dangerBorderLum.toFixed(4)}) < vermelho-foco-fg (${dangerFgLum.toFixed(4)})`,
+    );
+
+    // Verify full-opacity focus ring and active gold border contrast on --color-void
+    const focusRingRatio = contrastRatio(laranjaRgb, voidRgb);
+    assert.ok(
+      focusRingRatio >= 5.9,
+      `Expected full-opacity --color-laranja-criacao on --color-void to be >= 5.9:1, got ${focusRingRatio.toFixed(2)}:1`,
+    );
+    const activeGoldRatio = contrastRatio(borderAccentGoldRgb, voidRgb);
+    assert.ok(
+      activeGoldRatio >= 3.8,
+      `Expected --color-border-accent-gold on --color-void to be >= 3.8:1, got ${activeGoldRatio.toFixed(2)}:1`,
+    );
+  });
+
+  it("ensures StudioWorkspace Scopes toggle adopts accentTone='gold' and timeline resize separator uses full-opacity focus/hover tokens", () => {
+    const workspacePath = path.join(srcRoot, "components", "studio", "StudioWorkspace.tsx");
+    const source = fs.readFileSync(workspacePath, "utf8");
+
+    const toggleBlocks = Array.from(
+      source.matchAll(/<SolarToggleButton\b(?:(?!<SolarToggleButton\b)[\s\S])*?<\/SolarToggleButton>/g),
+      (match) => match[0],
+    );
+    const scopesToggle = toggleBlocks.find((block) => block.includes("Hide Broadcast Scopes"));
+    assert.ok(scopesToggle, "Expected Scopes SolarToggleButton in StudioWorkspace.tsx");
+    assert.match(scopesToggle, /\baccentTone="gold"/, "Expected Scopes SolarToggleButton to pass accentTone=\"gold\"");
+    assert.doesNotMatch(
+      scopesToggle,
+      /\bborder-amarelo-ideias\/45\b/,
+      "Expected Scopes SolarToggleButton to remove low-contrast border-amarelo-ideias/45",
+    );
+
+    const separatorMatch = source.match(/role="separator"[\s\S]*?<span\b[^>]*\/>/);
+    assert.ok(separatorMatch, "Expected timeline resize separator handle in StudioWorkspace.tsx");
+    assert.match(
+      separatorMatch[0],
+      /\bgroup-hover:bg-laranja-criacao(?![/\w-])/,
+      "Expected timeline resize separator to use full-opacity group-hover:bg-laranja-criacao",
+    );
+    assert.match(
+      separatorMatch[0],
+      /\bgroup-focus-visible:ring-laranja-criacao(?![/\w-])/,
+      "Expected timeline resize separator to use full-opacity group-focus-visible:ring-laranja-criacao",
+    );
+  });
+
+  it("blocks translucent laranja focus rings, translucent destructive hover borders, and low-contrast hover:text-vermelho-foco pairs", () => {
+    const componentsRoot = path.join(srcRoot, "components");
+    const translucentFocusRingRe =
+      /(?:^|[\s"'`])(?:group-)?focus(?:-visible|-within)?:ring-laranja-criacao\/(?:\d+|\[[^\]]+\])/g;
+    const translucentDangerHoverBorderRe =
+      /(?:^|[\s"'`])(?:group-)?hover:border-vermelho-foco\/(?:\d+|\[[^\]]+\])/g;
+    const lowContrastDangerHoverTextRe =
+      /(?:^|[\s"'`])(?:group-)?hover:text-vermelho-foco(?![-\w/])/;
+    const translucentRedBgRe =
+      /(?:^|[\s"'`])(?:group-)?(?:hover:)?bg-vermelho-foco\/(?:\d+|\[[^\]]+\])/;
+
+    const findStateContrastViolations = (source: string, relPath: string): string[] => {
+      const found: string[] = [];
+
+      for (const match of source.matchAll(translucentFocusRingRe)) {
+        const lineNo = source.slice(0, match.index ?? 0).split(/\r?\n/).length;
+        found.push(`${relPath}:${lineNo}: translucent focus ring "${match[0].trim()}"`);
+      }
+
+      for (const match of source.matchAll(translucentDangerHoverBorderRe)) {
+        const lineNo = source.slice(0, match.index ?? 0).split(/\r?\n/).length;
+        found.push(`${relPath}:${lineNo}: translucent destructive hover border "${match[0].trim()}"`);
+      }
+
+      // Check className attributes (single-line or template literals) for hover:text-vermelho-foco
+      // paired with a translucent bg-vermelho-foco/<alpha> background.
+      const classAttrRe = /className\s*=\s*(?:"([^"]*)"|\{`([\s\S]*?)`\})/g;
+      for (const match of source.matchAll(classAttrRe)) {
+        const classValue = match[1] ?? match[2] ?? "";
+        if (lowContrastDangerHoverTextRe.test(classValue) && translucentRedBgRe.test(classValue)) {
+          const lineNo = source.slice(0, match.index ?? 0).split(/\r?\n/).length;
+          found.push(
+            `${relPath}:${lineNo}: low-contrast hover:text-vermelho-foco paired with translucent bg-vermelho-foco/<alpha>`,
+          );
+        }
+      }
+
+      return found;
+    };
+
+    // Synthetic regression self-checks
+    assert.equal(
+      findStateContrastViolations(
+        '<span className="group-focus-visible:ring-2 group-focus-visible:ring-laranja-criacao/60" />',
+        "synthetic.tsx",
+      ).length,
+      1,
+    );
+    assert.equal(
+      findStateContrastViolations(
+        '<button className="focus-visible:ring-laranja-criacao/[0.6]" />',
+        "synthetic.tsx",
+      ).length,
+      1,
+    );
+    assert.equal(
+      findStateContrastViolations(
+        '<span className="group-focus-visible:ring-2 group-focus-visible:ring-laranja-criacao" />',
+        "synthetic.tsx",
+      ).length,
+      0,
+    );
+    assert.equal(
+      findStateContrastViolations(
+        '<button className="border-border-control hover:border-vermelho-foco/60 hover:bg-vermelho-foco/15" />',
+        "synthetic.tsx",
+      ).length,
+      1,
+    );
+    assert.equal(
+      findStateContrastViolations(
+        '<button className="border-border-control hover:border-border-danger hover:bg-vermelho-foco/15" />',
+        "synthetic.tsx",
+      ).length,
+      0,
+    );
+    assert.equal(
+      findStateContrastViolations(
+        '<button className="hover:bg-vermelho-foco/15 hover:text-vermelho-foco" />',
+        "synthetic.tsx",
+      ).length,
+      1,
+    );
+    assert.equal(
+      findStateContrastViolations(
+        '<button className="hover:bg-vermelho-foco/15 hover:text-vermelho-foco-fg" />',
+        "synthetic.tsx",
+      ).length,
+      0,
+    );
+
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(componentsRoot)) {
+      if (!filePath.endsWith(".tsx")) continue;
+      const relPath = path.relative(srcRoot, filePath);
+      const source = fs.readFileSync(filePath, "utf8");
+      violations.push(...findStateContrastViolations(source, relPath));
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Found low-contrast focus ring or destructive hover state classes violating WCAG 2.2 SC 1.4.11:\n${violations.join("\n")}`,
+    );
+  });
 });
 
 describe("SolarSkipLink bypass blocks contract (WCAG 2.4.1)", () => {

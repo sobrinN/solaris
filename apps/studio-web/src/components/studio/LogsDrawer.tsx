@@ -182,7 +182,7 @@ function LogsDrawerContent({ logStore, onClear, onClose }: LogsDrawerContentProp
               type="button"
               disabled={logs.length === 0 || clearing}
               onClick={() => void handleClear()}
-              className="flex items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-2xs font-medium text-areia/80 hover:border-vermelho-foco/55 hover:bg-accent disabled:opacity-40"
+              className="flex items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-1 text-2xs font-medium text-areia/80 hover:border-border-danger hover:bg-accent disabled:opacity-40"
             >
               <Trash2 className="h-3 w-3 text-laranja-criacao" />
               <span>Clear</span>

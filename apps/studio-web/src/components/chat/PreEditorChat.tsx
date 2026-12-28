@@ -490,7 +490,7 @@ export function PreEditorChat({
                                   }}
                                   title={`Delete ${proj.name}`}
                                   aria-label={`Delete ${proj.name}`}
-                                  className="grid h-6 w-6 place-items-center rounded-md text-icon-muted transition-colors hover:bg-vermelho-foco/15 hover:text-vermelho-foco disabled:opacity-30 motion-reduce:transition-none"
+                                  className="grid h-6 w-6 place-items-center rounded-md text-icon-muted transition-colors hover:bg-vermelho-foco/15 hover:text-vermelho-foco-fg disabled:opacity-30 motion-reduce:transition-none"
                                 >
                                   <Trash2 className="h-3 w-3" />
                                 </button>

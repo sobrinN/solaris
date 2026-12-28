@@ -1204,10 +1204,10 @@ export const TimelinePanel = memo(function TimelinePanel({
                 <button
                   type="button"
                   onClick={onDeleteSelected}
-                  className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-0.5 text-2xs leading-tight text-areia/85 transition-colors hover:border-vermelho-foco/60 hover:bg-vermelho-foco/20 motion-reduce:transition-none"
+                  className="solaris-target-24 flex min-h-6 items-center gap-1 rounded-full border border-border-control bg-void/70 px-2.5 py-0.5 text-2xs leading-tight text-areia/85 transition-colors hover:border-border-danger hover:bg-vermelho-foco/20 motion-reduce:transition-none"
                   title="Delete selected clip(s) (Delete)"
                 >
-                  <Trash2 className="h-3 w-3 shrink-0 text-vermelho-foco" />
+                  <Trash2 className="h-3 w-3 shrink-0 text-vermelho-foco-fg" />
                   <span>Delete</span>
                 </button>
               )}

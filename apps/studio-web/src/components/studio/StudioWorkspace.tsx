@@ -2584,11 +2584,12 @@ export function StudioWorkspace({
               <SolarToggleButton
                 active={scopesOpen}
                 outlined
+                accentTone="gold"
                 onClick={() => setScopesOpen((v) => !v)}
                 title={scopesOpen ? "Hide Broadcast Scopes" : "Show Broadcast Scopes"}
                 className={`solaris-target-24 hidden min-h-6 shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs leading-tight font-medium normal-case tracking-normal transition-colors xl:flex motion-reduce:transition-none ${
                   scopesOpen
-                    ? "border-amarelo-ideias/45 bg-amarelo-ideias/12 text-amarelo-ideias"
+                    ? "bg-amarelo-ideias/12 text-amarelo-ideias"
                     : "bg-void/65 text-areia/65 hover:bg-accent hover:text-areia"
                 }`}
               >
@@ -2765,7 +2766,7 @@ export function StudioWorkspace({
         className="group solaris-target-24 flex h-6 shrink-0 cursor-row-resize items-center justify-center select-none focus-visible:outline-none"
         title="Drag or use Arrow Up/Down to resize timeline"
       >
-        <span className="h-1 w-12 rounded-full bg-border-control transition-colors group-hover:bg-laranja-criacao/75 group-focus-visible:bg-laranja-criacao group-focus-visible:ring-2 group-focus-visible:ring-laranja-criacao/60 motion-reduce:transition-none" />
+        <span className="h-1 w-12 rounded-full bg-border-control transition-colors group-hover:bg-laranja-criacao group-focus-visible:bg-laranja-criacao group-focus-visible:ring-2 group-focus-visible:ring-laranja-criacao motion-reduce:transition-none" />
       </div>
 
       {/* Bottom: Dynamic Timeline */}
