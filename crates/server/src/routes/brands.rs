@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use chrono::Utc;
 use serde::Deserialize;
@@ -11,7 +12,7 @@ use serde::Deserialize;
 use solaris_core_ir::{
     BrandPlaybook, BrandReferenceAsset, BrandReferenceKind, MediaIntelligenceManifest, MediaKind,
 };
-use solaris_media_engine::{ParsedCubeLut, parse_cube_file, probe_and_analyze_fast};
+use solaris_media_engine::probe_and_analyze_fast;
 
 use crate::routes::media::{
     IngestedMediaBatch, MediaIngestionConfig, ingest_media_request, stream_file_with_range,
@@ -85,6 +86,7 @@ pub async fn upsert_brand(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state.invalidate_brand_font_cache(&brand.id).await;
+    state.invalidate_brand_lut_cache(&brand.id).await;
     Ok(Json(brand))
 }
 
@@ -122,6 +124,7 @@ pub async fn update_brand(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state.invalidate_brand_font_cache(&id).await;
+    state.invalidate_brand_lut_cache(&id).await;
     Ok(Json(brand))
 }
 
@@ -200,6 +203,7 @@ pub async fn upload_brand_media(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state.invalidate_brand_font_cache(&brand_id).await;
+    state.invalidate_brand_lut_cache(&brand_id).await;
     upload_guard.commit();
 
     for (asset, path) in added {
@@ -330,6 +334,7 @@ pub async fn update_brand_media(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state.invalidate_brand_font_cache(&brand_id).await;
+    state.invalidate_brand_lut_cache(&brand_id).await;
     Ok(Json(next))
 }
 
@@ -368,6 +373,7 @@ pub async fn delete_brand_media(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state.invalidate_brand_font_cache(&brand_id).await;
+    state.invalidate_brand_lut_cache(&brand_id).await;
 
     // Scope local file deletion strictly to this brand's own brands_media/{brand_id}/ directory
     // (works cleanly for both LocalFsStorage paths and S3 cached/uploaded files)
@@ -430,10 +436,31 @@ pub async fn stream_brand_media(
     stream_file_with_range(safe_path, headers, None).await
 }
 
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = etag.strip_prefix("W/").unwrap_or(etag);
+    for value in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for candidate in raw.split(',') {
+            let candidate = candidate.trim();
+            if candidate == "*" {
+                return true;
+            }
+            let normalized = candidate.strip_prefix("W/").unwrap_or(candidate);
+            if normalized == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub async fn get_brand_lut(
     State(state): State<AppState>,
     AxumPath(brand_id): AxumPath<String>,
-) -> Result<Json<ParsedCubeLut>, (StatusCode, String)> {
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
     validate_safe_id(&brand_id)?;
     let lut_path = {
         let guard = state.inner.brands.read().await;
@@ -450,15 +477,22 @@ pub async fn get_brand_lut(
             )
         })?
     };
-    let safe_path = state
-        .resolve_readable_path_async(lut_path)
-        .await
-        .map_err(map_storage_error)?;
-    let parsed = tokio::task::spawn_blocking(move || parse_cube_file(&safe_path))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(parsed))
+    let (json_bytes, etag) = state.load_brand_lut_cached(&brand_id, &lut_path).await?;
+    if if_none_match_matches(&headers, &etag) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "private, no-cache")
+            .body(Body::empty())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .body(Body::from(json_bytes))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 fn infer_brand_reference_kind(name: &str) -> BrandReferenceKind {

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
+use axum::body::Bytes;
 use axum::extract::ws::Utf8Bytes;
 use axum::http::StatusCode;
 use base64::Engine as _;
@@ -28,7 +29,7 @@ use solaris_media_engine::{
     AssetStorage, BrandFontData, CdpAuditSessionPool, CdpAuditSessionPoolConfig,
     DEFAULT_CDP_AUDIT_IDLE_TTL_SECS, DEFAULT_CDP_AUDIT_POOL_MAX_SESSIONS_CAP, LocalFsStorage,
     MAX_CDP_AUDIT_POOL_SESSIONS, MediaError, MediaToolchain, S3Storage, S3StorageConfig,
-    ToolchainCapabilities,
+    ToolchainCapabilities, parse_cube_file,
 };
 
 const MAX_EPHEMERAL_TOKENS: usize = 256;
@@ -42,6 +43,8 @@ pub const MAX_GFX_SANDBOX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_BRAND_FONT_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_BRAND_FONT_CACHE_ENTRIES: usize = 32;
 pub const MAX_BRAND_FONT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BRAND_LUT_CACHE_ENTRIES: usize = 16;
+pub const MAX_BRAND_LUT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 2;
 const DEFAULT_MAX_CONCURRENT_ANALYSIS: usize = 4;
 const DEFAULT_MAX_CONCURRENT_PROXIES: usize = 2;
@@ -492,6 +495,110 @@ impl BrandFontCache {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedBrandLut {
+    pub brand_id: String,
+    pub lut_path: String,
+    pub resolved_path: PathBuf,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    pub json_bytes: Bytes,
+    pub etag: String,
+    pub approx_bytes: usize,
+}
+
+#[derive(Debug)]
+pub struct BrandLutCache {
+    entries: VecDeque<Arc<CachedBrandLut>>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    generation: u64,
+}
+
+impl BrandLutCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes,
+            generation: 0,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn peek(&self, brand_id: &str) -> Option<Arc<CachedBrandLut>> {
+        self.entries
+            .iter()
+            .find(|e| e.brand_id == brand_id)
+            .cloned()
+    }
+
+    pub fn touch(&mut self, brand_id: &str) {
+        if let Some(pos) = self.entries.iter().position(|e| e.brand_id == brand_id)
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
+        }
+    }
+
+    pub fn invalidate(&mut self, brand_id: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(pos) = self.entries.iter().position(|e| e.brand_id == brand_id)
+            && let Some(removed) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+        }
+    }
+
+    pub fn insert(&mut self, entry: CachedBrandLut, expected_generation: u64) {
+        if self.generation != expected_generation {
+            return;
+        }
+        if entry.approx_bytes > self.max_bytes {
+            // Do not cache an oversized brand LUT payload that exceeds the global byte budget.
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.brand_id == entry.brand_id)
+            && let Some(existing) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.approx_bytes);
+        }
+        let incoming_bytes = entry.approx_bytes;
+        while self.entries.len() >= self.max_entries
+            || (!self.entries.is_empty()
+                && self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(incoming_bytes);
+        self.entries.push_back(Arc::new(entry));
+    }
+}
+
 fn default_brand_tokens() -> BrandTokens {
     BrandTokens {
         bg: "#080404".into(),
@@ -516,6 +623,8 @@ pub struct AppStateInner {
     pub brands: RwLock<HashMap<String, BrandPlaybook>>,
     pub brand_font_cache: RwLock<BrandFontCache>,
     pub brand_font_disk_loads: AtomicU64,
+    pub brand_lut_cache: RwLock<BrandLutCache>,
+    pub brand_lut_disk_loads: AtomicU64,
     pub whisper_model_cache: RwLock<Option<CachedWhisperModel>>,
     pub whisper_model_refresh_lock: Mutex<()>,
     pub whisper_model_discovery_scans: AtomicU64,
@@ -843,6 +952,11 @@ impl AppState {
                     MAX_BRAND_FONT_CACHE_BYTES,
                 )),
                 brand_font_disk_loads: AtomicU64::new(0),
+                brand_lut_cache: RwLock::new(BrandLutCache::new(
+                    MAX_BRAND_LUT_CACHE_ENTRIES,
+                    MAX_BRAND_LUT_CACHE_BYTES,
+                )),
+                brand_lut_disk_loads: AtomicU64::new(0),
                 whisper_model_cache: RwLock::new(None),
                 whisper_model_refresh_lock: Mutex::new(()),
                 whisper_model_discovery_scans: AtomicU64::new(0),
@@ -2348,6 +2462,107 @@ impl AppState {
 
     pub fn brand_font_disk_loads(&self) -> u64 {
         self.inner.brand_font_disk_loads.load(Ordering::Relaxed)
+    }
+
+    pub async fn invalidate_brand_lut_cache(&self, brand_id: &str) {
+        self.inner
+            .brand_lut_cache
+            .write()
+            .await
+            .invalidate(brand_id);
+    }
+
+    pub fn brand_lut_disk_loads(&self) -> u64 {
+        self.inner.brand_lut_disk_loads.load(Ordering::Relaxed)
+    }
+
+    pub async fn load_brand_lut_cached(
+        &self,
+        brand_id: &str,
+        lut_path: &str,
+    ) -> Result<(Bytes, String), (StatusCode, String)> {
+        let (cached_entry, captured_generation) = {
+            let guard = self.inner.brand_lut_cache.read().await;
+            let entry = guard.peek(brand_id).filter(|e| e.lut_path == lut_path);
+            (entry, guard.generation())
+        };
+
+        if let Some(entry) = cached_entry {
+            let resolved_path = entry.resolved_path.clone();
+            let expected_len = entry.len;
+            let expected_mod = entry.modified;
+            let is_valid = tokio::task::spawn_blocking(move || {
+                fs::metadata(&resolved_path).ok().is_some_and(|meta| {
+                    meta.is_file()
+                        && meta.len() == expected_len
+                        && meta.modified().ok() == expected_mod
+                })
+            })
+            .await
+            .unwrap_or(false);
+
+            if is_valid {
+                self.inner.brand_lut_cache.write().await.touch(brand_id);
+                return Ok((entry.json_bytes.clone(), entry.etag.clone()));
+            }
+        }
+
+        let safe_path = self
+            .resolve_readable_path_async(lut_path.to_string())
+            .await
+            .map_err(map_storage_error)?;
+
+        let path_for_blocking = safe_path.clone();
+        let (json_bytes, etag, file_len, file_modified) =
+            tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+                let parsed = parse_cube_file(&path_for_blocking)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                let meta = fs::metadata(&path_for_blocking)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                let json_vec = serde_json::to_vec(&parsed)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let hash = digest::digest(&digest::SHA256, &json_vec);
+                let mut etag = String::with_capacity(66);
+                etag.push('"');
+                for b in hash.as_ref() {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut etag, "{b:02x}");
+                }
+                etag.push('"');
+                Ok((
+                    Bytes::from(json_vec),
+                    etag,
+                    meta.len(),
+                    meta.modified().ok(),
+                ))
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+        self.inner
+            .brand_lut_disk_loads
+            .fetch_add(1, Ordering::Relaxed);
+
+        let approx_bytes = json_bytes.len()
+            + etag.len()
+            + brand_id.len()
+            + lut_path.len()
+            + safe_path.as_os_str().len();
+        self.inner.brand_lut_cache.write().await.insert(
+            CachedBrandLut {
+                brand_id: brand_id.to_string(),
+                lut_path: lut_path.to_string(),
+                resolved_path: safe_path,
+                len: file_len,
+                modified: file_modified,
+                json_bytes: json_bytes.clone(),
+                etag: etag.clone(),
+                approx_bytes,
+            },
+            captured_generation,
+        );
+
+        Ok((json_bytes, etag))
     }
 
     pub fn whisper_model_discovery_scans(&self) -> u64 {
@@ -4513,6 +4728,137 @@ mod tests {
             cache.peek("d").is_none(),
             "stale generation insert after invalidation must be dropped"
         );
+    }
+
+    #[test]
+    fn brand_lut_cache_enforces_lru_entry_and_byte_caps_and_generation_guard() {
+        let make_entry = |id: &str, bytes: usize| CachedBrandLut {
+            brand_id: id.to_string(),
+            lut_path: format!("/tmp/{id}.cube"),
+            resolved_path: PathBuf::from(format!("/tmp/{id}.cube")),
+            len: bytes as u64,
+            modified: None,
+            json_bytes: Bytes::from_static(b"{}"),
+            etag: format!("\"{id}\""),
+            approx_bytes: bytes,
+        };
+
+        // Entry-cap LRU eviction: max 2 entries, 1000 bytes.
+        let mut cache = BrandLutCache::new(2, 1000);
+        let gen0 = cache.generation();
+        cache.insert(make_entry("a", 100), gen0);
+        cache.insert(make_entry("b", 100), gen0);
+        // Touch "a" so "b" becomes least recently used.
+        cache.touch("a");
+        cache.insert(make_entry("c", 100), gen0);
+        assert_eq!(cache.len(), 2);
+        assert!(
+            cache.peek("a").is_some(),
+            "recently touched 'a' must remain"
+        );
+        assert!(cache.peek("b").is_none(), "LRU 'b' must be evicted");
+        assert!(cache.peek("c").is_some(), "new 'c' must be cached");
+
+        // Byte-cap eviction: inserting 950 bytes must evict both "a" and "c".
+        cache.insert(make_entry("d", 950), gen0);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 950);
+        assert!(cache.peek("d").is_some());
+
+        // Oversized entry (> max_bytes) must not be cached and must not evict existing entries.
+        cache.insert(make_entry("huge", 1001), gen0);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 950);
+        assert!(cache.peek("huge").is_none());
+
+        // Generation guard: invalidation advances generation so stale in-flight insert is ignored.
+        let stale_gen = cache.generation();
+        cache.invalidate("d");
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+        cache.insert(make_entry("d", 100), stale_gen);
+        assert!(
+            cache.peek("d").is_none(),
+            "stale generation insert after invalidation must be dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn brand_lut_cache_reuses_serialized_payload_and_reloads_on_file_change() {
+        let dir = std::env::temp_dir().join(format!("solaris_lut_cache_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let lut_dir = dir.join("brands_media").join("cached-lut-brand");
+        fs::create_dir_all(&lut_dir).unwrap();
+        let lut_path = lut_dir.join("look.cube");
+        let cube_v1 = "\
+TITLE \"Look V1\"
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+1.0 0.0 0.0
+0.0 1.0 0.0
+1.0 1.0 0.0
+0.0 0.0 1.0
+1.0 0.0 1.0
+0.0 1.0 1.0
+1.0 1.0 1.0
+";
+        fs::write(&lut_path, cube_v1).unwrap();
+        let lut_path_str = lut_path.to_string_lossy().to_string();
+
+        assert_eq!(state.brand_lut_disk_loads(), 0);
+
+        // First load parses and caches.
+        let (bytes1, etag1) = state
+            .load_brand_lut_cached("cached-lut-brand", &lut_path_str)
+            .await
+            .expect("first lut load");
+        assert_eq!(state.brand_lut_disk_loads(), 1);
+        assert!(etag1.starts_with('"') && etag1.ends_with('"'));
+
+        // Second load hits cache with zero disk reads and identical bytes/ETag.
+        let (bytes2, etag2) = state
+            .load_brand_lut_cached("cached-lut-brand", &lut_path_str)
+            .await
+            .expect("second lut load");
+        assert_eq!(state.brand_lut_disk_loads(), 1);
+        assert_eq!(bytes1, bytes2);
+        assert_eq!(etag1, etag2);
+
+        // Modifying the file on disk (different len + content) triggers reload and new ETag.
+        let cube_v2 = "\
+TITLE \"Look V2 Updated\"
+LUT_3D_SIZE 2
+0.1 0.0 0.0
+1.0 0.0 0.0
+0.0 1.0 0.0
+1.0 1.0 0.0
+0.0 0.0 1.0
+1.0 0.0 1.0
+0.0 1.0 1.0
+1.0 1.0 0.9
+";
+        fs::write(&lut_path, cube_v2).unwrap();
+        let (bytes3, etag3) = state
+            .load_brand_lut_cached("cached-lut-brand", &lut_path_str)
+            .await
+            .expect("reloaded lut");
+        assert_eq!(
+            state.brand_lut_disk_loads(),
+            2,
+            "modified .cube file must trigger a cache reload"
+        );
+        assert_ne!(etag1, etag3);
+        assert_ne!(bytes1, bytes3);
+        let parsed: solaris_media_engine::ParsedCubeLut =
+            serde_json::from_slice(&bytes3).expect("valid ParsedCubeLut JSON");
+        assert_eq!(parsed.title.as_deref(), Some("Look V2 Updated"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
