@@ -599,6 +599,268 @@ test("canonical harness assets under crates/core-ir/data parse cleanly and prese
   ]);
 });
 
+test("selectBundledFontIds matches shared parity matrix and rejects false-positive traps", async () => {
+  const { interpolateProps } = await import("@solaris/gfx-runtime/compile");
+
+  const baseTokens = {
+    bg: "#080404",
+    surface: "#1A0E0E",
+    ink: "#F7F5EF",
+    accent: "#F05A00",
+    accent_secondary: "#F7B733",
+    font_display: "Sora",
+    font_body: "Sora",
+  };
+
+  const genuineCases = [
+    [
+      "quoted inline names",
+      `<div style="font-family: 'Instrument Serif', 'Inter', 'JetBrains Mono'">Hi</div>`,
+      null,
+      ["sora", "instrument-serif-normal", "instrument-serif-italic", "inter", "jetbrains-mono"],
+    ],
+    [
+      "unquoted names and extra internal spaces",
+      `<div style="font-family:   Instrument   Serif , Inter , JetBrains ">Hi</div>`,
+      null,
+      ["sora", "instrument-serif-normal", "instrument-serif-italic", "inter", "jetbrains-mono"],
+    ],
+    [
+      "style block with media query, comments, and !important",
+      `<style>@media (min-width: 100px) { .t { /* comment */ font-family: "Instrument Serif", serif !important; font-size: 48px; } }</style><div class="t">Hi</div>`,
+      null,
+      ["sora", "instrument-serif-normal", "instrument-serif-italic"],
+    ],
+    [
+      "var fallback chain single and nested",
+      `<div style="font-family: var(--brand-font-display, 'Instrument Serif', serif);"><span style="font-family: var(--a, var(--b, 'JetBrains Mono'), monospace)">Code</span></div>`,
+      null,
+      ["sora", "instrument-serif-normal", "instrument-serif-italic", "jetbrains-mono"],
+    ],
+    [
+      "font shorthand with weight, size/line-height, clamp, and keyword",
+      `<style>.a { font: italic 700 24px/1.2 'Instrument Serif', serif; } .b { font: 600 1.5rem / 1.4 "JetBrains Mono", monospace; } .c { font: bold clamp(16px, 4vw, 32px)/1.1 Inter, sans-serif !important; }</style>`,
+      null,
+      ["sora", "instrument-serif-normal", "instrument-serif-italic", "inter", "jetbrains-mono"],
+    ],
+    [
+      "font shorthand keyword size",
+      `<div style="font: medium/1.5 serif">Hi</div>`,
+      null,
+      ["sora", "instrument-serif-normal", "instrument-serif-italic"],
+    ],
+    [
+      "js fontFamily property assignments",
+      `<script>el.style.fontFamily = "'Inter', sans-serif"; gsap.set(el, { fontFamily: "'Instrument Serif', Georgia, serif" }); el.style["fontFamily"] = \`'JetBrains Mono', monospace\`;</script>`,
+      null,
+      ["sora", "instrument-serif-normal", "instrument-serif-italic", "inter", "jetbrains-mono"],
+    ],
+    [
+      "interpolated quoted font prop in style attribute",
+      interpolateProps(`<div style="font-family: {{font}}, sans-serif">Hi</div>`, {
+        font: "'Instrument Serif'",
+      }),
+      null,
+      ["sora", "instrument-serif-normal", "instrument-serif-italic"],
+    ],
+    [
+      "brand tokens display and body",
+      `<div>Simple clip</div>`,
+      { font_display: "Instrument Serif", font_body: "Inter" },
+      ["sora", "instrument-serif-normal", "instrument-serif-italic", "inter"],
+    ],
+    [
+      "brand token jetbrains mono",
+      `<div>Simple clip</div>`,
+      { font_display: "JetBrains Mono", font_body: "Sora" },
+      ["sora", "jetbrains-mono"],
+    ],
+  ];
+
+  for (const [label, html, tokenOverride, expected] of genuineCases) {
+    const tokens = tokenOverride ? { ...baseTokens, ...tokenOverride } : baseTokens;
+    assert.deepEqual(selectBundledFontIds(html, tokens), expected, `parity case failed: ${label}`);
+  }
+
+  const trapCases = [
+    ["sans-serif in font-family", `<div style="font-family: 'Sora', sans-serif;">Hello</div>`],
+    ["pointer-events:none", `<div style="position:fixed;inset:0;pointer-events:none;"></div>`],
+    [
+      "class names and HTML attributes",
+      `<div class="ehs-serif inter-card" id="monospace-box" data-font="Instrument Serif">Hello</div>`,
+    ],
+    [
+      "interpolated visible body copy",
+      interpolateProps(
+        `<div class="clip" style="font-family:var(--brand-font-display,Sora),sans-serif;">{{copy}}</div>`,
+        { copy: "Interactive interface with serif and inter and monospace typography" },
+      ),
+    ],
+    [
+      "literal font-family text inside body node",
+      `<div>font-family: 'Inter', 'Instrument Serif', monospace;</div>`,
+    ],
+    [
+      "non-family font-* properties",
+      `<style>.x { font-size: 16px; font-weight: 700; font-style: italic; pointer-events: none; }</style>`,
+    ],
+    [
+      "HTML, CSS, and JS comments plus JS equality check",
+      `<!-- <div style="font-family: 'Inter', serif"></div> --><style>/* font-family: 'Instrument Serif', Inter, monospace; */</style><script>// el.style.fontFamily = 'Inter';\nif (el.style.fontFamily === 'Instrument Serif') { const s = "interactive serif"; }</script>`,
+    ],
+  ];
+
+  for (const [label, html] of trapCases) {
+    assert.deepEqual(
+      selectBundledFontIds(html, baseTokens),
+      ["sora"],
+      `false-positive trap failed: ${label}`,
+    );
+  }
+});
+
+test("starter assets font selection parity and before/after byte-size benchmark across all 30 assets", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const url = await import("node:url");
+
+  const testDir = path.dirname(url.fileURLToPath(import.meta.url));
+  const starterAssetsPath = path.resolve(testDir, "../../../crates/core-ir/src/starter_assets.rs");
+  const vendorDir = path.resolve(testDir, "../../../crates/media-engine/vendor");
+
+  const rustSrc = fs.readFileSync(starterAssetsPath, "utf8");
+  const assetMatches = [
+    ...rustSrc.matchAll(
+      /id:\s*"([^"]+)",[\s\S]*?html_source:\s*r#"([\s\S]*?)"#,/g,
+    ),
+  ];
+  assert.equal(assetMatches.length, 30, "expected 30 starter assets in starter_assets.rs");
+
+  const base64ByFontId = {
+    sora: fs.readFileSync(path.join(vendorDir, "sora-latin-wght-normal.woff2")).toString("base64"),
+    "instrument-serif-normal": fs
+      .readFileSync(path.join(vendorDir, "instrument-serif-latin-400-normal.woff2"))
+      .toString("base64"),
+    "instrument-serif-italic": fs
+      .readFileSync(path.join(vendorDir, "instrument-serif-latin-400-italic.woff2"))
+      .toString("base64"),
+    inter: fs.readFileSync(path.join(vendorDir, "inter-latin-wght-normal.woff2")).toString("base64"),
+    "jetbrains-mono": fs
+      .readFileSync(path.join(vendorDir, "jetbrains-mono-latin-wght-normal.woff2"))
+      .toString("base64"),
+  };
+
+  assert.equal(
+    base64ByFontId["instrument-serif-normal"].length +
+      base64ByFontId["instrument-serif-italic"].length,
+    57548,
+    "expected 57,548 base64 bytes for Instrument Serif normal + italic",
+  );
+  assert.equal(
+    base64ByFontId.inter.length,
+    64344,
+    "expected 64,344 base64 bytes for Inter",
+  );
+
+  const baseTokens = {
+    bg: "#080404",
+    surface: "#1A0E0E",
+    ink: "#F7F5EF",
+    accent: "#F05A00",
+    accent_secondary: "#F7B733",
+    font_display: "Sora",
+    font_body: "Sora",
+  };
+
+  const legacySelectBundledFontIds = (htmlSource, brandTokens) => {
+    const haystack = `${htmlSource}\n${brandTokens.font_display}\n${brandTokens.font_body}`.toLowerCase();
+    const ids = ["sora"];
+    if (haystack.includes("instrument serif") || haystack.includes("serif")) {
+      ids.push("instrument-serif-normal", "instrument-serif-italic");
+    }
+    if (haystack.includes("inter")) {
+      ids.push("inter");
+    }
+    if (haystack.includes("jetbrains") || haystack.includes("monospace")) {
+      ids.push("jetbrains-mono");
+    }
+    return ids;
+  };
+
+  const expectedByAssetId = {
+    "lower-third-solar": ["sora", "inter", "jetbrains-mono"],
+    "prompt-composer-card": ["sora", "inter", "jetbrains-mono"],
+    "editorial-profile-pill": ["sora", "inter", "jetbrains-mono"],
+    "film-vignette-frame": ["sora"],
+    "magazine-frame-border": [
+      "sora",
+      "instrument-serif-normal",
+      "instrument-serif-italic",
+      "jetbrains-mono",
+    ],
+    "kinetic-hook-title": [
+      "sora",
+      "instrument-serif-normal",
+      "instrument-serif-italic",
+      "inter",
+    ],
+    "quote-spotlight-card": ["sora", "instrument-serif-normal", "instrument-serif-italic"],
+    "editorial-headline-split": [
+      "sora",
+      "instrument-serif-normal",
+      "instrument-serif-italic",
+      "inter",
+      "jetbrains-mono",
+    ],
+    "code-diff-card": ["sora", "jetbrains-mono"],
+    "terminal-command-card": ["sora", "jetbrains-mono"],
+  };
+
+  const instrumentSerifBlockLen =
+    buildBundledFontsCss(["instrument-serif-normal", "instrument-serif-italic"], base64ByFontId)
+      .length + 1;
+  const interBlockLen = buildBundledFontsCss(["inter"], base64ByFontId).length + 1;
+
+  for (const [, id, htmlSource] of assetMatches) {
+    const actualIds = selectBundledFontIds(htmlSource, baseTokens);
+    const expectedIds = expectedByAssetId[id] ?? ["sora"];
+    assert.deepEqual(actualIds, expectedIds, `unexpected bundled fonts for starter asset '${id}'`);
+
+    const baselineIds = legacySelectBundledFontIds(htmlSource, baseTokens);
+    const baselineDoc = buildSandboxedGfxDocCore({
+      htmlSource,
+      props: {},
+      brandTokens: baseTokens,
+      durationSec: 3.0,
+      bundledFontsCss: buildBundledFontsCss(baselineIds, base64ByFontId),
+      gsapSource: "",
+    });
+    const newDoc = buildSandboxedGfxDocCore({
+      htmlSource,
+      props: {},
+      brandTokens: baseTokens,
+      durationSec: 3.0,
+      bundledFontsCss: buildBundledFontsCss(actualIds, base64ByFontId),
+      gsapSource: "",
+    });
+    const byteReduction = Buffer.byteLength(baselineDoc, "utf8") - Buffer.byteLength(newDoc, "utf8");
+
+    if (
+      id === "lower-third-solar" ||
+      id === "prompt-composer-card" ||
+      id === "editorial-profile-pill"
+    ) {
+      assert.equal(byteReduction, instrumentSerifBlockLen, `expected Instrument Serif drop on ${id}`);
+      assert.ok(byteReduction >= 57548);
+    } else if (id === "film-vignette-frame" || id === "magazine-frame-border") {
+      assert.equal(byteReduction, interBlockLen, `expected Inter drop on ${id}`);
+      assert.ok(byteReduction >= 64344);
+    } else {
+      assert.equal(byteReduction, 0, `expected zero byte delta on unaffected asset ${id}`);
+    }
+  }
+});
+
 
 
 

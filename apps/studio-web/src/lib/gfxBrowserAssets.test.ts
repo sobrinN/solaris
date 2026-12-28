@@ -167,4 +167,30 @@ describe("gfxBrowserAssets", () => {
     assert.equal(attempts, 2);
     assert.match(recoveredDoc, /font-family:\s*"Sora"/);
   });
+
+  it("ignores visible interpolated prop text containing inter or serif during font selection", async () => {
+    const fetchedUrls: string[] = [];
+    const compiler = createGfxBrowserCompiler({
+      fontUrls: TEST_FONT_URLS,
+      fetchFont: async (url) => {
+        fetchedUrls.push(url);
+        return makeFakeFontBuffer(url);
+      },
+      loadGsapSource: async () => "window.gsap = {};",
+    });
+
+    const doc = await compiler.compileDoc({
+      htmlSource:
+        '<div class="clip" style="font-family:var(--brand-font-display,Sora),sans-serif;pointer-events:none;">{{headline}}</div>',
+      props: { headline: "Interactive Interface Serif Style" },
+      brandTokens: BASE_BRAND_TOKENS,
+      durationSec: 2.5,
+    });
+
+    assert.deepEqual(fetchedUrls, [TEST_FONT_URLS.sora]);
+    assert.match(doc, /Interactive Interface Serif Style/);
+    assert.doesNotMatch(doc, /font-family:\s*"Instrument Serif"/);
+    assert.doesNotMatch(doc, /font-family:\s*"Inter"/);
+    assert.doesNotMatch(doc, /font-family:\s*"JetBrains Mono"/);
+  });
 });
