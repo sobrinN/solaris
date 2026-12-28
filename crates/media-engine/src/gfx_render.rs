@@ -1094,21 +1094,848 @@ fn bundled_font_faces() -> &'static BundledFontFaces {
     &FACES
 }
 
+#[derive(Default)]
+struct BundledFontFlags {
+    instrument_serif: bool,
+    inter: bool,
+    jetbrains_mono: bool,
+}
+
+const MAX_VAR_UNWRAP_DEPTH: usize = 8;
+
+fn is_css_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+fn is_css_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn is_html_name_byte(b: u8) -> bool {
+    is_css_ident_byte(b) || b == b':'
+}
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_js_ident_byte(b: u8) -> bool {
+    is_js_ident_start(b) || b.is_ascii_digit()
+}
+
+fn starts_with_ignore_ascii_case(bytes: &[u8], pos: usize, needle_lower: &[u8]) -> bool {
+    if pos + needle_lower.len() > bytes.len() {
+        return false;
+    }
+    bytes[pos..pos + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+}
+
+fn find_bytes(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || from + needle.len() > haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|rel| from + rel)
+}
+
+fn skip_css_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        if is_css_ws(bytes[i]) {
+            i += 1;
+        } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i = find_bytes(bytes, i + 2, b"*/").map_or(len, |end| end + 2);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn strip_css_comments(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains("/*") {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut seg_start = 0;
+    let mut quote: u8 = 0;
+    while i < len {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+            i += 1;
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            out.push_str(&raw[seg_start..i]);
+            out.push(' ');
+            i = find_bytes(bytes, i + 2, b"*/").map_or(len, |end| end + 2);
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if seg_start < len {
+        out.push_str(&raw[seg_start..]);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn strip_important(value: &str) -> &str {
+    let trimmed = value.trim();
+    let bytes = trimmed.as_bytes();
+    const IMPORTANT: &[u8] = b"important";
+    if bytes.len() < IMPORTANT.len()
+        || !bytes[bytes.len() - IMPORTANT.len()..].eq_ignore_ascii_case(IMPORTANT)
+    {
+        return trimmed;
+    }
+    let mut idx = bytes.len() - IMPORTANT.len();
+    while idx > 0 && is_css_ws(bytes[idx - 1]) {
+        idx -= 1;
+    }
+    if idx > 0 && bytes[idx - 1] == b'!' {
+        return trimmed[..idx - 1].trim();
+    }
+    trimmed
+}
+
+fn normalize_font_family_token(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.len() >= 2 {
+        let b = s.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            s = s[1..s.len() - 1].trim();
+        }
+    }
+    if s.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut in_space = false;
+    for ch in s.chars() {
+        if ch.is_ascii() && is_css_ws(ch as u8) {
+            if !in_space && !out.is_empty() {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            in_space = false;
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn match_normalized_family(normalized: &str, flags: &mut BundledFontFlags) {
+    match normalized {
+        "instrument serif" | "serif" => flags.instrument_serif = true,
+        "inter" => flags.inter = true,
+        "jetbrains mono" | "jetbrains" | "monospace" => flags.jetbrains_mono = true,
+        _ => {}
+    }
+}
+
+fn find_top_level_comma(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth: usize = 0;
+    let mut quote: u8 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        } else if b == b',' && depth == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_font_families_from_list(raw_list: &str, flags: &mut BundledFontFlags, depth: usize) {
+    if depth > MAX_VAR_UNWRAP_DEPTH {
+        return;
+    }
+    let no_comments = strip_css_comments(raw_list);
+    let cleaned = strip_important(no_comments.as_ref());
+    if cleaned.is_empty() {
+        return;
+    }
+
+    let process_item = |raw_item: &str, flags: &mut BundledFontFlags| {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            return;
+        }
+        let item_bytes = item.as_bytes();
+        if starts_with_ignore_ascii_case(item_bytes, 0, b"var(")
+            && item_bytes[item_bytes.len() - 1] == b')'
+        {
+            let inner = &item[4..item.len() - 1];
+            if let Some(comma_idx) = find_top_level_comma(inner) {
+                extract_font_families_from_list(&inner[comma_idx + 1..], flags, depth + 1);
+            }
+            return;
+        }
+        let normalized = normalize_font_family_token(item);
+        if !normalized.is_empty() {
+            match_normalized_family(&normalized, flags);
+        }
+    };
+
+    let bytes = cleaned.as_bytes();
+    let mut paren_depth: usize = 0;
+    let mut quote: u8 = 0;
+    let mut item_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'(' {
+            paren_depth += 1;
+        } else if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if b == b',' && paren_depth == 0 {
+            process_item(&cleaned[item_start..i], flags);
+            item_start = i + 1;
+        }
+        i += 1;
+    }
+    process_item(&cleaned[item_start..], flags);
+}
+
+fn find_top_level_slash(token: &str) -> Option<usize> {
+    let bytes = token.as_bytes();
+    let mut depth: usize = 0;
+    let mut quote: u8 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        } else if b == b'/' && depth == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_css_font_size_token(token: &str, has_following_token: bool) -> bool {
+    let slash_idx = find_top_level_slash(token);
+    let size_part = match slash_idx {
+        Some(idx) => token[..idx].trim(),
+        None => token.trim(),
+    };
+    if size_part.is_empty() {
+        return false;
+    }
+    let lower = size_part.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "xx-small"
+            | "x-small"
+            | "small"
+            | "medium"
+            | "large"
+            | "x-large"
+            | "xx-large"
+            | "xxx-large"
+            | "smaller"
+            | "larger"
+    ) {
+        return true;
+    }
+    if lower.starts_with("calc(")
+        || lower.starts_with("clamp(")
+        || lower.starts_with("min(")
+        || lower.starts_with("max(")
+    {
+        return true;
+    }
+    if lower.starts_with("var(") && (slash_idx.is_some() || has_following_token) {
+        return true;
+    }
+
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    let mut has_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return false;
+    }
+    if i < bytes.len() && (bytes[i] == b'%' || bytes[i].is_ascii_alphabetic()) {
+        return true;
+    }
+    slash_idx.is_some()
+}
+
+fn extract_font_families_from_shorthand(raw_value: &str, flags: &mut BundledFontFlags) {
+    let no_comments = strip_css_comments(raw_value);
+    let cleaned = strip_important(no_comments.as_ref());
+    if cleaned.is_empty() {
+        return;
+    }
+
+    let bytes = cleaned.as_bytes();
+    let len = bytes.len();
+    let mut tokens: Vec<(usize, &str)> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        while i < len && is_css_ws(bytes[i]) {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        let mut depth: usize = 0;
+        let mut quote: u8 = 0;
+        while i < len {
+            let b = bytes[i];
+            if quote != 0 {
+                if b == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if b == quote {
+                    quote = 0;
+                }
+                i += 1;
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+                i += 1;
+            } else if b == b'(' {
+                depth += 1;
+                i += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            } else if depth == 0 && is_css_ws(b) {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        tokens.push((start, &cleaned[start..i]));
+    }
+
+    for (idx, &(_, tok)) in tokens.iter().enumerate() {
+        if !is_css_font_size_token(tok, idx + 1 < tokens.len()) {
+            continue;
+        }
+        let mut family_tok_idx = idx + 1;
+        if let Some(slash_idx) = find_top_level_slash(tok) {
+            if slash_idx == tok.len() - 1 {
+                family_tok_idx = idx + 2;
+            }
+        } else if family_tok_idx < tokens.len() {
+            let next_text = tokens[family_tok_idx].1;
+            if next_text == "/" {
+                family_tok_idx += 2;
+            } else if next_text.starts_with('/') {
+                family_tok_idx += 1;
+            }
+        }
+        if family_tok_idx < tokens.len() {
+            extract_font_families_from_list(&cleaned[tokens[family_tok_idx].0..], flags, 0);
+        }
+        return;
+    }
+}
+
+fn scan_css_declarations(css: &str, flags: &mut BundledFontFlags) {
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut at_decl_start = true;
+
+    while i < len {
+        i = skip_css_ws_and_comments(bytes, i);
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if matches!(b, b';' | b'{' | b'}') {
+            i += 1;
+            at_decl_start = true;
+            continue;
+        }
+
+        if at_decl_start && is_css_ident_byte(b) {
+            let prop_start = i;
+            while i < len && is_css_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let prop_end = i;
+            i = skip_css_ws_and_comments(bytes, i);
+            if i < len && bytes[i] == b':' {
+                i += 1;
+                let prop_name = &css[prop_start..prop_end];
+                let val_start = i;
+                let mut quote: u8 = 0;
+                let mut paren_depth: usize = 0;
+                let mut stopped_at_open_brace = false;
+
+                while i < len {
+                    let ch = bytes[i];
+                    if quote != 0 {
+                        if ch == b'\\' && i + 1 < len {
+                            i += 2;
+                            continue;
+                        }
+                        if ch == quote {
+                            quote = 0;
+                        }
+                        i += 1;
+                    } else if ch == b'"' || ch == b'\'' {
+                        quote = ch;
+                        i += 1;
+                    } else if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        i = find_bytes(bytes, i + 2, b"*/").map_or(len, |end| end + 2);
+                    } else if ch == b'(' {
+                        paren_depth += 1;
+                        i += 1;
+                    } else if ch == b')' {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        i += 1;
+                    } else if paren_depth == 0 && matches!(ch, b';' | b'}' | b'{') {
+                        if ch == b'{' {
+                            stopped_at_open_brace = true;
+                        }
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+
+                if !stopped_at_open_brace {
+                    if prop_name.eq_ignore_ascii_case("font-family") {
+                        extract_font_families_from_list(&css[val_start..i], flags, 0);
+                    } else if prop_name.eq_ignore_ascii_case("font") {
+                        extract_font_families_from_shorthand(&css[val_start..i], flags);
+                    }
+                }
+
+                if i < len {
+                    i += 1;
+                }
+                at_decl_start = true;
+                continue;
+            }
+            at_decl_start = false;
+            continue;
+        }
+
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                let ch = bytes[i];
+                if ch == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if ch == quote {
+                    break;
+                }
+            }
+        } else {
+            i += 1;
+        }
+        at_decl_start = false;
+    }
+}
+
+fn unescape_html_quotes(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('&') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < len {
+        if bytes[i] == b'&' {
+            if starts_with_ignore_ascii_case(bytes, i, b"&quot;") {
+                out.push_str(&raw[seg_start..i]);
+                out.push('"');
+                i += 6;
+                seg_start = i;
+                continue;
+            }
+            if starts_with_ignore_ascii_case(bytes, i, b"&#39;") {
+                out.push_str(&raw[seg_start..i]);
+                out.push('\'');
+                i += 5;
+                seg_start = i;
+                continue;
+            }
+            if starts_with_ignore_ascii_case(bytes, i, b"&apos;") {
+                out.push_str(&raw[seg_start..i]);
+                out.push('\'');
+                i += 6;
+                seg_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if seg_start == 0 {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    out.push_str(&raw[seg_start..]);
+    std::borrow::Cow::Owned(out)
+}
+
+fn skip_js_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if is_css_ws(b) {
+            i += 1;
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i = find_bytes(bytes, i + 2, b"\n").map_or(len, |nl| nl + 1);
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i = find_bytes(bytes, i + 2, b"*/").map_or(len, |end| end + 2);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn read_js_string_literal(js: &str, pos: usize) -> Option<(String, usize)> {
+    let bytes = js.as_bytes();
+    let len = bytes.len();
+    if pos >= len {
+        return None;
+    }
+    let quote = bytes[pos];
+    if !matches!(quote, b'"' | b'\'' | b'`') {
+        return None;
+    }
+
+    let mut i = pos + 1;
+    let mut out = String::new();
+    let mut seg_start = i;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < len {
+            out.push_str(&js[seg_start..i]);
+            let esc = bytes[i + 1];
+            if matches!(esc, b'"' | b'\'' | b'`' | b'\\') {
+                out.push(esc as char);
+            } else {
+                out.push_str(&js[i..i + 2]);
+            }
+            i += 2;
+            seg_start = i;
+            continue;
+        }
+        if b == quote {
+            out.push_str(&js[seg_start..i]);
+            return Some((out, i + 1));
+        }
+        i += 1;
+    }
+    out.push_str(&js[seg_start..len]);
+    Some((out, len))
+}
+
+fn scan_script_font_assignments(js: &str, flags: &mut BundledFontFlags) {
+    let bytes = js.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        i = skip_js_ws_and_comments(bytes, i);
+        if i >= len {
+            break;
+        }
+
+        let b = bytes[i];
+        if matches!(b, b'"' | b'\'' | b'`') {
+            if let Some((lit, next)) = read_js_string_literal(js, i) {
+                i = next;
+                if lit == "fontFamily" {
+                    let mut j = skip_js_ws_and_comments(bytes, i);
+                    let mut expect_assign = false;
+                    if j < len && bytes[j] == b']' {
+                        j = skip_js_ws_and_comments(bytes, j + 1);
+                        expect_assign = true;
+                    }
+                    if j < len
+                        && ((bytes[j] == b'=' && (j + 1 >= len || bytes[j + 1] != b'='))
+                            || (!expect_assign && bytes[j] == b':'))
+                    {
+                        j = skip_js_ws_and_comments(bytes, j + 1);
+                        if let Some((rhs, rhs_next)) = read_js_string_literal(js, j) {
+                            extract_font_families_from_list(&rhs, flags, 0);
+                            i = rhs_next;
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if is_js_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < len && is_js_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if &js[start..i] == "fontFamily" {
+                let mut j = skip_js_ws_and_comments(bytes, i);
+                if j < len
+                    && ((bytes[j] == b'=' && (j + 1 >= len || bytes[j + 1] != b'='))
+                        || bytes[j] == b':')
+                {
+                    j = skip_js_ws_and_comments(bytes, j + 1);
+                    if let Some((rhs, rhs_next)) = read_js_string_literal(js, j) {
+                        extract_font_families_from_list(&rhs, flags, 0);
+                        i = rhs_next;
+                    }
+                }
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+}
+
+fn find_closing_tag(html: &str, pos: usize, close_prefix_lower: &[u8]) -> (usize, usize) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = pos;
+    while i < len {
+        let Some(lt) = find_bytes(bytes, i, b"<") else {
+            return (len, len);
+        };
+        if starts_with_ignore_ascii_case(bytes, lt, close_prefix_lower) {
+            let after_name = lt + close_prefix_lower.len();
+            if after_name >= len || bytes[after_name] == b'>' || is_css_ws(bytes[after_name]) {
+                let after_tag = find_bytes(bytes, after_name, b">").map_or(len, |gt| gt + 1);
+                return (lt, after_tag);
+            }
+        }
+        i = lt + 1;
+    }
+    (len, len)
+}
+
+fn scan_html_for_font_declarations(html: &str, flags: &mut BundledFontFlags) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        let Some(lt) = find_bytes(bytes, i, b"<") else {
+            break;
+        };
+        i = lt + 1;
+        if i >= len {
+            break;
+        }
+
+        if starts_with_ignore_ascii_case(bytes, i, b"!--") {
+            i = find_bytes(bytes, i + 3, b"-->").map_or(len, |end| end + 3);
+            continue;
+        }
+
+        if bytes[i] == b'/' || bytes[i] == b'!' {
+            i = find_bytes(bytes, i + 1, b">").map_or(len, |gt| gt + 1);
+            continue;
+        }
+
+        if !bytes[i].is_ascii_alphabetic() {
+            continue;
+        }
+
+        let tag_start = i;
+        while i < len && is_html_name_byte(bytes[i]) {
+            i += 1;
+        }
+        let tag_name = &html[tag_start..i];
+
+        while i < len {
+            while i < len && is_css_ws(bytes[i]) {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let b = bytes[i];
+            if b == b'>' {
+                i += 1;
+                break;
+            }
+            if b == b'/' {
+                i += 1;
+                continue;
+            }
+            if !is_html_name_byte(b) {
+                i += 1;
+                continue;
+            }
+
+            let attr_start = i;
+            while i < len && is_html_name_byte(bytes[i]) {
+                i += 1;
+            }
+            let attr_name = &html[attr_start..i];
+
+            while i < len && is_css_ws(bytes[i]) {
+                i += 1;
+            }
+            let mut attr_val: Option<&str> = None;
+            if i < len && bytes[i] == b'=' {
+                i += 1;
+                while i < len && is_css_ws(bytes[i]) {
+                    i += 1;
+                }
+                if i < len {
+                    let q = bytes[i];
+                    if q == b'"' || q == b'\'' {
+                        i += 1;
+                        let val_start = i;
+                        if let Some(end_q) = find_bytes(bytes, i, &[q]) {
+                            attr_val = Some(&html[val_start..end_q]);
+                            i = end_q + 1;
+                        } else {
+                            attr_val = Some(&html[val_start..len]);
+                            i = len;
+                        }
+                    } else {
+                        let val_start = i;
+                        while i < len && !is_css_ws(bytes[i]) && bytes[i] != b'>' {
+                            i += 1;
+                        }
+                        attr_val = Some(&html[val_start..i]);
+                    }
+                }
+            }
+
+            if attr_name.eq_ignore_ascii_case("style")
+                && let Some(val) = attr_val
+                && !val.is_empty()
+            {
+                let unescaped = unescape_html_quotes(val);
+                scan_css_declarations(unescaped.as_ref(), flags);
+            }
+        }
+
+        if tag_name.eq_ignore_ascii_case("style") {
+            let (content_end, after_tag) = find_closing_tag(html, i, b"</style");
+            scan_css_declarations(&html[i..content_end], flags);
+            i = after_tag;
+        } else if tag_name.eq_ignore_ascii_case("script") {
+            let (content_end, after_tag) = find_closing_tag(html, i, b"</script");
+            scan_script_font_assignments(&html[i..content_end], flags);
+            i = after_tag;
+        }
+    }
+}
+
+fn select_bundled_font_flags(body_html: &str, brand_tokens: &BrandTokens) -> BundledFontFlags {
+    let mut flags = BundledFontFlags::default();
+    scan_html_for_font_declarations(body_html, &mut flags);
+    extract_font_families_from_list(&brand_tokens.font_display, &mut flags, 0);
+    extract_font_families_from_list(&brand_tokens.font_body, &mut flags, 0);
+    flags
+}
+
+#[cfg(test)]
+fn select_bundled_font_ids(body_html: &str, brand_tokens: &BrandTokens) -> Vec<&'static str> {
+    let flags = select_bundled_font_flags(body_html, brand_tokens);
+    let mut ids = vec!["sora"];
+    if flags.instrument_serif {
+        ids.push("instrument-serif-normal");
+        ids.push("instrument-serif-italic");
+    }
+    if flags.inter {
+        ids.push("inter");
+    }
+    if flags.jetbrains_mono {
+        ids.push("jetbrains-mono");
+    }
+    ids
+}
+
 fn bundled_fonts_css_for(body_html: &str, brand_tokens: &BrandTokens) -> String {
     let faces = bundled_font_faces();
-    let haystack = format!(
-        "{body_html}\n{}\n{}",
-        brand_tokens.font_display, brand_tokens.font_body
-    )
-    .to_ascii_lowercase();
+    let flags = select_bundled_font_flags(body_html, brand_tokens);
+
     let mut blocks: Vec<&str> = vec![faces.sora.as_str()];
-    if haystack.contains("instrument serif") || haystack.contains("serif") {
+    if flags.instrument_serif {
         blocks.push(faces.instrument_serif.as_str());
     }
-    if haystack.contains("inter") {
+    if flags.inter {
         blocks.push(faces.inter.as_str());
     }
-    if haystack.contains("jetbrains") || haystack.contains("monospace") {
+    if flags.jetbrains_mono {
         blocks.push(faces.jetbrains_mono.as_str());
     }
     blocks.join("\n")
@@ -7225,6 +8052,317 @@ mod tests {
         assert!(doc.contains("window.addEventListener(\"load\""));
         assert!(doc.contains("globalTimeline.pause"));
         assert!(doc.len() > 50_000, "expected vendored GSAP + Sora inlined");
+    }
+
+    #[test]
+    fn bundled_font_selection_matches_shared_parity_matrix_and_rejects_false_positives() {
+        let base_tokens = BrandTokens {
+            bg: "#080404".into(),
+            surface: "#1A0E0E".into(),
+            ink: "#F7F5EF".into(),
+            accent: "#F05A00".into(),
+            accent_secondary: "#F7B733".into(),
+            font_display: "Sora".into(),
+            font_body: "Sora".into(),
+        };
+
+        type FontParityCase<'a> = (&'a str, &'a str, Option<(&'a str, &'a str)>, &'a [&'a str]);
+
+        // Genuine font references across inline style, <style>, var(...), font: shorthand, JS fontFamily, and brandTokens
+        let genuine_cases: &[FontParityCase<'_>] = &[
+            (
+                "quoted inline names",
+                r#"<div style="font-family: 'Instrument Serif', 'Inter', 'JetBrains Mono'">Hi</div>"#,
+                None,
+                &[
+                    "sora",
+                    "instrument-serif-normal",
+                    "instrument-serif-italic",
+                    "inter",
+                    "jetbrains-mono",
+                ],
+            ),
+            (
+                "unquoted names and extra internal spaces",
+                r#"<div style="font-family:   Instrument   Serif , Inter , JetBrains ">Hi</div>"#,
+                None,
+                &[
+                    "sora",
+                    "instrument-serif-normal",
+                    "instrument-serif-italic",
+                    "inter",
+                    "jetbrains-mono",
+                ],
+            ),
+            (
+                "style block with media query, comments, and !important",
+                r#"<style>@media (min-width: 100px) { .t { /* comment */ font-family: "Instrument Serif", serif !important; font-size: 48px; } }</style><div class="t">Hi</div>"#,
+                None,
+                &["sora", "instrument-serif-normal", "instrument-serif-italic"],
+            ),
+            (
+                "var fallback chain single and nested",
+                r#"<div style="font-family: var(--brand-font-display, 'Instrument Serif', serif);"><span style="font-family: var(--a, var(--b, 'JetBrains Mono'), monospace)">Code</span></div>"#,
+                None,
+                &[
+                    "sora",
+                    "instrument-serif-normal",
+                    "instrument-serif-italic",
+                    "jetbrains-mono",
+                ],
+            ),
+            (
+                "font shorthand with weight, size/line-height, clamp, and keyword",
+                r#"<style>.a { font: italic 700 24px/1.2 'Instrument Serif', serif; } .b { font: 600 1.5rem / 1.4 "JetBrains Mono", monospace; } .c { font: bold clamp(16px, 4vw, 32px)/1.1 Inter, sans-serif !important; }</style>"#,
+                None,
+                &[
+                    "sora",
+                    "instrument-serif-normal",
+                    "instrument-serif-italic",
+                    "inter",
+                    "jetbrains-mono",
+                ],
+            ),
+            (
+                "font shorthand keyword size",
+                r#"<div style="font: medium/1.5 serif">Hi</div>"#,
+                None,
+                &["sora", "instrument-serif-normal", "instrument-serif-italic"],
+            ),
+            (
+                "js fontFamily property assignments",
+                r#"<script>el.style.fontFamily = "'Inter', sans-serif"; gsap.set(el, { fontFamily: "'Instrument Serif', Georgia, serif" }); el.style["fontFamily"] = `'JetBrains Mono', monospace`;</script>"#,
+                None,
+                &[
+                    "sora",
+                    "instrument-serif-normal",
+                    "instrument-serif-italic",
+                    "inter",
+                    "jetbrains-mono",
+                ],
+            ),
+            (
+                "interpolated quoted font prop in style attribute",
+                r#"<div style="font-family: &#39;Instrument Serif&#39;, sans-serif">Hi</div>"#,
+                None,
+                &["sora", "instrument-serif-normal", "instrument-serif-italic"],
+            ),
+            (
+                "brand tokens display and body",
+                r#"<div>Simple clip</div>"#,
+                Some(("Instrument Serif", "Inter")),
+                &[
+                    "sora",
+                    "instrument-serif-normal",
+                    "instrument-serif-italic",
+                    "inter",
+                ],
+            ),
+            (
+                "brand token jetbrains mono",
+                r#"<div>Simple clip</div>"#,
+                Some(("JetBrains Mono", "Sora")),
+                &["sora", "jetbrains-mono"],
+            ),
+        ];
+
+        for (label, html, token_override, expected) in genuine_cases {
+            let mut tokens = base_tokens.clone();
+            if let Some((display, body)) = token_override {
+                tokens.font_display = (*display).to_string();
+                tokens.font_body = (*body).to_string();
+            }
+            let actual = select_bundled_font_ids(html, &tokens);
+            assert_eq!(actual, *expected, "parity case failed: {label}");
+        }
+
+        // False-positive traps and regression checks
+        let trap_cases: &[(&str, &str)] = &[
+            (
+                "sans-serif in font-family",
+                r#"<div style="font-family: 'Sora', sans-serif;">Hello</div>"#,
+            ),
+            (
+                "pointer-events:none",
+                r#"<div style="position:fixed;inset:0;pointer-events:none;"></div>"#,
+            ),
+            (
+                "class names and HTML attributes",
+                r#"<div class="ehs-serif inter-card" id="monospace-box" data-font="Instrument Serif">Hello</div>"#,
+            ),
+            (
+                "interpolated visible body copy",
+                r#"<div>Interactive interface with serif and inter and monospace typography</div>"#,
+            ),
+            (
+                "literal font-family text inside body node",
+                r#"<div>font-family: 'Inter', 'Instrument Serif', monospace;</div>"#,
+            ),
+            (
+                "non-family font-* properties",
+                r#"<style>.x { font-size: 16px; font-weight: 700; font-style: italic; pointer-events: none; }</style>"#,
+            ),
+            (
+                "HTML, CSS, and JS comments plus JS equality check",
+                r#"<!-- <div style="font-family: 'Inter', serif"></div> --><style>/* font-family: 'Instrument Serif', Inter, monospace; */</style><script>// el.style.fontFamily = 'Inter';
+if (el.style.fontFamily === 'Instrument Serif') { const s = "interactive serif"; }</script>"#,
+            ),
+        ];
+
+        for (label, html) in trap_cases {
+            let actual = select_bundled_font_ids(html, &base_tokens);
+            assert_eq!(actual, vec!["sora"], "false-positive trap failed: {label}");
+            let css = bundled_fonts_css_for(html, &base_tokens);
+            assert!(css.contains("font-family: \"Sora\""));
+            assert!(!css.contains("font-family: \"Instrument Serif\""));
+            assert!(!css.contains("font-family: \"Inter\""));
+            assert!(!css.contains("font-family: \"JetBrains Mono\""));
+        }
+
+        // Interpolated prop text containing interactive/interface/inter/serif must not trigger embeds
+        let interpolated = interpolate_props(
+            r#"<div class="clip" style="font-family:var(--brand-font-display,Sora),sans-serif;">{{headline}}</div>"#,
+            &serde_json::json!({ "headline": "Interactive Interface Serif Style" }),
+            PropInterpolationOptions {
+                escape_html: true,
+                skip_invalid_span: false,
+            },
+        );
+        assert_eq!(
+            select_bundled_font_ids(&interpolated, &base_tokens),
+            vec!["sora"]
+        );
+    }
+
+    #[test]
+    fn starter_assets_font_selection_and_before_after_byte_reduction_benchmark() {
+        let assets = solaris_core_ir::starter_assets::starter_code_assets();
+        assert_eq!(assets.len(), 30);
+
+        let tokens = BrandTokens {
+            bg: "#080404".into(),
+            surface: "#1A0E0E".into(),
+            ink: "#F7F5EF".into(),
+            accent: "#F05A00".into(),
+            accent_secondary: "#F7B733".into(),
+            font_display: "Sora".into(),
+            font_body: "Sora".into(),
+        };
+        let faces = bundled_font_faces();
+
+        let legacy_bundled_fonts_css_for =
+            |body_html: &str, brand_tokens: &BrandTokens| -> String {
+                let haystack = format!(
+                    "{body_html}\n{}\n{}",
+                    brand_tokens.font_display, brand_tokens.font_body
+                )
+                .to_ascii_lowercase();
+                let mut blocks: Vec<&str> = vec![faces.sora.as_str()];
+                if haystack.contains("instrument serif") || haystack.contains("serif") {
+                    blocks.push(faces.instrument_serif.as_str());
+                }
+                if haystack.contains("inter") {
+                    blocks.push(faces.inter.as_str());
+                }
+                if haystack.contains("jetbrains") || haystack.contains("monospace") {
+                    blocks.push(faces.jetbrains_mono.as_str());
+                }
+                blocks.join("\n")
+            };
+
+        let expected_instrument_serif_b64_bytes = BASE64_STANDARD
+            .encode(INSTRUMENT_SERIF_REGULAR_WOFF2_BYTES)
+            .len()
+            + BASE64_STANDARD
+                .encode(INSTRUMENT_SERIF_ITALIC_WOFF2_BYTES)
+                .len();
+        let expected_inter_b64_bytes = BASE64_STANDARD.encode(INTER_WOFF2_BYTES).len();
+        assert_eq!(expected_instrument_serif_b64_bytes, 57_548);
+        assert_eq!(expected_inter_b64_bytes, 64_344);
+
+        let instrument_serif_block_savings = faces.instrument_serif.len() + 1; // +1 for '\n' joiner
+        let inter_block_savings = faces.inter.len() + 1;
+
+        for asset in &assets {
+            let body_html = interpolate_props(
+                &asset.html_source,
+                &asset.default_props,
+                PropInterpolationOptions {
+                    escape_html: true,
+                    skip_invalid_span: false,
+                },
+            );
+            let actual_ids = select_bundled_font_ids(&body_html, &tokens);
+
+            let expected_ids: Vec<&str> = match asset.id.as_str() {
+                "lower-third-solar" | "prompt-composer-card" | "editorial-profile-pill" => {
+                    vec!["sora", "inter", "jetbrains-mono"]
+                }
+                "film-vignette-frame" => vec!["sora"],
+                "magazine-frame-border" => vec![
+                    "sora",
+                    "instrument-serif-normal",
+                    "instrument-serif-italic",
+                    "jetbrains-mono",
+                ],
+                "kinetic-hook-title" => vec![
+                    "sora",
+                    "instrument-serif-normal",
+                    "instrument-serif-italic",
+                    "inter",
+                ],
+                "quote-spotlight-card" => {
+                    vec!["sora", "instrument-serif-normal", "instrument-serif-italic"]
+                }
+                "editorial-headline-split" => vec![
+                    "sora",
+                    "instrument-serif-normal",
+                    "instrument-serif-italic",
+                    "inter",
+                    "jetbrains-mono",
+                ],
+                "code-diff-card" | "terminal-command-card" => vec!["sora", "jetbrains-mono"],
+                _ => vec!["sora"],
+            };
+            assert_eq!(
+                actual_ids, expected_ids,
+                "unexpected bundled fonts for starter asset '{}'",
+                asset.id
+            );
+
+            let baseline_css = legacy_bundled_fonts_css_for(&body_html, &tokens);
+            let new_css = bundled_fonts_css_for(&body_html, &tokens);
+            let new_doc =
+                build_overlay_html(&body_html, &tokens, &[], asset.default_duration_sec, 0.0);
+            let baseline_doc_len = new_doc.len() - new_css.len() + baseline_css.len();
+            let byte_reduction = baseline_doc_len.saturating_sub(new_doc.len());
+
+            match asset.id.as_str() {
+                "lower-third-solar" | "prompt-composer-card" | "editorial-profile-pill" => {
+                    assert_eq!(
+                        byte_reduction, instrument_serif_block_savings,
+                        "expected Instrument Serif removal on '{}'",
+                        asset.id
+                    );
+                    assert!(byte_reduction >= 57_548);
+                }
+                "film-vignette-frame" | "magazine-frame-border" => {
+                    assert_eq!(
+                        byte_reduction, inter_block_savings,
+                        "expected Inter removal on '{}'",
+                        asset.id
+                    );
+                    assert!(byte_reduction >= 64_344);
+                }
+                _ => {
+                    assert_eq!(
+                        byte_reduction, 0,
+                        "expected zero size delta on unaffected asset '{}'",
+                        asset.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]
