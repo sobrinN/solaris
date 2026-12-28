@@ -158,7 +158,7 @@ fn active_span_for_tracks(project: &Project, track_ids: &[&str]) -> Option<(f64,
     }
 }
 
-pub(super) fn compute_sample_timestamps(span_start: f64, span_end: f64) -> Vec<f64> {
+fn compute_span_timestamps(span_start: f64, span_end: f64, first_offset_cap: f64) -> Vec<f64> {
     let span_dur = span_end - span_start;
     if !span_start.is_finite() || !span_end.is_finite() || span_dur <= 0.05 {
         return Vec::new();
@@ -166,7 +166,7 @@ pub(super) fn compute_sample_timestamps(span_start: f64, span_end: f64) -> Vec<f
     let eps = (span_dur * 0.05).min(0.05);
     let max_t = (span_end - eps).max(span_start);
     let raw_times = [
-        (span_start + (span_dur * 0.2).min(0.4)).clamp(span_start, max_t),
+        (span_start + (span_dur * 0.2).min(first_offset_cap)).clamp(span_start, max_t),
         (span_start + span_dur * 0.5).clamp(span_start, max_t),
         (span_start + span_dur * 0.85).clamp(span_start, max_t),
     ];
@@ -180,6 +180,10 @@ pub(super) fn compute_sample_timestamps(span_start: f64, span_end: f64) -> Vec<f
         sample_times.push(span_start);
     }
     sample_times
+}
+
+pub(super) fn compute_sample_timestamps(span_start: f64, span_end: f64) -> Vec<f64> {
+    compute_span_timestamps(span_start, span_end, 0.4)
 }
 
 fn settled_scene_offset(dur: f64) -> f64 {
@@ -190,30 +194,6 @@ fn settled_scene_offset(dur: f64) -> f64 {
     } else {
         dur * 0.60
     }
-}
-
-fn compute_footage_anchor_timestamps(span_start: f64, span_end: f64) -> Vec<f64> {
-    let span_dur = span_end - span_start;
-    if !span_start.is_finite() || !span_end.is_finite() || span_dur <= 0.05 {
-        return Vec::new();
-    }
-    let eps = (span_dur * 0.05).min(0.05);
-    let max_t = (span_end - eps).max(span_start);
-    let raw_times = [
-        (span_start + (span_dur * 0.2).min(0.5)).clamp(span_start, max_t),
-        (span_start + span_dur * 0.5).clamp(span_start, max_t),
-        (span_start + span_dur * 0.85).clamp(span_start, max_t),
-    ];
-    let mut sample_times: Vec<f64> = Vec::with_capacity(3);
-    for t in raw_times {
-        if sample_times.last().is_none_or(|prev| t > *prev + 0.02) {
-            sample_times.push(t);
-        }
-    }
-    if sample_times.is_empty() {
-        sample_times.push(span_start);
-    }
-    sample_times
 }
 
 fn evenly_sample_indices(len: usize, max_count: usize) -> Vec<usize> {
@@ -349,7 +329,7 @@ pub(super) fn compute_project_sample_timestamps(
         }
     }
 
-    for anchor in compute_footage_anchor_timestamps(span_start, span_end) {
+    for anchor in compute_span_timestamps(span_start, span_end, 0.5) {
         if merged.len() >= MAX_VISION_FRAMES {
             break;
         }
