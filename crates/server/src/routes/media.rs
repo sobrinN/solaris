@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use axum::Json;
 use axum::body::Body;
@@ -22,7 +23,8 @@ use solaris_media_engine::{generate_proxy_with_encoders, probe_and_analyze_fast}
 
 use crate::state::{
     AppState, DEFAULT_BATCH_RESOLVE_CONCURRENCY, DEFAULT_BATCH_SYNC_CONCURRENCY,
-    ProjectPersistMode, map_core_error, map_storage_error, validate_safe_id,
+    ProjectCanonicalPathsEntry, ProjectPersistMode, map_core_error, map_storage_error,
+    validate_safe_id,
 };
 
 pub(crate) const MAX_JSON_IMPORT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap for non-multipart JSON body
@@ -420,63 +422,171 @@ pub(crate) async fn remove_unreferenced_media_files(
     project_id: &str,
     asset: &MediaAsset,
 ) {
-    let project_uploads_dir = state.inner.workspace_dir.join("uploads").join(project_id);
-    if let Ok(canon_project_uploads) = tokio::fs::canonicalize(&project_uploads_dir).await {
-        let candidate_opt = if !asset.path.starts_with("s3://") {
-            tokio::fs::canonicalize(&asset.path).await.ok()
-        } else {
-            let expected_local = project_uploads_dir.join(format!("{}_{}", asset.id, asset.name));
-            tokio::fs::canonicalize(&expected_local).await.ok()
-        };
-        if let Some(canon_file) = candidate_opt
-            && canon_file.starts_with(&canon_project_uploads)
-            && !is_canonical_path_referenced_by_any_project(state, &canon_file).await
-        {
-            let _ = tokio::fs::remove_file(canon_file).await;
-        }
+    let workspace_dir = state.inner.workspace_dir.clone();
+    let project_id_owned = project_id.to_string();
+    let asset_id = asset.id.clone();
+    let asset_name = asset.name.clone();
+    let asset_path = asset.path.clone();
+
+    let Ok((upload_target, proxy_target, target_calls)) =
+        tokio::task::spawn_blocking(move || {
+            let mut calls = 0u64;
+
+            let project_uploads_dir = workspace_dir.join("uploads").join(&project_id_owned);
+            calls += 1;
+            let upload_target = std::fs::canonicalize(&project_uploads_dir).ok().and_then(
+                |canon_project_uploads| {
+                    let candidate_path = if !asset_path.starts_with("s3://") {
+                        PathBuf::from(&asset_path)
+                    } else {
+                        project_uploads_dir.join(format!("{asset_id}_{asset_name}"))
+                    };
+                    calls += 1;
+                    std::fs::canonicalize(&candidate_path)
+                        .ok()
+                        .filter(|canon_file| canon_file.starts_with(&canon_project_uploads))
+                },
+            );
+
+            let project_proxies_dir = workspace_dir.join("proxies").join(&project_id_owned);
+            calls += 1;
+            let proxy_target = std::fs::canonicalize(&project_proxies_dir).ok().and_then(
+                |canon_project_proxies| {
+                    let proxy_file = project_proxies_dir.join(format!("{asset_id}.mp4"));
+                    calls += 1;
+                    std::fs::canonicalize(&proxy_file)
+                        .ok()
+                        .filter(|canon_proxy| canon_proxy.starts_with(&canon_project_proxies))
+                },
+            );
+
+            (upload_target, proxy_target, calls)
+        })
+        .await
+    else {
+        return;
+    };
+
+    state
+        .inner
+        .media_canonicalize_calls
+        .fetch_add(target_calls, Ordering::Relaxed);
+
+    if upload_target.is_none() && proxy_target.is_none() {
+        return;
     }
 
-    let project_proxies_dir = state.inner.workspace_dir.join("proxies").join(project_id);
-    let proxy_file = project_proxies_dir.join(format!("{}.mp4", asset.id));
-    if let Ok(canon_project_proxies) = tokio::fs::canonicalize(&project_proxies_dir).await
-        && let Ok(canon_proxy) = tokio::fs::canonicalize(&proxy_file).await
-        && canon_proxy.starts_with(&canon_project_proxies)
-        && !is_canonical_path_referenced_by_any_project(state, &canon_proxy).await
-    {
-        let _ = tokio::fs::remove_file(canon_proxy).await;
-    }
-}
+    let (upload_referenced, proxy_referenced) = loop {
+        let dirty_projects = {
+            let projects_guard = state.inner.projects.read().await;
+            let mut cache_guard = state.inner.media_canonical_path_cache.write().await;
+            cache_guard.retain(|pid, _| projects_guard.contains_key(pid));
 
-async fn is_canonical_path_referenced_by_any_project(
-    state: &AppState,
-    canon_target: &Path,
-) -> bool {
-    let candidate_paths: Vec<String> = {
-        let guard = state.inner.projects.read().await;
-        let mut paths = Vec::new();
-        for engine in guard.values() {
-            for m in &engine.project().media_pool {
-                if !m.path.is_empty() && !m.path.starts_with("s3://") {
-                    paths.push(m.path.clone());
+            let mut dirty = Vec::new();
+            for (pid, engine) in projects_guard.iter() {
+                let proj = engine.project();
+                let revision = proj.revision;
+                let project_ptr = proj as *const Project as usize;
+                let is_fresh = cache_guard
+                    .get(pid)
+                    .is_some_and(|e| e.revision == revision && e.project_ptr == project_ptr);
+                if !is_fresh {
+                    let mut raw_paths = Vec::new();
+                    for m in &proj.media_pool {
+                        if !m.path.is_empty() && !m.path.starts_with("s3://") {
+                            raw_paths.push(m.path.clone());
+                        }
+                        if let Some(proxy) = &m.intelligence.proxy_path
+                            && !proxy.is_empty()
+                            && !proxy.starts_with("s3://")
+                        {
+                            raw_paths.push(proxy.clone());
+                        }
+                    }
+                    dirty.push((pid.clone(), revision, project_ptr, raw_paths));
                 }
-                if let Some(proxy) = &m.intelligence.proxy_path
-                    && !proxy.is_empty()
-                    && !proxy.starts_with("s3://")
-                {
-                    paths.push(proxy.clone());
+            }
+
+            if dirty.is_empty() {
+                let mut upload_ref = false;
+                let mut proxy_ref = false;
+                for entry in cache_guard.values() {
+                    if !upload_ref
+                        && let Some(ref target) = upload_target
+                        && entry.canonical_paths.contains(target)
+                    {
+                        upload_ref = true;
+                    }
+                    if !proxy_ref
+                        && let Some(ref target) = proxy_target
+                        && entry.canonical_paths.contains(target)
+                    {
+                        proxy_ref = true;
+                    }
+                    if (upload_target.is_none() || upload_ref)
+                        && (proxy_target.is_none() || proxy_ref)
+                    {
+                        break;
+                    }
+                }
+                break (upload_ref, proxy_ref);
+            }
+
+            dirty
+        };
+
+        let Ok((entries, index_calls)) = tokio::task::spawn_blocking(move || {
+            let mut calls = 0u64;
+            let mut entries = Vec::with_capacity(dirty_projects.len());
+            for (pid, revision, project_ptr, raw_paths) in dirty_projects {
+                let mut canonical_paths = HashSet::new();
+                for p in raw_paths {
+                    calls += 1;
+                    if let Ok(canon) = std::fs::canonicalize(&p) {
+                        canonical_paths.insert(canon);
+                    }
+                }
+                entries.push((
+                    pid,
+                    ProjectCanonicalPathsEntry {
+                        revision,
+                        project_ptr,
+                        canonical_paths,
+                    },
+                ));
+            }
+            (entries, calls)
+        })
+        .await
+        else {
+            return;
+        };
+
+        state
+            .inner
+            .media_canonicalize_calls
+            .fetch_add(index_calls, Ordering::Relaxed);
+
+        let projects_guard = state.inner.projects.read().await;
+        let mut cache_guard = state.inner.media_canonical_path_cache.write().await;
+        cache_guard.retain(|pid, _| projects_guard.contains_key(pid));
+        for (pid, entry) in entries {
+            if let Some(engine) = projects_guard.get(&pid) {
+                let proj = engine.project();
+                let current_ptr = proj as *const Project as usize;
+                if proj.revision == entry.revision && current_ptr == entry.project_ptr {
+                    cache_guard.insert(pid, entry);
                 }
             }
         }
-        paths
     };
-    for p in candidate_paths {
-        if let Ok(canon) = tokio::fs::canonicalize(&p).await
-            && canon == canon_target
-        {
-            return true;
-        }
+
+    if !upload_referenced && let Some(canon_file) = upload_target {
+        let _ = tokio::fs::remove_file(canon_file).await;
     }
-    false
+    if !proxy_referenced && let Some(canon_proxy) = proxy_target {
+        let _ = tokio::fs::remove_file(canon_proxy).await;
+    }
 }
 
 pub async fn delete_media(
@@ -1201,6 +1311,401 @@ mod tests {
         assert!(
             !file_a.exists(),
             "unreferenced file inside Project A's uploads directory should be unlinked"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remove_unreferenced_media_files_benchmark_20_projects_1000_assets() {
+        let dir = std::env::temp_dir().join(format!("solaris_media_bench_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        const NUM_PROJECTS: usize = 20;
+        const ASSETS_PER_PROJECT: usize = 50;
+        const NUM_DELETIONS: usize = 10;
+
+        let mut target_pid = String::new();
+        let mut deletion_assets = Vec::with_capacity(NUM_DELETIONS);
+
+        {
+            let mut guard = state.inner.projects.write().await;
+            for p_idx in 0..NUM_PROJECTS {
+                let mut project = Project::new_default(
+                    format!("Bench Project {p_idx}"),
+                    AspectPreset::Landscape16x9,
+                );
+                let pid = project.id.clone();
+                if p_idx == 0 {
+                    target_pid = pid.clone();
+                }
+                let uploads_dir = dir.join("uploads").join(&pid);
+                let proxies_dir = dir.join("proxies").join(&pid);
+                std::fs::create_dir_all(&uploads_dir).unwrap();
+                std::fs::create_dir_all(&proxies_dir).unwrap();
+
+                for a_idx in 0..ASSETS_PER_PROJECT {
+                    let media_id = format!("m-{p_idx}-{a_idx}");
+                    let upload_path = uploads_dir.join(format!("{media_id}_clip.mp4"));
+                    let proxy_path = proxies_dir.join(format!("{media_id}.mp4"));
+                    std::fs::write(&upload_path, b"clip").unwrap();
+                    std::fs::write(&proxy_path, b"proxy").unwrap();
+
+                    let asset = MediaAsset {
+                        id: media_id,
+                        name: "clip.mp4".to_string(),
+                        kind: MediaKind::Video,
+                        role_hint: "b_roll".to_string(),
+                        path: upload_path.to_string_lossy().to_string(),
+                        added_at: Utc::now(),
+                        intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
+                            proxy_path: Some(proxy_path.to_string_lossy().to_string()),
+                            ..Default::default()
+                        }),
+                    };
+                    project.media_pool.push(asset);
+                }
+
+                if p_idx == 0 {
+                    for d_idx in 0..NUM_DELETIONS {
+                        let media_id = format!("del-{d_idx}");
+                        let upload_path = uploads_dir.join(format!("{media_id}_clip.mp4"));
+                        let proxy_path = proxies_dir.join(format!("{media_id}.mp4"));
+                        std::fs::write(&upload_path, b"del-clip").unwrap();
+                        std::fs::write(&proxy_path, b"del-proxy").unwrap();
+                        deletion_assets.push(MediaAsset {
+                            id: media_id,
+                            name: "clip.mp4".to_string(),
+                            kind: MediaKind::Video,
+                            role_hint: "a_roll".to_string(),
+                            path: upload_path.to_string_lossy().to_string(),
+                            added_at: Utc::now(),
+                            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
+                                proxy_path: Some(proxy_path.to_string_lossy().to_string()),
+                                ..Default::default()
+                            }),
+                        });
+                    }
+                }
+
+                guard.insert(pid, ProjectEngine::new(project));
+            }
+        }
+
+        // Warmup deletion (deletion 0)
+        let calls_before_warmup = state.media_canonicalize_calls();
+        let t_warmup = std::time::Instant::now();
+        remove_unreferenced_media_files(&state, &target_pid, &deletion_assets[0]).await;
+        let warmup_elapsed = t_warmup.elapsed();
+        let warmup_calls = state.media_canonicalize_calls() - calls_before_warmup;
+
+        // 9 steady-state consecutive deletions (deletions 1..10)
+        let calls_before_steady = state.media_canonicalize_calls();
+        let t_steady = std::time::Instant::now();
+        for asset in &deletion_assets[1..] {
+            remove_unreferenced_media_files(&state, &target_pid, asset).await;
+        }
+        let steady_elapsed = t_steady.elapsed();
+        let steady_calls = state.media_canonicalize_calls() - calls_before_steady;
+
+        let total_calls = warmup_calls + steady_calls;
+        let total_elapsed = warmup_elapsed + steady_elapsed;
+        eprintln!(
+            "[BENCH remove_unreferenced_media_files] 20 projects, 1000 assets, 10 deletions: \
+             total={:.2}ms ({} calls) | warmup={:.2}ms ({} calls) | 9x steady={:.2}ms ({} calls, {:.1} calls/del)",
+            total_elapsed.as_secs_f64() * 1000.0,
+            total_calls,
+            warmup_elapsed.as_secs_f64() * 1000.0,
+            warmup_calls,
+            steady_elapsed.as_secs_f64() * 1000.0,
+            steady_calls,
+            steady_calls as f64 / (NUM_DELETIONS - 1) as f64,
+        );
+
+        for asset in &deletion_assets {
+            assert!(!Path::new(&asset.path).exists());
+            let proxy = dir
+                .join("proxies")
+                .join(&target_pid)
+                .join(format!("{}.mp4", asset.id));
+            assert!(!proxy.exists());
+        }
+
+        // Warmup indexes all 20 projects once (1000 assets * 2 paths = 2000) + 4 target calls.
+        assert_eq!(
+            warmup_calls,
+            (NUM_PROJECTS * ASSETS_PER_PROJECT * 2 + 4) as u64,
+            "warmup should index all 20 projects once plus 4 target canonicalizations"
+        );
+        // Steady-state deletions perform at most 4 target canonicalizations and 0 for unchanged projects.
+        assert_eq!(
+            steady_calls,
+            ((NUM_DELETIONS - 1) * 4) as u64,
+            "steady-state deletions must perform 0 canonicalize calls for unchanged projects"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remove_unreferenced_media_files_only_reindexes_modified_project() {
+        let dir =
+            std::env::temp_dir().join(format!("solaris_media_mod_reindex_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        const NUM_PROJECTS: usize = 20;
+        const ASSETS_PER_PROJECT: usize = 10;
+
+        let mut target_pid = String::new();
+        {
+            let mut guard = state.inner.projects.write().await;
+            for p_idx in 0..NUM_PROJECTS {
+                let mut project = Project::new_default(
+                    format!("Reindex Project {p_idx}"),
+                    AspectPreset::Landscape16x9,
+                );
+                let pid = project.id.clone();
+                if p_idx == 0 {
+                    target_pid = pid.clone();
+                }
+                let uploads_dir = dir.join("uploads").join(&pid);
+                std::fs::create_dir_all(&uploads_dir).unwrap();
+                for a_idx in 0..ASSETS_PER_PROJECT {
+                    let media_id = format!("m-{p_idx}-{a_idx}");
+                    let upload_path = uploads_dir.join(format!("{media_id}_clip.mp4"));
+                    std::fs::write(&upload_path, b"clip").unwrap();
+                    project.media_pool.push(MediaAsset {
+                        id: media_id,
+                        name: "clip.mp4".to_string(),
+                        kind: MediaKind::Video,
+                        role_hint: "b_roll".to_string(),
+                        path: upload_path.to_string_lossy().to_string(),
+                        added_at: Utc::now(),
+                        intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+                    });
+                }
+                guard.insert(pid, ProjectEngine::new(project));
+            }
+        }
+
+        // Remove asset 0 from project 0 via ProjectEngine::apply and clean up (warmup)
+        let removed_0 = {
+            let mut guard = state.inner.projects.write().await;
+            let engine = guard.get_mut(&target_pid).unwrap();
+            let asset = engine.project().media_pool[0].clone();
+            engine
+                .apply(
+                    TimelineCommand::RemoveMedia {
+                        media_id: asset.id.clone(),
+                    },
+                    CommandMeta::default(),
+                )
+                .unwrap();
+            asset
+        };
+        remove_unreferenced_media_files(&state, &target_pid, &removed_0).await;
+        assert!(!Path::new(&removed_0.path).exists());
+
+        // Remove asset 1 from project 0 via ProjectEngine::apply: only project 0 (8 remaining assets)
+        // should be re-indexed; the 19 unchanged projects (190 assets) must incur 0 syscalls.
+        let removed_1 = {
+            let mut guard = state.inner.projects.write().await;
+            let engine = guard.get_mut(&target_pid).unwrap();
+            let asset = engine.project().media_pool[0].clone();
+            engine
+                .apply(
+                    TimelineCommand::RemoveMedia {
+                        media_id: asset.id.clone(),
+                    },
+                    CommandMeta::default(),
+                )
+                .unwrap();
+            asset
+        };
+        let calls_before = state.media_canonicalize_calls();
+        remove_unreferenced_media_files(&state, &target_pid, &removed_1).await;
+        let delta = state.media_canonicalize_calls() - calls_before;
+        assert!(!Path::new(&removed_1.path).exists());
+        // Up to 4 target canonicalizations (3 here because proxies dir does not exist) + 8 remaining in project 0.
+        assert!(
+            delta <= 4 + (ASSETS_PER_PROJECT - 2) as u64,
+            "expected only modified project to be re-indexed (<= 12 calls), got {delta}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_unreferenced_media_files_preserves_symlinked_cross_project_reference() {
+        let dir = std::env::temp_dir().join(format!("solaris_media_symlink_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let proj_a = Project::new_default("Project A", AspectPreset::Landscape16x9);
+        let mut proj_b = Project::new_default("Project B", AspectPreset::Landscape16x9);
+        let pid_a = proj_a.id.clone();
+        let pid_b = proj_b.id.clone();
+
+        let file_a = dir.join("uploads").join(&pid_a).join("media-a_clip.mp4");
+        std::fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+        std::fs::write(&file_a, b"physical-bytes").unwrap();
+
+        let symlink_b = dir.join("uploads").join(&pid_b).join("link_to_a.mp4");
+        std::fs::create_dir_all(symlink_b.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&file_a, &symlink_b).unwrap();
+
+        proj_b.media_pool.push(MediaAsset {
+            id: "media-sym-b".to_string(),
+            name: "link_to_a.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "b_roll".to_string(),
+            path: symlink_b.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+        });
+
+        {
+            let mut guard = state.inner.projects.write().await;
+            guard.insert(pid_a.clone(), ProjectEngine::new(proj_a));
+            guard.insert(pid_b.clone(), ProjectEngine::new(proj_b));
+        }
+
+        let asset_a = MediaAsset {
+            id: "media-a".to_string(),
+            name: "clip.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: file_a.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest::default()),
+        };
+
+        // Must preserve file_a while Project B references it via symlink
+        remove_unreferenced_media_files(&state, &pid_a, &asset_a).await;
+        assert!(
+            file_a.exists(),
+            "file referenced by another project via symlink must not be unlinked"
+        );
+        assert!(
+            state
+                .inner
+                .media_canonical_path_cache
+                .read()
+                .await
+                .contains_key(&pid_b),
+            "cache should contain Project B before removal"
+        );
+
+        // Removing Project B directly from state.inner.projects must prune it from the cache and allow unlink
+        state.inner.projects.write().await.remove(&pid_b);
+        remove_unreferenced_media_files(&state, &pid_a, &asset_a).await;
+        assert!(
+            !state
+                .inner
+                .media_canonical_path_cache
+                .read()
+                .await
+                .contains_key(&pid_b),
+            "removed project must be pruned from canonical path cache"
+        );
+        assert!(
+            !file_a.exists(),
+            "file should be unlinked once symlink-referencing project is removed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remove_unreferenced_media_files_preserves_referenced_proxy_file() {
+        let dir = std::env::temp_dir().join(format!("solaris_media_proxy_ref_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let proj_a = Project::new_default("Project A", AspectPreset::Landscape16x9);
+        let mut proj_b = Project::new_default("Project B", AspectPreset::Landscape16x9);
+        let pid_a = proj_a.id.clone();
+        let pid_b = proj_b.id.clone();
+
+        let media_id = "media-proxy-shared";
+        let upload_a = dir
+            .join("uploads")
+            .join(&pid_a)
+            .join(format!("{media_id}_clip.mp4"));
+        let proxy_a = dir
+            .join("proxies")
+            .join(&pid_a)
+            .join(format!("{media_id}.mp4"));
+        std::fs::create_dir_all(upload_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(proxy_a.parent().unwrap()).unwrap();
+        std::fs::write(&upload_a, b"upload-bytes").unwrap();
+        std::fs::write(&proxy_a, b"proxy-bytes").unwrap();
+
+        // Project B references Project A's proxy_a via intelligence.proxy_path
+        proj_b.media_pool.push(MediaAsset {
+            id: "media-b-proxy-user".to_string(),
+            name: "other.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "b_roll".to_string(),
+            path: String::new(),
+            added_at: Utc::now(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
+                proxy_path: Some(proxy_a.to_string_lossy().to_string()),
+                ..Default::default()
+            }),
+        });
+
+        {
+            let mut guard = state.inner.projects.write().await;
+            guard.insert(pid_a.clone(), ProjectEngine::new(proj_a));
+            guard.insert(pid_b.clone(), ProjectEngine::new(proj_b));
+        }
+
+        let asset_a = MediaAsset {
+            id: media_id.to_string(),
+            name: "clip.mp4".to_string(),
+            kind: MediaKind::Video,
+            role_hint: "a_roll".to_string(),
+            path: upload_a.to_string_lossy().to_string(),
+            added_at: Utc::now(),
+            intelligence: std::sync::Arc::new(MediaIntelligenceManifest {
+                proxy_path: Some(proxy_a.to_string_lossy().to_string()),
+                ..Default::default()
+            }),
+        };
+
+        // Upload is unreferenced (should be unlinked), proxy is referenced by Project B (must survive)
+        remove_unreferenced_media_files(&state, &pid_a, &asset_a).await;
+        assert!(
+            !upload_a.exists(),
+            "unreferenced upload file should be unlinked even when proxy is referenced"
+        );
+        assert!(
+            proxy_a.exists(),
+            "proxy file referenced by another project must be preserved"
+        );
+
+        // Once Project B is removed, proxy_a can be unlinked
+        state.inner.projects.write().await.remove(&pid_b);
+        remove_unreferenced_media_files(&state, &pid_a, &asset_a).await;
+        assert!(
+            !proxy_a.exists(),
+            "proxy file should be unlinked once referencing project is removed"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
