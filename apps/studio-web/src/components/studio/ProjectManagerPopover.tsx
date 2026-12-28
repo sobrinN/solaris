@@ -7,6 +7,7 @@ import {
 import { ChevronDown, FolderKanban } from "lucide-react";
 import type { AspectPreset, Project, ProjectSummary } from "@solaris/engine-client";
 import { usePopoverFocus } from "../../lib/usePopoverFocus";
+import { SolarSuspenseFallback } from "../ui/SolarLiveRegion";
 import { SolarToggleButton } from "../ui/SolarToggleGroup";
 
 const PROJECT_MANAGER_PANEL_ID = "solaris-project-manager-popover";
@@ -103,7 +104,14 @@ export function ProjectManagerPopover({
       </SolarToggleButton>
 
       {open && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <SolarSuspenseFallback
+              variant="sr-only"
+              label="Loading Project Manager"
+            />
+          }
+        >
           <ProjectManagerPopoverPanel
             panelId={PROJECT_MANAGER_PANEL_ID}
             panelRef={panelRef}

@@ -129,7 +129,7 @@ import type {
 } from "./BroadcastScopes";
 import { InspectorPanel } from "./InspectorPanel";
 import { SolarButton } from "../ui/SolarButton";
-import { useLiveAnnouncer } from "../ui/SolarLiveRegion";
+import { SolarSuspenseFallback, useLiveAnnouncer } from "../ui/SolarLiveRegion";
 import { FluidBar, FluidBarGroup } from "../ui/FluidBar";
 import { SolarPane } from "../ui/SolarPane";
 import { SolarSkipLink } from "../ui/SolarSkipLink";
@@ -2392,7 +2392,14 @@ export function StudioWorkspace({
       <SolarSkipLink targetId="studio-main-content" />
 
       {swarmCursorsEnabled && isSwarmActive && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <SolarSuspenseFallback
+              silent={true}
+              label="Swarm cursor overlay"
+            />
+          }
+        >
           <SwarmCursorLayer
             enabled={swarmCursorsEnabled}
             swarmActive={isSwarmActive}
@@ -2404,7 +2411,14 @@ export function StudioWorkspace({
       )}
 
       {shouldMountExportModal && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <SolarSuspenseFallback
+              variant="sr-only"
+              label="Loading Export dialog"
+            />
+          }
+        >
           <ExportModal
             open={exportModalOpen}
             projectId={project.id}
@@ -2423,7 +2437,14 @@ export function StudioWorkspace({
       )}
 
       {logsDrawerOpen && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <SolarSuspenseFallback
+              variant="sr-only"
+              label="Loading Diagnostic Logs drawer"
+            />
+          }
+        >
           <LogsDrawer
             open={logsDrawerOpen}
             logStore={logStore}
@@ -2630,7 +2651,15 @@ export function StudioWorkspace({
               data-cursor-anchor="source.monitor"
               className="m-1.5 flex min-h-0 flex-1 overflow-hidden rounded-lg border border-areia/[0.06] bg-void"
             >
-              <Suspense fallback={null}>
+              <Suspense
+                fallback={
+                  <SolarSuspenseFallback
+                    variant="panel"
+                    label="Loading Source Monitor"
+                    className="rounded-lg border-0 bg-transparent"
+                  />
+                }
+              >
                 <SourceMonitor
                   key={selectedMedia?.id ?? "none"}
                   media={selectedMedia}
@@ -2659,7 +2688,14 @@ export function StudioWorkspace({
         {/* Optional Broadcast Scopes Column (mounted only when visible on xl+) */}
         {scopesVisible && (
           <div className="hidden min-h-0 xl:block">
-            <Suspense fallback={null}>
+            <Suspense
+              fallback={
+                <SolarSuspenseFallback
+                  variant="panel"
+                  label="Loading Broadcast Scopes"
+                />
+              }
+            >
               <BroadcastScopes
                 scopesRef={scopesRef}
                 grade={effectiveStageGrade}

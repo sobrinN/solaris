@@ -3,10 +3,12 @@ import test from "node:test";
 import {
   DEFAULT_DEBOUNCE_MS,
   FILTER_DEBOUNCE_MS,
+  SUSPENSE_ANNOUNCE_DELAY_MS,
   FilterAnnouncementTracker,
   LiveAnnouncerController,
   LiveSinkRegistry,
   formatFilterResultsAnnouncement,
+  resolveSuspenseAnnouncement,
   type DebounceTimerAdapter,
   type LiveAnnouncementEvent,
   type LiveAnnouncementSink,
@@ -564,5 +566,176 @@ test("LiveSinkRegistry.resolveSink supports root scope so closing-dialog announc
   assert.deepEqual(root.commits, [
     { politeness: "polite", message: 'Saved brand playbook "Solaris"' },
   ]);
+});
+
+test("resolveSuspenseAnnouncement configures immediate screen announcements, 150-200ms lazy delays, and silent/blank suppression", () => {
+  assert.ok(
+    SUSPENSE_ANNOUNCE_DELAY_MS >= 150 && SUSPENSE_ANNOUNCE_DELAY_MS <= 200,
+    `Expected SUSPENSE_ANNOUNCE_DELAY_MS to be within 150..200ms, got ${SUSPENSE_ANNOUNCE_DELAY_MS}`,
+  );
+
+  // Screen variant announces immediately
+  assert.deepEqual(
+    resolveSuspenseAnnouncement({
+      variant: "screen",
+      label: "Initializing Solaris Engine...",
+    }),
+    {
+      message: "Initializing Solaris Engine...",
+      delayMs: 0,
+      politeness: "polite",
+    },
+  );
+
+  // Lazy panel and sr-only variants default to SUSPENSE_ANNOUNCE_DELAY_MS
+  assert.deepEqual(
+    resolveSuspenseAnnouncement({
+      variant: "panel",
+      label: "Loading Source Monitor",
+    }),
+    {
+      message: "Loading Source Monitor",
+      delayMs: SUSPENSE_ANNOUNCE_DELAY_MS,
+      politeness: "polite",
+    },
+  );
+  assert.deepEqual(
+    resolveSuspenseAnnouncement({
+      variant: "sr-only",
+      label: "Loading Export dialog",
+    }),
+    {
+      message: "Loading Export dialog",
+      delayMs: SUSPENSE_ANNOUNCE_DELAY_MS,
+      politeness: "polite",
+    },
+  );
+
+  // Silent decorative chunks and blank labels emit zero announcements
+  assert.equal(
+    resolveSuspenseAnnouncement({
+      silent: true,
+      label: "Swarm cursor overlay",
+    }),
+    null,
+  );
+  assert.equal(resolveSuspenseAnnouncement({ variant: "sr-only", label: "   " }), null);
+  assert.equal(resolveSuspenseAnnouncement({ variant: "panel" }), null);
+
+  // Custom delay override clamps negative values to 0
+  assert.deepEqual(
+    resolveSuspenseAnnouncement({
+      variant: "sr-only",
+      label: "Loading AI Settings dialog",
+      delayMs: 160,
+    }),
+    {
+      message: "Loading AI Settings dialog",
+      delayMs: 160,
+      politeness: "polite",
+    },
+  );
+  assert.deepEqual(
+    resolveSuspenseAnnouncement({
+      variant: "panel",
+      label: "Loading Broadcast Scopes",
+      delayMs: -25,
+    }),
+    {
+      message: "Loading Broadcast Scopes",
+      delayMs: 0,
+      politeness: "polite",
+    },
+  );
+});
+
+test("SolarSuspenseFallback timing cancels fast chunks before delay, announces slow chunks politely, and routes through active dialog sinks", () => {
+  const timers = createFakeTimers();
+  const controller = new LiveAnnouncerController(timers.adapter);
+  const registry = new LiveSinkRegistry();
+  const root = createMockSink();
+  const activeDialog = createMockSink();
+
+  const mountFallback = (
+    key: string,
+    input: Parameters<typeof resolveSuspenseAnnouncement>[0],
+  ) => {
+    const plan = resolveSuspenseAnnouncement(input);
+    if (plan) {
+      controller.announceDebounced(
+        key,
+        plan.message,
+        (event) => {
+          registry
+            .resolveSink(root.sink, "active")
+            .commit(event.politeness, event.message);
+        },
+        { politeness: plan.politeness, delayMs: plan.delayMs },
+      );
+    }
+    return () => {
+      controller.cancelDebounced(key);
+    };
+  };
+
+  // 1. Startup screen announces immediately (delayMs = 0)
+  const unmountStartup = mountFallback("suspense:startup", {
+    variant: "screen",
+    label: "Initializing Solaris Engine...",
+  });
+  assert.deepEqual(root.commits, [
+    { politeness: "polite", message: "Initializing Solaris Engine..." },
+  ]);
+  unmountStartup();
+
+  // 2. Fast/cached lazy chunk resolves before SUSPENSE_ANNOUNCE_DELAY_MS -> cancelled with zero speech
+  const unmountFastExport = mountFallback("suspense:export-fast", {
+    variant: "sr-only",
+    label: "Loading Export dialog",
+  });
+  assert.equal(timers.pendingCount(), 1);
+  timers.advance(SUSPENSE_ANNOUNCE_DELAY_MS - 20);
+  unmountFastExport();
+  assert.equal(timers.pendingCount(), 0);
+  timers.advance(500);
+  assert.equal(root.commits.length, 1);
+
+  // 3. Slow lazy chunk exceeds SUSPENSE_ANNOUNCE_DELAY_MS -> announces politely once
+  const unmountSlowScopes = mountFallback("suspense:scopes-slow", {
+    variant: "panel",
+    label: "Loading Broadcast Scopes",
+  });
+  timers.advance(SUSPENSE_ANNOUNCE_DELAY_MS - 1);
+  assert.equal(root.commits.length, 1);
+  timers.advance(1);
+  assert.deepEqual(root.commits, [
+    { politeness: "polite", message: "Initializing Solaris Engine..." },
+    { politeness: "polite", message: "Loading Broadcast Scopes" },
+  ]);
+  unmountSlowScopes();
+
+  // 4. Silent decorative chunk (SwarmCursorLayer) schedules no timer and emits no speech
+  const unmountCursor = mountFallback("suspense:swarm-cursor", {
+    silent: true,
+    label: "Swarm cursor overlay",
+  });
+  assert.equal(timers.pendingCount(), 0);
+  timers.advance(500);
+  assert.equal(root.commits.length, 2);
+  unmountCursor();
+
+  // 5. While a SolarDialog is active in the top layer, delayed loading notices route to DialogLiveRegions
+  registry.register("active-modal", activeDialog.sink);
+  const unmountInModal = mountFallback("suspense:in-modal", {
+    variant: "sr-only",
+    label: "Loading Brand Playbook drawer",
+  });
+  timers.advance(SUSPENSE_ANNOUNCE_DELAY_MS);
+  assert.deepEqual(activeDialog.commits, [
+    { politeness: "polite", message: "Loading Brand Playbook drawer" },
+  ]);
+  assert.equal(root.commits.length, 2);
+  unmountInModal();
+  registry.unregister("active-modal");
 });
 

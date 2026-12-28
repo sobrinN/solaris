@@ -3,6 +3,7 @@ export type LiveAnnouncementTargetScope = "active" | "root";
 
 export const DEFAULT_DEBOUNCE_MS = 150;
 export const FILTER_DEBOUNCE_MS = 300;
+export const SUSPENSE_ANNOUNCE_DELAY_MS = 180;
 
 export interface AnnounceOptions {
   /** Politeness level for the announcement. Defaults to "polite". */
@@ -390,4 +391,53 @@ export class FilterAnnouncementTracker {
       delayMs: queryChanged ? debounceMs : 0,
     };
   }
+}
+
+export type SuspenseFallbackVariant = "screen" | "panel" | "sr-only";
+
+export interface SuspenseAnnouncementInput {
+  /** Concise loading message (e.g. "Loading Export dialog"). */
+  label?: string;
+  /** Presentation variant of the fallback. Defaults to "sr-only". */
+  variant?: SuspenseFallbackVariant;
+  /** Suppresses all screen reader announcements when true (decorative chunks). */
+  silent?: boolean;
+  /** Override announcement delay in ms. Defaults to 0ms for "screen" and 180ms for "panel"/"sr-only". */
+  delayMs?: number;
+}
+
+export interface SuspenseAnnouncementPlan {
+  message: string;
+  delayMs: number;
+  politeness: "polite";
+}
+
+/**
+ * Resolves whether a mounted SolarSuspenseFallback should schedule a polite
+ * live-region announcement and with what trailing delay.
+ *
+ * - `silent: true` or blank labels return `null` (zero speech).
+ * - `variant: "screen"` defaults to `0ms` so startup/workspace screens announce immediately.
+ * - `variant: "panel"` and `"sr-only"` default to `SUSPENSE_ANNOUNCE_DELAY_MS` (180ms)
+ *   so fast/cached lazy chunks that resolve quickly never emit noisy speech.
+ */
+export function resolveSuspenseAnnouncement(
+  input: SuspenseAnnouncementInput,
+): SuspenseAnnouncementPlan | null {
+  if (input.silent) return null;
+  const message = input.label?.trim() ?? "";
+  if (!message) return null;
+
+  const variant = input.variant ?? "sr-only";
+  const defaultDelay = variant === "screen" ? 0 : SUSPENSE_ANNOUNCE_DELAY_MS;
+  const delayMs =
+    input.delayMs !== undefined && Number.isFinite(input.delayMs)
+      ? Math.max(0, input.delayMs)
+      : defaultDelay;
+
+  return {
+    message,
+    delayMs,
+    politeness: "polite",
+  };
 }

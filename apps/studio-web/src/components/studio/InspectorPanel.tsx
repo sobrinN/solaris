@@ -48,7 +48,7 @@ import { CompactTabButton } from "../ui/CompactTabButton";
 import { FluidBar } from "../ui/FluidBar";
 import { ColorWheelControl } from "./ColorWheelControl";
 import { SolarField } from "../ui/SolarField";
-import { SolarLiveRegion } from "../ui/SolarLiveRegion";
+import { SolarLiveRegion, SolarSuspenseFallback } from "../ui/SolarLiveRegion";
 import { SolarNumericInput } from "../ui/SolarNumericInput";
 import { SolarPane, SolarSection } from "../ui/SolarPane";
 import { SolarSelect } from "../ui/SolarSelect";
@@ -937,7 +937,14 @@ export const InspectorPanel = memo(function InspectorPanel({
 
   if (isBatchMode && selectedClips && onApplyBatchCommand) {
     return (
-      <Suspense fallback={null}>
+      <Suspense
+        fallback={
+          <SolarSuspenseFallback
+            variant="panel"
+            label="Loading Batch Inspector"
+          />
+        }
+      >
         <BatchInspector
           selection={selectedClips}
           onApplyBatch={onApplyBatchCommand}

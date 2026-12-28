@@ -29,6 +29,7 @@ import { directorHistoryKey } from "./lib/directorHistory";
 import { PreEditorChat } from "./components/chat/PreEditorChat";
 import { SolarisWordmark } from "./components/SolarisBrand";
 import { SolarField } from "./components/ui/SolarField";
+import { SolarSuspenseFallback } from "./components/ui/SolarLiveRegion";
 import { createEngineClient } from "./lib/engineBridge";
 import {
   createLaunchReadinessCoordinator,
@@ -709,9 +710,10 @@ export function App() {
 
   if (!client) {
     return (
-      <div className="grid h-dvh place-items-center bg-void text-xs text-areia/65">
-        Initializing Solaris Engine...
-      </div>
+      <SolarSuspenseFallback
+        variant="screen"
+        label="Initializing Solaris Engine..."
+      />
     );
   }
 
@@ -989,9 +991,10 @@ export function App() {
       {activeProject ? (
         <Suspense
           fallback={
-            <div className="grid h-dvh place-items-center bg-void text-xs text-areia/65">
-              Loading Solaris Studio...
-            </div>
+            <SolarSuspenseFallback
+              variant="screen"
+              label="Loading Solaris Studio..."
+            />
           }
         >
           <StudioWorkspace
@@ -1060,7 +1063,14 @@ export function App() {
       )}
 
       {brandDrawerOpen && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <SolarSuspenseFallback
+              variant="sr-only"
+              label="Loading Brand Playbook drawer"
+            />
+          }
+        >
           <BrandPlaybookDrawer
             open={brandDrawerOpen}
             client={client}
@@ -1076,7 +1086,14 @@ export function App() {
       )}
 
       {aiSettingsOpen && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <SolarSuspenseFallback
+              variant="sr-only"
+              label="Loading AI Settings dialog"
+            />
+          }
+        >
           <AiSettingsModal
             open={aiSettingsOpen}
             client={client}

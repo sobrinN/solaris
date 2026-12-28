@@ -16,6 +16,7 @@ import {
   FilterAnnouncementTracker,
   LiveAnnouncerController,
   LiveSinkRegistry,
+  resolveSuspenseAnnouncement,
   type AnnounceOptions,
   type DebouncedAnnouncementOptions,
   type FilterResultsMessageOptions,
@@ -23,6 +24,7 @@ import {
   type LiveAnnouncementTargetScope,
   type LivePoliteness,
   type ProgressAnnouncementOptions,
+  type SuspenseFallbackVariant,
 } from "../../lib/liveAnnouncer";
 
 export interface LiveAnnouncerContextValue {
@@ -478,5 +480,91 @@ export function SolarLiveRegion({
     <Component {...ariaProps} {...rest} className={resolvedClassName}>
       {children}
     </Component>
+  );
+}
+
+export type SolarSuspenseFallbackVariant = SuspenseFallbackVariant;
+
+export interface SolarSuspenseFallbackProps {
+  /** Concise loading label announced politely (and shown visually in "screen" and "panel" variants). */
+  label?: string;
+  /** Presentation mode: full viewport ("screen"), inline pane ("panel"), or speech-only ("sr-only"). */
+  variant?: SolarSuspenseFallbackVariant;
+  /** Explicit opt-out for non-essential decorative chunks (e.g. SwarmCursorLayer). Renders null and emits zero announcements. */
+  silent?: boolean;
+  /** Optional announcement delay override in milliseconds. Defaults to 0ms for "screen" and 180ms for "panel"/"sr-only". */
+  delayMs?: number;
+  /** Optional custom className appended to the visual container in "screen" or "panel" variants. */
+  className?: string;
+}
+
+const SUSPENSE_VARIANT_CLASSES: Record<
+  Exclude<SolarSuspenseFallbackVariant, "sr-only">,
+  string
+> = {
+  screen:
+    "pointer-events-none grid h-dvh select-none place-items-center bg-void text-xs text-areia/65",
+  panel:
+    "solaris-panel pointer-events-none flex h-full min-h-0 w-full select-none items-center justify-center rounded-xl px-3 py-4 text-xs text-areia/65",
+};
+
+/**
+ * Shared accessible Suspense and startup loading fallback (WCAG 2.2 SC 4.1.3 / ARIA22).
+ *
+ * - Routes polite announcements through `LiveAnnouncerProvider` (and `DialogLiveRegions`
+ *   when a `SolarDialog` is open in the top layer) via `announceDebounced`, cancelling
+ *   pending timers on unmount via `cancelDebounced` so cached chunks stay quiet.
+ * - Renders visible status text inside `SolarLiveRegion` (`variant="status"`, `role="status"`,
+ *   `aria-atomic="true"`) with `aria-live="off"` so the inline status container exposes
+ *   programmatic status semantics without triggering premature or duplicate speech alongside
+ *   the pre-mounted announcer region.
+ * - Never moves keyboard focus or traps pointer events.
+ */
+export function SolarSuspenseFallback({
+  label,
+  variant = "sr-only",
+  silent = false,
+  delayMs,
+  className = "",
+}: SolarSuspenseFallbackProps) {
+  const fallbackId = useId();
+  const announceKey = `suspense-fallback:${fallbackId}`;
+  const { announceDebounced, cancelDebounced } = useLiveAnnouncer();
+
+  useEffect(() => {
+    const plan = resolveSuspenseAnnouncement({ label, variant, silent, delayMs });
+    if (!plan) {
+      cancelDebounced(announceKey);
+      return;
+    }
+
+    announceDebounced(announceKey, plan.message, {
+      politeness: plan.politeness,
+      delayMs: plan.delayMs,
+    });
+
+    return () => {
+      cancelDebounced(announceKey);
+    };
+  }, [announceKey, label, variant, silent, delayMs, announceDebounced, cancelDebounced]);
+
+  if (silent || variant === "sr-only") {
+    return null;
+  }
+
+  const visibleLabel = label?.trim();
+  if (!visibleLabel) {
+    return null;
+  }
+
+  return (
+    <SolarLiveRegion
+      variant="status"
+      aria-live="off"
+      data-suspense-fallback={variant}
+      className={`${SUSPENSE_VARIANT_CLASSES[variant]}${className ? ` ${className}` : ""}`}
+    >
+      {visibleLabel}
+    </SolarLiveRegion>
   );
 }
