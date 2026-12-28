@@ -982,15 +982,16 @@ export function StudioWorkspace({
   }, [activeFxClip, project.active_grade, draftGrade, activeBrand?.default_lut]);
 
   // Resolve 3D LUT from effectiveStageGrade (supports custom FX clip LUTs + brand default_lut)
+  const hasActiveLut = Boolean(effectiveStageGrade.lut_path ?? activeBrand?.default_lut);
   useEffect(() => {
-    const activeLutPath = effectiveStageGrade.lut_path ?? activeBrand?.default_lut;
-    if (!activeBrand || !activeLutPath) {
+    const brandId = activeBrand?.id;
+    if (!brandId || !hasActiveLut) {
       setBrandLut(null);
       return;
     }
     let cancelled = false;
     void client
-      .getBrandLut(activeBrand.id)
+      .getBrandLut(brandId)
       .then((lut) => {
         if (!cancelled) setBrandLut(lut);
       })
@@ -1000,7 +1001,7 @@ export function StudioWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [client, activeBrand?.id, activeBrand?.default_lut, effectiveStageGrade.lut_path]);
+  }, [client, activeBrand?.id, activeBrand?.default_lut, activeBrand?.updated_at, hasActiveLut]);
 
   // Memoize average integrated LUFS strictly on project.media_pool so playback never rescans media assets
   const avgLufs = useMemo(() => {
