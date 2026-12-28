@@ -544,6 +544,8 @@ pub struct AppStateInner {
     pub brand_revisions: std::sync::Mutex<HashMap<String, u64>>,
     pub brand_disk_flushes: AtomicU64,
     pub asset_persist_lock: Mutex<()>,
+    pub dismissed_starters_writes: AtomicU64,
+    pub last_bulk_asset_persist_lock_hold_ns: AtomicU64,
     pub credentials_persist_lock: Mutex<()>,
     pub export_semaphore: Arc<Semaphore>,
     pub analysis_semaphore: Arc<Semaphore>,
@@ -869,6 +871,8 @@ impl AppState {
                 brand_revisions: std::sync::Mutex::new(HashMap::new()),
                 brand_disk_flushes: AtomicU64::new(0),
                 asset_persist_lock: Mutex::new(()),
+                dismissed_starters_writes: AtomicU64::new(0),
+                last_bulk_asset_persist_lock_hold_ns: AtomicU64::new(0),
                 credentials_persist_lock: Mutex::new(()),
                 export_semaphore: Arc::new(Semaphore::new(max_concurrent_exports)),
                 analysis_semaphore: Arc::new(Semaphore::new(max_concurrent_analysis)),
@@ -2066,6 +2070,22 @@ impl AppState {
         self.inner.workspace_dir.join("assets")
     }
 
+    pub fn dismissed_starters_writes(&self) -> u64 {
+        self.inner.dismissed_starters_writes.load(Ordering::Relaxed)
+    }
+
+    pub fn last_bulk_asset_persist_lock_hold_ns(&self) -> u64 {
+        self.inner
+            .last_bulk_asset_persist_lock_hold_ns
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn record_bulk_asset_persist_lock_hold(&self, elapsed: std::time::Duration) {
+        self.inner
+            .last_bulk_asset_persist_lock_hold_ns
+            .store(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    }
+
     async fn persist_dismissed_starters(&self) -> Result<(), String> {
         let mut ids: Vec<String> = self
             .inner
@@ -2076,7 +2096,11 @@ impl AppState {
             .cloned()
             .collect();
         ids.sort();
-        save_json_atomic_async(ids, self.assets_dir().join(DISMISSED_STARTERS_FILE)).await
+        save_json_atomic_async(ids, self.assets_dir().join(DISMISSED_STARTERS_FILE)).await?;
+        self.inner
+            .dismissed_starters_writes
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Must be called while holding `asset_persist_lock`. Re-saving a dismissed
@@ -2084,6 +2108,28 @@ impl AppState {
     pub async fn undismiss_starter_locked(&self, asset_id: &str) -> Result<(), String> {
         let removed = self.inner.dismissed_starters.write().await.remove(asset_id);
         if removed {
+            self.persist_dismissed_starters().await?;
+        }
+        Ok(())
+    }
+
+    /// Must be called while holding `asset_persist_lock`. Re-saving dismissed
+    /// starters in a batch un-dismisses all matching IDs with at most one disk write.
+    pub async fn undismiss_starters_batch_locked(
+        &self,
+        asset_ids: &[String],
+    ) -> Result<(), String> {
+        let removed_any = {
+            let mut dismissed = self.inner.dismissed_starters.write().await;
+            let mut any = false;
+            for id in asset_ids {
+                if dismissed.remove(id.as_str()) {
+                    any = true;
+                }
+            }
+            any
+        };
+        if removed_any {
             self.persist_dismissed_starters().await?;
         }
         Ok(())
@@ -2157,38 +2203,89 @@ impl AppState {
     pub async fn restore_starter_assets(
         &self,
     ) -> Result<(usize, Vec<SavedCodeAsset>), (StatusCode, String)> {
-        let _persist = self.inner.asset_persist_lock.lock().await;
-        let missing: Vec<SavedCodeAsset> = {
+        let candidate_missing: Vec<SavedCodeAsset> = {
             let guard = self.inner.assets.read().await;
             starter_code_assets()
                 .into_iter()
                 .filter(|s| !guard.contains_key(&s.id))
                 .collect()
         };
-        for starter in &missing {
-            save_json_atomic_async(
-                starter.clone(),
-                self.assets_dir().join(format!("{}.json", starter.id)),
-            )
+
+        let assets_dir = self.assets_dir();
+        let stage_items: Vec<(SavedCodeAsset, PathBuf)> = candidate_missing
+            .iter()
+            .map(|starter| {
+                (
+                    starter.clone(),
+                    assets_dir.join(format!("{}.json", starter.id)),
+                )
+            })
+            .collect();
+        let staged = stage_json_files_batch(stage_items, ASSET_STAGE_MAX_CONCURRENCY)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+        let _persist = self.inner.asset_persist_lock.lock().await;
+        let lock_acquired_at = std::time::Instant::now();
+        let (to_commit_assets, to_commit_files, to_discard_files) = {
+            let guard = self.inner.assets.read().await;
+            let mut commit_assets = Vec::with_capacity(candidate_missing.len());
+            let mut commit_files = Vec::with_capacity(candidate_missing.len());
+            let mut discard_files = Vec::new();
+            for (starter, staged_file) in candidate_missing.into_iter().zip(staged) {
+                if !guard.contains_key(&starter.id) {
+                    commit_assets.push(starter);
+                    commit_files.push(staged_file);
+                } else {
+                    discard_files.push(staged_file);
+                }
+            }
+            (commit_assets, commit_files, discard_files)
+        };
+
+        if !to_commit_files.is_empty() || !to_discard_files.is_empty() {
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                for skipped in to_discard_files {
+                    skipped.discard();
+                }
+                let mut iter = to_commit_files.into_iter();
+                while let Some(file) = iter.next() {
+                    if let Err(err) = file.commit() {
+                        for remaining in iter {
+                            remaining.discard();
+                        }
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("starter commit task error: {e}"),
+                )
+            })?
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         }
+
         self.inner.dismissed_starters.write().await.clear();
         self.persist_dismissed_starters()
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let list = {
             let mut guard = self.inner.assets.write().await;
-            for starter in &missing {
+            for starter in &to_commit_assets {
                 guard.insert(starter.id.clone(), starter.clone());
             }
             let mut list: Vec<SavedCodeAsset> = guard.values().cloned().collect();
             list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
             list
         };
+        self.record_bulk_asset_persist_lock_hold(lock_acquired_at.elapsed());
         drop(_persist);
         self.emit_assets_changed("restored", None);
-        Ok((missing.len(), list))
+        Ok((to_commit_assets.len(), list))
     }
 
     pub fn push_log(&self, mut entry: LogEntry) {
@@ -3211,7 +3308,39 @@ pub fn map_storage_error(err: MediaError) -> (StatusCode, String) {
     (status, msg)
 }
 
-pub fn save_json_atomic<T: serde::Serialize>(value: &T, path: &Path) -> Result<(), String> {
+pub const ASSET_STAGE_MAX_CONCURRENCY: usize = 8;
+
+/// A JSON file that has been serialized, written to a hidden `.tmp` path, and
+/// durably synced via `sync_all`, ready to be atomically renamed into place.
+#[derive(Debug)]
+pub struct StagedJsonFile {
+    pub tmp_path: PathBuf,
+    pub target_path: PathBuf,
+}
+
+impl StagedJsonFile {
+    /// Atomically renames the synced temporary file into its target path.
+    /// Removes the temporary file if the rename fails.
+    pub fn commit(self) -> Result<(), String> {
+        if let Err(err) = fs::rename(&self.tmp_path, &self.target_path) {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+
+    /// Removes the staged temporary file without committing it.
+    pub fn discard(self) {
+        let _ = fs::remove_file(&self.tmp_path);
+    }
+}
+
+/// Serializes `value` as pretty JSON, writes it to a hidden `.tmp` file next to
+/// `path`, and calls `sync_all()` without renaming it into place.
+pub fn stage_json_file<T: serde::Serialize>(
+    value: &T,
+    path: &Path,
+) -> Result<StagedJsonFile, String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -3231,11 +3360,102 @@ pub fn save_json_atomic<T: serde::Serialize>(value: &T, path: &Path) -> Result<(
             return Err(err.to_string());
         }
     }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
+    Ok(StagedJsonFile {
+        tmp_path: tmp,
+        target_path: path.to_path_buf(),
+    })
+}
+
+pub async fn stage_json_file_async<T: serde::Serialize + Send + 'static>(
+    value: T,
+    path: PathBuf,
+) -> Result<StagedJsonFile, String> {
+    tokio::task::spawn_blocking(move || stage_json_file(&value, &path))
+        .await
+        .map_err(|e| format!("disk write task error: {e}"))?
+}
+
+/// Stages a batch of JSON files with bounded blocking concurrency, preserving
+/// input order. If any item fails to stage, all already-staged `.tmp` files are
+/// removed before returning the error.
+pub async fn stage_json_files_batch<T: serde::Serialize + Send + 'static>(
+    items: Vec<(T, PathBuf)>,
+    max_concurrency: usize,
+) -> Result<Vec<StagedJsonFile>, String> {
+    let count = items.len();
+    if count == 0 {
+        return Ok(Vec::new());
     }
-    Ok(())
+
+    let semaphore = Arc::new(Semaphore::new(max_concurrency.max(1)));
+    let failed = Arc::new(AtomicBool::new(false));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (idx, (value, path)) in items.into_iter().enumerate() {
+        let sem = Arc::clone(&semaphore);
+        let failed_flag = Arc::clone(&failed);
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|e| format!("staging semaphore closed: {e}"))?;
+            if failed_flag.load(Ordering::Acquire) {
+                return Err("batch staging aborted after earlier failure".to_string());
+            }
+            match stage_json_file_async(value, path).await {
+                Ok(staged) => Ok((idx, staged)),
+                Err(err) => {
+                    failed_flag.store(true, Ordering::Release);
+                    Err(err)
+                }
+            }
+        });
+    }
+
+    let mut ordered: Vec<Option<StagedJsonFile>> = (0..count).map(|_| None).collect();
+    let mut first_err: Option<String> = None;
+
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok((idx, staged))) => {
+                ordered[idx] = Some(staged);
+            }
+            Ok(Err(err)) => {
+                failed.store(true, Ordering::Release);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Err(join_err) => {
+                failed.store(true, Ordering::Release);
+                if first_err.is_none() {
+                    first_err = Some(format!("staging task join error: {join_err}"));
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_err {
+        let to_cleanup: Vec<StagedJsonFile> = ordered.into_iter().flatten().collect();
+        if !to_cleanup.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for file in to_cleanup {
+                    file.discard();
+                }
+            })
+            .await;
+        }
+        return Err(err);
+    }
+
+    Ok(ordered
+        .into_iter()
+        .map(|slot| slot.expect("every staged item must be populated on success"))
+        .collect())
+}
+
+pub fn save_json_atomic<T: serde::Serialize>(value: &T, path: &Path) -> Result<(), String> {
+    stage_json_file(value, path)?.commit()
 }
 
 pub async fn save_json_atomic_async<T: serde::Serialize + Send + 'static>(
@@ -3633,6 +3853,179 @@ mod tests {
                 .await
                 .contains("stat-card-solar")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_json_files_batch_preserves_order_and_cleans_up_tmp_files_on_failure() {
+        #[derive(Clone)]
+        struct MaybeFailPayload {
+            id: usize,
+            should_fail: bool,
+        }
+
+        impl serde::Serialize for MaybeFailPayload {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                if self.should_fail {
+                    return Err(serde::ser::Error::custom("injected serialize failure"));
+                }
+                #[derive(serde::Serialize)]
+                struct Inner {
+                    id: usize,
+                }
+                Inner { id: self.id }.serialize(serializer)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("solaris_stage_batch_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let count_tmp_files = |path: &Path| -> usize {
+            fs::read_dir(path)
+                .expect("read dir")
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|name| name.ends_with(".tmp"))
+                })
+                .count()
+        };
+
+        // 1. Success path: order preserved, tmp files created, commit moves into place.
+        let ok_items: Vec<(MaybeFailPayload, PathBuf)> = (0..12)
+            .map(|id| {
+                (
+                    MaybeFailPayload {
+                        id,
+                        should_fail: false,
+                    },
+                    dir.join(format!("item-{id:02}.json")),
+                )
+            })
+            .collect();
+        let staged = stage_json_files_batch(ok_items, ASSET_STAGE_MAX_CONCURRENCY)
+            .await
+            .expect("stage ok batch");
+        assert_eq!(staged.len(), 12);
+        assert_eq!(count_tmp_files(&dir), 12);
+        for (idx, file) in staged.iter().enumerate() {
+            assert_eq!(file.target_path, dir.join(format!("item-{idx:02}.json")));
+            assert!(!file.target_path.exists());
+        }
+        for file in staged {
+            file.commit().expect("commit staged file");
+        }
+        assert_eq!(count_tmp_files(&dir), 0);
+        for idx in 0..12 {
+            assert!(dir.join(format!("item-{idx:02}.json")).exists());
+        }
+
+        // 2. Injected serialize failure cleans up all staged .tmp files.
+        let fail_ser_dir = dir.join("fail_ser");
+        fs::create_dir_all(&fail_ser_dir).expect("create fail_ser dir");
+        let ser_items: Vec<(MaybeFailPayload, PathBuf)> = (0..16)
+            .map(|id| {
+                (
+                    MaybeFailPayload {
+                        id,
+                        should_fail: id == 10,
+                    },
+                    fail_ser_dir.join(format!("item-{id:02}.json")),
+                )
+            })
+            .collect();
+        let err = stage_json_files_batch(ser_items, ASSET_STAGE_MAX_CONCURRENCY)
+            .await
+            .expect_err("injected serialize failure must fail batch");
+        assert!(err.contains("injected serialize failure"));
+        assert_eq!(
+            count_tmp_files(&fail_ser_dir),
+            0,
+            "all staged .tmp files must be cleaned up on serialize failure"
+        );
+
+        // 3. Filesystem failure (parent is a regular file) cleans up all staged .tmp files.
+        let fail_fs_dir = dir.join("fail_fs");
+        fs::create_dir_all(&fail_fs_dir).expect("create fail_fs dir");
+        let blocker_file = fail_fs_dir.join("not_a_dir");
+        fs::write(&blocker_file, b"blocker").expect("write blocker file");
+        let mut fs_items: Vec<(MaybeFailPayload, PathBuf)> = (0..10)
+            .map(|id| {
+                (
+                    MaybeFailPayload {
+                        id,
+                        should_fail: false,
+                    },
+                    fail_fs_dir.join(format!("ok-{id:02}.json")),
+                )
+            })
+            .collect();
+        fs_items.push((
+            MaybeFailPayload {
+                id: 99,
+                should_fail: false,
+            },
+            blocker_file.join("impossible.json"),
+        ));
+        stage_json_files_batch(fs_items, ASSET_STAGE_MAX_CONCURRENCY)
+            .await
+            .expect_err("filesystem failure must fail batch");
+        assert_eq!(
+            count_tmp_files(&fail_fs_dir),
+            0,
+            "all staged .tmp files must be cleaned up on filesystem failure"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn undismiss_starters_batch_locked_writes_at_most_once() {
+        let dir = std::env::temp_dir().join(format!("solaris_batch_undismiss_{}", Uuid::new_v4()));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+
+        let starters: Vec<String> = starter_code_assets()
+            .into_iter()
+            .take(3)
+            .map(|s| s.id)
+            .collect();
+        for id in &starters {
+            state.delete_asset(id).await.expect("delete starter");
+        }
+
+        // Batch with no matching dismissed IDs must perform 0 writes.
+        let writes_before_noop = state.dismissed_starters_writes();
+        {
+            let _lock = state.inner.asset_persist_lock.lock().await;
+            state
+                .undismiss_starters_batch_locked(&["custom-non-starter".to_string()])
+                .await
+                .expect("noop batch undismiss");
+        }
+        assert_eq!(state.dismissed_starters_writes(), writes_before_noop);
+
+        // Batch with 3 dismissed IDs + 1 custom ID must perform exactly 1 write.
+        let writes_before_batch = state.dismissed_starters_writes();
+        let mut batch = starters.clone();
+        batch.push("custom-non-starter".to_string());
+        {
+            let _lock = state.inner.asset_persist_lock.lock().await;
+            state
+                .undismiss_starters_batch_locked(&batch)
+                .await
+                .expect("batch undismiss");
+        }
+        assert_eq!(state.dismissed_starters_writes(), writes_before_batch + 1);
+        assert!(state.inner.dismissed_starters.read().await.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
