@@ -989,6 +989,8 @@ pub fn generate_proxy_with_encoders(
     }
 }
 
+const LLM_VIDEO_PROXY_VF: &str = "fps=4,scale=-2:'trunc(min(480,ih)/2)*2'";
+
 /// Generate a compact 480p low-FPS proxy MP4 suitable for native multimodal LLM video/audio inspection.
 pub fn generate_llm_video_proxy(
     toolchain: &MediaToolchain,
@@ -1020,7 +1022,7 @@ pub fn generate_llm_video_proxy(
             "-t",
             &format!("{capped_dur:.2}"),
             "-vf",
-            "scale=-2:'trunc(min(480,ih)/2)*2',fps=4",
+            LLM_VIDEO_PROXY_VF,
             "-pix_fmt",
             "yuv420p",
             "-c:v",
@@ -1644,6 +1646,123 @@ mod tests {
             "expected silence after 1800s to be detected by null branch, got {:?}",
             res.silences
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llm_video_proxy_vf_decimates_fps_before_scaling() {
+        let fps_idx = LLM_VIDEO_PROXY_VF
+            .find("fps=4")
+            .expect("LLM_VIDEO_PROXY_VF should contain fps=4");
+        let scale_idx = LLM_VIDEO_PROXY_VF
+            .find("scale=")
+            .expect("LLM_VIDEO_PROXY_VF should contain scale=");
+        assert!(
+            fps_idx < scale_idx,
+            "expected fps=4 before scale= in LLM_VIDEO_PROXY_VF, got: {LLM_VIDEO_PROXY_VF}"
+        );
+    }
+
+    #[test]
+    fn generate_llm_video_proxy_outputs_4fps_480p_capped_even_mp4() {
+        let toolchain = MediaToolchain::from_env();
+        let (Some(ffmpeg), Some(ffprobe)) = (&toolchain.ffmpeg_path, &toolchain.ffprobe_path)
+        else {
+            return;
+        };
+
+        let dir = make_temp_test_dir("llm_video_proxy");
+        let input = dir.join("input_720p30.mp4");
+        let output = dir.join("proxy.mp4");
+
+        let gen_out = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x720:rate=30:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ac",
+                "2",
+                "-b:a",
+                "96k",
+            ])
+            .arg(&input)
+            .output()
+            .expect("spawn ffmpeg to generate 720p30 fixture");
+        assert!(
+            gen_out.status.success(),
+            "failed generating fixture: {}",
+            String::from_utf8_lossy(&gen_out.stderr)
+        );
+
+        let proxy_path = generate_llm_video_proxy(&toolchain, &input, &output, 45.0)
+            .expect("generate_llm_video_proxy should succeed");
+        assert_eq!(proxy_path, output);
+
+        let bytes = std::fs::read(&proxy_path).expect("read proxy output");
+        assert!(!bytes.is_empty(), "expected non-empty proxy MP4 bytes");
+
+        let probe_out = Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,pix_fmt,channels,sample_rate",
+                "-of",
+                "json",
+            ])
+            .arg(&proxy_path)
+            .output()
+            .expect("spawn ffprobe on proxy output");
+        assert!(
+            probe_out.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&probe_out.stderr)
+        );
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&probe_out.stdout).expect("parse ffprobe json");
+        let streams = parsed["streams"].as_array().expect("streams array");
+
+        let video = streams
+            .iter()
+            .find(|s| s["codec_type"] == "video")
+            .expect("video stream");
+        let width = video["width"].as_u64().expect("video width");
+        let height = video["height"].as_u64().expect("video height");
+        assert!(width > 0 && width.is_multiple_of(2), "even width: {width}");
+        assert!(
+            height > 0 && height <= 480 && height.is_multiple_of(2),
+            "even 480p-capped height: {height}"
+        );
+        assert_eq!(video["r_frame_rate"].as_str(), Some("4/1"));
+        assert_eq!(video["avg_frame_rate"].as_str(), Some("4/1"));
+        assert_eq!(video["pix_fmt"].as_str(), Some("yuv420p"));
+
+        let audio = streams
+            .iter()
+            .find(|s| s["codec_type"] == "audio")
+            .expect("audio stream");
+        assert_eq!(audio["codec_name"].as_str(), Some("aac"));
+        assert_eq!(audio["channels"].as_u64(), Some(1));
+        assert_eq!(audio["sample_rate"].as_str(), Some("16000"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
