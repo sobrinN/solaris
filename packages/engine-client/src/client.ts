@@ -1,5 +1,4 @@
 import type {
-  AgentRole,
   AgentStatusResponse,
   AspectPreset,
   BrandPlaybook,
@@ -244,33 +243,6 @@ export class SolarisEngineClient {
     });
   }
 
-  acquireTrackLock(
-    projectId: string,
-    trackId: string,
-    agentId: string,
-    role: AgentRole,
-  ): Promise<void> {
-    return this.request<void>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/locks/${encodeURIComponent(trackId)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agent_id: agentId, role }),
-      },
-    );
-  }
-
-  releaseTrackLock(
-    projectId: string,
-    trackId: string,
-    agentId: string,
-  ): Promise<void> {
-    return this.request<void>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/locks/${encodeURIComponent(trackId)}?agent_id=${encodeURIComponent(agentId)}`,
-      { method: "DELETE" },
-    );
-  }
-
   getProject(projectId: string): Promise<Project> {
     return this.request<Project>(`/api/v1/projects/${encodeURIComponent(projectId)}`);
   }
@@ -331,20 +303,6 @@ export class SolarisEngineClient {
       {
         method: "POST",
         body: form,
-      },
-    );
-  }
-
-  importMediaPaths(
-    projectId: string,
-    paths: Array<{ path: string; role_hint?: string }>,
-  ): Promise<MediaAsset[]> {
-    return this.request<MediaAsset[]>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/media/import`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paths }),
       },
     );
   }
