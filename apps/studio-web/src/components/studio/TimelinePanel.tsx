@@ -305,7 +305,6 @@ interface TimelineClipItemProps {
   previewStartSec?: number;
   previewDurSec?: number;
   previewSourceInSec?: number;
-  baseWaveformPeaks?: readonly number[];
   rawWaveformPeaks?: readonly number[];
   mediaDurationSec: number;
   maxMediaDurationSec: number | null;
@@ -338,7 +337,6 @@ const TimelineClipItem = memo(function TimelineClipItem({
   previewStartSec,
   previewDurSec,
   previewSourceInSec,
-  baseWaveformPeaks,
   rawWaveformPeaks,
   mediaDurationSec,
   maxMediaDurationSec,
@@ -357,28 +355,16 @@ const TimelineClipItem = memo(function TimelineClipItem({
   const widthPct = Math.max(1.8, (effectiveDur / timelineSpan) * 100);
 
   const slicedPeaks = useMemo(() => {
-    if (
-      rawWaveformPeaks &&
-      rawWaveformPeaks.length > 0 &&
-      (effectiveSourceIn !== clip.source_in_sec || effectiveDur !== clip.duration_sec)
-    ) {
-      return sliceWaveformPeaks(
-        rawWaveformPeaks,
-        mediaDurationSec,
-        effectiveSourceIn,
-        effectiveDur,
-      );
+    if (!rawWaveformPeaks || rawWaveformPeaks.length === 0) {
+      return EMPTY_PEAKS;
     }
-    return baseWaveformPeaks ?? EMPTY_PEAKS;
-  }, [
-    baseWaveformPeaks,
-    rawWaveformPeaks,
-    mediaDurationSec,
-    clip.source_in_sec,
-    clip.duration_sec,
-    effectiveSourceIn,
-    effectiveDur,
-  ]);
+    return sliceWaveformPeaks(
+      rawWaveformPeaks,
+      mediaDurationSec,
+      effectiveSourceIn,
+      effectiveDur,
+    );
+  }, [rawWaveformPeaks, mediaDurationSec, effectiveSourceIn, effectiveDur]);
   const showWave = slicedPeaks.length > 0;
 
   return (
@@ -607,30 +593,6 @@ export const TimelinePanel = memo(function TimelinePanel({
     () => new Map(mediaPool.map((asset) => [asset.id, asset])),
     [mediaPool],
   );
-  const waveformPeaksByClipId = useMemo(() => {
-    const map = new Map<string, number[]>();
-    for (const track of tracks) {
-      if (track.kind !== "a_roll" && track.kind !== "voice" && track.kind !== "music") {
-        continue;
-      }
-      for (const clip of track.clips) {
-        if (clip.payload.kind !== "media") continue;
-        const asset = mediaById.get(clip.payload.media_id);
-        const rawPeaks = asset?.intelligence.waveform_peaks ?? [];
-        if (rawPeaks.length === 0) continue;
-        map.set(
-          clip.id,
-          sliceWaveformPeaks(
-            rawPeaks,
-            asset?.intelligence.duration_sec ?? 0,
-            clip.source_in_sec,
-            clip.duration_sec,
-          ),
-        );
-      }
-    }
-    return map;
-  }, [tracks, mediaById]);
 
   const playheadSliderRef = useRef<HTMLDivElement | null>(null);
   const rulerPlayheadRef = useRef<HTMLDivElement | null>(null);
@@ -1782,7 +1744,6 @@ export const TimelinePanel = memo(function TimelinePanel({
                             previewStartSec={previewStartSec}
                             previewDurSec={previewDurSec}
                             previewSourceInSec={previewSourceInSec}
-                            baseWaveformPeaks={waveformPeaksByClipId.get(clip.id)}
                             rawWaveformPeaks={rawWaveformPeaks}
                             mediaDurationSec={mediaAsset?.intelligence.duration_sec ?? 0}
                             maxMediaDurationSec={maxMediaDurationSec}
