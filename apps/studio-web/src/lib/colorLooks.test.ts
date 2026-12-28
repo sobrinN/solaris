@@ -105,6 +105,10 @@ describe("colorLooks", () => {
     assert.equal(normalizeLookPresetId("natural"), null);
     assert.equal(normalizeLookPresetId(null), null);
     assert.equal(normalizeLookPresetId("unknown-look"), null);
+    assert.equal(normalizeLookPresetId("toString"), null);
+    assert.equal(normalizeLookPresetId("constructor"), null);
+    assert.equal(normalizeLookPresetId("__proto__"), null);
+    assert.equal(normalizeLookPresetId("hasOwnProperty"), null);
   });
 
   it("applies preset without double-applying deltas while preserving lut_path and lut_intensity", () => {

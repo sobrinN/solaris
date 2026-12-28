@@ -413,6 +413,33 @@ test("interpolateProps and safeDuration match Rust export parity for missing/nul
     "<div>Solaris|||{{a: 1}}</div>",
   );
 
+  // Inherited prototype keys and primitive/null intermediate paths must not leak or throw
+  assert.equal(
+    interpolateProps(
+      "<div>{{toString}}|{{constructor}}|{{meta.toString}}|{{meta.constructor}}|{{empty.nested}}|{{prim.nested}}</div>",
+      {
+        meta: { author: "@solaris" },
+        empty: null,
+        prim: 42,
+      },
+    ),
+    "<div>|||||</div>",
+  );
+
+  // Null-prototype objects (both top-level and nested) must resolve own keys without throwing
+  const nullProtoNested = Object.create(null);
+  nullProtoNested.author = "@solaris";
+  const nullProtoProps = Object.create(null);
+  nullProtoProps.headline = "NullProto";
+  nullProtoProps.meta = nullProtoNested;
+  assert.equal(
+    interpolateProps(
+      "<div>{{headline}}|{{meta.author}}|{{toString}}|{{meta.toString}}</div>",
+      nullProtoProps,
+    ),
+    "<div>NullProto|@solaris||</div>",
+  );
+
   const brandTokens = {
     bg: "#080404",
     surface: "#1A0E0E",

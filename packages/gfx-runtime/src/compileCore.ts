@@ -16,13 +16,13 @@ export function escapeHtml(value: string): string {
 }
 
 function resolvePropValue(props: Record<string, unknown>, key: string): unknown {
-  if (Object.prototype.hasOwnProperty.call(props, key)) {
+  if (Object.hasOwn(props, key)) {
     return props[key];
   }
   if (!key.includes(".")) return undefined;
   let cur: unknown = props;
   for (const part of key.split(".")) {
-    if (cur && typeof cur === "object" && Object.prototype.hasOwnProperty.call(cur, part)) {
+    if (cur && typeof cur === "object" && Object.hasOwn(cur, part)) {
       cur = (cur as Record<string, unknown>)[part];
     } else {
       return undefined;
