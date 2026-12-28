@@ -1573,6 +1573,370 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_asset_pack_batches_dismissed_writes_cleans_tmp_and_persists_across_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_import_pack_batch_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let app = build_router(state.clone());
+
+        let count_tmp_files = |assets_dir: &std::path::Path| -> usize {
+            std::fs::read_dir(assets_dir)
+                .expect("read assets dir")
+                .flatten()
+                .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".tmp")))
+                .count()
+        };
+
+        // Dismiss all 30 built-in starters.
+        let starters = solaris_core_ir::starter_code_assets();
+        assert_eq!(starters.len(), 30);
+        for starter in &starters {
+            state
+                .delete_asset(&starter.id)
+                .await
+                .expect("delete starter");
+        }
+        assert_eq!(state.inner.dismissed_starters.read().await.len(), 30);
+
+        // Build a 50-asset pack: 30 dismissed starters + 20 custom assets.
+        let mut pack_assets = starters.clone();
+        for i in 0..20 {
+            pack_assets.push(solaris_core_ir::SavedCodeAsset {
+                id: format!("pack-custom-{i:02}"),
+                name: format!("Pack Custom {i:02}"),
+                category: "cards".to_string(),
+                tags: vec!["pack".to_string()],
+                props_schema: serde_json::json!({}),
+                default_props: serde_json::json!({}),
+                html_source:
+                    "<!doctype html><html><body><div>Custom Pack Asset</div></body></html>"
+                        .to_string(),
+                default_duration_sec: 3.0,
+                created_at: Utc::now(),
+            });
+        }
+        assert_eq!(pack_assets.len(), 50);
+        let manifest = solaris_core_ir::build_asset_pack_manifest(
+            "batch-50-pack",
+            "Batch 50 Pack",
+            pack_assets,
+        );
+
+        let mut events_rx = state.inner.events_tx.subscribe();
+        let writes_before = state.dismissed_starters_writes();
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/assets/import")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&manifest).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["imported_count"], 50);
+        assert_eq!(json["assets"].as_array().unwrap().len(), 50);
+
+        // .dismissed_starters.json must be written at most once (exactly once here).
+        assert_eq!(state.dismissed_starters_writes() - writes_before, 1);
+        assert!(state.inner.dismissed_starters.read().await.is_empty());
+
+        // Zero .tmp files left behind; all 50 JSON files exist on disk.
+        let assets_dir = dir.join("assets");
+        assert_eq!(count_tmp_files(&assets_dir), 0);
+        for starter in &starters {
+            assert!(assets_dir.join(format!("{}.json", starter.id)).exists());
+        }
+        for i in 0..20 {
+            assert!(assets_dir.join(format!("pack-custom-{i:02}.json")).exists());
+        }
+
+        // AssetsChanged("imported", None) event emitted.
+        let ev = events_rx.recv().await.expect("imported event");
+        let decoded = ev.decode_envelope().expect("decode event");
+        assert!(matches!(
+            decoded.payload,
+            solaris_core_ir::EngineEvent::AssetsChanged { ref action, asset_id: None }
+            if action == "imported"
+        ));
+
+        // Importing a pack with no dismissed starters must perform 0 writes to .dismissed_starters.json.
+        let writes_before_custom = state.dismissed_starters_writes();
+        let custom_only = solaris_core_ir::build_asset_pack_manifest(
+            "custom-only-pack",
+            "Custom Only Pack",
+            vec![solaris_core_ir::SavedCodeAsset {
+                id: "custom-only-1".to_string(),
+                name: "Custom Only 1".to_string(),
+                category: "cards".to_string(),
+                tags: vec![],
+                props_schema: serde_json::json!({}),
+                default_props: serde_json::json!({}),
+                html_source: "<!doctype html><html><body><div>Only</div></body></html>".to_string(),
+                default_duration_sec: 2.0,
+                created_at: Utc::now(),
+            }],
+        );
+        let res_custom = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/assets/import")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&custom_only).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_custom.status(), StatusCode::OK);
+        assert_eq!(state.dismissed_starters_writes(), writes_before_custom);
+        assert_eq!(count_tmp_files(&assets_dir), 0);
+
+        // Injected commit failure (target path is a directory) cleans up all remaining .tmp files.
+        std::fs::create_dir_all(assets_dir.join("dir-collision.json"))
+            .expect("create colliding dir");
+        let failing_pack = solaris_core_ir::build_asset_pack_manifest(
+            "failing-commit-pack",
+            "Failing Commit Pack",
+            vec![
+                solaris_core_ir::SavedCodeAsset {
+                    id: "dir-collision".to_string(),
+                    name: "Dir Collision".to_string(),
+                    category: "cards".to_string(),
+                    tags: vec![],
+                    props_schema: serde_json::json!({}),
+                    default_props: serde_json::json!({}),
+                    html_source: "<!doctype html><html><body><div>Fail</div></body></html>"
+                        .to_string(),
+                    default_duration_sec: 2.0,
+                    created_at: Utc::now(),
+                },
+                solaris_core_ir::SavedCodeAsset {
+                    id: "after-collision".to_string(),
+                    name: "After Collision".to_string(),
+                    category: "cards".to_string(),
+                    tags: vec![],
+                    props_schema: serde_json::json!({}),
+                    default_props: serde_json::json!({}),
+                    html_source: "<!doctype html><html><body><div>After</div></body></html>"
+                        .to_string(),
+                    default_duration_sec: 2.0,
+                    created_at: Utc::now(),
+                },
+            ],
+        );
+        let fail_res = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/v1/assets/import")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&failing_pack).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            count_tmp_files(&assets_dir),
+            0,
+            "all staged .tmp files must be removed on commit failure"
+        );
+        let _ = std::fs::remove_dir_all(assets_dir.join("dir-collision.json"));
+
+        // Restart persistence: all 51 persisted assets load and dismissed_starters stays empty.
+        let restarted = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("restart state");
+        assert_eq!(restarted.inner.assets.read().await.len(), 51);
+        assert!(restarted.inner.dismissed_starters.read().await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_starter_assets_does_not_overwrite_concurrent_save_asset() {
+        let dir = std::env::temp_dir().join(format!(
+            "solaris_restore_concurrent_save_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("init state");
+        let app = build_router(state.clone());
+
+        // Delete all 30 starters so restore_starter_assets has all 30 to stage.
+        let starters = solaris_core_ir::starter_code_assets();
+        assert_eq!(starters.len(), 30);
+        for starter in &starters {
+            state
+                .delete_asset(&starter.id)
+                .await
+                .expect("delete starter");
+        }
+
+        let target_id = "stat-card-solar";
+        let custom_asset = solaris_core_ir::SavedCodeAsset {
+            id: target_id.to_string(),
+            name: "Concurrent Custom Stat Card".to_string(),
+            category: "cards".to_string(),
+            tags: vec!["custom".to_string()],
+            props_schema: serde_json::json!({}),
+            default_props: serde_json::json!({}),
+            html_source: "<!doctype html><html><body><div>Custom Saved Version</div></body></html>"
+                .to_string(),
+            default_duration_sec: 4.0,
+            created_at: Utc::now(),
+        };
+
+        // Hold asset_persist_lock so save_asset queues first, then restore_starter_assets
+        // stages all 30 starters off-lock (including a stale stat-card-solar .tmp) and
+        // queues behind save_asset.
+        let hold = state.inner.asset_persist_lock.lock().await;
+
+        let app_save = app.clone();
+        let save_body = serde_json::to_string(&custom_asset).unwrap();
+        let save_task = tokio::spawn(async move {
+            app_save
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/v1/assets")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(save_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        // Give save_asset time to pass validation/lint and park on asset_persist_lock.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let app_restore = app.clone();
+        let restore_task = tokio::spawn(async move {
+            app_restore
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/v1/assets/restore-starters")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        // Wait until restore_starter_assets has staged a .tmp file for stat-card-solar off-lock.
+        let assets_dir = dir.join("assets");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_staged_tmp = false;
+        while std::time::Instant::now() < deadline {
+            let found = std::fs::read_dir(&assets_dir)
+                .expect("read assets dir")
+                .flatten()
+                .any(|e| {
+                    e.file_name().to_str().is_some_and(|n| {
+                        n.starts_with(&format!(".{target_id}.json.")) && n.ends_with(".tmp")
+                    })
+                });
+            if found {
+                saw_staged_tmp = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            saw_staged_tmp,
+            "restore_starter_assets must stage .tmp files off-lock before acquiring asset_persist_lock"
+        );
+
+        // Release the lock: save_asset runs first, then restore_starter_assets re-checks
+        // state.inner.assets and must skip stat-card-solar and discard its stale .tmp.
+        drop(hold);
+
+        let save_res = save_task.await.expect("join save_task");
+        assert_eq!(save_res.status(), StatusCode::OK);
+
+        let restore_res = restore_task.await.expect("join restore_task");
+        assert_eq!(restore_res.status(), StatusCode::OK);
+        let restore_body = axum::body::to_bytes(restore_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let restore_json: serde_json::Value = serde_json::from_slice(&restore_body).unwrap();
+        assert_eq!(restore_json["restored_count"], 29);
+        assert_eq!(restore_json["assets"].as_array().unwrap().len(), 30);
+
+        // In-memory and on-disk asset must remain the concurrent save_asset version.
+        let in_mem = state
+            .inner
+            .assets
+            .read()
+            .await
+            .get(target_id)
+            .cloned()
+            .expect("target asset present");
+        assert_eq!(in_mem.name, "Concurrent Custom Stat Card");
+        assert!(in_mem.html_source.contains("Custom Saved Version"));
+
+        let on_disk_raw =
+            std::fs::read_to_string(assets_dir.join(format!("{target_id}.json"))).unwrap();
+        let on_disk: solaris_core_ir::SavedCodeAsset = serde_json::from_str(&on_disk_raw).unwrap();
+        assert_eq!(on_disk.name, "Concurrent Custom Stat Card");
+        assert!(on_disk.html_source.contains("Custom Saved Version"));
+
+        // Zero .tmp files left behind (the skipped stale starter .tmp was deleted).
+        let remaining_tmps = std::fs::read_dir(&assets_dir)
+            .expect("read assets dir")
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".tmp")))
+            .count();
+        assert_eq!(remaining_tmps, 0);
+
+        // Restart persistence confirms custom asset and all 29 restored starters survive.
+        let restarted = AppState::initialize(&ServerConfig {
+            workspace_dir: dir.clone(),
+            ..ServerConfig::default()
+        })
+        .expect("restart state");
+        assert_eq!(restarted.inner.assets.read().await.len(), 30);
+        assert_eq!(
+            restarted
+                .inner
+                .assets
+                .read()
+                .await
+                .get(target_id)
+                .unwrap()
+                .name,
+            "Concurrent Custom Stat Card"
+        );
+        assert!(restarted.inner.dismissed_starters.read().await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn batch_ops_validate_every_sub_command() {
         let state = AppState::initialize(&ServerConfig {
             workspace_dir: std::env::temp_dir()

@@ -1,14 +1,19 @@
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use axum::Json;
+use axum::extract::State;
 use chrono::Utc;
 use solaris_agent_runtime::SolarisBackend;
 use solaris_core_ir::{
     AspectPreset, AudioSettings, BrandPlaybook, BrandReferenceAsset, BrandReferenceKind, Clip,
     ClipKind, CommandMeta, MediaAsset, MediaIntelligenceManifest, MediaKind, Project,
-    ProjectEngine, TimelineCommand, TranscriptWord, Transform2D,
+    ProjectEngine, SavedCodeAsset, TimelineCommand, TranscriptWord, Transform2D,
+    build_asset_pack_manifest, starter_code_assets,
 };
+use solaris_server::routes::assets::{import_asset_pack, save_asset};
 use solaris_server::{AppState, ServerConfig};
 
 struct CountingAlloc;
@@ -382,6 +387,146 @@ fn main() {
              ticket_hit={ticket_hit_us:.2} us | ticket_miss={ticket_miss_us:.2} us | \
              gfx_hit={gfx_hit_us:.2} us | gfx_miss={gfx_miss_us:.2} us | \
              revoke_hit={revoke_hit_us:.2} us | revoke_miss={revoke_miss_us:.2} us"
+        );
+
+        // 5. Bulk asset pack import (50 assets incl. 30 dismissed starters) and
+        //    30-starter restore, each with a concurrent save_asset latency probe.
+        let make_custom_asset = |id: String, name: String| SavedCodeAsset {
+            id,
+            name,
+            category: "cards".to_string(),
+            tags: vec!["bench".to_string()],
+            props_schema: serde_json::json!({}),
+            default_props: serde_json::json!({}),
+            html_source: "<!doctype html><html><body><div class=\"card\">Bench GFX</div></body></html>"
+                .to_string(),
+            default_duration_sec: 3.0,
+            created_at: Utc::now(),
+        };
+
+        let spawn_save_probe = |state: AppState, stop: Arc<AtomicBool>, prefix: &'static str| {
+            tokio::spawn(async move {
+                let mut latencies_ms = Vec::new();
+                let mut seq = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let asset = SavedCodeAsset {
+                        id: format!("{prefix}-{seq:04}"),
+                        name: format!("Probe {seq}"),
+                        category: "cards".to_string(),
+                        tags: vec!["probe".to_string()],
+                        props_schema: serde_json::json!({}),
+                        default_props: serde_json::json!({}),
+                        html_source:
+                            "<!doctype html><html><body><div>Probe</div></body></html>".to_string(),
+                        default_duration_sec: 2.0,
+                        created_at: Utc::now(),
+                    };
+                    let t0 = Instant::now();
+                    let _ = save_asset(State(state.clone()), Json(asset))
+                        .await
+                        .expect("concurrent save_asset probe");
+                    latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    seq += 1;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                latencies_ms
+            })
+        };
+
+        // 5a. 50-asset pack import (30 dismissed starters + 20 custom assets)
+        let starters = starter_code_assets();
+        assert_eq!(starters.len(), 30);
+        for starter in &starters {
+            state
+                .delete_asset(&starter.id)
+                .await
+                .expect("dismiss starter before import bench");
+        }
+        let mut pack_assets = starters.clone();
+        for i in 0..20 {
+            pack_assets.push(make_custom_asset(
+                format!("bench-custom-{i:02}"),
+                format!("Bench Custom {i:02}"),
+            ));
+        }
+        assert_eq!(pack_assets.len(), 50);
+        let manifest =
+            build_asset_pack_manifest("bench-pack-50", "Bench Pack 50", pack_assets);
+
+        let writes_before_import = state.dismissed_starters_writes();
+        let stop_import_probe = Arc::new(AtomicBool::new(false));
+        let import_probe = spawn_save_probe(
+            state.clone(),
+            Arc::clone(&stop_import_probe),
+            "probe-import",
+        );
+        let t_import = Instant::now();
+        let Json(import_resp) = import_asset_pack(State(state.clone()), Json(manifest))
+            .await
+            .expect("import_asset_pack bench");
+        let import_wall_ms = t_import.elapsed().as_secs_f64() * 1000.0;
+        let import_lock_ms = state.last_bulk_asset_persist_lock_hold_ns() as f64 / 1_000_000.0;
+        let import_dismissed_writes = state.dismissed_starters_writes() - writes_before_import;
+        stop_import_probe.store(true, Ordering::Relaxed);
+        let mut import_probe_ms = import_probe.await.expect("join import probe");
+        assert_eq!(import_resp.imported_count, 50);
+        import_probe_ms.sort_by(|a, b| a.total_cmp(b));
+        let import_probe_p50 = import_probe_ms
+            .get(import_probe_ms.len() / 2)
+            .copied()
+            .unwrap_or(0.0);
+        let import_probe_p95 = import_probe_ms
+            .get((import_probe_ms.len() * 95) / 100)
+            .copied()
+            .unwrap_or(0.0);
+        let import_probe_max = import_probe_ms.last().copied().unwrap_or(0.0);
+        println!(
+            "[server] 50-asset pack import (30 dismissed starters): wall={import_wall_ms:.2} ms | \
+             lock_hold={import_lock_ms:.2} ms | dismissed_writes={import_dismissed_writes} | \
+             concurrent save_asset probes={} (p50={import_probe_p50:.2} ms, p95={import_probe_p95:.2} ms, max={import_probe_max:.2} ms)",
+            import_probe_ms.len()
+        );
+
+        // 5b. 30-starter restore
+        for starter in &starters {
+            state
+                .delete_asset(&starter.id)
+                .await
+                .expect("dismiss starter before restore bench");
+        }
+        let writes_before_restore = state.dismissed_starters_writes();
+        let stop_restore_probe = Arc::new(AtomicBool::new(false));
+        let restore_probe = spawn_save_probe(
+            state.clone(),
+            Arc::clone(&stop_restore_probe),
+            "probe-restore",
+        );
+        let t_restore = Instant::now();
+        let (restored_count, _) = state
+            .restore_starter_assets()
+            .await
+            .expect("restore_starter_assets bench");
+        let restore_wall_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+        let restore_lock_ms = state.last_bulk_asset_persist_lock_hold_ns() as f64 / 1_000_000.0;
+        let restore_dismissed_writes = state.dismissed_starters_writes() - writes_before_restore;
+        stop_restore_probe.store(true, Ordering::Relaxed);
+        let mut restore_probe_ms = restore_probe.await.expect("join restore probe");
+        assert_eq!(restored_count, 30);
+        restore_probe_ms.sort_by(|a, b| a.total_cmp(b));
+        let restore_probe_p50 = restore_probe_ms
+            .get(restore_probe_ms.len() / 2)
+            .copied()
+            .unwrap_or(0.0);
+        let restore_probe_p95 = restore_probe_ms
+            .get((restore_probe_ms.len() * 95) / 100)
+            .copied()
+            .unwrap_or(0.0);
+        let restore_probe_max = restore_probe_ms.last().copied().unwrap_or(0.0);
+        println!(
+            "[server] 30-starter restore: wall={restore_wall_ms:.2} ms | \
+             lock_hold={restore_lock_ms:.2} ms | dismissed_writes={restore_dismissed_writes} | \
+             concurrent save_asset probes={} (p50={restore_probe_p50:.2} ms, p95={restore_probe_p95:.2} ms, max={restore_probe_max:.2} ms)",
+            restore_probe_ms.len()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

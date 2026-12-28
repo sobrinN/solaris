@@ -13,7 +13,10 @@ use solaris_core_ir::{
     validate_single_asset,
 };
 
-use crate::state::{AppState, save_json_atomic_async, validate_safe_id};
+use crate::state::{
+    ASSET_STAGE_MAX_CONCURRENCY, AppState, save_json_atomic_async, stage_json_files_batch,
+    validate_safe_id,
+};
 
 pub async fn list_assets(State(state): State<AppState>) -> Json<Vec<SavedCodeAsset>> {
     let guard = state.inner.assets.read().await;
@@ -154,45 +157,81 @@ pub async fn import_asset_pack(
         return Err((StatusCode::BAD_REQUEST, errs.join("; ")));
     }
 
-    let mut validated_assets = Vec::with_capacity(manifest.assets.len());
-    for mut asset in manifest.assets {
-        validate_safe_id(&asset.id)?;
-        let lint = lint_gfx_html(&asset.html_source);
-        if !lint.valid {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "asset '{}' failed GFX HTML lint: {}",
-                    asset.id,
-                    lint.errors.join("; ")
-                ),
-            ));
+    let manifest_assets = manifest.assets;
+    let validated_assets = tokio::task::spawn_blocking(move || {
+        let mut validated = Vec::with_capacity(manifest_assets.len());
+        for mut asset in manifest_assets {
+            validate_safe_id(&asset.id)?;
+            let lint = lint_gfx_html(&asset.html_source);
+            if !lint.valid {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "asset '{}' failed GFX HTML lint: {}",
+                        asset.id,
+                        lint.errors.join("; ")
+                    ),
+                ));
+            }
+            asset.created_at = Utc::now();
+            validated.push(asset);
         }
-        asset.created_at = Utc::now();
-        validated_assets.push(asset);
-    }
+        Ok::<Vec<SavedCodeAsset>, (StatusCode, String)>(validated)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("asset lint task error: {e}"),
+        )
+    })??;
+
+    let assets_dir = state.inner.workspace_dir.join("assets");
+    let stage_items: Vec<(SavedCodeAsset, std::path::PathBuf)> = validated_assets
+        .iter()
+        .map(|asset| (asset.clone(), assets_dir.join(format!("{}.json", asset.id))))
+        .collect();
+    let staged = stage_json_files_batch(stage_items, ASSET_STAGE_MAX_CONCURRENCY)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let imported_ids: Vec<String> = validated_assets.iter().map(|a| a.id.clone()).collect();
 
     let _persist = state.inner.asset_persist_lock.lock().await;
-    for asset in &validated_assets {
-        let path = state
-            .inner
-            .workspace_dir
-            .join("assets")
-            .join(format!("{}.json", asset.id));
-        save_json_atomic_async(asset.clone(), path)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        state
-            .undismiss_starter_locked(&asset.id)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    }
+    let lock_acquired_at = std::time::Instant::now();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut iter = staged.into_iter();
+        while let Some(file) = iter.next() {
+            if let Err(err) = file.commit() {
+                for remaining in iter {
+                    remaining.discard();
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("asset commit task error: {e}"),
+        )
+    })?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    state
+        .undismiss_starters_batch_locked(&imported_ids)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
     {
         let mut guard = state.inner.assets.write().await;
         for asset in &validated_assets {
             guard.insert(asset.id.clone(), asset.clone());
         }
     }
+    state.record_bulk_asset_persist_lock_hold(lock_acquired_at.elapsed());
     drop(_persist);
     state.emit_assets_changed("imported", None);
 
