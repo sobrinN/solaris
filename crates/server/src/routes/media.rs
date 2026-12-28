@@ -21,8 +21,8 @@ use solaris_core_ir::{
 use solaris_media_engine::{generate_proxy_with_encoders, probe_and_analyze_fast};
 
 use crate::state::{
-    AppState, DEFAULT_BATCH_RESOLVE_CONCURRENCY, DEFAULT_BATCH_SYNC_CONCURRENCY, map_core_error,
-    map_storage_error, validate_safe_id,
+    AppState, DEFAULT_BATCH_RESOLVE_CONCURRENCY, DEFAULT_BATCH_SYNC_CONCURRENCY,
+    ProjectPersistMode, map_core_error, map_storage_error, validate_safe_id,
 };
 
 pub(crate) const MAX_JSON_IMPORT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap for non-multipart JSON body
@@ -486,36 +486,24 @@ pub async fn delete_media(
     validate_safe_id(&id)?;
     validate_safe_id(&media_id)?;
 
-    let (project, persist_lock, removed_asset, defer_file_cleanup, event, emit_ticket) = {
-        let mut guard = state.inner.projects.write().await;
-        let engine = guard
-            .get_mut(&id)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-        let existing = engine
-            .project()
-            .media_pool
-            .iter()
-            .find(|m| m.id == media_id)
-            .cloned();
-        let (_, event) = engine
-            .apply(
+    let (project, removed_asset, defer_file_cleanup) = state
+        .mutate_project(&id, ProjectPersistMode::Immediate, |engine| {
+            let existing = engine
+                .project()
+                .media_pool
+                .iter()
+                .find(|m| m.id == media_id)
+                .cloned();
+            let (_, event) = engine.apply(
                 TimelineCommand::RemoveMedia {
                     media_id: media_id.clone(),
                 },
                 CommandMeta::default(),
-            )
-            .map_err(map_core_error)?;
-        let project = engine.project_arc();
-        let persist_lock = state.project_persist_lock(&id);
-        let defer = engine.can_undo() || engine.can_redo();
-        let emit_ticket = state.reserve_project_emit(&id);
-        (project, persist_lock, existing, defer, event, emit_ticket)
-    };
-
-    emit_ticket.emit(event);
-    state
-        .persist_project_with_lock(persist_lock, Arc::clone(&project))
-        .await;
+            )?;
+            let defer = engine.can_undo() || engine.can_redo();
+            Ok(((engine.project_arc(), existing, defer), event))
+        })
+        .await?;
 
     // Defer physical deletion while RemoveMedia remains undoable so Undo restores
     // a working stream/preview/export; files are cleaned up on project deletion.
@@ -539,30 +527,17 @@ pub async fn update_media_role(
     validate_safe_id(&id)?;
     validate_safe_id(&media_id)?;
 
-    let (result, project_snapshot, persist_lock, event, emit_ticket) = {
-        let mut guard = state.inner.projects.write().await;
-        let engine = guard
-            .get_mut(&id)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{id}' not found")))?;
-        let (res, event) = engine
-            .apply(
+    let result = state
+        .mutate_project(&id, ProjectPersistMode::Immediate, |engine| {
+            engine.apply(
                 TimelineCommand::UpdateMediaRole {
                     media_id,
                     role_hint: req.role_hint,
                 },
                 CommandMeta::default(),
             )
-            .map_err(map_core_error)?;
-        let snapshot = engine.project_arc();
-        let persist_lock = state.project_persist_lock(&id);
-        let emit_ticket = state.reserve_project_emit(&id);
-        (res, snapshot, persist_lock, event, emit_ticket)
-    };
-
-    emit_ticket.emit(event);
-    state
-        .persist_project_with_lock(persist_lock, project_snapshot)
-        .await;
+        })
+        .await?;
     Ok(Json(result))
 }
 
@@ -610,16 +585,14 @@ pub fn spawn_media_analysis_task(
 
         // Merge fast probe fields into latest asset intelligence inside write lock so concurrent
         // transcripts or proxy paths are never overwritten by a stale snapshot.
-        let snap1 = {
-            let mut guard = state_runner.inner.projects.write().await;
-            if let Some(engine) = guard.get_mut(&project_id)
-                && let Some(existing) = engine
+        state_runner
+            .try_mutate_project(&project_id, ProjectPersistMode::Debounced, |engine| {
+                let existing = engine
                     .project()
                     .media_pool
                     .iter()
                     .find(|m| m.id == media_id)
-                    .map(|m| m.intelligence.clone())
-            {
+                    .map(|m| m.intelligence.clone())?;
                 let mut merged = fast_intel.clone();
                 if merged.transcript.is_empty() && !existing.transcript.is_empty() {
                     merged.transcript = existing.transcript.clone();
@@ -627,30 +600,18 @@ pub fn spawn_media_analysis_task(
                 if merged.proxy_path.is_none() && existing.proxy_path.is_some() {
                     merged.proxy_path = existing.proxy_path.clone();
                 }
-                if let Ok((_, op_event)) = engine.apply(
-                    TimelineCommand::UpdateMediaIntelligence {
-                        media_id: media_id.clone(),
-                        intelligence: merged,
-                    },
-                    CommandMeta::default(),
-                ) {
-                    let project = engine.project_arc();
-                    let persist_lock = state_runner.project_persist_lock(&project_id);
-                    let emit_ticket = state_runner.reserve_project_emit(&project_id);
-                    Some((project, persist_lock, op_event, emit_ticket))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((project, persist_lock, op_event, emit_ticket)) = snap1 {
-            emit_ticket.emit(op_event);
-            state_runner
-                .enqueue_project_persist(persist_lock, project)
-                .await;
-        }
+                engine
+                    .apply(
+                        TimelineCommand::UpdateMediaIntelligence {
+                            media_id: media_id.clone(),
+                            intelligence: merged,
+                        },
+                        CommandMeta::default(),
+                    )
+                    .ok()
+                    .map(|(_, op_event)| op_event)
+            })
+            .await;
 
         if shutdown.is_cancelled() {
             return;
@@ -690,41 +651,27 @@ pub fn spawn_media_analysis_task(
             };
 
             if ok && !shutdown.is_cancelled() {
-                let snap2 = {
-                    let mut guard = state_runner.inner.projects.write().await;
-                    if let Some(engine) = guard.get_mut(&project_id)
-                        && let Some(mut merged) = engine
+                state_runner
+                    .try_mutate_project(&project_id, ProjectPersistMode::Debounced, |engine| {
+                        let mut merged = engine
                             .project()
                             .media_pool
                             .iter()
                             .find(|m| m.id == media_id)
-                            .map(|m| (*m.intelligence).clone())
-                    {
+                            .map(|m| (*m.intelligence).clone())?;
                         merged.proxy_path = Some(proxy_path_str);
-                        if let Ok((_, op_event)) = engine.apply(
-                            TimelineCommand::UpdateMediaIntelligence {
-                                media_id: media_id.clone(),
-                                intelligence: merged,
-                            },
-                            CommandMeta::default(),
-                        ) {
-                            let project = engine.project_arc();
-                            let persist_lock = state_runner.project_persist_lock(&project_id);
-                            let emit_ticket = state_runner.reserve_project_emit(&project_id);
-                            Some((project, persist_lock, op_event, emit_ticket))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some((project, persist_lock, op_event, emit_ticket)) = snap2 {
-                    emit_ticket.emit(op_event);
-                    state_runner
-                        .enqueue_project_persist(persist_lock, project)
-                        .await;
-                }
+                        engine
+                            .apply(
+                                TimelineCommand::UpdateMediaIntelligence {
+                                    media_id: media_id.clone(),
+                                    intelligence: merged,
+                                },
+                                CommandMeta::default(),
+                            )
+                            .ok()
+                            .map(|(_, op_event)| op_event)
+                    })
+                    .await;
             }
         }
     });

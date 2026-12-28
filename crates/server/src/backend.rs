@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::routes::media::spawn_media_analysis_task;
-use crate::state::{AppState, save_json_atomic_async, validate_safe_id};
+use crate::state::{AppState, ProjectPersistMode, save_json_atomic_async, validate_safe_id};
 
 struct TempFileGuard(PathBuf);
 
@@ -136,22 +136,12 @@ impl SolarisBackend for AppState {
             self.validate_timeline_command(&command)
                 .await
                 .map_err(|(_, msg)| AgentError::ToolError(msg))?;
-            let (result, project, persist_lock, event, emit_ticket) = {
-                let mut guard = self.inner.projects.write().await;
-                let engine = guard
-                    .get_mut(&pid)
-                    .ok_or_else(|| AgentError::ToolError(format!("project '{pid}' not found")))?;
-                let (result, event) = engine
-                    .apply(command, meta)
-                    .map_err(|e| AgentError::ToolError(e.to_string()))?;
-                let project = engine.project_arc();
-                let persist_lock = self.project_persist_lock(&pid);
-                let emit_ticket = self.reserve_project_emit(&pid);
-                (result, project, persist_lock, event, emit_ticket)
-            };
-            emit_ticket.emit(event);
-            self.enqueue_project_persist(persist_lock, Arc::clone(&project))
-                .await;
+            let (result, project) = self
+                .mutate_project(&pid, ProjectPersistMode::Debounced, |engine| {
+                    let (result, event) = engine.apply(command, meta)?;
+                    Ok(((result, engine.project_arc()), event))
+                })
+                .await?;
             let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok((result, project))
         })
@@ -160,24 +150,12 @@ impl SolarisBackend for AppState {
     fn undo(&self, project_id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
         let pid = project_id.to_string();
         Box::pin(async move {
-            let (project, persist_lock, event, emit_ticket) = {
-                let mut guard = self.inner.projects.write().await;
-                let engine = guard
-                    .get_mut(&pid)
-                    .ok_or_else(|| AgentError::ToolError(format!("project '{pid}' not found")))?;
-                let event = engine
-                    .undo()
-                    .map_err(|e| AgentError::ToolError(e.to_string()))?;
-                let project = event
-                    .project_snapshot()
-                    .expect("undo emits ProjectReset with project snapshot");
-                let persist_lock = self.project_persist_lock(&pid);
-                let emit_ticket = self.reserve_project_emit(&pid);
-                (project, persist_lock, event, emit_ticket)
-            };
-            emit_ticket.emit(event);
-            self.enqueue_project_persist(persist_lock, Arc::clone(&project))
-                .await;
+            let project = self
+                .mutate_project(&pid, ProjectPersistMode::Debounced, |engine| {
+                    let event = engine.undo()?;
+                    Ok((engine.project_arc(), event))
+                })
+                .await?;
             let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok(project)
         })
@@ -186,24 +164,12 @@ impl SolarisBackend for AppState {
     fn redo(&self, project_id: &str) -> BoxFuture<'_, Result<Project, AgentError>> {
         let pid = project_id.to_string();
         Box::pin(async move {
-            let (project, persist_lock, event, emit_ticket) = {
-                let mut guard = self.inner.projects.write().await;
-                let engine = guard
-                    .get_mut(&pid)
-                    .ok_or_else(|| AgentError::ToolError(format!("project '{pid}' not found")))?;
-                let event = engine
-                    .redo()
-                    .map_err(|e| AgentError::ToolError(e.to_string()))?;
-                let project = event
-                    .project_snapshot()
-                    .expect("redo emits ProjectReset with project snapshot");
-                let persist_lock = self.project_persist_lock(&pid);
-                let emit_ticket = self.reserve_project_emit(&pid);
-                (project, persist_lock, event, emit_ticket)
-            };
-            emit_ticket.emit(event);
-            self.enqueue_project_persist(persist_lock, Arc::clone(&project))
-                .await;
+            let project = self
+                .mutate_project(&pid, ProjectPersistMode::Debounced, |engine| {
+                    let event = engine.redo()?;
+                    Ok((engine.project_arc(), event))
+                })
+                .await?;
             let project = Arc::try_unwrap(project).unwrap_or_else(|arc| (*arc).clone());
             Ok(project)
         })
@@ -220,18 +186,10 @@ impl SolarisBackend for AppState {
         let tid = track_id.to_string();
         let aid = agent_id.to_string();
         Box::pin(async move {
-            let (event, emit_ticket) = {
-                let mut guard = self.inner.projects.write().await;
-                let engine = guard
-                    .get_mut(&pid)
-                    .ok_or_else(|| AgentError::ToolError(format!("project '{pid}' not found")))?;
-                let event = engine
-                    .acquire_track_lock(&tid, aid, role)
-                    .map_err(|e| AgentError::ToolError(e.to_string()))?;
-                let emit_ticket = self.reserve_project_emit(&pid);
-                (event, emit_ticket)
-            };
-            emit_ticket.emit(event);
+            self.mutate_project(&pid, ProjectPersistMode::None, |engine| {
+                Ok(((), engine.acquire_track_lock(&tid, aid, role)?))
+            })
+            .await?;
             Ok(())
         })
     }
@@ -246,18 +204,10 @@ impl SolarisBackend for AppState {
         let tid = track_id.to_string();
         let aid = agent_id.to_string();
         Box::pin(async move {
-            let (event, emit_ticket) = {
-                let mut guard = self.inner.projects.write().await;
-                let engine = guard
-                    .get_mut(&pid)
-                    .ok_or_else(|| AgentError::ToolError(format!("project '{pid}' not found")))?;
-                let event = engine
-                    .release_track_lock(&tid, &aid)
-                    .map_err(|e| AgentError::ToolError(e.to_string()))?;
-                let emit_ticket = self.reserve_project_emit(&pid);
-                (event, emit_ticket)
-            };
-            emit_ticket.emit(event);
+            self.mutate_project(&pid, ProjectPersistMode::None, |engine| {
+                Ok(((), engine.release_track_lock(&tid, &aid)?))
+            })
+            .await?;
             Ok(())
         })
     }
@@ -494,40 +444,26 @@ impl SolarisBackend for AppState {
                 )));
             };
 
-            let snap = {
-                let mut guard = self.inner.projects.write().await;
-                if let Some(engine) = guard.get_mut(&pid)
-                    && let Some(latest) = engine
-                        .project()
-                        .media_pool
-                        .iter()
-                        .find(|m| m.id == mid)
-                        .map(|m| (*m.intelligence).clone())
-                {
-                    let mut updated_intel = latest;
-                    updated_intel.transcript = words.clone();
-                    if let Ok((_, ev)) = engine.apply(
+            self.try_mutate_project(&pid, ProjectPersistMode::Immediate, |engine| {
+                let mut updated_intel = engine
+                    .project()
+                    .media_pool
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .map(|m| (*m.intelligence).clone())?;
+                updated_intel.transcript = words.clone();
+                engine
+                    .apply(
                         TimelineCommand::UpdateMediaIntelligence {
                             media_id: mid,
                             intelligence: updated_intel,
                         },
                         CommandMeta::default(),
-                    ) {
-                        let project = engine.project_arc();
-                        let persist_lock = self.project_persist_lock(&pid);
-                        let emit_ticket = self.reserve_project_emit(&pid);
-                        Some((project, persist_lock, ev, emit_ticket))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some((project, persist_lock, ev, emit_ticket)) = snap {
-                emit_ticket.emit(ev);
-                self.persist_project_with_lock(persist_lock, project).await;
-            }
+                    )
+                    .ok()
+                    .map(|(_, ev)| ev)
+            })
+            .await;
 
             Ok(words)
         })
