@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { AlignStartVertical, Lock, Minimize2, X } from "lucide-react";
 import type { TimelineCommand } from "@solaris/engine-client";
 import {
@@ -10,7 +10,11 @@ import {
   type AudioField,
   type TransformField,
 } from "../../lib/batchInspector";
-import { CAPTION_PRESETS, SLIDER_COMMIT_KEYS } from "../../lib/inspectorConstants";
+import { CAPTION_PRESETS } from "../../lib/inspectorConstants";
+import {
+  formatAudioSliderAriaValueText,
+  formatTransformSliderAriaValueText,
+} from "../../lib/solarSliderField";
 import {
   buildAlignStartsBatch,
   buildCloseGapsBatch,
@@ -21,6 +25,7 @@ import {
 import { CompactIconButton } from "../ui/CompactIconButton";
 import { SolarButton } from "../ui/SolarButton";
 import { SolarPane, SolarSection } from "../ui/SolarPane";
+import { SolarSliderField } from "../ui/SolarSliderField";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 
 interface BatchInspectorProps {
@@ -86,6 +91,10 @@ export function BatchInspector({
       entry.clip.payload.kind === "caption" ? entry.clip.payload.caption.highlight_color : "#F7B733",
     ),
   );
+
+  const captionColorId = useId();
+  const captionColorMixedId = `${captionColorId}-mixed`;
+  const isCaptionColorMixed = captionColorMixed.mixed && !captionColorDraft;
 
   const effectiveCaptionColor =
     captionColorDraft ??
@@ -201,44 +210,25 @@ export function BatchInspector({
                     : "—";
 
             return (
-              <label key={field} className="flex flex-col gap-0.5">
-                <div className="flex justify-between text-areia/55">
-                  <span>{label}</span>
-                  <span
-                    className={`tabular-nums ${
-                      state.mixed && draft === undefined ? "text-amarelo-ideias/80" : "text-areia/80"
-                    }`}
-                  >
-                    {displayLabel}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  aria-label={`Batch ${label}`}
-                  min={min}
-                  max={max}
-                  step={step}
-                  value={Math.max(min, Math.min(max, numericVal))}
-                  onChange={(e) => {
-                    const val = parseFloat(e.target.value);
-                    if (!Number.isFinite(val)) return;
-                    setTransformDrafts((prev) => ({ ...prev, [field]: val }));
-                  }}
-                  onPointerUp={(e) => {
-                    const val = parseFloat(e.currentTarget.value);
-                    if (Number.isFinite(val)) commitTransformField(field, val);
-                  }}
-                  onKeyUp={(e) => {
-                    if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                    const val = parseFloat(e.currentTarget.value);
-                    if (Number.isFinite(val)) commitTransformField(field, val);
-                  }}
-                  onBlur={() => {
-                    if (draft !== undefined) commitTransformField(field, draft);
-                  }}
-                  className="solaris-slider w-full cursor-pointer"
-                />
-              </label>
+              <SolarSliderField
+                key={field}
+                layout="stacked"
+                label={label}
+                ariaLabel={`Batch ${label}`}
+                min={min}
+                max={max}
+                step={step}
+                value={numericVal}
+                mixed={state.mixed}
+                hasDraft={draft !== undefined}
+                displayValue={displayLabel}
+                formatValueText={(val) => formatTransformSliderAriaValueText(field, val)}
+                onChange={(val) => setTransformDrafts((prev) => ({ ...prev, [field]: val }))}
+                onCommit={(val) => commitTransformField(field, val)}
+                onBlur={() => {
+                  if (draft !== undefined) commitTransformField(field, draft);
+                }}
+              />
             );
           })}
         </div>
@@ -277,42 +267,26 @@ export function BatchInspector({
                       : "—";
 
               return (
-                <label key={field} className="flex items-center gap-2">
-                  <span className="w-14 text-areia/60">{label}</span>
-                  <input
-                    type="range"
-                    aria-label={`Batch ${label}`}
-                    min={min}
-                    max={max}
-                    step={step}
-                    value={Math.max(min, Math.min(max, numericVal))}
-                    onChange={(e) => {
-                      const val = parseFloat(e.target.value);
-                      if (!Number.isFinite(val)) return;
-                      setAudioDrafts((prev) => ({ ...prev, [field]: val }));
-                    }}
-                    onPointerUp={(e) => {
-                      const val = parseFloat(e.currentTarget.value);
-                      if (Number.isFinite(val)) commitAudioField(field, val);
-                    }}
-                    onKeyUp={(e) => {
-                      if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                      const val = parseFloat(e.currentTarget.value);
-                      if (Number.isFinite(val)) commitAudioField(field, val);
-                    }}
-                    onBlur={() => {
-                      if (draft !== undefined) commitAudioField(field, draft);
-                    }}
-                    className="solaris-slider solaris-slider--gold flex-1 cursor-pointer"
-                  />
-                  <span
-                    className={`w-10 text-right tabular-nums ${
-                      state.mixed && draft === undefined ? "text-amarelo-ideias/80" : "text-areia/80"
-                    }`}
-                  >
-                    {displayLabel}
-                  </span>
-                </label>
+                <SolarSliderField
+                  key={field}
+                  layout="inline"
+                  variant="gold"
+                  label={label}
+                  ariaLabel={`Batch ${label}`}
+                  min={min}
+                  max={max}
+                  step={step}
+                  value={numericVal}
+                  mixed={state.mixed}
+                  hasDraft={draft !== undefined}
+                  displayValue={displayLabel}
+                  formatValueText={(val) => formatAudioSliderAriaValueText(field, val)}
+                  onChange={(val) => setAudioDrafts((prev) => ({ ...prev, [field]: val }))}
+                  onCommit={(val) => commitAudioField(field, val)}
+                  onBlur={() => {
+                    if (draft !== undefined) commitAudioField(field, draft);
+                  }}
+                />
               );
             })}
           </div>
@@ -326,13 +300,19 @@ export function BatchInspector({
           headerClassName="flex items-center justify-between"
           titleClassName="text-2xs font-semibold uppercase tracking-[0.14em] text-track-t1"
           actions={
-            <label className="flex items-center gap-1.5 text-2xs text-areia/65">
-              {captionColorMixed.mixed && !captionColorDraft && (
-                <span className="text-amarelo-ideias/80">Mixed</span>
+            <div className="flex items-center gap-1.5 text-2xs text-areia/65">
+              <label htmlFor={captionColorId} className="sr-only">
+                Batch caption highlight color
+              </label>
+              {isCaptionColorMixed && (
+                <span id={captionColorMixedId} className="text-amarelo-ideias/80">
+                  Mixed
+                </span>
               )}
               <input
+                id={captionColorId}
                 type="color"
-                aria-label="Batch caption highlight color"
+                aria-describedby={isCaptionColorMixed ? captionColorMixedId : undefined}
                 title="Highlight color"
                 value={effectiveCaptionColor}
                 onChange={(e) => {
@@ -345,7 +325,7 @@ export function BatchInspector({
                 onBlur={() => setCaptionColorDraft(null)}
                 className="solaris-target-24 h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0.5"
               />
-            </label>
+            </div>
           }
           className="space-y-2 rounded-xl border border-track-t1/35 bg-void/70 p-2.5"
         >

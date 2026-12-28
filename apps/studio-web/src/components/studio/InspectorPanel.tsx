@@ -33,8 +33,14 @@ import {
   resolveCaptionFontForPreset,
   resolveColorEffectValue,
   resolveSelectedCaptionFont,
-  SLIDER_COMMIT_KEYS,
 } from "../../lib/inspectorConstants";
+import {
+  formatAudioSliderAriaValueText,
+  formatLutMixPercent,
+  formatPlaybackRateText,
+  formatTransformSliderAriaValueText,
+  formatTransitionDurationText,
+} from "../../lib/solarSliderField";
 import type { SelectedClip } from "../../lib/timelineSelection";
 import {
   useSwarmRoleCounts,
@@ -56,6 +62,7 @@ import { SolarLiveRegion } from "../ui/SolarLiveRegion";
 import { SolarNumericInput } from "../ui/SolarNumericInput";
 import { SolarPane, SolarSection } from "../ui/SolarPane";
 import { SolarSelect } from "../ui/SolarSelect";
+import { SolarSliderField } from "../ui/SolarSliderField";
 import { SolarTab, SolarTabList, SolarTabPanel, SolarTabs } from "../ui/SolarTabs";
 import { SolarToggleButton, SolarToggleGroup } from "../ui/SolarToggleGroup";
 import { buildReassignTrackOptions } from "../../lib/targetTracks";
@@ -246,37 +253,20 @@ function AudioSliderRow({
       ? spec.formatValue(rawValue)
       : (rawValue ?? 0).toFixed(1);
   return (
-    <label className="flex items-center gap-2">
-      <span className="w-14 text-areia/60">{label}</span>
-      <input
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={clampedValue}
-        onChange={(e) => {
-          const val = parseFloat(e.target.value);
-          if (!Number.isFinite(val)) return;
-          onDraft(applyAudioSliderValue(audio, spec, val));
-        }}
-        onPointerUp={(e) => {
-          const val = parseFloat(e.currentTarget.value);
-          if (!Number.isFinite(val)) return;
-          onCommit(applyAudioSliderValue(audio, spec, val));
-        }}
-        onKeyUp={(e) => {
-          if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-          const val = parseFloat(e.currentTarget.value);
-          if (!Number.isFinite(val)) return;
-          onCommit(applyAudioSliderValue(audio, spec, val));
-        }}
-        onBlur={onBlurCommit}
-        className="solaris-slider solaris-slider--gold flex-1 cursor-pointer"
-      />
-      <span className="w-10 text-right tabular-nums text-areia/80">
-        {displayValue}
-      </span>
-    </label>
+    <SolarSliderField
+      layout="inline"
+      variant="gold"
+      label={label}
+      min={min}
+      max={max}
+      step={step}
+      value={clampedValue}
+      displayValue={displayValue}
+      ariaValueText={formatAudioSliderAriaValueText(spec.field, rawValue)}
+      onChange={(val) => onDraft(applyAudioSliderValue(audio, spec, val))}
+      onCommit={(val) => onCommit(applyAudioSliderValue(audio, spec, val))}
+      onBlur={onBlurCommit}
+    />
   );
 }
 
@@ -359,70 +349,58 @@ function ColorGradeSliderRow({
     onCommitGrade(next);
   };
   return (
-    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption">
-      <label
-        htmlFor={sliderId}
-        onDoubleClick={handleReset}
-        title="Double-click label to reset"
-        className="min-w-[3.5rem] shrink-0 cursor-pointer select-none text-2xs text-areia/65 hover:text-areia"
-      >
-        {label}
-      </label>
-      <input
-        ref={sliderRef}
-        id={sliderId}
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={val}
-        style={{ "--slider-track": trackBg } as React.CSSProperties}
-        onChange={(e) =>
-          onPreviewGrade({
-            ...grade,
-            [field]: parseFloat(e.target.value),
-          })
-        }
-        onPointerUp={(e) =>
-          onCommitGrade({
-            ...grade,
-            [field]: parseFloat(e.currentTarget.value),
-          })
-        }
-        onKeyUp={(e) => {
-          if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-          onCommitGrade({
-            ...grade,
-            [field]: parseFloat(e.currentTarget.value),
-          });
-        }}
-        className="solaris-slider min-w-[3rem] flex-1 cursor-pointer"
-      />
-      <span
-        className={`min-w-[2rem] shrink-0 text-right tabular-nums text-2xs ${
-          isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
-        }`}
-      >
-        {val.toFixed(2)}
-      </span>
-      <CompactIconButton
-        shape="pill"
-        outlined
-        aria-label={`Reset ${label}`}
-        title={`Reset ${label}`}
-        disabled={!isChanged}
-        onClick={(e) => {
-          scheduleFocusHandoff([() => sliderRef.current], {
-            removedControl: e.currentTarget,
-            deferUntilRemoved: true,
-          });
-          handleReset();
-        }}
-        className="bg-carbono/80 text-areia/60 hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
-      >
-        <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
-      </CompactIconButton>
-    </div>
+    <SolarSliderField
+      id={sliderId}
+      layout="inline"
+      label={label}
+      min={min}
+      max={max}
+      step={step}
+      value={val}
+      displayValue={val.toFixed(2)}
+      formatValueText={(v) => v.toFixed(2)}
+      trackGradient={trackBg}
+      inputRef={sliderRef}
+      onLabelDoubleClick={handleReset}
+      labelTitle="Double-click label to reset"
+      onChange={(nextVal) =>
+        onPreviewGrade({
+          ...grade,
+          [field]: nextVal,
+        })
+      }
+      onCommit={(nextVal) =>
+        onCommitGrade({
+          ...grade,
+          [field]: nextVal,
+        })
+      }
+      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption"
+      labelClassName="min-w-[3.5rem] shrink-0 cursor-pointer select-none text-2xs text-areia/65 hover:text-areia"
+      inputClassName="min-w-[3rem]"
+      valueClassName={`min-w-[2rem] shrink-0 text-right tabular-nums text-2xs ${
+        isChanged ? "font-medium text-amarelo-ideias" : "text-areia/65"
+      }`}
+      endAdornment={
+        <CompactIconButton
+          shape="pill"
+          outlined
+          aria-label={`Reset ${label}`}
+          title={`Reset ${label}`}
+          disabled={!isChanged}
+          onClick={(e) => {
+            scheduleFocusHandoff([() => sliderRef.current], {
+              removedControl: e.currentTarget,
+              deferUntilRemoved: true,
+            });
+            handleReset();
+          }}
+          className="bg-carbono/80 text-areia/60 hover:border-laranja-criacao/45 hover:text-areia focus-visible:outline-2 focus-visible:outline-laranja-criacao disabled:cursor-default disabled:opacity-30"
+        >
+          <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
+        </CompactIconButton>
+      }
+    />
   );
 }
 
@@ -1383,55 +1361,35 @@ export const InspectorPanel = memo(function InspectorPanel({
                 ["opacity", "Opacity", 0, 1, 0.02],
               ] as const
             ).map(([field, label, min, max, step]) => (
-              <label key={field} className="flex flex-col gap-0.5">
-                <div className="flex justify-between text-areia/55">
-                  <span>{label}</span>
-                  <span className="tabular-nums text-areia/80">
-                    {field === "rotation_deg"
-                      ? `${Math.round(effectiveTransform[field])}°`
-                      : effectiveTransform[field].toFixed(2)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={min}
-                  max={max}
-                  step={step}
-                  value={effectiveTransform[field]}
-                  onChange={(e) => {
-                    const val = parseFloat(e.target.value);
-                    if (!Number.isFinite(val)) return;
-                    editingTransformRef.current = true;
-                    setTransformDraft({
-                      ...effectiveTransform,
-                      [field]: val,
-                    });
-                  }}
-                  onPointerUp={(e) => {
-                    const val = parseFloat(e.currentTarget.value);
-                    if (!Number.isFinite(val)) return;
-                    commitTransform({
-                      ...effectiveTransform,
-                      [field]: val,
-                    });
-                  }}
-                  onKeyUp={(e) => {
-                    if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                    const val = parseFloat(e.currentTarget.value);
-                    if (!Number.isFinite(val)) return;
-                    commitTransform({
-                      ...effectiveTransform,
-                      [field]: val,
-                    });
-                  }}
-                  onBlur={() => {
-                    if (editingTransformRef.current) {
-                      commitTransform(effectiveTransform);
-                    }
-                  }}
-                  className="solaris-slider w-full cursor-pointer"
-                />
-              </label>
+              <SolarSliderField
+                key={field}
+                layout="stacked"
+                label={label}
+                min={min}
+                max={max}
+                step={step}
+                value={effectiveTransform[field]}
+                displayValue={formatTransformSliderAriaValueText(field, effectiveTransform[field])}
+                formatValueText={(val) => formatTransformSliderAriaValueText(field, val)}
+                onChange={(val) => {
+                  editingTransformRef.current = true;
+                  setTransformDraft({
+                    ...effectiveTransform,
+                    [field]: val,
+                  });
+                }}
+                onCommit={(val) => {
+                  commitTransform({
+                    ...effectiveTransform,
+                    [field]: val,
+                  });
+                }}
+                onBlur={() => {
+                  if (editingTransformRef.current) {
+                    commitTransform(effectiveTransform);
+                  }
+                }}
+              />
             ))}
           </div>
         </SolarSection>
@@ -1612,62 +1570,40 @@ export const InspectorPanel = memo(function InspectorPanel({
               </select>
             </label>
             {trans && (
-              <label className="flex items-center gap-2 text-2xs">
-                <span className="w-14 text-areia/60">Duration</span>
-                <input
-                  type="range"
-                  aria-label="Transition duration seconds"
-                  min={0.05}
-                  max={5.0}
-                  step={0.05}
-                  value={durVal}
-                  style={
-                    {
-                      "--slider-track": sliderTrackGradient(durVal, 0.05, 5.0, 0.05),
-                    } as React.CSSProperties
+              <SolarSliderField
+                layout="inline"
+                label="Duration"
+                ariaLabel="Transition duration seconds"
+                min={0.05}
+                max={5.0}
+                step={0.05}
+                value={durVal}
+                displayValue={`${durVal.toFixed(2)}s`}
+                formatValueText={formatTransitionDurationText}
+                trackGradient={sliderTrackGradient(durVal, 0.05, 5.0, 0.05)}
+                className="flex items-center gap-2 text-2xs"
+                onChange={(val) => {
+                  editingTransDurRef.current = true;
+                  setTransitionDurDraft(val);
+                }}
+                onCommit={(val) => {
+                  editingTransDurRef.current = false;
+                  setTransitionDurDraft(val);
+                  onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, {
+                    kind: trans.kind,
+                    duration_sec: val,
+                  });
+                }}
+                onBlur={() => {
+                  if (editingTransDurRef.current && transitionDurDraft !== null) {
+                    editingTransDurRef.current = false;
+                    onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, {
+                      kind: trans.kind,
+                      duration_sec: transitionDurDraft,
+                    });
                   }
-                  onChange={(e) => {
-                    const val = parseFloat(e.target.value);
-                    if (!Number.isFinite(val)) return;
-                    editingTransDurRef.current = true;
-                    setTransitionDurDraft(val);
-                  }}
-                  onPointerUp={(e) => {
-                    const val = parseFloat(e.currentTarget.value);
-                    if (!Number.isFinite(val)) return;
-                    editingTransDurRef.current = false;
-                    setTransitionDurDraft(val);
-                    onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, {
-                      kind: trans.kind,
-                      duration_sec: val,
-                    });
-                  }}
-                  onKeyUp={(e) => {
-                    if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                    const val = parseFloat(e.currentTarget.value);
-                    if (!Number.isFinite(val)) return;
-                    editingTransDurRef.current = false;
-                    setTransitionDurDraft(val);
-                    onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, {
-                      kind: trans.kind,
-                      duration_sec: val,
-                    });
-                  }}
-                  onBlur={() => {
-                    if (editingTransDurRef.current && transitionDurDraft !== null) {
-                      editingTransDurRef.current = false;
-                      onUpdateClipTransition(selectedClip.trackId, selectedClip.clip.id, {
-                        kind: trans.kind,
-                        duration_sec: transitionDurDraft,
-                      });
-                    }
-                  }}
-                  className="solaris-slider flex-1 cursor-pointer"
-                />
-                <span className="w-10 text-right tabular-nums text-areia/80">
-                  {durVal.toFixed(2)}s
-                </span>
-              </label>
+                }}
+              />
             )}
           </SolarSection>
         );
@@ -1708,59 +1644,41 @@ export const InspectorPanel = memo(function InspectorPanel({
             }
             className="space-y-2 rounded-xl border border-areia/12 bg-void/70 p-2.5"
           >
-            <label className="flex items-center gap-2 text-2xs">
-              <span className="w-10 text-areia/60">Rate</span>
-              <input
-                ref={speedRateInputRef}
-                type="range"
-                aria-label="Clip playback rate"
-                min={0.25}
-                max={4.0}
-                step={0.05}
-                value={effectiveRate}
-                style={
-                  {
-                    "--slider-track": sliderTrackGradient(effectiveRate, 0.25, 4.0, 1.0),
-                  } as React.CSSProperties
+            <SolarSliderField
+              layout="inline"
+              label="Rate"
+              ariaLabel="Clip playback rate"
+              inputRef={speedRateInputRef}
+              min={0.25}
+              max={4.0}
+              step={0.05}
+              value={effectiveRate}
+              displayValue={formatPlaybackRateText(effectiveRate)}
+              formatValueText={formatPlaybackRateText}
+              trackGradient={sliderTrackGradient(effectiveRate, 0.25, 4.0, 1.0)}
+              className="flex items-center gap-2 text-2xs"
+              labelClassName="w-10 text-areia/60"
+              onChange={(val) => {
+                editingSpeedRef.current = true;
+                setSpeedDraft(val);
+              }}
+              onCommit={(val) => {
+                editingSpeedRef.current = false;
+                setSpeedDraft(val);
+                onUpdateClipSpeed(selectedClip.trackId, selectedClip.clip.id, val, clipRamp);
+              }}
+              onBlur={() => {
+                if (editingSpeedRef.current && speedDraft !== null) {
+                  editingSpeedRef.current = false;
+                  onUpdateClipSpeed(
+                    selectedClip.trackId,
+                    selectedClip.clip.id,
+                    speedDraft,
+                    clipRamp,
+                  );
                 }
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value);
-                  if (!Number.isFinite(val)) return;
-                  editingSpeedRef.current = true;
-                  setSpeedDraft(val);
-                }}
-                onPointerUp={(e) => {
-                  const val = parseFloat(e.currentTarget.value);
-                  if (!Number.isFinite(val)) return;
-                  editingSpeedRef.current = false;
-                  setSpeedDraft(val);
-                  onUpdateClipSpeed(selectedClip.trackId, selectedClip.clip.id, val, clipRamp);
-                }}
-                onKeyUp={(e) => {
-                  if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                  const val = parseFloat(e.currentTarget.value);
-                  if (!Number.isFinite(val)) return;
-                  editingSpeedRef.current = false;
-                  setSpeedDraft(val);
-                  onUpdateClipSpeed(selectedClip.trackId, selectedClip.clip.id, val, clipRamp);
-                }}
-                onBlur={() => {
-                  if (editingSpeedRef.current && speedDraft !== null) {
-                    editingSpeedRef.current = false;
-                    onUpdateClipSpeed(
-                      selectedClip.trackId,
-                      selectedClip.clip.id,
-                      speedDraft,
-                      clipRamp,
-                    );
-                  }
-                }}
-                className="solaris-slider flex-1 cursor-pointer"
-              />
-              <span className="w-10 text-right tabular-nums text-areia/80">
-                {effectiveRate.toFixed(2)}×
-              </span>
-            </label>
+              }}
+            />
             <SolarToggleGroup label="Playback speed presets" className="grid grid-cols-4 gap-1">
               {SPEED_QUICK_RATES.map((rate) => {
                 const active = Math.abs(effectiveRate - rate) < 0.01;
@@ -1934,50 +1852,39 @@ export const InspectorPanel = memo(function InspectorPanel({
           ))}
 
           {hasBrandLut && (
-            <label className="flex items-center gap-2 text-caption">
-              <span className="w-16 text-2xs text-amarelo-ideias/85">LUT Mix</span>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.02}
-                value={grade.lut_intensity}
-                style={
-                  {
-                    "--slider-track": sliderTrackGradient(
-                      grade.lut_intensity,
-                      0,
-                      1,
-                      0,
-                      "#F7B733",
-                    ),
-                  } as React.CSSProperties
-                }
-                onChange={(e) =>
-                  onPreviewGrade({
-                    ...grade,
-                    lut_intensity: parseFloat(e.target.value),
-                  })
-                }
-                onPointerUp={(e) =>
-                  onCommitGrade({
-                    ...grade,
-                    lut_intensity: parseFloat(e.currentTarget.value),
-                  })
-                }
-                onKeyUp={(e) => {
-                  if (!SLIDER_COMMIT_KEYS.has(e.key)) return;
-                  onCommitGrade({
-                    ...grade,
-                    lut_intensity: parseFloat(e.currentTarget.value),
-                  });
-                }}
-                className="solaris-slider solaris-slider--gold flex-1 cursor-pointer"
-              />
-              <span className="w-9 text-right tabular-nums text-2xs text-amarelo-ideias">
-                {Math.round(grade.lut_intensity * 100)}%
-              </span>
-            </label>
+            <SolarSliderField
+              layout="inline"
+              variant="gold"
+              label="LUT Mix"
+              min={0}
+              max={1}
+              step={0.02}
+              value={grade.lut_intensity}
+              displayValue={formatLutMixPercent(grade.lut_intensity)}
+              formatValueText={formatLutMixPercent}
+              trackGradient={sliderTrackGradient(
+                grade.lut_intensity,
+                0,
+                1,
+                0,
+                "#F7B733",
+              )}
+              className="flex items-center gap-2 text-caption"
+              labelClassName="w-16 text-2xs text-amarelo-ideias/85"
+              valueClassName="w-9 text-right tabular-nums text-2xs text-amarelo-ideias"
+              onChange={(val) =>
+                onPreviewGrade({
+                  ...grade,
+                  lut_intensity: val,
+                })
+              }
+              onCommit={(val) =>
+                onCommitGrade({
+                  ...grade,
+                  lut_intensity: val,
+                })
+              }
+            />
           )}
         </div>
         </SolarSection>
