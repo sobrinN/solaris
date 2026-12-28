@@ -1238,6 +1238,175 @@ describe("SolarStatusDot finite entrance animation guard (WCAG 2.2 SC 2.2.2 / G1
     );
   });
 
+  it("pairs every animate-spin usage in apps/studio-web/src with motion-reduce:animate-none (WCAG 2.2 SC 2.2.2 / 2.3.3 / C39)", () => {
+    const stripCommentsPreservingLines = (source: string): string => {
+      let out = "";
+      let i = 0;
+      let quote: '"' | "'" | "`" | null = null;
+      while (i < source.length) {
+        const ch = source[i];
+        const next = source[i + 1];
+        if (quote) {
+          out += ch;
+          if (ch === "\\" && i + 1 < source.length) {
+            out += next;
+            i += 2;
+            continue;
+          }
+          if (ch === quote) {
+            quote = null;
+          }
+          i += 1;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === "`") {
+          quote = ch;
+          out += ch;
+          i += 1;
+          continue;
+        }
+        if (ch === "/" && next === "/") {
+          while (i < source.length && source[i] !== "\n") {
+            out += " ";
+            i += 1;
+          }
+          continue;
+        }
+        if (ch === "/" && next === "*") {
+          out += "  ";
+          i += 2;
+          while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
+            out += source[i] === "\n" ? "\n" : " ";
+            i += 1;
+          }
+          if (i < source.length) {
+            out += "  ";
+            i += 2;
+          }
+          continue;
+        }
+        out += ch;
+        i += 1;
+      }
+      return out;
+    };
+
+    const collectClassNameRanges = (source: string): Array<{ start: number; end: number; text: string }> => {
+      const ranges: Array<{ start: number; end: number; text: string }> = [];
+      const attrRe = /\bclassName\s*=\s*/g;
+      for (const match of source.matchAll(attrRe)) {
+        const valueStart = (match.index ?? 0) + match[0].length;
+        const opener = source[valueStart];
+        if (opener === '"' || opener === "'") {
+          let i = valueStart + 1;
+          while (i < source.length) {
+            if (source[i] === "\\") {
+              i += 2;
+              continue;
+            }
+            if (source[i] === opener) {
+              i += 1;
+              break;
+            }
+            i += 1;
+          }
+          ranges.push({ start: valueStart, end: i, text: source.slice(valueStart, i) });
+        } else if (opener === "{") {
+          const stack: Array<{ type: "code"; depth: number } | { type: "template" }> = [
+            { type: "code", depth: 1 },
+          ];
+          let i = valueStart + 1;
+          let quote: '"' | "'" | null = null;
+          while (i < source.length && stack.length > 0) {
+            const ch = source[i];
+            if (quote) {
+              if (ch === "\\") {
+                i += 2;
+                continue;
+              }
+              if (ch === quote) {
+                quote = null;
+              }
+              i += 1;
+              continue;
+            }
+            const top = stack[stack.length - 1];
+            if (top.type === "template") {
+              if (ch === "\\") {
+                i += 2;
+                continue;
+              }
+              if (ch === "$" && source[i + 1] === "{") {
+                stack.push({ type: "code", depth: 1 });
+                i += 2;
+                continue;
+              }
+              if (ch === "`") {
+                stack.pop();
+              }
+              i += 1;
+              continue;
+            }
+            if (ch === '"' || ch === "'") {
+              quote = ch;
+            } else if (ch === "`") {
+              stack.push({ type: "template" });
+            } else if (ch === "{") {
+              top.depth += 1;
+            } else if (ch === "}") {
+              top.depth -= 1;
+              if (top.depth === 0) {
+                stack.pop();
+              }
+            }
+            i += 1;
+          }
+          ranges.push({ start: valueStart, end: i, text: source.slice(valueStart, i) });
+        }
+      }
+      return ranges;
+    };
+
+    const violations: string[] = [];
+    for (const filePath of collectSourceFiles(srcRoot)) {
+      const relPath = path.relative(srcRoot, filePath);
+      const raw = fs.readFileSync(filePath, "utf8");
+      const stripped = stripCommentsPreservingLines(raw);
+      const classNameRanges = collectClassNameRanges(stripped);
+
+      for (const match of stripped.matchAll(/\banimate-spin\b/g)) {
+        const idx = match.index ?? 0;
+        const enclosingClassName = classNameRanges.find((r) => idx >= r.start && idx < r.end);
+        let contextText: string;
+        if (enclosingClassName) {
+          contextText = enclosingClassName.text;
+        } else {
+          const lineStart = stripped.lastIndexOf("\n", idx) + 1;
+          const lineEndIdx = stripped.indexOf("\n", idx);
+          contextText = stripped.slice(lineStart, lineEndIdx === -1 ? stripped.length : lineEndIdx);
+        }
+
+        if (!/\bmotion-reduce:animate-none\b/.test(contextText)) {
+          const lineNo = stripped.slice(0, idx).split("\n").length;
+          violations.push(`${relPath}:${lineNo}: animate-spin missing motion-reduce:animate-none`);
+        }
+      }
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Found animate-spin usages without motion-reduce:animate-none (WCAG 2.2 SC 2.2.2 / 2.3.3 / C39):\n${violations.join("\n")}`,
+    );
+
+    const sourceMonitorSrc = readSrc("components", "studio", "SourceMonitor.tsx");
+    assert.match(
+      sourceMonitorSrc,
+      /<LoaderCircle\b[^>]*\baria-hidden="true"[^>]*\banimate-spin\b[^>]*\bmotion-reduce:animate-none\b|<LoaderCircle\b[^>]*\banimate-spin\b[^>]*\bmotion-reduce:animate-none\b[^>]*\baria-hidden="true"/s,
+      "Expected SourceMonitor LoaderCircle to include both aria-hidden=\"true\" and motion-reduce:animate-none",
+    );
+  });
+
   it("uses SolarStatusDot across PreEditorChat, StudioHeader, and SwarmActivityPanel", () => {
     const preEditorSrc = readSrc("components", "chat", "PreEditorChat.tsx");
     const headerSrc = readSrc("components", "studio", "StudioHeader.tsx");
