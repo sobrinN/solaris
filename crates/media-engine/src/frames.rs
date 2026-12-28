@@ -958,13 +958,6 @@ impl ReviewSheetConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlannedSeamStrip {
-    pub seam_time_sec: f64,
-    pub label: String,
-    pub tiles: Vec<(f64, String)>,
-}
-
 fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     let a_i = i32::from(a);
     let b_i = i32::from(b);
@@ -1685,13 +1678,9 @@ fn primary_visual_scenes(project: &Project) -> Vec<(String, f64, f64)> {
     scenes
 }
 
-/// Plans `[-0.2, -0.1, 0.0, +0.1, +0.2]`s cut-seam inspection strips around clip boundaries
-/// (and optionally `t=0.0` hook seam), clamped to `[0.0, project.duration_sec()]`.
-pub fn collect_cut_seam_strips(
-    project: &Project,
-    max_seams: usize,
-    include_hook: bool,
-) -> Vec<PlannedSeamStrip> {
+/// Plans `[-0.2, -0.1, 0.0, +0.1, +0.2]`s cut-seam inspection timestamps around clip boundaries
+/// (always including the `t=0.0` hook seam), clamped to `[0.0, project.duration_sec()]`.
+pub fn collect_cut_seam_timestamps(project: &Project, max_seams: usize) -> Vec<(f64, String)> {
     let dur = project.duration_sec();
     if !dur.is_finite() || dur <= 0.05 {
         return Vec::new();
@@ -1699,10 +1688,8 @@ pub fn collect_cut_seam_strips(
     let scenes = primary_visual_scenes(project);
     let max_t = (dur - 0.02).max(0.0);
     let mut boundaries: Vec<(f64, String)> = Vec::new();
-    if include_hook {
-        let hook_name = scenes.first().map(|(n, _, _)| n.as_str()).unwrap_or("hook");
-        boundaries.push((0.0, format!("0.00s hook -> {hook_name}")));
-    }
+    let hook_name = scenes.first().map(|(n, _, _)| n.as_str()).unwrap_or("hook");
+    boundaries.push((0.0, format!("0.00s hook -> {hook_name}")));
 
     for (idx, (name, start, clip_dur)) in scenes.iter().enumerate() {
         let s = *start;
@@ -1733,36 +1720,20 @@ pub fn collect_cut_seam_strips(
     }
 
     const OFFSET_TAGS: [&str; 5] = ["-0.2", "-0.1", "cut", "+0.1", "+0.2"];
-    deduped
-        .into_iter()
-        .map(|(seam_t, seam_label)| {
-            let tiles = REVIEW_SEAM_OFFSETS
-                .iter()
-                .zip(OFFSET_TAGS.iter())
-                .map(|(&off, &tag)| {
-                    let ts = (seam_t + off).clamp(0.0, max_t);
-                    let lbl = if off == 0.0 {
-                        seam_label.clone()
-                    } else {
-                        format!("{ts:.2}s {tag}")
-                    };
-                    (ts, lbl)
-                })
-                .collect();
-            PlannedSeamStrip {
-                seam_time_sec: seam_t,
-                label: seam_label,
-                tiles,
-            }
-        })
-        .collect()
-}
-
-pub fn collect_cut_seam_timestamps(project: &Project, max_seams: usize) -> Vec<(f64, String)> {
-    collect_cut_seam_strips(project, max_seams, true)
-        .into_iter()
-        .flat_map(|s| s.tiles)
-        .collect()
+    let mut tiles = Vec::with_capacity(deduped.len() * REVIEW_SEAM_OFFSETS.len());
+    for (seam_t, seam_label) in deduped {
+        let mut seam_label = Some(seam_label);
+        for (&off, &tag) in REVIEW_SEAM_OFFSETS.iter().zip(OFFSET_TAGS.iter()) {
+            let ts = (seam_t + off).clamp(0.0, max_t);
+            let lbl = if off == 0.0 {
+                seam_label.take().unwrap_or_default()
+            } else {
+                format!("{ts:.2}s {tag}")
+            };
+            tiles.push((ts, lbl));
+        }
+    }
+    tiles
 }
 
 pub fn collect_beat_timestamps(project: &Project, max_frames: usize) -> Vec<(f64, String)> {
@@ -2391,16 +2362,17 @@ mod tests {
             });
         }
 
-        let strips = collect_cut_seam_strips(&proj, 4, true);
-        assert_eq!(strips.len(), 3); // 0.0 hook, 2.5 cut, 5.5 cut
-        assert_eq!(strips[1].tiles.len(), 5);
-        let mid_times: Vec<f64> = strips[1].tiles.iter().map(|(t, _)| *t).collect();
+        let tiles = collect_cut_seam_timestamps(&proj, 4);
+        assert_eq!(tiles.len(), 15); // 3 seams (0.0 hook, 2.5 cut, 5.5 cut) x 5 offsets
+        let mid_times: Vec<f64> = tiles[5..10].iter().map(|(t, _)| *t).collect();
         assert!((mid_times[0] - 2.3).abs() < 1e-6);
         assert!((mid_times[1] - 2.4).abs() < 1e-6);
         assert!((mid_times[2] - 2.5).abs() < 1e-6);
         assert!((mid_times[3] - 2.6).abs() < 1e-6);
         assert!((mid_times[4] - 2.7).abs() < 1e-6);
-        assert!(strips[0].tiles.iter().all(|(t, _)| *t >= 0.0));
+        assert!(tiles[..5].iter().all(|(t, _)| *t >= 0.0));
+        assert!(tiles[2].1.starts_with("0.00s hook -> "));
+        assert!(tiles[7].1.starts_with("2.50s cut "));
 
         let beats = collect_beat_timestamps(&proj, 16);
         assert!(beats.len() >= 3);
