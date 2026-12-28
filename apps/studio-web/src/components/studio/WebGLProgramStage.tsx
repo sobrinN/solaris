@@ -220,13 +220,6 @@ void main() {
   outColor = vec4(col, texel.a * clamp(u_opacity, 0.0, 1.0));
 }`;
 
-type VideoWithFrameCallback = HTMLVideoElement & {
-  requestVideoFrameCallback?: (
-    callback: (now: DOMHighResTimeStamp, metadata: unknown) => void,
-  ) => number;
-  cancelVideoFrameCallback?: (handle: number) => void;
-};
-
 interface CachedGL {
   gl: WebGL2RenderingContext;
   prog: WebGLProgram;
@@ -627,8 +620,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
           srcHeight = vid.videoHeight;
           srcAspect = srcWidth / srcHeight;
           const hasFrameCallback =
-            typeof (vid as VideoWithFrameCallback).requestVideoFrameCallback ===
-            "function";
+            typeof vid.requestVideoFrameCallback === "function";
           if (hasFrameCallback) {
             videoFrameMarker = videoFrameCounterRef.current[key] ?? 0;
           } else {
@@ -760,8 +752,7 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
 
       glStateRef.current?.texturePool.markDirty(key);
 
-      const videoWithCb = el as VideoWithFrameCallback;
-      if (typeof videoWithCb.requestVideoFrameCallback === "function") {
+      if (typeof el.requestVideoFrameCallback === "function") {
         let active = true;
         let handle = 0;
         const onFrame = () => {
@@ -769,12 +760,12 @@ export const WebGLProgramStage = memo(function WebGLProgramStage({
           videoFrameCounterRef.current[key] =
             (videoFrameCounterRef.current[key] ?? 0) + 1;
           glStateRef.current?.texturePool.markDirty(key);
-          handle = videoWithCb.requestVideoFrameCallback!(onFrame);
+          handle = el.requestVideoFrameCallback(onFrame);
         };
-        handle = videoWithCb.requestVideoFrameCallback(onFrame);
+        handle = el.requestVideoFrameCallback(onFrame);
         videoFrameCallbackCleanupRef.current[key] = () => {
           active = false;
-          videoWithCb.cancelVideoFrameCallback?.(handle);
+          el.cancelVideoFrameCallback?.(handle);
         };
       }
     },
