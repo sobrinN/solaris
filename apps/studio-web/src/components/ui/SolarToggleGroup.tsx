@@ -31,25 +31,44 @@ const ACTIVE_ACCENT_BORDER_CLASSES: Record<SolarAccentTone, string> = {
   fx: "border border-border-track-fx hover:border-track-fx",
 };
 
-export interface SolarToggleButtonProps
-  extends Omit<
-    ComponentPropsWithRef<"button">,
-    "aria-pressed" | "aria-expanded" | "aria-current"
-  > {
-  /** Which ARIA state attribute to expose (defaults to `"pressed"`). */
-  mode?: SolarToggleMode;
-  /** Active state of the toggle, disclosure, or current selection. Pass `undefined` to omit when non-interactive. */
-  active?: boolean;
-  /** Value for `aria-current` when `mode="current"` and `active` is true (defaults to `"true"`). */
-  currentValue?: SolarAriaCurrent;
+type SolarToggleButtonBaseProps = Omit<
+  ComponentPropsWithRef<"button">,
+  "aria-pressed" | "aria-expanded" | "aria-current"
+> & {
   /** Apply the shared `--color-border-control` outline on inactive states for WCAG 2.2 SC 1.4.11 >= 3:1 contrast. */
   outlined?: boolean;
   /** Optional semantic accent border tone applied when `active` is true (WCAG 2.2 SC 1.4.11). */
   accentTone?: SolarAccentTone;
-  /** Controlled panel/dialog ID; emits `aria-controls` only when `mode="expanded"` and `active` is true. */
-  controlsId?: string;
   children: ReactNode;
-}
+};
+
+export type SolarToggleButtonProps =
+  | (SolarToggleButtonBaseProps & {
+      /** Which ARIA state attribute to expose (defaults to `"pressed"`). */
+      mode?: "pressed";
+      /** Active state of the toggle. Pass `undefined` to default `aria-pressed` to `false`. */
+      active?: boolean;
+      currentValue?: never;
+      controlsId?: never;
+    })
+  | (SolarToggleButtonBaseProps & {
+      /** Expose `aria-current` for navigation/selection items. */
+      mode: "current";
+      /** Active state of the current selection. */
+      active?: boolean;
+      /** Value for `aria-current` when `mode="current"` and `active` is true (defaults to `"true"`). */
+      currentValue?: SolarAriaCurrent;
+      controlsId?: never;
+    })
+  | (SolarToggleButtonBaseProps & {
+      /** Expose `aria-expanded` and `aria-controls` for disclosure controls. */
+      mode: "expanded";
+      /** Expanded state of the controlled panel/dialog. */
+      active: boolean;
+      /** Controlled panel/dialog ID; emits `aria-controls` only when `active` is true. */
+      controlsId: string;
+      currentValue?: never;
+    });
 
 /**
  * Accessible toggle/disclosure/selection button enforcing `aria-pressed`,
@@ -72,9 +91,7 @@ export function SolarToggleButton({
     mode === "expanded"
       ? {
           "aria-expanded": active,
-          ...(controlsId !== undefined
-            ? { "aria-controls": active ? controlsId : undefined }
-            : {}),
+          "aria-controls": active ? controlsId : undefined,
         }
       : mode === "current"
         ? { "aria-current": active ? currentValue : undefined }

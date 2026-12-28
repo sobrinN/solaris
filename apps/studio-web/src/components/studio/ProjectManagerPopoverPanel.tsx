@@ -106,6 +106,7 @@ export function ProjectManagerPopoverPanel({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const { announce } = useLiveAnnouncer();
+  const blankFormId = `${panelId}-blank-form`;
 
   useEffect(() => {
     setRenameDraft(currentProject.name);
@@ -437,6 +438,7 @@ export function ProjectManagerPopoverPanel({
           ref={blankTriggerRef}
           mode="expanded"
           active={creatingBlank}
+          controlsId={blankFormId}
           onClick={() => setCreatingBlank((v) => !v)}
           className={`flex h-8 items-center gap-1 rounded-full border px-3 text-xs transition-colors motion-reduce:transition-none ${
             creatingBlank
@@ -452,6 +454,7 @@ export function ProjectManagerPopoverPanel({
       {/* Inline Quick Blank Project Creator */}
       {creatingBlank && (
         <form
+          id={blankFormId}
           onSubmit={(e) => void handleCreateBlankSubmit(e)}
           className="mt-2.5 space-y-2 rounded-xl border border-laranja-criacao/30 bg-void/80 p-2.5"
         >
