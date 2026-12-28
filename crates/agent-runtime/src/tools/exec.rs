@@ -2692,9 +2692,7 @@ pub async fn execute_tool(
             };
             let mut results_iter = captured_results.into_iter();
 
-            let mut images_b64: Vec<String> = Vec::new();
-            let mut sheets_meta: Vec<Value> = Vec::new();
-
+            let mut prepared_modes = Vec::with_capacity(planned_modes.len());
             for PlannedReviewMode {
                 mode_str,
                 mode,
@@ -2719,35 +2717,44 @@ pub async fn execute_tool(
                     });
                 }
                 if !tiles.is_empty() {
-                    let tile_count = tiles.len();
-                    let cfg = solaris_media_engine::ReviewSheetConfig::for_mode(
-                        mode,
-                        tile_count,
-                        proj.canvas.width,
-                        proj.canvas.height,
-                    );
-                    let (b64, w, h) = tokio::task::spawn_blocking(move || {
-                        let (png_bytes, w, h) = solaris_media_engine::compose_review_sheet_png(
-                            &tiles, &cfg,
-                        )
-                        .map_err(|e| {
-                            AgentError::ToolError(format!("review sheet compose failed: {e}"))
-                        })?;
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-                        Ok::<_, AgentError>((b64, w, h))
-                    })
-                    .await
-                    .map_err(|e| {
-                        AgentError::ToolError(format!("review sheet compose task failed: {e}"))
-                    })??;
-                    images_b64.push(b64);
-                    sheets_meta.push(json!({
-                        "mode": mode_str,
-                        "tile_count": tile_count,
-                        "width": w,
-                        "height": h,
-                    }));
+                    prepared_modes.push((mode_str, mode, tiles));
                 }
+            }
+
+            let compose_tasks = prepared_modes.into_iter().map(|(mode_str, mode, tiles)| {
+                let tile_count = tiles.len();
+                let cfg = solaris_media_engine::ReviewSheetConfig::for_mode(
+                    mode,
+                    tile_count,
+                    proj.canvas.width,
+                    proj.canvas.height,
+                );
+                let handle = tokio::task::spawn_blocking(move || {
+                    let (png_bytes, w, h) =
+                        solaris_media_engine::compose_review_sheet_png(&tiles, &cfg).map_err(
+                            |e| AgentError::ToolError(format!("review sheet compose failed: {e}")),
+                        )?;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+                    Ok::<_, AgentError>((b64, mode_str, tile_count, w, h))
+                });
+                async move {
+                    handle.await.map_err(|e| {
+                        AgentError::ToolError(format!("review sheet compose task failed: {e}"))
+                    })?
+                }
+            });
+
+            let composed_sheets = futures_util::future::try_join_all(compose_tasks).await?;
+            let mut images_b64: Vec<String> = Vec::with_capacity(composed_sheets.len());
+            let mut sheets_meta: Vec<Value> = Vec::with_capacity(composed_sheets.len());
+            for (b64, mode_str, tile_count, w, h) in composed_sheets {
+                images_b64.push(b64);
+                sheets_meta.push(json!({
+                    "mode": mode_str,
+                    "tile_count": tile_count,
+                    "width": w,
+                    "height": h,
+                }));
             }
 
             Ok(ToolOutput {
