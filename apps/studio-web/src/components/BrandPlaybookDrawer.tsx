@@ -25,6 +25,7 @@ import {
   SolarDialogHeader,
 } from "./ui/SolarDialog";
 import { SolarField } from "./ui/SolarField";
+import { SolarInlineConfirm } from "./ui/SolarInlineConfirm";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSection } from "./ui/SolarPane";
 import { SolarSelect } from "./ui/SolarSelect";
@@ -73,6 +74,8 @@ export function BrandPlaybookDrawer({
   const [draft, setDraft] = useState<BrandPlaybook | null>(brand);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [armedDeleteAssetId, setArmedDeleteAssetId] = useState<string | null>(null);
+  const [deletingAssetId, setDeletingAssetId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const attachButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -81,6 +84,8 @@ export function BrandPlaybookDrawer({
   const { announce } = useLiveAnnouncer();
 
   useEffect(() => {
+    setArmedDeleteAssetId(null);
+    setDeletingAssetId(null);
     if (open) {
       setDraft(brandRef.current);
       setErrorMsg(null);
@@ -165,21 +170,20 @@ export function BrandPlaybookDrawer({
     }
   };
 
-  const handleDeleteRef = async (assetId: string) => {
-    if (!draft) return;
+  const handleDeleteRef = async (assetId: string): Promise<boolean> => {
+    if (!draft || deletingAssetId !== null) return false;
     const removedControl =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const items = draft.reference_media ?? [];
-    const deletedName =
-      items.find((r) => r.id === assetId)?.name ?? "reference asset";
     const idx = items.findIndex((r) => r.id === assetId);
     const nextId = idx >= 0 ? (items[idx + 1]?.id ?? null) : null;
     const prevId = idx > 0 ? (items[idx - 1]?.id ?? null) : null;
+    setDeletingAssetId(assetId);
     setErrorMsg(null);
     try {
       const updated = await client.deleteBrandMedia(draft.id, assetId);
+      setArmedDeleteAssetId(null);
       mergeServerMediaFields(updated);
-      announce(`Deleted reference asset "${deletedName}"`, "polite");
       scheduleFocusHandoff(
         [
           nextId ? () => deleteButtonRefs.current.get(nextId) : null,
@@ -188,8 +192,12 @@ export function BrandPlaybookDrawer({
         ],
         { removedControl },
       );
+      return true;
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to delete reference asset");
+      return false;
+    } finally {
+      setDeletingAssetId(null);
     }
   };
 
@@ -332,7 +340,7 @@ export function BrandPlaybookDrawer({
                   return (
                     <div
                       key={item.id}
-                      className="flex items-start gap-2.5 rounded-xl border border-areia/10 bg-carbono/80 p-2.5"
+                      className="flex flex-wrap items-start gap-2.5 rounded-xl border border-areia/10 bg-carbono/80 p-2.5"
                     >
                       <div className="grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-lg border border-areia/10 bg-void">
                         {isImage ? (
@@ -404,21 +412,35 @@ export function BrandPlaybookDrawer({
                         </SolarField>
                       </div>
 
-                      <button
-                        ref={(el) => {
+                      <SolarInlineConfirm
+                        size="sm"
+                        armed={armedDeleteAssetId === item.id}
+                        onArmedChange={(nextArmed) =>
+                          setArmedDeleteAssetId(nextArmed ? item.id : null)
+                        }
+                        busy={deletingAssetId === item.id}
+                        disabled={deletingAssetId !== null && deletingAssetId !== item.id}
+                        triggerRef={(el) => {
                           if (el) {
                             deleteButtonRefs.current.set(item.id, el);
                           } else {
                             deleteButtonRefs.current.delete(item.id);
                           }
                         }}
-                        type="button"
-                        onClick={() => void handleDeleteRef(item.id)}
-                        className="rounded-lg p-1 text-icon-muted hover:bg-vermelho-foco/20 hover:text-areia"
-                        aria-label={`Delete ${item.name}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                        triggerContent={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                        triggerAriaLabel={`Delete ${item.name}`}
+                        triggerTitle={`Delete ${item.name}`}
+                        triggerClassName="rounded-lg p-1 text-icon-muted hover:bg-vermelho-foco/20 hover:text-areia"
+                        confirmLabel="Delete"
+                        busyLabel="..."
+                        confirmAriaLabel={`Delete ${item.name}`}
+                        cancelLabel="Cancel"
+                        cancelAriaLabel={`Cancel deleting ${item.name}`}
+                        groupAriaLabel={`Confirm delete ${item.name}`}
+                        targetName={item.name}
+                        completedAnnouncement={`Deleted reference asset "${item.name}"`}
+                        onConfirm={() => handleDeleteRef(item.id)}
+                      />
                     </div>
                   );
                 })}

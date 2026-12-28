@@ -31,6 +31,7 @@ import {
   SolarDialogHeader,
 } from "./ui/SolarDialog";
 import { SolarField } from "./ui/SolarField";
+import { SolarInlineConfirm } from "./ui/SolarInlineConfirm";
 import { SolarLiveRegion, useLiveAnnouncer } from "./ui/SolarLiveRegion";
 import { SolarSection } from "./ui/SolarPane";
 import { SolarSelect } from "./ui/SolarSelect";
@@ -75,6 +76,7 @@ export function AiSettingsModal({
 }: AiSettingsModalProps) {
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [savingKey, setSavingKey] = useState(false);
+  const [confirmClearKey, setConfirmClearKey] = useState(false);
   const [savingModel, setSavingModel] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -82,6 +84,7 @@ export function AiSettingsModal({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const { announce } = useLiveAnnouncer();
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const refreshModelsButtonRef = useRef<HTMLButtonElement | null>(null);
   const doneButtonRef = useRef<HTMLButtonElement | null>(null);
   const { scheduleFocusHandoff, cancelFocusHandoff } = useRemovalFocusHandoff();
@@ -90,6 +93,7 @@ export function AiSettingsModal({
   const mcpEndpoint = `${client.getBaseUrl()}${agentStatus?.mcp_http_path ?? "/mcp"}`;
 
   useEffect(() => {
+    setConfirmClearKey(false);
     if (!open) {
       cancelFocusHandoff();
       return;
@@ -98,6 +102,12 @@ export function AiSettingsModal({
     setApiKeyError(null);
     setSuccessMsg(null);
   }, [cancelFocusHandoff, open]);
+
+  useEffect(() => {
+    if (!agentStatus?.openrouter_configured) {
+      setConfirmClearKey(false);
+    }
+  }, [agentStatus?.openrouter_configured]);
 
   const copyText = (id: string, text: string, label?: string) => {
     const announcement = label ? `${label} copied to clipboard` : "Copied to clipboard";
@@ -121,6 +131,7 @@ export function AiSettingsModal({
     e.preventDefault();
     const trimmed = apiKeyInput.trim();
     if (!trimmed || savingKey) return;
+    setConfirmClearKey(false);
     setSavingKey(true);
     setErrorMsg(null);
     setApiKeyError(null);
@@ -145,8 +156,10 @@ export function AiSettingsModal({
     }
   };
 
-  const handleClearKey = async () => {
-    if (savingKey) return;
+  const handleClearKey = async (): Promise<boolean> => {
+    if (savingKey) return false;
+    const removedControl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSavingKey(true);
     setErrorMsg(null);
     setApiKeyError(null);
@@ -156,10 +169,20 @@ export function AiSettingsModal({
       if (desktopKeychain) {
         await deleteDesktopOpenRouterKey();
       }
+      setConfirmClearKey(false);
+      scheduleFocusHandoff(
+        [() => apiKeyInputRef.current, () => doneButtonRef.current],
+        {
+          removedControl,
+          deferUntilRemoved: true,
+        },
+      );
       onAgentStatusChange(updated);
       setSuccessMsg("OpenRouter API key cleared from memory and local storage.");
+      return true;
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to clear API key");
+      return false;
     } finally {
       setSavingKey(false);
     }
@@ -350,6 +373,7 @@ export function AiSettingsModal({
                   <div className="flex flex-wrap items-center gap-2">
                     <input
                       {...field}
+                      ref={apiKeyInputRef}
                       type="password"
                       autoComplete="off"
                       value={apiKeyInput}
@@ -370,15 +394,30 @@ export function AiSettingsModal({
                       {savingKey ? "Saving..." : "Save Key"}
                     </button>
                     {agentStatus?.openrouter_configured && (
-                      <button
-                        type="button"
-                        disabled={savingKey}
-                        onClick={() => void handleClearKey()}
-                        className="solaris-target-24 flex min-h-9 items-center gap-1 rounded-full border border-vermelho-foco px-3 py-1.5 text-xs leading-tight text-areia/85 hover:bg-vermelho-foco/20 disabled:opacity-45"
-                      >
-                        <Trash2 className="h-3.5 w-3.5 shrink-0 text-vermelho-foco" />
-                        <span>Clear</span>
-                      </button>
+                      <SolarInlineConfirm
+                        size="md"
+                        armed={confirmClearKey}
+                        onArmedChange={setConfirmClearKey}
+                        busy={savingKey}
+                        triggerContent={
+                          <>
+                            <Trash2
+                              className="h-3.5 w-3.5 shrink-0 text-vermelho-foco"
+                              aria-hidden="true"
+                            />
+                            <span>Clear</span>
+                          </>
+                        }
+                        triggerClassName="min-h-9 gap-1 rounded-full border border-vermelho-foco px-3 py-1.5 text-xs leading-tight text-areia/85 hover:bg-vermelho-foco/20"
+                        confirmLabel="Clear Key"
+                        busyLabel="Clearing..."
+                        cancelLabel="Cancel"
+                        cancelAriaLabel="Cancel clearing OpenRouter API key"
+                        groupAriaLabel="Confirm clearing OpenRouter API key"
+                        armedAnnouncement="Confirm clearing saved OpenRouter API key? Choose Clear Key to continue or Cancel to dismiss."
+                        completedAnnouncement="OpenRouter API key cleared from memory and local storage."
+                        onConfirm={handleClearKey}
+                      />
                     )}
                   </div>
                 )}
