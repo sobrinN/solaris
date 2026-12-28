@@ -1427,7 +1427,7 @@ export const TimelinePanel = memo(function TimelinePanel({
           }
         }}
         onDrop={() => setDraggingPayload(null)}
-        className={`relative flex min-h-[160px] flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-48 scroll-pt-6 lg:min-h-0 ${
+        className={`relative flex min-h-[160px] flex-1 flex-col divide-y divide-areia/[0.06] overflow-y-auto solaris-scroll scroll-pl-48 scroll-pt-6 scroll-pb-24 lg:min-h-0 ${
           zoom > 1 ? "overflow-x-auto" : "overflow-x-hidden"
         }`}
       >
