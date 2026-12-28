@@ -105,7 +105,7 @@ export function normalizeLookPresetId(id?: string | null): string | null {
   if (!id) return null;
   const trimmed = id.trim().toLowerCase();
   if (!trimmed) return null;
-  if (Object.prototype.hasOwnProperty.call(LEGACY_LOOK_ALIASES, trimmed)) {
+  if (Object.hasOwn(LEGACY_LOOK_ALIASES, trimmed)) {
     return LEGACY_LOOK_ALIASES[trimmed] ?? null;
   }
   return CANONICAL_LOOK_IDS.has(trimmed) ? trimmed : null;
