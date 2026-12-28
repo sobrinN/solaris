@@ -1015,6 +1015,47 @@ impl ProjectEngine {
         Ok(self.apply_history_transition(entry, "redo", evicted))
     }
 
+    fn find_track_index(&self, track_id: &str) -> Result<usize, CoreError> {
+        self.project
+            .tracks
+            .iter()
+            .position(|t| t.id == track_id)
+            .ok_or_else(|| CoreError::TrackNotFound(track_id.to_string()))
+    }
+
+    fn find_clip_index(&self, track_idx: usize, clip_id: &str) -> Result<usize, CoreError> {
+        self.project.tracks[track_idx]
+            .clips
+            .iter()
+            .position(|c| c.id == clip_id)
+            .ok_or_else(|| CoreError::ClipNotFound(clip_id.to_string()))
+    }
+
+    fn find_track_and_clip_index(
+        &self,
+        track_id: &str,
+        clip_id: &str,
+    ) -> Result<(usize, usize), CoreError> {
+        let track_idx = self.find_track_index(track_id)?;
+        let clip_idx = self.find_clip_index(track_idx, clip_id)?;
+        Ok((track_idx, clip_idx))
+    }
+
+    fn track_mut_at(&mut self, track_idx: usize) -> &mut Track {
+        let project = Arc::make_mut(&mut self.project);
+        Arc::make_mut(&mut project.tracks[track_idx])
+    }
+
+    fn track_mut(&mut self, track_id: &str) -> Result<&mut Track, CoreError> {
+        let track_idx = self.find_track_index(track_id)?;
+        Ok(self.track_mut_at(track_idx))
+    }
+
+    fn clip_mut(&mut self, track_id: &str, clip_id: &str) -> Result<&mut Clip, CoreError> {
+        let (track_idx, clip_idx) = self.find_track_and_clip_index(track_id, clip_id)?;
+        Ok(&mut self.track_mut_at(track_idx).clips[clip_idx])
+    }
+
     fn apply_inner(
         &mut self,
         command: TimelineCommand,
@@ -1143,12 +1184,7 @@ impl ProjectEngine {
                             .to_string(),
                     ));
                 }
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
+                let track_idx = self.find_track_index(&track_id)?;
                 if self.project.tracks[track_idx]
                     .clips
                     .iter()
@@ -1159,8 +1195,7 @@ impl ProjectEngine {
                         clip.id
                     )));
                 }
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let track = self.track_mut_at(track_idx);
                 let label = clip.label.clone();
                 track.clips.push(clip);
                 track
@@ -1185,12 +1220,7 @@ impl ProjectEngine {
                         "right_clip_id must be non-empty and distinct from clip_id".to_string(),
                     ));
                 }
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
+                let track_idx = self.find_track_index(&track_id)?;
                 if self.project.tracks[track_idx]
                     .clips
                     .iter()
@@ -1200,11 +1230,7 @@ impl ProjectEngine {
                         "duplicate right_clip_id '{right_clip_id}'"
                     )));
                 }
-                let idx = self.project.tracks[track_idx]
-                    .clips
-                    .iter()
-                    .position(|c| c.id == clip_id)
-                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                let idx = self.find_clip_index(track_idx, &clip_id)?;
                 {
                     let left = &self.project.tracks[track_idx].clips[idx];
                     ensure_finite_span(left.start_sec, left.duration_sec, left.source_in_sec)?;
@@ -1221,8 +1247,7 @@ impl ProjectEngine {
                     let right_source_in = left.source_in_sec + left_duration * rate;
                     ensure_finite_span(split_at_timeline_sec, right_duration, right_source_in)?;
                 }
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let track = self.track_mut_at(track_idx);
                 let left = &mut track.clips[idx];
                 let clip_end = left.start_sec + left.duration_sec;
                 let left_duration = split_at_timeline_sec - left.start_sec;
@@ -1306,17 +1331,7 @@ impl ProjectEngine {
                         return Err(CoreError::InvalidOperation("source_in_sec < 0".to_string()));
                     }
                 }
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip_idx = self.project.tracks[track_idx]
-                    .clips
-                    .iter()
-                    .position(|c| c.id == clip_id)
-                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                let (track_idx, clip_idx) = self.find_track_and_clip_index(&track_id, &clip_id)?;
                 let (old_start, eff_start, eff_dur, eff_src_in) = {
                     let clip = &self.project.tracks[track_idx].clips[clip_idx];
                     let old_start = clip.start_sec;
@@ -1326,8 +1341,7 @@ impl ProjectEngine {
                     ensure_finite_span(eff_start, eff_dur, eff_src_in)?;
                     (old_start, eff_start, eff_dur, eff_src_in)
                 };
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let track = self.track_mut_at(track_idx);
                 let clip = &mut track.clips[clip_idx];
                 clip.start_sec = eff_start;
                 clip.duration_sec = eff_dur;
@@ -1352,19 +1366,8 @@ impl ProjectEngine {
                 ))
             }
             TimelineCommand::DeleteClip { track_id, clip_id } => {
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let idx = self.project.tracks[track_idx]
-                    .clips
-                    .iter()
-                    .position(|c| c.id == clip_id)
-                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let (track_idx, idx) = self.find_track_and_clip_index(&track_id, &clip_id)?;
+                let track = self.track_mut_at(track_idx);
                 let removed = track.clips.remove(idx);
                 let track_code = track.code.clone();
                 tracker.touch_track(&track_id);
@@ -1379,20 +1382,7 @@ impl ProjectEngine {
                 transform,
             } => {
                 validate_transform(&transform)?;
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip_idx = self.project.tracks[track_idx]
-                    .clips
-                    .iter()
-                    .position(|c| c.id == clip_id)
-                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
-                let clip = &mut track.clips[clip_idx];
+                let clip = self.clip_mut(&track_id, &clip_id)?;
                 clip.transform = transform;
                 let clip_label = clip.label.clone();
                 tracker.touch_track(&track_id);
@@ -1409,20 +1399,7 @@ impl ProjectEngine {
                 if let Some(ref spec) = transition_in {
                     validate_transition(spec)?;
                 }
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip_idx = self.project.tracks[track_idx]
-                    .clips
-                    .iter()
-                    .position(|c| c.id == clip_id)
-                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
-                let clip = &mut track.clips[clip_idx];
+                let clip = self.clip_mut(&track_id, &clip_id)?;
                 clip.transition_in = transition_in.clone();
                 let summary = match transition_in {
                     Some(spec) => format!(
@@ -1443,20 +1420,7 @@ impl ProjectEngine {
                 if let Some(rate) = playback_rate {
                     validate_playback_rate(rate)?;
                 }
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip_idx = self.project.tracks[track_idx]
-                    .clips
-                    .iter()
-                    .position(|c| c.id == clip_id)
-                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
-                let clip = &mut track.clips[clip_idx];
+                let clip = self.clip_mut(&track_id, &clip_id)?;
                 clip.playback_rate = playback_rate;
                 clip.speed_ramp = speed_ramp;
                 let summary = format!(
@@ -1476,17 +1440,7 @@ impl ProjectEngine {
                 validate_color_grade(&grade)?;
                 match (track_id, clip_id) {
                     (Some(tid), Some(cid)) => {
-                        let track_idx = self
-                            .project
-                            .tracks
-                            .iter()
-                            .position(|t| t.id == tid)
-                            .ok_or_else(|| CoreError::TrackNotFound(tid.clone()))?;
-                        let clip_idx = self.project.tracks[track_idx]
-                            .clips
-                            .iter()
-                            .position(|c| c.id == cid)
-                            .ok_or_else(|| CoreError::ClipNotFound(cid.clone()))?;
+                        let (track_idx, clip_idx) = self.find_track_and_clip_index(&tid, &cid)?;
                         if !matches!(
                             self.project.tracks[track_idx].clips[clip_idx].payload,
                             ClipKind::Grade { .. }
@@ -1495,8 +1449,7 @@ impl ProjectEngine {
                                 "clip '{cid}' is not a Grade clip"
                             )));
                         }
-                        let project = Arc::make_mut(&mut self.project);
-                        let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                        let track = self.track_mut_at(track_idx);
                         track.clips[clip_idx].payload = ClipKind::Grade { grade };
                         tracker.touch_track(&tid);
                     }
@@ -1523,17 +1476,7 @@ impl ProjectEngine {
                 caption,
             } => {
                 validate_caption_block(&caption)?;
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip_idx = self.project.tracks[track_idx]
-                    .clips
-                    .iter()
-                    .position(|c| c.id == clip_id)
-                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                let (track_idx, clip_idx) = self.find_track_and_clip_index(&track_id, &clip_id)?;
                 if !matches!(
                     self.project.tracks[track_idx].clips[clip_idx].payload,
                     ClipKind::Caption { .. }
@@ -1542,8 +1485,7 @@ impl ProjectEngine {
                         "clip '{clip_id}' is not a Caption clip"
                     )));
                 }
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let track = self.track_mut_at(track_idx);
                 let clip = &mut track.clips[clip_idx];
                 if !caption.words.is_empty() {
                     let preview: String = caption
@@ -1582,12 +1524,7 @@ impl ProjectEngine {
                             .to_string(),
                     ));
                 }
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
+                let track_idx = self.find_track_index(&track_id)?;
                 if self.project.tracks[track_idx]
                     .clips
                     .iter()
@@ -1597,8 +1534,7 @@ impl ProjectEngine {
                         "duplicate clip id '{clip_id}'"
                     )));
                 }
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let track = self.track_mut_at(track_idx);
                 track.clips.push(Clip {
                     id: clip_id,
                     label: label.clone(),
@@ -1627,17 +1563,7 @@ impl ProjectEngine {
                 clip_id,
                 props,
             } => {
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip_idx = self.project.tracks[track_idx]
-                    .clips
-                    .iter()
-                    .position(|c| c.id == clip_id)
-                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
+                let (track_idx, clip_idx) = self.find_track_and_clip_index(&track_id, &clip_id)?;
                 if !matches!(
                     self.project.tracks[track_idx].clips[clip_idx].payload,
                     ClipKind::Gfx { .. }
@@ -1646,8 +1572,7 @@ impl ProjectEngine {
                         "clip '{clip_id}' is not a GFX clip"
                     )));
                 }
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let track = self.track_mut_at(track_idx);
                 let clip = &mut track.clips[clip_idx];
                 if let ClipKind::Gfx { gfx } = &mut clip.payload {
                     gfx.props = props;
@@ -1665,20 +1590,7 @@ impl ProjectEngine {
                 audio,
             } => {
                 validate_audio_settings(&audio)?;
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let clip_idx = self.project.tracks[track_idx]
-                    .clips
-                    .iter()
-                    .position(|c| c.id == clip_id)
-                    .ok_or_else(|| CoreError::ClipNotFound(clip_id.clone()))?;
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
-                let clip = &mut track.clips[clip_idx];
+                let clip = self.clip_mut(&track_id, &clip_id)?;
                 clip.audio = audio;
                 let clip_label = clip.label.clone();
                 tracker.touch_track(&track_id);
@@ -1693,14 +1605,7 @@ impl ProjectEngine {
                 solo,
                 locked,
             } => {
-                let track_idx = self
-                    .project
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == track_id)
-                    .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
-                let project = Arc::make_mut(&mut self.project);
-                let track = Arc::make_mut(&mut project.tracks[track_idx]);
+                let track = self.track_mut(&track_id)?;
                 if let Some(m) = muted {
                     track.muted = m;
                 }
@@ -5090,5 +4995,313 @@ mod tests {
             _ => panic!("expected caption"),
         };
         assert!(Arc::ptr_eq(words_redo, &words_before));
+    }
+
+    #[test]
+    fn lookup_helpers_preserve_error_variants_split_precedence_and_arc_sharing() {
+        let mut engine = ProjectEngine::new(Project::new_default(
+            "lookup_helpers_test",
+            AspectPreset::Vertical9x16,
+        ));
+        let meta = CommandMeta::default();
+
+        engine
+            .apply(
+                TimelineCommand::PlaceClip {
+                    track_id: "v1".to_string(),
+                    clip: sample_clip("c1", 0.0, 10.0),
+                },
+                meta.clone(),
+            )
+            .expect("place c1");
+        engine
+            .apply(
+                TimelineCommand::PlaceGfx {
+                    track_id: "g1".to_string(),
+                    clip_id: "gfx1".to_string(),
+                    label: "Card".to_string(),
+                    start_sec: 0.0,
+                    duration_sec: 3.0,
+                    gfx: GfxInstance {
+                        asset_id: None,
+                        props: serde_json::json!({ "k": 1 }),
+                        inline_html: None,
+                        motion_assertions: Vec::new(),
+                    },
+                },
+                meta.clone(),
+            )
+            .expect("place gfx1");
+
+        let project_before = engine.project_arc();
+        let v1_before = Arc::clone(project_before.tracks.iter().find(|t| t.id == "v1").unwrap());
+        let g1_before = Arc::clone(project_before.tracks.iter().find(|t| t.id == "g1").unwrap());
+
+        // TrackNotFound across track-level and clip-level arms
+        let track_not_found_cmds = vec![
+            TimelineCommand::SetTrackFlags {
+                track_id: "missing_track".to_string(),
+                muted: Some(true),
+                solo: None,
+                locked: None,
+            },
+            TimelineCommand::PlaceClip {
+                track_id: "missing_track".to_string(),
+                clip: sample_clip("c2", 0.0, 2.0),
+            },
+            TimelineCommand::PlaceGfx {
+                track_id: "missing_track".to_string(),
+                clip_id: "gfx2".to_string(),
+                label: "Card".to_string(),
+                start_sec: 0.0,
+                duration_sec: 2.0,
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: serde_json::json!({}),
+                    inline_html: None,
+                    motion_assertions: Vec::new(),
+                },
+            },
+            TimelineCommand::UpdateClipTransform {
+                track_id: "missing_track".to_string(),
+                clip_id: "c1".to_string(),
+                transform: Transform2D::default(),
+            },
+            TimelineCommand::DeleteClip {
+                track_id: "missing_track".to_string(),
+                clip_id: "c1".to_string(),
+            },
+        ];
+        for cmd in track_not_found_cmds {
+            let err = engine.apply(cmd, meta.clone()).unwrap_err();
+            assert!(
+                matches!(err, CoreError::TrackNotFound(ref id) if id == "missing_track"),
+                "expected TrackNotFound(\"missing_track\"), got {err:?}"
+            );
+        }
+
+        // ClipNotFound across clip-level arms
+        let clip_not_found_cmds = vec![
+            TimelineCommand::UpdateClipTransform {
+                track_id: "v1".to_string(),
+                clip_id: "missing_clip".to_string(),
+                transform: Transform2D::default(),
+            },
+            TimelineCommand::SetClipTransition {
+                track_id: "v1".to_string(),
+                clip_id: "missing_clip".to_string(),
+                transition_in: None,
+            },
+            TimelineCommand::SetClipSpeed {
+                track_id: "v1".to_string(),
+                clip_id: "missing_clip".to_string(),
+                playback_rate: Some(1.5),
+                speed_ramp: None,
+            },
+            TimelineCommand::SetAudioSettings {
+                track_id: "v1".to_string(),
+                clip_id: "missing_clip".to_string(),
+                audio: AudioSettings::default(),
+            },
+            TimelineCommand::DeleteClip {
+                track_id: "v1".to_string(),
+                clip_id: "missing_clip".to_string(),
+            },
+            TimelineCommand::TrimClip {
+                track_id: "v1".to_string(),
+                clip_id: "missing_clip".to_string(),
+                new_start_sec: Some(1.0),
+                new_duration_sec: None,
+                new_source_in_sec: None,
+            },
+            TimelineCommand::SetColorGrade {
+                grade: ColorGrade::default(),
+                track_id: Some("v1".to_string()),
+                clip_id: Some("missing_clip".to_string()),
+            },
+            TimelineCommand::UpdateCaptionClip {
+                track_id: "v1".to_string(),
+                clip_id: "missing_clip".to_string(),
+                caption: CaptionBlock {
+                    words: Arc::new(Vec::new()),
+                    preset: crate::model::CaptionPreset::NeonGlow,
+                    font_family: "Sora".to_string(),
+                    highlight_color: "#F7B733".to_string(),
+                },
+            },
+            TimelineCommand::UpdateGfxProps {
+                track_id: "v1".to_string(),
+                clip_id: "missing_clip".to_string(),
+                props: serde_json::json!({}),
+            },
+            TimelineCommand::SplitClip {
+                track_id: "v1".to_string(),
+                clip_id: "missing_clip".to_string(),
+                split_at_timeline_sec: 5.0,
+                right_clip_id: "c_right".to_string(),
+            },
+        ];
+        for cmd in clip_not_found_cmds {
+            let err = engine.apply(cmd, meta.clone()).unwrap_err();
+            assert!(
+                matches!(err, CoreError::ClipNotFound(ref id) if id == "missing_clip"),
+                "expected ClipNotFound(\"missing_clip\"), got {err:?}"
+            );
+        }
+
+        // SplitClip duplicate right_clip_id check runs before ClipNotFound
+        let dup_right_err = engine
+            .apply(
+                TimelineCommand::SplitClip {
+                    track_id: "v1".to_string(),
+                    clip_id: "missing_clip".to_string(),
+                    split_at_timeline_sec: 5.0,
+                    right_clip_id: "c1".to_string(),
+                },
+                meta.clone(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(dup_right_err, CoreError::InvalidOperation(ref msg) if msg.contains("duplicate right_clip_id")),
+            "expected InvalidOperation for duplicate right_clip_id, got {dup_right_err:?}"
+        );
+
+        // Post-lookup read-only validation failures must not clone Project or Track Arcs
+        let validation_err_cmds = vec![
+            TimelineCommand::PlaceClip {
+                track_id: "v1".to_string(),
+                clip: sample_clip("c1", 1.0, 2.0),
+            },
+            TimelineCommand::PlaceGfx {
+                track_id: "g1".to_string(),
+                clip_id: "gfx1".to_string(),
+                label: "Dup".to_string(),
+                start_sec: 0.0,
+                duration_sec: 1.0,
+                gfx: GfxInstance {
+                    asset_id: None,
+                    props: serde_json::json!({}),
+                    inline_html: None,
+                    motion_assertions: Vec::new(),
+                },
+            },
+            TimelineCommand::SplitClip {
+                track_id: "v1".to_string(),
+                clip_id: "c1".to_string(),
+                split_at_timeline_sec: 10.0,
+                right_clip_id: "c_split_oob".to_string(),
+            },
+            TimelineCommand::TrimClip {
+                track_id: "v1".to_string(),
+                clip_id: "c1".to_string(),
+                new_start_sec: Some(f64::MAX),
+                new_duration_sec: Some(f64::MAX),
+                new_source_in_sec: None,
+            },
+            TimelineCommand::SetColorGrade {
+                grade: ColorGrade::default(),
+                track_id: Some("v1".to_string()),
+                clip_id: Some("c1".to_string()),
+            },
+            TimelineCommand::UpdateCaptionClip {
+                track_id: "v1".to_string(),
+                clip_id: "c1".to_string(),
+                caption: CaptionBlock {
+                    words: Arc::new(Vec::new()),
+                    preset: crate::model::CaptionPreset::NeonGlow,
+                    font_family: "Sora".to_string(),
+                    highlight_color: "#F7B733".to_string(),
+                },
+            },
+            TimelineCommand::UpdateGfxProps {
+                track_id: "v1".to_string(),
+                clip_id: "c1".to_string(),
+                props: serde_json::json!({}),
+            },
+        ];
+        for cmd in validation_err_cmds {
+            let err = engine.apply(cmd, meta.clone()).unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidOperation(_)),
+                "expected InvalidOperation, got {err:?}"
+            );
+        }
+
+        // Verify Track Arcs were not cloned on any apply() error path
+        let project_after_apply = engine.project_arc();
+        assert!(Arc::ptr_eq(
+            project_after_apply
+                .tracks
+                .iter()
+                .find(|t| t.id == "v1")
+                .unwrap(),
+            &v1_before
+        ));
+        assert!(Arc::ptr_eq(
+            project_after_apply
+                .tracks
+                .iter()
+                .find(|t| t.id == "g1")
+                .unwrap(),
+            &g1_before
+        ));
+
+        // Verify apply_inner() itself does not clone Project or Track Arcs on lookup/validation errors
+        let project_before_inner = engine.project_arc();
+        let inner_err_cmds = vec![
+            TimelineCommand::SetTrackFlags {
+                track_id: "missing_track".to_string(),
+                muted: Some(true),
+                solo: None,
+                locked: None,
+            },
+            TimelineCommand::UpdateClipTransform {
+                track_id: "v1".to_string(),
+                clip_id: "missing_clip".to_string(),
+                transform: Transform2D::default(),
+            },
+            TimelineCommand::PlaceClip {
+                track_id: "v1".to_string(),
+                clip: sample_clip("c1", 1.0, 2.0),
+            },
+            TimelineCommand::SplitClip {
+                track_id: "v1".to_string(),
+                clip_id: "c1".to_string(),
+                split_at_timeline_sec: 10.0,
+                right_clip_id: "c_split_oob".to_string(),
+            },
+            TimelineCommand::SetColorGrade {
+                grade: ColorGrade::default(),
+                track_id: Some("v1".to_string()),
+                clip_id: Some("c1".to_string()),
+            },
+        ];
+        for cmd in inner_err_cmds {
+            let mut displaced = HashMap::new();
+            let mut tracker = DeltaTracker::default();
+            assert!(
+                engine
+                    .apply_inner(cmd, &mut displaced, &mut tracker)
+                    .is_err()
+            );
+        }
+        let project_after_inner = engine.project_arc();
+        assert!(Arc::ptr_eq(&project_after_inner, &project_before_inner));
+        assert!(Arc::ptr_eq(
+            project_after_inner
+                .tracks
+                .iter()
+                .find(|t| t.id == "v1")
+                .unwrap(),
+            &v1_before
+        ));
+        assert!(Arc::ptr_eq(
+            project_after_inner
+                .tracks
+                .iter()
+                .find(|t| t.id == "g1")
+                .unwrap(),
+            &g1_before
+        ));
     }
 }
